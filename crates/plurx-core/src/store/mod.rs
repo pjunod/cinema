@@ -3277,175 +3277,6 @@ const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
     OR EXISTS(SELECT 1 FROM dvr_rules WHERE enabled IS NULL OR enabled != 0)
 ) AS count";
 
-/// Original database authority retained with a finite trial through its close.
-#[cfg(target_os = "linux")]
-pub struct DvrTrialExclusion(DvrTrialExclusionKind);
-
-#[cfg(target_os = "linux")]
-enum DvrTrialExclusionKind {
-    Sqlite,
-    #[cfg(feature = "hiqlite-store")]
-    Replicated {
-        owner: ::hiqlite::LocalSingletonWriteAuthority,
-        changes: Arc<::hiqlite::AppliedWatch>,
-    },
-    #[cfg(feature = "hiqlite-store")]
-    Cluster(ClusterDvrTrialWatch),
-}
-
-#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
-#[derive(Clone)]
-struct ClusterDvrTrialWatch {
-    membership: ::hiqlite::LocalDbRaftMetrics,
-    membership_log: (u64, u64, u64),
-    changes: Arc<::hiqlite::AppliedWatch>,
-}
-
-#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
-impl ClusterDvrTrialWatch {
-    fn is_current(&self) -> bool {
-        self.membership.multi_voter_membership_log() == Some(self.membership_log)
-            && !self.changes.moved()
-    }
-
-    async fn invalidated(&self) {
-        let mut membership = self.membership.clone();
-        while self.is_current() {
-            tokio::select! {
-                () = self.changes.changed() => return,
-                advanced = membership.wait_for_change() => {
-                    if !advanced {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl std::fmt::Debug for DvrTrialExclusion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl DvrTrialExclusion {
-    /// A distributed observer needs the exact original durable hold before
-    /// native work may enter.
-    pub fn is_distributed(&self) -> bool {
-        #[cfg(feature = "hiqlite-store")]
-        {
-            matches!(self.0, DvrTrialExclusionKind::Cluster(_))
-        }
-        #[cfg(not(feature = "hiqlite-store"))]
-        false
-    }
-
-    /// The same boot still owns the database mutation boundary.
-    pub fn is_current(&self) -> bool {
-        match &self.0 {
-            DvrTrialExclusionKind::Sqlite => true,
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Replicated { owner, changes } => {
-                owner.is_current() && !changes.moved()
-            }
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Cluster(watch) => watch.is_current(),
-        }
-    }
-
-    /// A non-owning observer for the original trial driver.
-    #[must_use]
-    pub fn invalidation(&self) -> DvrTrialInvalidation {
-        match &self.0 {
-            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Replicated { owner, changes } => DvrTrialInvalidation(Some(
-                DvrTrialWatchKind::Singleton(owner.watch(), Arc::clone(changes)),
-            )),
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Cluster(watch) => {
-                DvrTrialInvalidation(Some(DvrTrialWatchKind::Cluster(watch.clone())))
-            }
-        }
-    }
-}
-
-/// Signals durable capture changes or loss of replicated database authority.
-/// This observer retains no authority to hold or release the membership gate.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Default)]
-pub struct DvrTrialInvalidation(#[cfg(feature = "hiqlite-store")] Option<DvrTrialWatchKind>);
-
-#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
-#[derive(Clone)]
-enum DvrTrialWatchKind {
-    Singleton(
-        ::hiqlite::LocalSingletonAuthorityWatch,
-        Arc<::hiqlite::AppliedWatch>,
-    ),
-    Cluster(ClusterDvrTrialWatch),
-}
-
-#[cfg(target_os = "linux")]
-impl std::fmt::Debug for DvrTrialInvalidation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DvrTrialInvalidation")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl DvrTrialInvalidation {
-    #[must_use]
-    pub fn moved(&self) -> bool {
-        #[cfg(feature = "hiqlite-store")]
-        match &self.0 {
-            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
-                return !membership.is_current() || changes.moved();
-            }
-            Some(DvrTrialWatchKind::Cluster(watch)) => return !watch.is_current(),
-            None => {}
-        }
-        false
-    }
-
-    pub async fn changed(&self) {
-        #[cfg(feature = "hiqlite-store")]
-        match &self.0 {
-            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
-                tokio::select! {
-                    () = membership.invalidated() => {},
-                    () = changes.changed() => {},
-                }
-                return;
-            }
-            Some(DvrTrialWatchKind::Cluster(watch)) => return watch.invalidated().await,
-            None => {}
-        }
-        std::future::pending::<()>().await;
-    }
-
-    /// The replicated watch's shared allocation and two subscribed revisions.
-    /// The observer and the Arc handle are already in the charged signal.
-    #[must_use]
-    pub fn requested_heap_bytes() -> Option<usize> {
-        #[cfg(feature = "hiqlite-store")]
-        {
-            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
-                .len()
-                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
-            std::mem::size_of::<::hiqlite::AppliedWatch>()
-                .checked_add(2 * std::mem::size_of::<usize>())?
-                .checked_add(revisions)
-        }
-        #[cfg(not(feature = "hiqlite-store"))]
-        Some(0)
-    }
-}
-
 /// Recording rules, the airings they and people schedule, and reminders.
 ///
 /// Three habits run through every method here, and each one exists because of
@@ -8349,3 +8180,175 @@ mod sharing_recovery_principal_tests;
 
 #[cfg(test)]
 mod http_operation_method_tests;
+
+// The DVR trial exclusion handles sit after the `Store` composite: their
+// private helpers are not trait methods, and the contract inventory reads
+// every indented `async fn` above that boundary as one.
+/// Original database authority retained with a finite trial through its close.
+#[cfg(target_os = "linux")]
+pub struct DvrTrialExclusion(DvrTrialExclusionKind);
+
+#[cfg(target_os = "linux")]
+enum DvrTrialExclusionKind {
+    Sqlite,
+    #[cfg(feature = "hiqlite-store")]
+    Replicated {
+        owner: ::hiqlite::LocalSingletonWriteAuthority,
+        changes: Arc<::hiqlite::AppliedWatch>,
+    },
+    #[cfg(feature = "hiqlite-store")]
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+struct ClusterDvrTrialWatch {
+    membership: ::hiqlite::LocalDbRaftMetrics,
+    membership_log: (u64, u64, u64),
+    changes: Arc<::hiqlite::AppliedWatch>,
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+impl ClusterDvrTrialWatch {
+    fn is_current(&self) -> bool {
+        self.membership.multi_voter_membership_log() == Some(self.membership_log)
+            && !self.changes.moved()
+    }
+
+    async fn invalidated(&self) {
+        let mut membership = self.membership.clone();
+        while self.is_current() {
+            tokio::select! {
+                () = self.changes.changed() => return,
+                advanced = membership.wait_for_change() => {
+                    if !advanced {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialExclusion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialExclusion {
+    /// A distributed observer needs the exact original durable hold before
+    /// native work may enter.
+    pub fn is_distributed(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            matches!(self.0, DvrTrialExclusionKind::Cluster(_))
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        false
+    }
+
+    /// The same boot still owns the database mutation boundary.
+    pub fn is_current(&self) -> bool {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => true,
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => {
+                owner.is_current() && !changes.moved()
+            }
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => watch.is_current(),
+        }
+    }
+
+    /// A non-owning observer for the original trial driver.
+    #[must_use]
+    pub fn invalidation(&self) -> DvrTrialInvalidation {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => DvrTrialInvalidation(Some(
+                DvrTrialWatchKind::Singleton(owner.watch(), Arc::clone(changes)),
+            )),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => {
+                DvrTrialInvalidation(Some(DvrTrialWatchKind::Cluster(watch.clone())))
+            }
+        }
+    }
+}
+
+/// Signals durable capture changes or loss of replicated database authority.
+/// This observer retains no authority to hold or release the membership gate.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct DvrTrialInvalidation(#[cfg(feature = "hiqlite-store")] Option<DvrTrialWatchKind>);
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+enum DvrTrialWatchKind {
+    Singleton(
+        ::hiqlite::LocalSingletonAuthorityWatch,
+        Arc<::hiqlite::AppliedWatch>,
+    ),
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialInvalidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialInvalidation")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialInvalidation {
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                return !membership.is_current() || changes.moved();
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return !watch.is_current(),
+            None => {}
+        }
+        false
+    }
+
+    pub async fn changed(&self) {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                tokio::select! {
+                    () = membership.invalidated() => {},
+                    () = changes.changed() => {},
+                }
+                return;
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return watch.invalidated().await,
+            None => {}
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// The replicated watch's shared allocation and two subscribed revisions.
+    /// The observer and the Arc handle are already in the charged signal.
+    #[must_use]
+    pub fn requested_heap_bytes() -> Option<usize> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
+                .len()
+                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
+            std::mem::size_of::<::hiqlite::AppliedWatch>()
+                .checked_add(2 * std::mem::size_of::<usize>())?
+                .checked_add(revisions)
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        Some(0)
+    }
+}

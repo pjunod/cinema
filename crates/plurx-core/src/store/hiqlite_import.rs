@@ -3055,8 +3055,16 @@ impl HiqliteAuthStore {
             self.client()
                 .txn(
                     "import_sqlite_backup_inner",
-                    [custody::TABLE, custody::TRANSPORT_TABLE]
-                        .map(|table| (format!("DELETE FROM {table}"), params!())),
+                    [
+                        (
+                            "DELETE FROM dvr_capture_custody_grants WHERE true",
+                            params!(),
+                        ),
+                        (
+                            "DELETE FROM dvr_capture_custody_transports WHERE true",
+                            params!(),
+                        ),
+                    ],
                 )
                 .await?
                 .into_iter()

@@ -341,6 +341,7 @@ impl TranscodeManager {
             }
         }
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %claim.key.attempt_id,
             "adaptive FEL verified its planning catalog and request binding"
         );
@@ -411,6 +412,7 @@ impl TranscodeManager {
             return Err("completed output differs from the requested FEL recipe".into());
         }
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %claim.key.attempt_id,
             "adaptive FEL verified its first processed window"
         );

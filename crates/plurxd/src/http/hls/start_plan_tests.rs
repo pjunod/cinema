@@ -585,7 +585,11 @@ async fn a_captured_plan_does_not_outlive_its_attempt() {
             (during, in_worker, after)
         })
         .await;
-    assert!(during.complete, "inside the attempt: the plan's catalog");
+    assert!(
+        during.complete,
+        "inside the attempt: the plan's catalog: {:?}",
+        during.causes
+    );
     assert_eq!(
         in_worker.causes,
         vec![crate::media_pool::CatalogCause::StaleSource],

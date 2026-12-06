@@ -445,6 +445,7 @@ const USER_METHODS: &[&str] = &[
     "count_users",
     "create_user",
     "get_user",
+    "user_exists",
     "get_user_by_username",
     "list_users",
     "list_users_page",
@@ -621,6 +622,7 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
+    "bounded_playback_planning_snapshot",
     "get_file_probe_chapters_json",
     "merge_file_probe_chapters",
     "merge_file_probe_chapters_if_missing",
@@ -23087,7 +23089,14 @@ fn contract_inventory_matches_every_store_method() {
     // 677 -> 681: the Settings Activity batch adds `front_background_job`,
     // `pin_background_job`, `job_overview`, and `list_job_rows`. They are
     // already named in BACKGROUND_JOB_METHODS with both-backend coverage.
-    assert_eq!(declared.len(), 681, "review the Store method count");
+    // 681 -> 683: the adaptive-resources batch adds `UserStore::user_exists`,
+    // the attempt owner's existence check without loading the principal
+    // (USER_METHODS, user_contract_runs_through_dyn_store), and
+    // `MediaStore::bounded_playback_planning_snapshot`, the capped planning
+    // read (MEDIA_METHODS, both backends in
+    // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 683, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33487,6 +33496,11 @@ async fn user_contract_runs_through_dyn_store() {
             .expect("create viewer");
         assert_eq!(store.count_users().await.expect("count"), 2);
         assert_eq!(store.count_admins().await.expect("admins"), 1);
+        assert!(store.user_exists(viewer.id).await.expect("viewer exists"));
+        assert!(!store
+            .user_exists(viewer.id.max(admin.id) + 1)
+            .await
+            .expect("absent user"));
         assert_eq!(
             store
                 .get_user(admin.id)

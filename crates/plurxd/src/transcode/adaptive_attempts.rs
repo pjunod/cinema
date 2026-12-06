@@ -1366,6 +1366,7 @@ impl AttemptEntry {
             .await
             .map_err(|error| format!("running original recipe worker: {error}"))?;
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %self.attempt_id(),
             "adaptive planning closed the original recipe worker"
         );
@@ -1835,6 +1836,7 @@ impl super::TranscodeManager {
                 return Err(error);
             }
             tracing::debug!(
+                target: "plurxd::transcode",
                 attempt_id = %entry.attempt_id(),
                 "adaptive planning retained the original remote grant"
             );
@@ -1862,6 +1864,7 @@ impl super::TranscodeManager {
             return Err(format!("acquiring adaptive fixed planning inputs: {error}"));
         }
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %entry.attempt_id(),
             "adaptive planning acquired the original probe inputs"
         );
@@ -1887,6 +1890,7 @@ impl super::TranscodeManager {
         // Keep the original P owner and Unknown peak active while the fresh
         // report is parsed and the pure recipe's actual capacity is checked.
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %entry.attempt_id(),
             "adaptive planning collected the original probe report"
         );
@@ -2756,6 +2760,7 @@ impl super::TranscodeManager {
         );
         entry.finish_adaptive_fixed_planning(deadline).await?;
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %entry.attempt_id(),
             "adaptive FEL completed fixed planning"
         );
@@ -2810,6 +2815,7 @@ impl super::TranscodeManager {
             )
             .await?;
         tracing::debug!(
+            target: "plurxd::transcode",
             attempt_id = %entry.attempt_id(),
             "adaptive FEL recorded the prepared worker"
         );

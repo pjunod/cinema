@@ -1288,6 +1288,7 @@ async fn prepare_claimed_adaptive_origin(
                     && known.winner_attempt_id == Some(claim.key.attempt_id) =>
             {
                 tracing::debug!(
+                    target: "plurxd::http::hls",
                     attempt_id = %claim.key.attempt_id,
                     elapsed_ms = selection_started.elapsed().as_millis(),
                     "selected the original adaptive Winner"

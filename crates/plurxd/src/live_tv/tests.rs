@@ -4083,10 +4083,12 @@ async fn live_tv_shutdown_fences_a_real_start_paused_before_insertion() {
             .expect("lineup arrival");
         assert_eq!(manager.shutdown().await.expect("empty shutdown"), 0);
         release_tx.send(()).expect("release lineup");
-        assert!(matches!(
-            starting.await.expect("start task"),
-            Err(LiveTvError::Conflict(_))
-        ));
+        let started = starting.await.expect("start task");
+        assert!(
+            matches!(started, Err(LiveTvError::Conflict(_))),
+            "a start fenced by shutdown is a conflict: {:?}",
+            started.as_ref().err()
+        );
         assert!(manager.activities().is_empty());
         assert_eq!(manager.metrics.starts_created.load(Ordering::Acquire), 0);
         fixture.await.expect("fixture task");
