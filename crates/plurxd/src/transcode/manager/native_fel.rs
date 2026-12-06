@@ -392,6 +392,7 @@ impl TranscodeManager {
             window_run: Default::default(),
             failure_episode,
             preparation_budget: Duration::from_secs(30),
+            materialize_budget: Duration::from_secs(30),
             report_revision: std::sync::atomic::AtomicU64::new(0),
             published_receipt: std::sync::Mutex::new(None),
             adaptive_terminal: std::sync::OnceLock::new(),
@@ -626,6 +627,7 @@ impl TranscodeManager {
                         cancel,
                         selected.as_ref(),
                         false,
+                        crate::vodencode::dv_runtime::WindowDeadline::Preparation(None),
                     )
                     .await?;
                 selected = Some(decision);
