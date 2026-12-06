@@ -884,9 +884,10 @@ async fn v6_rebuild_preserves_everything() {
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 adds personal access tokens and API-key end dates.
-    // v153 records native storage identity and generation.
+    // v153 searches a job's required resources per job.
+    // v154 records native storage identity and generation.
     assert_eq!(
-        version, 153,
+        version, 154,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2419,6 +2420,100 @@ fn sqlite_v152_lineages_preserve_native_binding_and_access_tokens() {
                 assert!(SqliteStore::native_authority_schema_exists(&db).expect("identity schema"));
             }
         }
+    }
+}
+
+#[test]
+fn sqlite_v153_lineages_preserve_tokens_and_install_the_per_job_view() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=153;",
+            )
+            .expect("bind private v153");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v153 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v153 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            assert!(super::super::source_leases::job_resources_installed(
+                &catalogue(&db).expect("migrated catalogue")
+            )
+            .expect("exact per-job layout"));
+            let name: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(name, "automation");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                binding,
+                private_native.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v153_damage_refuses_without_advancing_the_schema() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch("DROP TABLE access_tokens_schema; PRAGMA user_version=153;")
+                .expect("damage the private v153 token extension");
+        } else {
+            db.execute_batch("DROP VIEW background_job_required_resources;")
+                .expect("damage the published v153 view");
+        }
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(SqliteStore::migrate(&db).is_err());
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            153
+        );
     }
 }
 

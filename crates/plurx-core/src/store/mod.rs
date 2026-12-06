@@ -356,6 +356,7 @@ pub fn validation_expanded_source_lease_fixture(
         conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
         conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(source_leases::JOB_RESOURCES_MIGRATION)?;
     }
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
@@ -1498,8 +1499,10 @@ pub use fragment_index_cluster::{
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
 };
 pub use publication::{PublicationFence, PublicationStore};
-pub(crate) use sqlite::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION;
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
+pub(crate) use sqlite::{
+    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+};
 
 use async_trait::async_trait;
 

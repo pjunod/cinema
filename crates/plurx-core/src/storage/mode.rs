@@ -121,7 +121,10 @@ fn native_authority_without_records(
             |row| row.get(0),
         )
         .optional()?;
-    if (require_adoption_for_current_schema && schema >= crate::store::SQLITE_SCHEMA_VERSION)
+    if (require_adoption_for_current_schema
+        && (schema >= crate::store::SQLITE_SCHEMA_VERSION
+            || (schema == crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION
+                && identity_kind.is_some())))
         || (schema == crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
             && identity_kind.is_some())
     {
@@ -470,6 +473,7 @@ mod tests {
     fn unbound_native_mode_schema_requires_its_original_adoption_intent() {
         for version in [
             crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+            crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
             crate::store::SQLITE_SCHEMA_VERSION,
         ] {
             let root = fixture();
@@ -504,14 +508,23 @@ mod tests {
             assert!(!root.path().join(ADOPTION_FILENAME).exists());
         }
 
-        let published = fixture();
-        let connection = Connection::open(published.path().join("plurx.db")).expect("mode fixture");
-        connection
-            .execute_batch("DROP TABLE storage_identity; PRAGMA user_version=152;")
-            .expect("simulate published v152");
-        drop(connection);
-        assert!(!has_native_selection_evidence(published.path()).expect("published v152"));
-        assert!(begin_native_adoption(published.path()).is_ok());
+        for version in [
+            crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+            crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+        ] {
+            let published = fixture();
+            let connection =
+                Connection::open(published.path().join("plurx.db")).expect("mode fixture");
+            connection
+                .execute_batch("DROP TABLE storage_identity;")
+                .expect("simulate published schema without native identity");
+            connection
+                .pragma_update(None, "user_version", version)
+                .expect("stamp published schema version");
+            drop(connection);
+            assert!(!has_native_selection_evidence(published.path()).expect("published schema"));
+            assert!(begin_native_adoption(published.path()).is_ok());
+        }
 
         let root = tempfile::tempdir().expect("storage mode fixture");
         let generation = begin_native_adoption(root.path()).expect("storage mode fixture");

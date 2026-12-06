@@ -155,8 +155,14 @@ const _: () = assert!(
 );
 
 pub(crate) const PRE_PROMOTION_NATIVE_AUTHORITY_VERSION: i64 = 152;
-const NATIVE_AUTHORITY_VERSION: i64 = 153;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION: i64 = 153;
+pub(super) const JOB_RESOURCES_VERSION: i64 = 153;
+const NATIVE_AUTHORITY_VERSION: i64 = 154;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const _: () = assert!(migration_is(
+    JOB_RESOURCES_VERSION,
+    super::source_leases::JOB_RESOURCES_MIGRATION
+));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
     NATIVE_AUTHORITY_SCHEMA
@@ -1425,7 +1431,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: personal access tokens and API-key end dates.
     super::access_tokens::SCHEMA,
-    // v153: database identity and generation bound by the native storage manifest.
+    // v153: a job's required resources are searched per job, not rebuilt for
+    // every job on each correlated background-job write.
+    super::source_leases::JOB_RESOURCES_MIGRATION,
+    // v154: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2058,19 +2067,44 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
-            let native_already_installed =
-                version == NATIVE_AUTHORITY_VERSION && Self::native_authority_schema_exists(&tx)?;
-            if native_already_installed && !super::access_tokens::sqlite_schema_present(&tx)? {
-                // The pre-promotion native v152 installed the identity table
-                // instead of the published access-token extension.
-                tx.execute_batch(super::access_tokens::SCHEMA)?;
+            if version == JOB_RESOURCES_VERSION {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue. Verify its predecessor before touching the schema.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
+                let predecessor: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                if predecessor == PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
+                    && Self::native_authority_schema_exists(&tx)?
+                    && !super::access_tokens::sqlite_schema_present(&tx)?
+                {
+                    // The private v152 shipped the identity table at the
+                    // ordinal reserved for the access-token extension.
+                    tx.execute_batch(super::access_tokens::SCHEMA)?;
+                }
+                super::access_tokens::verify_sqlite(&tx)?;
             }
+            let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
+                if !super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "per-job required resources view is missing".into(),
+                    ));
+                }
+                super::access_tokens::verify_sqlite(&tx)?;
+                Self::native_authority_schema_exists(&tx)?
+            } else {
+                false
+            };
             if !native_already_installed {
                 tx.execute_batch(sql)
                     .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
-            }
-            if version == NATIVE_AUTHORITY_VERSION {
-                super::access_tokens::verify_sqlite(&tx)?;
             }
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 tx.execute(
@@ -2143,7 +2177,7 @@ impl SqliteStore {
             // Native development builds installed the identity table at v145.
             // Replay the published v145 only while its predecessor viewer is
             // still installed. A restart after replay sees the published viewer
-            // at the same marker. In either case v153 keeps the original binding.
+            // at the same marker. The current schema keeps the original binding.
             use super::background_job_turns as turns;
             if turns::accepts_catalog(&turns::catalog(conn)?, turns::LIVE_TITLES)? {
                 144
@@ -2151,6 +2185,14 @@ impl SqliteStore {
                 turns::verify_catalog(conn, turns::CURRENT)?;
                 current
             }
+        } else if current == PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION
+            && Self::native_authority_schema_exists(conn)?
+            && !super::source_leases::job_resources_installed(&catalogue(conn)?)?
+        {
+            // The private v153 carried the identity and access tokens, but
+            // predates the published v153 per-job view. Replay the published
+            // step without disturbing the original native binding.
+            JOB_RESOURCES_VERSION - 1
         } else {
             current
         };
@@ -2197,6 +2239,11 @@ impl SqliteStore {
         if !Self::contracted_source_lease_schema_matches(conn, true)? {
             return Err(StoreError::Migration(
                 "source lease AI authority schema is incomplete".into(),
+            ));
+        }
+        if !super::source_leases::job_resources_installed(&catalogue(conn)?)? {
+            return Err(StoreError::Migration(
+                "per-job required resources view is missing".into(),
             ));
         }
         super::ai_subtitle_compat::verify_sqlite(conn)?;

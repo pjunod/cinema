@@ -139,7 +139,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:630",
         "scope": "item",
         "item": "const RENEW_SQL",
-        "item_sha256": "4ada991f727b11401ce87e73c4ccbdeb2d99249e5897aba6cee20d7cd13777bd"
+        "item_sha256": "b320fd35b47f46ad0d8bbd89b47917bb3f553106868170c60af03b8ee87d9f22"
       },
       {
         "anchor": "AND held.expires_at_ms >= job.lease_expires_ms)\n                  AND NOT EXISTS(SELECT 1 FROM background_source_pauses",
@@ -147,7 +147,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:636",
         "scope": "item",
         "item": "const RENEW_SQL",
-        "item_sha256": "4ada991f727b11401ce87e73c4ccbdeb2d99249e5897aba6cee20d7cd13777bd"
+        "item_sha256": "b320fd35b47f46ad0d8bbd89b47917bb3f553106868170c60af03b8ee87d9f22"
       },
       {
         "anchor": "pub const MAX_RETAINED_JOBS: usize = 10_000;",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "7a16df93f77d5a0281c92e9d4b6c67763193d3488b1d6452954705828113e51e"
+        "item_sha256": "78dfb756e9c466d727e5938bd4837e09e47c6cd4bc2e141f24bbd1e3b82b749b"
       },
       {
         "anchor": "async fn insert_item_fenced(",

@@ -1816,8 +1816,13 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // The source-tail rewind removes both extensions while they are empty.
+            // The source-tail rewind removes empty access-token tables.
             "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the empty native identity table.
             "CREATE TABLE storage_identity",
         ];
 
