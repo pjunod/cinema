@@ -200,7 +200,7 @@ test('attached quality preparation follows a newer cold seek without reviving a 
   vm.runInContext('continuousQualityProtocol=()=>mock;',scope);
   const player={},attachment={current:()=>true},media={currentTime:0,seeking:false};
   const adapter=scope.continuousQualityAdapter(player,media,attachment,
-   {...bootstrap,family,primary_candidate_id:videoRows[0].candidate_id});
+   {...bootstrap,family,primary_candidate_id:videoRows[0].candidate_id},undefined,0);
   player.continuousQuality=adapter;
   const network=[];
   const hls={levels:videoRows.map(row=>({url:['http://localhost/api/v1/hls/session/'+row.playlist]})),

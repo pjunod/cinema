@@ -23,11 +23,12 @@ class BufferSurface {
  emit(type){if(type==='updateend')this.updating=false;
   for(const row of this.listeners.filter(row=>row.type===type).sort((a,b)=>Number(b.capture)-Number(a.capture)))row.handler();}
 }
-function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pendingCompanion=false}={}){
- const firstInit=init(),secondInit=init(1,{width:1920,height:1080});
- const firstMedia=media({start:0}),secondMedia=media({start:0,payload:Buffer.from([8,7,6,5,4,3,2,1])});
+function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pendingCompanion=false,
+ timescale=24000,segmentTicks=2002,segments=4,preparationMs=0,holdPrepare=null}={}){
+ const sampleTicks=segmentTicks/2,firstInit=init(1,{timescale}),secondInit=init(1,{width:1920,height:1080,timescale});
+ const firstMedia=media({start:0,sampleTicks}),secondMedia=media({start:0,sampleTicks,payload:Buffer.from([8,7,6,5,4,3,2,1])});
  const primary={candidate_id:'1'.repeat(32),rendition_id:'a'.repeat(64),init_id:digest(firstInit),width:1280,height:720,
-  codec:'avc1.640032',timescale:24000,frame_ticks:1001,segment_ticks:2002,peak_bps:1000000,playlist:`video/${'a'.repeat(64)}/index.m3u8`};
+  codec:'avc1.640032',timescale,frame_ticks:sampleTicks,segment_ticks:segmentTicks,peak_bps:1000000,playlist:`video/${'a'.repeat(64)}/index.m3u8`};
  const target={...primary,candidate_id:'2'.repeat(32),rendition_id:'b'.repeat(64),init_id:digest(secondInit),width:1920,height:1080,
   playlist:`video/${'b'.repeat(64)}/index.m3u8`};
  const audioInit=init(1,{type:'soun'}),audio={rendition_id:'d'.repeat(64),init_id:digest(audioInit),
@@ -44,12 +45,15 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   [prefix+`video/${target.rendition_id}/init/${target.init_id}.mp4`,secondInit],
   [prefix+`video/${primary.rendition_id}/segment/0.m4s`,firstMedia],[prefix+`video/${target.rendition_id}/segment/0.m4s`,secondMedia]]);
  let frame=null,ledger=null,revision=0,releaseScheduled=null,refusePrepares=0,familyReads=0,releaseFamily=null;
+ // One fake clock and one held Prepare stand in for a slow successor; the
+ // exchange records any overlap of the attachment's serialized commands.
+ let clock=0,active=0,overlapped=false,releasePrepare=null;
  const requests=[],events={},surface=new BufferSurface();
- const video={src:'blob:test',addEventListener(){},removeEventListener(){},videoWidth:1280,videoHeight:720,requestVideoFrameCallback(callback){frame=callback;return 1;},cancelVideoFrameCallback(){frame=null;}};
+ const video={src:'blob:test',currentTime:0,playbackRate:1,addEventListener(){},removeEventListener(){},videoWidth:1280,videoHeight:720,requestVideoFrameCallback(callback){frame=callback;return 1;},cancelVideoFrameCallback(){frame=null;}};
  const player={abr:{},qualityCandidates:[{id:primary.candidate_id,target_height:720},{id:target.candidate_id,target_height:1080}]};
  const Hls={Events:{MANIFEST_PARSED:'manifest',BUFFER_CREATED:'buffers',MEDIA_DETACHED:'detached',LEVELS_UPDATED:'levels'}};
  const context=vm.createContext({ArrayBuffer,Uint8Array,DataView,crypto:webcrypto,URL,location:{href:'http://localhost/'},
-  Hls,performance:{now:()=>0},CONTROL_CLIENT_ID:uuid(3),newRequestId:()=>uuid(4),setTimeout,clearTimeout,AbortController,TextDecoder});
+  Hls,performance:{now:()=>clock},CONTROL_CLIENT_ID:uuid(3),newRequestId:()=>uuid(4),setTimeout,clearTimeout,AbortController,TextDecoder});
  for(const path of ['video-frames.js','continuous-media.js','continuous-quality.js'])vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/'+path,'utf8'),context);
  // The shipped settlement owner the adapter calls on presentation.
  const directed=fs.readFileSync('crates/plurxd/src/web/player/directed-change.js','utf8');
@@ -57,12 +61,12 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   const begin=directed.indexOf(`\nfunction ${name}(`),end=directed.indexOf('\nfunction ',begin+1);
   vm.runInContext(directed.slice(begin,end),context);
  }
- const intervals=complete.video.flatMap((row,index)=>Array.from({length:4},(_,ordinal)=>{
-  const data=ordinal===0?(index?secondMedia:firstMedia):media({start:ordinal*2002,
+ const intervals=complete.video.flatMap((row,index)=>Array.from({length:segments},(_,ordinal)=>{
+  const data=ordinal===0?(index?secondMedia:firstMedia):media({start:ordinal*segmentTicks,sampleTicks,
    payload:Buffer.from([ordinal,index,6,5,4,3,2,1])});
   resources.set(prefix+`video/${row.rendition_id}/segment/${ordinal}.m4s`,data);
-  return {artifact_id:digest(data),rendition_id:row.rendition_id,timescale:24000,
-   from_tick:ordinal*2002,through_tick:(ordinal+1)*2002,byte_length:data.length};
+  return {artifact_id:digest(data),rendition_id:row.rendition_id,timescale,
+   from_tick:ordinal*segmentTicks,through_tick:(ordinal+1)*segmentTicks,byte_length:data.length};
  }));
  const audioIntervals=sharedAudio?Array.from({length:4},(_,ordinal)=>{
   const data=media({start:ordinal*4004+16,sampleTicks:2002,payload:Buffer.from([ordinal,9,6,5,4,3,2,1])});
@@ -75,6 +79,10 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   if(url===bootstrap.family_url){
    familyReads++;await new Promise(resolve=>releaseFamily=resolve);return copy(extended);
   }
+  if(++active>1)overlapped=true;
+  try{return await answer(request);}finally{active--;}
+ };
+ const answer=async request=>{
   requests.push(copy(request));
   if(!ledger)ledger={version:1,generation:request.generation,control_epoch:request.control_epoch,attachment:copy(request.attachment),
    latest_intent_revision:0,accepted_sequence:0,transactions:[]};
@@ -86,10 +94,14 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   if(command){
    transaction=ledger.transactions.find(row=>row.transaction_id===command.transaction_id);
    const operation=command.operation;
+   if(operation.kind==='prepare'&&holdPrepare?.(operation)){
+    holdPrepare=null;await new Promise(resolve=>releasePrepare=resolve);
+   }
    if(operation.kind==='prepare'){
     ledger.transactions.forEach(row=>row.intent_superseded=true);
     transaction={transaction_id:command.transaction_id,intent_revision:operation.intent_revision,target_rendition_id:operation.target_rendition_id,
-     state:'ready',intent_superseded:false,cancel_requested:false,ready:copy(intervals.filter(row=>row.rendition_id===operation.target_rendition_id).slice(0,2)),
+     state:'ready',intent_superseded:false,cancel_requested:false,ready:copy(intervals.filter(row=>row.rendition_id===operation.target_rendition_id
+      &&row.from_tick>=request.frontier.through_tick).slice(0,2)),
      reserved:[],appended:[],ever_appended:false,disposed:[],first_presented_tick:null,first_presented_at_ms:null};
     ledger.transactions.push(transaction);ledger.latest_intent_revision=operation.intent_revision;
    }else if(operation.kind==='scheduled'){
@@ -123,12 +135,12 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   return {version:1,generation:request.generation,control_epoch:request.control_epoch,attachment:copy(request.attachment),revision:++revision,
    receipt,ledger:copy(ledger)};
  };
- const adapter=context.continuousQualityAdapter(player,video,{current:()=>true},bootstrap,exchange);player.continuousQuality=adapter;
+ const adapter=context.continuousQualityAdapter(player,video,{current:()=>true},bootstrap,exchange,preparationMs);player.continuousQuality=adapter;
  class Attrs {constructor(values){Object.assign(this,values);}}
  class Level {constructor({attrs,url}){this.attrs=attrs;this.url=[url];}}
  const hls={levels:family.video.map(row=>new Level({attrs:new Attrs({}),url:'http://localhost'+prefix+row.playlist})),loadLevel:-1,startLevel,
   trigger(event,data){if(event===Hls.Events.LEVELS_UPDATED)this.levels=data.levels;},
-  on(event,callback){events[event]=callback;},startLoad(){this.startedLevel=this.startLevel??this.loadLevel;},emit(event,data){events[event]?.(event,data);}};
+  on(event,callback){events[event]=callback;},stopLoad(){this.stopped=(this.stopped||0)+1;},startLoad(){this.startedLevel=this.startLevel??this.loadLevel;},emit(event,data){events[event]?.(event,data);}};
  adapter.bind(hls,0);hls.emit('manifest');hls.emit('buffers',{tracks:{video:{buffer:surface}}});
  class BaseLoader {
   constructor(){this.stats={};}
@@ -139,7 +151,8 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
  const load=(url,{progress=()=>{}}={})=>new Promise((resolve,reject)=>{
   new Loader({}).load({url},{},{onProgress:progress,onSuccess:response=>resolve(response.data),onError:error=>reject(new Error(error.text))});
  });
- return {adapter,player,surface,hls,requests,load,familyReads:()=>familyReads,releaseFamily:()=>releaseFamily?.(),prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
+ return {context,resource:url=>bytes(resources.get(url)),adapter,player,video,surface,hls,requests,load,intervals,advance:ms=>{clock+=ms;},overlapped:()=>overlapped,
+  releasePrepare:()=>releasePrepare?.(),familyReads:()=>familyReads,releaseFamily:()=>releaseFamily?.(),prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
   releaseScheduled:()=>releaseScheduled?.(),present(time,width=1280,height=720){const callback=frame;frame=null;callback?.(0,{mediaTime:time,width,height});}};
 }
 test('fragment data remains private until exact scheduling acknowledges it',async()=>{
@@ -370,7 +383,8 @@ test('completed network awaiting authorization still aborts the hls fragment sta
   onSuccess(){exposed=true;},onError(){assert.fail('aborted authorization cannot fail the stream');},
  });
  const choosing=f.adapter.choose(f.target.candidate_id);
- callbacks.onSuccess({data:bytes(f.firstMedia)},loader.stats,ctx,{});
+ // Pinned incumbent media at the splice waits for it; the splice retires it.
+ callbacks.onSuccess({data:f.resource(ctx.url)},loader.stats,ctx,{});
  assert.equal(await choosing,'continuous');await pause();await pause();
  assert.equal(streamState,'idle');assert.equal(exposed,false);
  assert.equal(f.player.continuousQualityObservation,undefined);
@@ -490,4 +504,75 @@ test('processed HDR10 Auto preference requires production proof, decoder and lin
   assert.equal(pick({...processed,...refused}).id,original.id);
  assert.equal(policy.selectQualityCandidate({candidates:[original,processed],linkLimitBps:2000000}).id,original.id);
  assert.equal(policy.selectQualityCandidate({candidates:[original,{...processed,processed_hdr10:false}]}).id,original.id);
+});
+
+// The measured grid: 24 ticks per second, two-second segments, a switch asked
+// right after start with only the first segments buffered.
+const slow={timescale:24,segmentTicks:48,preparationMs:12000,holdPrepare:op=>op.target_rendition_id==='b'.repeat(64)};
+async function startIncumbent(f,count){
+ const prefix=f.prefix+`video/${f.primary.rendition_id}/`;
+ f.surface.appendBuffer(await f.load(prefix+`init/${f.primary.init_id}.mp4`));f.surface.emit('updateend');
+ for(let ordinal=0;ordinal<count;ordinal++){f.surface.appendBuffer(await f.load(prefix+`segment/${ordinal}.m4s`));f.surface.emit('updateend');}
+ return prefix;
+}
+const transitions=f=>f.requests.filter(row=>row.transition);
+const targetPrepares=f=>transitions(f).filter(row=>row.transition.operation.kind==='prepare'
+ &&row.transition.operation.target_rendition_id===f.target.rendition_id);
+test('a slow successor Prepare leaves the incumbent reserved through the splice and loading',async()=>{
+ const f=fixture({...slow,segments:8});
+ assert.equal(vm.runInContext('CONTINUOUS_QUALITY_PREPARATION_MS',f.context),12000,'the shipped preparation budget');
+ const prefix=await startIncumbent(f,2);
+ const choice=f.adapter.choose(f.target.candidate_id);
+ await waitFor(()=>targetPrepares(f).length===1);
+ // Splice B = playhead 0 + 12 s = tick 288, past the 96-tick frontier.
+ assert.equal(targetPrepares(f)[0].frontier.through_tick,288);
+ const reserved=f.adapter.protocol.ledger.transactions.flatMap(row=>row.reserved)
+  .filter(row=>row.rendition_id===f.primary.rendition_id).map(row=>row.from_tick).sort((a,b)=>a-b);
+ assert.deepEqual(reserved,[0,48,96,144,192,240],'the incumbent is reserved through B before the Prepare');
+ const sent=f.requests.length;
+ // Nine simulated seconds of Prepare: incumbent media up to B authorizes and
+ // appends with no protocol command crossing the outstanding Prepare.
+ for(let ordinal=2;ordinal<6;ordinal++){
+  f.surface.appendBuffer(await f.load(prefix+`segment/${ordinal}.m4s`));f.surface.emit('updateend');
+ }
+ f.advance(9000);await pause();await pause();
+ assert.equal(f.adapter.frontier,288);assert.equal(f.requests.length,sent);
+ assert.equal(f.hls.loadLevel,0,'no level swap before ready');
+ let beyond=false;f.load(prefix+'segment/6.m4s').then(()=>beyond=true,()=>beyond=true);
+ await pause();await pause();assert.equal(beyond,false,'incumbent media past B waits for the splice');
+ f.releasePrepare();
+ assert.equal(await choice,'continuous');assert.equal(f.hls.loadLevel,1);
+ assert.equal(f.adapter.wanted.rendition_id,f.target.rendition_id);
+ await waitFor(()=>transitions(f).some(row=>row.transition.operation.kind==='appended'
+  &&row.transition.operation.intervals.some(interval=>interval.from_tick===240)));
+ const commands=transitions(f),prepared=commands.indexOf(targetPrepares(f)[0]);
+ assert.ok(commands.slice(prepared+1).some(row=>row.transition.operation.kind==='appended'),'deferred facts flush after ready');
+ assert.equal(f.overlapped(),false,'protocol exchanges never overlap');
+ assert.deepEqual(commands.map(row=>row.transition.sequence),commands.map((row,index)=>index+1));
+ assert.equal(beyond,false,'the splice retires the incumbent load past B');
+});
+test('an incumbent that cannot reserve the splice boundary keeps the current rung',async()=>{
+ const f=fixture({...slow,holdPrepare:null,segments:4});
+ const prefix=await startIncumbent(f,1);
+ assert.equal(await f.adapter.choose(f.target.candidate_id),'retained_current');
+ assert.equal(targetPrepares(f).length,0,'no Prepare splices into a gap');
+ assert.equal(f.hls.loadLevel,0);assert.equal(f.adapter.wanted.rendition_id,f.primary.rendition_id);
+ await f.load(prefix+'segment/2.m4s');await f.load(prefix+'segment/3.m4s');
+});
+test('a seek during a pending Prepare re-reserves the incumbent and splices at the new boundary',async()=>{
+ const f=fixture({...slow,segments:10});
+ const prefix=await startIncumbent(f,2);
+ const choice=f.adapter.choose(f.target.candidate_id);
+ await waitFor(()=>targetPrepares(f).length===1);
+ f.video.currentTime=2;assert.equal(f.adapter.noteSeek(2),true);
+ f.releasePrepare();
+ assert.equal(await choice,'continuous');
+ assert.deepEqual(targetPrepares(f).map(row=>row.frontier.through_tick),[288,336]);
+ const first=targetPrepares(f)[0].transition.transaction_id;
+ assert.ok(transitions(f).some(row=>row.transition.transaction_id===first&&row.transition.operation.kind==='cancel_unappended'));
+ // Ready, but the incumbent has not reached B: it keeps loading until then.
+ assert.equal(f.hls.loadLevel,0);
+ for(let ordinal=2;ordinal<7;ordinal++)await f.load(prefix+`segment/${ordinal}.m4s`);
+ assert.equal(f.hls.loadLevel,1);assert.equal(f.adapter.wanted.rendition_id,f.target.rendition_id);
+ assert.equal(f.overlapped(),false);
 });
