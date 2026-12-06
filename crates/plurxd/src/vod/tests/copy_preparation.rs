@@ -626,6 +626,16 @@ async fn d2_queue_copy_row(store: &Arc<dyn Store>, file: &MediaFile, target: &st
 async fn d2_queue_copy_row_sized(
     store: &Arc<dyn Store>, file: &MediaFile, target: &str, tag: &str, source_size: i64, scratch_bytes: i64,
 ) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    d2_queue_copy_row_with_id(store, file, target, tag, source_size, scratch_bytes, id).await
+}
+
+/// [`d2_queue_copy_row_sized`] with a chosen job id, to fix scan order.
+#[allow(clippy::too_many_arguments)]
+async fn d2_queue_copy_row_with_id(
+    store: &Arc<dyn Store>, file: &MediaFile, target: &str, tag: &str, source_size: i64, scratch_bytes: i64,
+    id: String,
+) -> String {
     use plurx_core::store::background_jobs::*;
     let intent = CopyOutputIntent {
         target_node_id: target.into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
@@ -635,7 +645,6 @@ async fn d2_queue_copy_row_sized(
         hdr10_requested: false, grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: true, profile: None,
         width: 640, height: 360, video_identity: "a".repeat(64), pipeline_identity: "b".repeat(64),
     };
-    let id = uuid::Uuid::new_v4().to_string();
     let now = crate::media_sessions::unix_ms();
     let dedupe = format!("copy-{tag}");
     assert!(matches!(store.enqueue_job(EnqueueJob {
@@ -771,6 +780,51 @@ async fn the_output_drain_cancels_copies_the_budget_can_never_hold() {
     let kept = d2_queue_copy_row_sized(&store, &file, "test-local", "kept", 49 << 30, budget).await;
     assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
     assert_eq!(d2_job_state(&store, &kept).await, JobState::Queued);
+}
+
+#[tokio::test]
+async fn the_oversized_copy_drain_waits_while_the_cache_is_off() {
+    use plurx_core::store::background_jobs::JobState;
+    use crate::vodserve::OutputPreparation;
+    let (store, file, base) = d2_store_with_file().await;
+    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
+        .await.expect("output preparation on");
+    let row = d2_queue_copy_row_sized(&store, &file, "test-local", "small", 1 << 30, 3 << 30).await;
+    // Off is no budget, not a zero budget: claims pause and the row waits.
+    store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "0").await.expect("cache off");
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
+    assert_eq!(d2_job_state(&store, &row).await, JobState::Queued);
+    store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "not a number").await.expect("unusable");
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
+    assert_eq!(d2_job_state(&store, &row).await, JobState::Queued);
+}
+
+#[tokio::test]
+async fn the_oversized_copy_drain_reaches_rows_behind_a_full_tick_of_fitting_ones() {
+    use plurx_core::store::background_jobs::JobState;
+    use crate::vodserve::OutputPreparation;
+    let (store, file, base) = d2_store_with_file().await;
+    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
+        .await.expect("output preparation on");
+    store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "50").await.expect("budget");
+    // More fitting rows than one tick examines (8 pages of 32), all ordered
+    // ahead of the oversized row.
+    for n in 0..300 {
+        d2_queue_copy_row_with_id(
+            &store, &file, "test-local", &format!("fits-{n}"), 1 << 30, 3 << 30,
+            format!("00000000-0000-4000-8000-{n:012}"),
+        ).await;
+    }
+    let oversized = d2_queue_copy_row_with_id(
+        &store, &file, "test-local", "oversized", 56 << 30, 50 << 30,
+        "ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+    ).await;
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0, "the first tick stops short");
+    assert_eq!(d2_job_state(&store, &oversized).await, JobState::Queued);
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 1, "the next tick resumes there");
+    assert_eq!(d2_job_state(&store, &oversized).await, JobState::Cancelled);
 }
 
 #[tokio::test]

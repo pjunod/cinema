@@ -2150,6 +2150,11 @@ pub struct JobManager {
     subtitle_source_sweep_cursor: Mutex<Option<String>>,
     /// The subtitle sidecar sweep's cursor: the last file id examined.
     subtitle_sidecar_sweep_cursor: Mutex<Option<i64>>,
+    /// Where the oversized-copy drain's bounded scan resumes: the last queued
+    /// copy row id it examined, or `None` once a scan has reached the end.
+    /// Without it, more fitting rows than one tick examines would hide every
+    /// oversized row behind them forever.
+    oversized_copy_drain_cursor: Mutex<Option<String>>,
     /// Files the last scans added or changed, oldest first, which the
     /// node-local fragment-index pass examines before its round-robin
     /// backlog. Without it a changed title waited for the cursor to wrap the
@@ -4588,6 +4593,7 @@ impl JobManager {
             fragment_index_sweep_cursor: Mutex::new(None),
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
+            oversized_copy_drain_cursor: Mutex::new(None),
             fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
             local_index_pass: std::sync::atomic::AtomicBool::new(false),
             fresh_noted_at: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -14142,10 +14148,13 @@ impl JobManager {
         };
         let oversized = match self.store.get_setting(keys::CACHE_MAX_GB).await {
             // The budget exactly as a VOD start reads it to refuse such a copy.
-            Ok(value) => {
-                let budget = crate::cachekeep::cache_budget(value.as_deref()).unwrap_or(0);
-                self.drain_unpublishable_copy_preparation(budget).await
-            }
+            // No budget (the cache is off, or the value is unusable) is not a
+            // zero budget: claims pause and the rows wait, as they would for
+            // the claim loop, rather than being cancelled wholesale.
+            Ok(value) => match crate::cachekeep::cache_budget(value.as_deref()) {
+                Some(budget) => self.drain_unpublishable_copy_preparation(budget).await,
+                None => 0,
+            },
             Err(error) => {
                 tracing::debug!(%error, "output budget unreadable; oversized-copy drain skipped");
                 0
@@ -14162,13 +14171,17 @@ impl JobManager {
     /// ones; this retires the ones queued before that refusal existed, or
     /// before the operator lowered the budget. A guarded cancel, as the
     /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
-    /// its executor settles it. Bounded: eight pages of 32 rows per tick.
+    /// its executor settles it. Bounded: eight pages of 32 rows per tick,
+    /// resuming where the previous tick stopped and wrapping at the end.
     pub(crate) async fn drain_unpublishable_copy_preparation(&self, budget: u64) -> usize {
-        use plurx_core::store::background_jobs::{CancelJob, JobKind, JobPayload, JobQuery, JobState};
+        use plurx_core::store::background_jobs::{
+            CancelJob, JobKind, JobPayload, JobQuery, JobState,
+        };
         const PAGE: usize = 32;
         const PAGES: usize = 8;
         let mut drained = 0;
-        let mut after_id = None;
+        let mut after_id = self.oversized_copy_drain_cursor.lock().await.clone();
+        let mut scanned_to_end = false;
         for _ in 0..PAGES {
             let page = match self
                 .store
@@ -14205,9 +14218,7 @@ impl JobManager {
                 {
                     Ok(Some(cancelled)) => {
                         drained += 1;
-                        crate::telemetry::record_output_preparation_drained(
-                            JobKind::CopyOutputPrepare,
-                        );
+                        crate::telemetry::record_oversized_copy_preparation_drained();
                         tracing::info!(
                             job = %job.id,
                             source_size,
@@ -14225,9 +14236,14 @@ impl JobManager {
             }
             match page.next_after_id {
                 Some(next) => after_id = Some(next),
-                None => break,
+                None => {
+                    scanned_to_end = true;
+                    break;
+                }
             }
         }
+        *self.oversized_copy_drain_cursor.lock().await =
+            if scanned_to_end { None } else { after_id };
         drained
     }
 
