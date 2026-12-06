@@ -2283,6 +2283,14 @@ struct PlayerView: View {
         return (value, shown.detailLines)
     }
 
+    /// The "Delivered audio" row: the server's `delivered_audio` for the
+    /// installed session, with its reason as the note; "Unavailable" when the
+    /// server sent none (or none this client can spell).
+    static func deliveredAudioRow(_ audio: DeliveredAudio?) -> (value: String, note: String?, available: Bool) {
+        guard let audio, let value = audio.displayValue else { return ("Unavailable", nil, false) }
+        return (value, dvRowText(audio.reason), true)
+    }
+
     /// A server-written row text is shown only when it is a non-blank string of
     /// at most 512 characters with no control characters.
     static func dvRowText(_ text: String?) -> String? {
@@ -3686,6 +3694,7 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("aspect_comparison", "Aspect comparison", "NOW DECODING", [.details, .debug]),
     .init("stream_format", "Stream format", "NOW DECODING", [.standard, .details, .debug], always: true),
     .init("device_audio", "Device audio output", "NOW DECODING", [.standard, .details, .debug], always: true),
+    .init("delivered_audio", "Delivered audio", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dynamic_range", "Dynamic range", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("enhancement", "Enhancement", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dv_metadata", "Dolby Vision metadata", "NOW DECODING", [.details, .debug], placement: .notes,
@@ -3880,8 +3889,13 @@ struct PlaybackStatsView: View {
         case "stream_frame":
             return ContractFieldValue(value: "Unavailable", tone: .muted,
                 note: "No verified encoded output dimensions")
-        case "stream_format", "device_audio":
+        case "stream_format":
             return ContractFieldValue(value: "Not reported", tone: .muted)
+        case "device_audio":
+            return ContractFieldValue(value: AudioRouteFacts.current().displayText)
+        case "delivered_audio":
+            let row = PlayerView.deliveredAudioRow(controller.deliveredAudio)
+            return ContractFieldValue(value: row.value, tone: row.available ? .neutral : .muted, note: row.note)
         case "dynamic_range":
             guard let range = PlayerView.dynamicRangeSummary(
                 source: source,
