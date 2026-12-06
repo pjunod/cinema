@@ -45,6 +45,17 @@ def run_target(binary: str) -> None:
 
     env = dict(os.environ)
     env.pop(workspace.RUNNER_VARIABLE, None)
+    if plan["partition"] == "daemon" and sys.platform == "linux":
+        # The test binary bypasses the daemon's startup resource policy.
+        import resource
+
+        limit = resource.RLIMIT_NOFILE
+        soft, hard = resource.getrlimit(limit)
+        print(f"Daemon test open-file limit inherited: soft={soft}, hard={hard}", flush=True)
+        if soft != hard:
+            resource.setrlimit(limit, (hard, hard))
+        soft, hard = resource.getrlimit(limit)
+        print(f"Daemon test open-file limit effective: soft={soft}, hard={hard}", flush=True)
     subprocess.run([executable], env=env, check=True)
     index = sorted(plan["targets"].values()).index(target)
     with (OUTPUT / f"passed-{index}").open("x") as marker:
