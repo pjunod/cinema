@@ -1289,13 +1289,12 @@ async fn a_library_channel_retry_keeps_its_fingerprint_while_the_server_start_mo
     use super::create::{resolve_plan_with_scope, ServiceCreatePurpose};
     let state = resolver_state();
     let source = dolby_vision_p8_file();
-    let body = || CreateSession {
+    // What the client posts: its own idea of the position, which may differ
+    // between attempts, and is not what the session is built at.
+    let client = |start| CreateSession {
         playback_id: "player-a".into(),
         request_id: Some("tune-retry".into()),
-        // The client sends the position its one /resolve answered; the
-        // channel route no longer overwrites it.
-        start: Some(600.0),
-        presentation: Some("vod".into()),
+        start: Some(start),
         ..bare_create()
     };
     let inputs = || PlanInputs {
@@ -1320,8 +1319,12 @@ async fn a_library_channel_retry_keeps_its_fingerprint_while_the_server_start_mo
         },
         start_seconds,
     };
-    let resolve = |purpose: ServiceCreatePurpose| {
-        let body = body();
+    // Through the route's own body builder, so a route that wrote the server
+    // position (or kept the client's) into the body fails here.
+    let resolve = |client_start: f64, tune_sequence: u64, position_ms: i64| {
+        let (body, start_seconds) =
+            crate::http::library_channels::channel_create_body(client(client_start), position_ms);
+        let purpose = tune(tune_sequence, start_seconds);
         let inputs = inputs();
         async move {
             let mut resolved = resolve_plan_with_scope(inputs, None, body, purpose.plan_scope())
@@ -1334,18 +1337,19 @@ async fn a_library_channel_retry_keeps_its_fingerprint_while_the_server_start_mo
         }
     };
 
-    let (first, first_start) = resolve(tune(9, 600.125)).await;
-    let (retry, retry_start) = resolve(tune(9, 604.871)).await;
+    let (first, first_start) = resolve(600.0, 9, 600_125).await;
+    let (retry, retry_start) = resolve(603.5, 9, 604_871).await;
     assert_eq!(
         first, retry,
         "a retry of the same tune under one request_id must fingerprint \
-         identically even though the server's position moved, or it is \
-         refused with a 409 instead of joining its own start",
+         identically even though the server's position (and the client's \
+         echo of it) moved, or it is refused with a 409 instead of joining \
+         its own start",
     );
     assert_eq!(first_start, 600.125, "the server's position is applied");
     assert_eq!(retry_start, 604.871, "not the client's echo of it");
 
-    let (other_tune, _) = resolve(tune(10, 600.125)).await;
+    let (other_tune, _) = resolve(600.0, 10, 600_125).await;
     assert_ne!(
         first, other_tune,
         "a different tune is a different intent and must still conflict",

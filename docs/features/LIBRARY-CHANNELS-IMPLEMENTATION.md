@@ -607,9 +607,10 @@ caller tune sequence. The dedicated channel-session route supplies it after
 validation; ordinary VOD creation supplies no channel context. Check it
 against the authenticated user, effective channel, file ID, fingerprint, and
 current occurrence. The server recomputes the current source start offset.
-That offset is the server's answer, not the client's intent: the create claim
-fingerprints the body as sent plus the occurrence identity and tune sequence,
-and the recomputed offset is applied to the request after that fingerprint.
+That offset is the server's answer, not the client's intent: the route clears
+any `start` the client sent, the create claim fingerprints that body plus the
+occurrence identity and tune sequence, and the recomputed offset is applied to
+the request after that fingerprint.
 A retry of the same `request_id` (the web create-retry ladder re-posts a
 "still building" 503 under it) therefore joins the start already under way
 instead of being refused as a different intent, and §8.3 catch-up covers the

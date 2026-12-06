@@ -1101,7 +1101,7 @@ async fn start_session(
     Path(id): Path<String>,
     headers: HeaderMap,
     super::network::RemoteAddress(remote): super::network::RemoteAddress,
-    Json(mut body): Json<ChannelSessionBody>,
+    Json(body): Json<ChannelSessionBody>,
 ) -> Result<Json<ChannelSessionResponse>, ApiError> {
     require_runtime_enabled(&state).await?;
     let channel = visible_channel(&state, &user, &id).await?;
@@ -1126,13 +1126,7 @@ async fn start_session(
         ));
     }
     validate_file(&state, &occurrence.entry).await?;
-    // Where the programme is now is the server's answer, recomputed on every
-    // post, and it is not the client's intent: it goes to the create beside
-    // the body, which is fingerprinted as sent. Writing it into the body made
-    // a retry of the same `request_id` a few seconds later a different
-    // intent, refused with a 409 instead of joining the start under way.
-    let start_seconds = occurrence.position_ms as f64 / 1_000.0;
-    body.playback.presentation = Some("vod".to_owned());
+    let (playback, start_seconds) = channel_create_body(body.playback, occurrence.position_ms);
     let purpose = LibraryChannelPlaybackPurpose {
         channel_id: channel.id,
         generation_id,
@@ -1148,7 +1142,7 @@ async fn start_session(
         occurrence.entry.file_id,
         headers,
         remote,
-        body.playback,
+        playback,
         purpose.clone(),
         start_seconds,
     )
@@ -1174,6 +1168,21 @@ async fn start_session(
         playback,
         library_channel: purpose,
     }))
+}
+
+/// The create body a channel tune posts, and the start the server resolved
+/// for it. Where the programme is now is the server's answer, recomputed on
+/// every post, so it travels beside the body and is applied after the claim
+/// is fingerprinted. The body carries no start at all: the client's echo is
+/// not used for playback, so a fixed value keeps a retry under one
+/// `request_id` the same intent whatever the client sent, instead of a 409.
+pub(crate) fn channel_create_body(
+    mut playback: hls::CreateSession,
+    position_ms: i64,
+) -> (hls::CreateSession, f64) {
+    playback.start = None;
+    playback.presentation = Some("vod".to_owned());
+    (playback, position_ms as f64 / 1_000.0)
 }
 
 fn resolve_dto(
