@@ -84,8 +84,15 @@ pub fn inspect(_pid: u32) -> Result<KernelProcess> {
 /// Executable images of every live process the caller may inspect. Processes
 /// that exit or deny inspection mid-scan are skipped; failing to enumerate at
 /// all is an error so callers never mistake "unknown" for "nothing running".
-#[cfg(target_os = "macos")]
 pub fn executables() -> Result<Vec<std::path::PathBuf>> {
+    Ok(executables_by_pid()?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
+}
+/// [`executables`], each with the pid running it.
+#[cfg(target_os = "macos")]
+pub fn executables_by_pid() -> Result<Vec<(u32, std::path::PathBuf)>> {
     use std::os::unix::ffi::OsStringExt;
     let unavailable = || Error::new(ErrorCode::Unavailable, "cannot enumerate live processes");
     // SAFETY: a null buffer asks libproc only for the current PID count.
@@ -115,23 +122,24 @@ pub fn executables() -> Result<Vec<std::path::PathBuf>> {
         let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if len > 0 {
             buf.truncate(len as usize);
-            out.push(std::ffi::OsString::from_vec(buf).into());
+            out.push((pid as u32, std::ffi::OsString::from_vec(buf).into()));
         }
     }
     Ok(out)
 }
 #[cfg(target_os = "linux")]
-pub fn executables() -> Result<Vec<std::path::PathBuf>> {
+pub fn executables_by_pid() -> Result<Vec<(u32, std::path::PathBuf)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
-        if entry
+        if let Some(pid) = entry
             .file_name()
             .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u32>().ok())
         {
             match std::fs::read_link(entry.path().join("exe")) {
-                Ok(exe) => out.push(exe),
+                Ok(exe) => out.push((pid, exe)),
                 // Exited mid-scan, or a kernel thread without an image.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 // hidepid or another UID: unknown is not "not running".
@@ -142,7 +150,7 @@ pub fn executables() -> Result<Vec<std::path::PathBuf>> {
     Ok(out)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn executables() -> Result<Vec<std::path::PathBuf>> {
+pub fn executables_by_pid() -> Result<Vec<(u32, std::path::PathBuf)>> {
     Err(Error::new(
         ErrorCode::Unsupported,
         "native control requires macOS or Linux",
