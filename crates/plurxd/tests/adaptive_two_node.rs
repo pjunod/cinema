@@ -789,8 +789,14 @@ impl Cluster {
         refused: &mut Vec<String>,
     ) -> i64 {
         let height = self.height_ranking_b_first(file_id).await;
-        let port_a = reqwest::Url::parse(&self.a_base).unwrap().port().unwrap();
-        let port_b = reqwest::Url::parse(&self.b_base).unwrap().port().unwrap();
+        let port_a = reqwest::Url::parse(&self.a_base)
+            .expect("node A URL")
+            .port()
+            .expect("node A port");
+        let port_b = reqwest::Url::parse(&self.b_base)
+            .expect("node B URL")
+            .port()
+            .expect("node B port");
         wait_ready(&self.client, &mut self.node_a, port_a).await;
         wait_ready(&self.client, &mut self.node_b, port_b).await;
         let before = placements(&self.metrics(&self.a_base).await, outcome);

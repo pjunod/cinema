@@ -617,7 +617,7 @@ async fn abandoned_probe_spawn_retains_source_offset_until_original_worker_joins
         unsafe { libc::lseek(source.as_raw_fd(), 3, libc::SEEK_SET) },
         3
     );
-    original.lock().unwrap().source_offset = Some(ProbeSourceOffset {
+    original.lock().expect("probe owner lock").source_offset = Some(ProbeSourceOffset {
         offset,
         _permit: permit,
     });
@@ -642,7 +642,11 @@ async fn abandoned_probe_spawn_retains_source_offset_until_original_worker_joins
         .await
         .expect_err("blocked worker still owns possible entry");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert!(original.lock().unwrap().pending_spawn.is_some());
+    assert!(original
+        .lock()
+        .expect("probe owner lock")
+        .pending_spawn
+        .is_some());
     assert_eq!(lane.available_permits(), 0);
     assert_eq!(
         unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) },
@@ -659,7 +663,10 @@ async fn abandoned_probe_spawn_retains_source_offset_until_original_worker_joins
         original_position
     );
     assert_eq!(lane.available_permits(), 1);
-    assert!(!original.lock().unwrap().has_original_owner());
+    assert!(!original
+        .lock()
+        .expect("probe owner lock")
+        .has_original_owner());
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -797,7 +804,10 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
     let exit = native_probe_exit_anchor(&child, close_operation);
     drop(source_offset);
     assert_eq!(offset_lane.available_permits(), 0);
-    assert!(original_slot.lock().unwrap().has_original_owner());
+    assert!(original_slot
+        .lock()
+        .expect("probe owner lock")
+        .has_original_owner());
     let (mut stdout, mut stderr) = (None, None);
     let mut uncertain = false;
     install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
@@ -876,7 +886,10 @@ async fn native_document_entry_reads_the_original_held_source_and_closes_its_lea
         expected_offset
     );
     assert_eq!(offset_lane.available_permits(), 1);
-    assert!(!original_slot.lock().unwrap().has_original_owner());
+    assert!(!original_slot
+        .lock()
+        .expect("probe owner lock")
+        .has_original_owner());
     supervisor.mark_original_source_joined();
     assert!(authority.joined.load(Ordering::SeqCst));
 
@@ -2033,8 +2046,13 @@ async fn admitted_version_wait_for_local_lane_uses_the_original_planning_cutoff(
     .await
     .expect("the local lane wait must return on the shorter original cutoff");
     assert_eq!(outcome, Err(DecodeFactError::Deadline));
-    assert!(original.lock().unwrap().is_none());
-    assert!(custody.lock().unwrap().original.iter().all(Option::is_none));
+    assert!(original.lock().expect("probe owner lock").is_none());
+    assert!(custody
+        .lock()
+        .expect("probe owner lock")
+        .original
+        .iter()
+        .all(Option::is_none));
     assert_eq!(gate.available_permits(), 0);
     drop(permit);
 }

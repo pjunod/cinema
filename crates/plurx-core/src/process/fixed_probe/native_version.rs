@@ -730,11 +730,15 @@ mod tests {
         observing.await.expect("original worker started");
         let result = join_pending(&slot, pending, Instant::now() + Duration::from_millis(30)).await;
         assert!(matches!(result, Err(DecodeFactError::Deadline)));
-        assert!(slot.lock().unwrap().pending_version_launch.is_some());
+        assert!(slot
+            .lock()
+            .expect("probe owner lock")
+            .pending_version_launch
+            .is_some());
         release.send(()).expect("original worker still present");
         finish_abandoned(&slot, Instant::now() + Duration::from_secs(2))
             .await
             .expect("join the original worker without reopening");
-        assert!(!slot.lock().unwrap().has_original_owner());
+        assert!(!slot.lock().expect("probe owner lock").has_original_owner());
     }
 }
