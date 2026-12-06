@@ -248,8 +248,9 @@ pub struct ShutdownReceiptV1 {
     pub http_drained: bool,
     pub store_closed: bool,
     pub exit_class: ExitClass,
-    /// What the daemon ended before it exited; any survivor makes the exit
-    /// unclean. Absent only from daemons that predate the reap.
+    /// Present only when a child outlived the daemon's reap, which makes the
+    /// exit unclean; a controller from before the field refuses that receipt
+    /// too, so older controllers keep reading every clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children_reaped: Option<ChildrenReapedV1>,
 }

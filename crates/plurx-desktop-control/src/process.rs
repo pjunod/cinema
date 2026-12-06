@@ -142,7 +142,17 @@ pub fn executables_by_pid() -> Result<Vec<(u32, std::path::PathBuf)>> {
                 Ok(exe) => out.push((pid, exe)),
                 // Exited mid-scan, or a kernel thread without an image.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // hidepid or another UID: unknown is not "not running".
+                // Another account's process: it cannot be running this
+                // account's runtime on our behalf, so it is not unknown.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && std::fs::metadata(entry.path()).is_ok_and(|m| {
+                            use std::os::unix::fs::MetadataExt;
+                            // SAFETY: getuid has no failure mode.
+                            m.uid() != unsafe { libc::getuid() }
+                        }) => {}
+                // hidepid, or our own process unreadable: unknown is not
+                // "not running".
                 Err(e) => return Err(e.into()),
             }
         }

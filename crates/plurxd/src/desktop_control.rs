@@ -174,18 +174,33 @@ fn journal_children() {
     }
 }
 
+/// Where an orphan of a group whose leader already exited must be running
+/// from to be ours: every version closure of a packaged runtime
+/// (`<runtime>/versions/<v>/runtime/plurxd`), else this executable's
+/// directory. Canonical, as the kernel reports executable paths.
+fn orphan_root() -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let directory = exe.parent()?;
+    let versions = directory.parent().and_then(Path::parent);
+    Some(
+        versions
+            .filter(|versions| versions.file_name().is_some_and(|name| name == "versions"))
+            .unwrap_or(directory)
+            .to_path_buf(),
+    )
+}
+
 /// A stopped daemon leaves no descendants. Called once serving has ended:
 /// the launcher starts nothing more, then every remaining descendant (and
 /// every group a journaled child led) is ended, SIGTERM first. Survivors make
 /// the exit unclean. A clean result clears the journal.
 pub(crate) async fn end_children() -> ChildrenReapedV1 {
-    plurx_core::process::lifetime::close();
     let journal = CHILD_JOURNAL.get().cloned();
     let outcome = tokio::task::spawn_blocking(move || {
+        // Waits for spawns in flight, so off the async workers.
+        plurx_core::process::lifetime::close();
         let recorded = journal.as_ref().map(|j| j.children()).unwrap_or_default();
-        let runtime = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let runtime = orphan_root();
         let outcome = descendants::reap_descendants(
             std::process::id(),
             &recorded,
@@ -360,7 +375,9 @@ impl DesktopControl {
             http_drained,
             store_closed,
             exit_class,
-            children_reaped: Some(children),
+            // Written only when something survived: a controller from before
+            // the field cannot parse it, and refuses that stop either way.
+            children_reaped: (!children_ended).then_some(children),
         };
         write_receipt(&self.receipts, &receipt)?;
         ensure!(
@@ -2205,6 +2222,8 @@ mod tests {
         .expect("desktop control fixture");
         assert_eq!(receipt.process, control.process);
         assert_eq!(receipt.exit_class, ExitClass::Clean);
+        // Older controllers parse every clean receipt: no new field in it.
+        assert_eq!(receipt.children_reaped, None);
         assert!(control
             .finish(false, ChildrenReapedV1::default())
             .await

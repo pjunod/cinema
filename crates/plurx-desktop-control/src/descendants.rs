@@ -165,6 +165,7 @@ fn collect(
     let own = std::process::id();
     // SAFETY: getuid has no failure mode.
     let uid = unsafe { libc::getuid() };
+    let _snapshot = Snapshot::take();
     let mut live = BTreeMap::new();
     if let Some(root) = root {
         let mut queue = children(root);
@@ -243,12 +244,19 @@ pub struct ChildJournal {
     children: Mutex<Vec<JournaledChildV1>>,
 }
 impl ChildJournal {
-    /// A fresh, empty journal at `path`; the launch that starts this daemon
-    /// has already swept whatever an earlier generation left there.
+    /// The journal at `path`. The launch that starts this daemon has already
+    /// swept it; anything still listed would not end, and stays listed so the
+    /// next launch tries again.
     pub fn new(path: PathBuf) -> Self {
+        let children = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ChildJournalV1>(&bytes).ok())
+            .filter(|journal| journal.schema_version == 1)
+            .map(|journal| journal.children)
+            .unwrap_or_default();
         Self {
             path,
-            children: Mutex::new(Vec::new()),
+            children: Mutex::new(children),
         }
     }
 
@@ -537,23 +545,64 @@ fn all_pids() -> Vec<u32> {
         .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
         .collect()
 }
-/// Field `index` (after the name) of every process whose field equals `value`,
-/// zombies included.
+/// (pid, ppid, pgid) of every process, zombies included, read once per
+/// [`collect`] pass so a tree walk costs one `/proc` scan, not one per node.
 #[cfg(target_os = "linux")]
-fn pids_where(index: usize, value: u32) -> Vec<u32> {
-    let value = value.to_string();
+fn links() -> Vec<(u32, u32, u32)> {
     all_pids()
         .into_iter()
-        .filter(|pid| stat(*pid).is_some_and(|(_, fields)| fields.get(index) == Some(&value)))
+        .filter_map(|pid| {
+            let (_, fields) = stat(pid)?;
+            Some((
+                pid,
+                fields.get(1)?.parse().ok()?,
+                fields.get(2)?.parse().ok()?,
+            ))
+        })
         .collect()
 }
 #[cfg(target_os = "linux")]
+thread_local! {
+    static LINKS: std::cell::RefCell<Option<Vec<(u32, u32, u32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Holds this thread's `/proc` snapshot for one [`collect`] pass.
+struct Snapshot;
+impl Snapshot {
+    fn take() -> Self {
+        #[cfg(target_os = "linux")]
+        LINKS.with(|links| *links.borrow_mut() = Some(links()));
+        Self
+    }
+}
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        LINKS.with(|links| *links.borrow_mut() = None);
+    }
+}
+#[cfg(target_os = "linux")]
+fn linked(select: impl Fn(&(u32, u32, u32)) -> bool) -> Vec<u32> {
+    let pick = |links: &[(u32, u32, u32)]| {
+        links
+            .iter()
+            .filter(|link| select(link))
+            .map(|link| link.0)
+            .collect()
+    };
+    // Outside a pass, read `/proc` afresh rather than keep a stale table.
+    LINKS.with(|cached| match cached.borrow().as_deref() {
+        Some(links) => pick(links),
+        None => pick(&links()),
+    })
+}
+#[cfg(target_os = "linux")]
 fn children(pid: u32) -> Vec<u32> {
-    pids_where(1, pid)
+    linked(|link| link.1 == pid)
 }
 #[cfg(target_os = "linux")]
 fn group_members(pgid: u32) -> Vec<u32> {
-    pids_where(2, pgid)
+    linked(|link| link.2 == pgid)
 }
 #[cfg(target_os = "linux")]
 fn executable(pid: u32) -> Option<PathBuf> {
@@ -594,7 +643,8 @@ mod tests {
         reason = "fixture stand-in for the daemon; the test kills and waits it"
     )]
     fn daemon(script: &str, lines: usize) -> (Child, Vec<u32>) {
-        let mut child = Command::new("/bin/sh")
+        // bash honours `set -m` without a terminal; dash does not.
+        let mut child = Command::new("/bin/bash")
             .arg("-c")
             // `read` is a builtin: the stand-in outlives its children until
             // the test drops its stdin.
@@ -732,6 +782,24 @@ mod tests {
         let found = collect(None, &[stale], None);
         assert!(found.is_empty(), "{found:?}");
         settle(fixture);
+    }
+
+    #[test]
+    fn what_a_sweep_could_not_end_stays_journaled_for_the_next_launch() {
+        let dir = std::env::temp_dir().join(format!("plurx-child-journal-{}", uuid_like()));
+        std::fs::create_dir(&dir).expect("scratch");
+        let path = dir.join("children.json");
+        let survivor = JournaledChildV1 {
+            pid: 4012,
+            start: 7,
+            pgid: 4012,
+        };
+        write_journal(&path, &[survivor]).expect("journal left by a sweep");
+        let journal = ChildJournal::new(path.clone());
+        assert_eq!(journal.children(), vec![survivor]);
+        journal.clear().expect("clear");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).expect("scratch");
     }
 
     #[test]

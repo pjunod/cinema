@@ -685,6 +685,21 @@ pub fn service_launch_entry() -> i32 {
             if i.method == InstallMethod::MacosNative {
                 controller::boot_reconcile(&i)?;
             }
+            // Sweep only while no daemon can be alive: a live one holds the
+            // shared lock, and its journal lists children it is still using.
+            let journal = if i.method == InstallMethod::MacosNative {
+                match crate::launch_lock::acquire(&i, true) {
+                    Ok(exclusive) => {
+                        let journal = sweep_previous_children(&i);
+                        drop(exclusive);
+                        Some(journal)
+                    }
+                    Err(error) if error.code == ErrorCode::Busy => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
             let launch = crate::launch_lock::acquire(&i, false)?;
             let path = native::daemon_path(&i)?;
             let parent = path
@@ -707,8 +722,9 @@ pub fn service_launch_entry() -> i32 {
                     launch.inherited_fd().to_string(),
                 );
             if i.method == InstallMethod::MacosNative {
-                let journal = sweep_previous_children(&i);
-                command.env(crate::descendants::JOURNAL_ENV, journal);
+                if let Some(journal) = &journal {
+                    command.env(crate::descendants::JOURNAL_ENV, journal);
+                }
                 for (key, tool) in [("PLURX_FFMPEG", "ffmpeg"), ("PLURX_FFPROBE", "ffprobe")] {
                     if let Some(path) = native::packaged_media_override(
                         &i.paths.runtime,
