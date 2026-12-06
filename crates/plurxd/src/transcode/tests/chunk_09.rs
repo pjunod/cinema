@@ -2166,6 +2166,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2246,6 +2247,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     file.hdr_format = None;
     file.dolby_vision = Default::default();
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        profile: None,
         index: 0,
         codec: "truehd".into(),
         channels: Some(2),
@@ -2259,6 +2261,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2462,6 +2465,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
     file.video_profile = None;
     file.bit_depth = Some(8);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        profile: None,
         index: 0,
         codec: "truehd".into(),
         channels: Some(2),
@@ -2475,6 +2479,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2627,6 +2632,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         sinks: vec![
             claim.sinks[0].clone(),
             AudioSink {
+                evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
                 passthrough: false,

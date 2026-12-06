@@ -1255,6 +1255,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                 hdr: Some("dolby_vision".into()),
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    profile: None,
                     index: 2,
                     codec: "eac3".into(),
                     channels: Some(6),

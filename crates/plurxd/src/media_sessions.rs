@@ -2011,6 +2011,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         video,
         audio,
         audio_sinks,
+        audio_sink_version: _,
         hls_audio_sample_entries,
         hls_audio_sinks,
         containers,
@@ -2075,6 +2076,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
                 max_channels: _,
                 passthrough: _,
                 sample_rates_hz,
+                evidence: _,
             } = sink;
             bytes = bytes
                 .checked_add(codec.capacity())?

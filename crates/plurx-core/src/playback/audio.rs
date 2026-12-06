@@ -244,6 +244,40 @@ pub struct AudioSink {
     /// Empty is no claim, never an all-rates wildcard.
     #[serde(default)]
     pub sample_rates_hz: Vec<u32>,
+    /// What the current route proved for `codec`, kept apart. Absent is the
+    /// legacy claim, read through `passthrough` alone. A document that sets
+    /// `DeviceCaps::audio_sink_version` carries this on every sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AudioSinkEvidence>,
+}
+
+/// The separate kinds of evidence a client has for one codec on its current
+/// output route. Decoding locally, offloading to qualified hardware and
+/// passing the bitstream through to a receiver are different facts: only the
+/// last can carry a format the client itself cannot decode, and only a
+/// renderer that says so keeps object audio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct AudioSinkEvidence {
+    /// The client decodes `codec` itself to PCM for this route.
+    #[serde(default)]
+    pub decode: bool,
+    /// A qualified hardware decoder on the client decodes `codec`.
+    #[serde(default)]
+    pub offload: bool,
+    /// The route passes the `codec` bitstream to a receiver that decodes it.
+    #[serde(default)]
+    pub passthrough: bool,
+    /// The renderer at the end of this route renders the object audio that
+    /// `codec` can carry (Atmos for TrueHD or E-AC-3 JOC, DTS:X for DTS).
+    #[serde(default)]
+    pub objects: bool,
+}
+
+impl AudioSinkEvidence {
+    /// At least one way to reproduce the codec on this route.
+    pub fn any(self) -> bool {
+        self.decode || self.offload || self.passthrough
+    }
 }
 
 /// The one audio claim every server-side producer that writes a shared cache
@@ -272,6 +306,7 @@ pub fn canonical_producer_claim() -> AudioClaim {
         decoders: vec!["aac".to_owned()],
         muxed_copy: None,
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".to_owned(),
             max_channels: 2,
             passthrough: false,
@@ -759,12 +794,14 @@ mod tests {
             audio: vec!["EAC3".into(), "aac".into(), "AAC".into()],
             audio_sinks: vec![
                 AudioSink {
+                    evidence: None,
                     codec: "EAC3".into(),
                     max_channels: 6,
                     passthrough: true,
                     sample_rates_hz: vec![48_000, 44_100],
                 },
                 AudioSink {
+                    evidence: None,
                     codec: "aac".into(),
                     max_channels: 2,
                     passthrough: false,
@@ -798,6 +835,7 @@ mod tests {
             v: DeviceCaps::VERSION,
             audio: vec!["aac".into(), "truehd".into()],
             audio_sinks: vec![AudioSink {
+                evidence: None,
                 codec: "truehd".into(),
                 max_channels: 8,
                 passthrough: false,
@@ -884,6 +922,7 @@ mod tests {
                 (
                     (*codec).to_owned(),
                     AudioSink {
+                        evidence: None,
                         codec: (*codec).to_owned(),
                         max_channels: *channels,
                         passthrough: false,
@@ -1154,16 +1193,117 @@ mod tests {
     }
 
     #[test]
+    fn versioned_sink_evidence_is_all_or_nothing_and_leaves_legacy_bytes_alone() {
+        let sink =
+            |codec: &str, passthrough: bool, evidence: Option<AudioSinkEvidence>| AudioSink {
+                codec: codec.into(),
+                max_channels: 8,
+                passthrough,
+                sample_rates_hz: vec![48_000],
+                evidence,
+            };
+        let receiver = AudioSinkEvidence {
+            passthrough: true,
+            objects: true,
+            ..AudioSinkEvidence::default()
+        };
+        let decoder = AudioSinkEvidence {
+            decode: true,
+            ..AudioSinkEvidence::default()
+        };
+
+        // The legacy claim is untouched: no evidence, no version, and no new
+        // keys on the wire, so stored and replayed documents keep their bytes.
+        let mut caps = DeviceCaps {
+            audio_sinks: vec![sink("eac3", true, None)],
+            ..DeviceCaps::default()
+        };
+        assert_eq!(caps.validate_audio_sinks(), Ok(()));
+        let wire = serde_json::to_value(&caps).expect("serialize legacy caps");
+        assert!(wire.get("audio_sink_version").is_none());
+        assert!(wire["audio_sinks"][0].get("evidence").is_none());
+        let legacy: AudioSink = serde_json::from_value(serde_json::json!({
+            "codec": "eac3", "max_channels": 6, "passthrough": true
+        }))
+        .expect("legacy sink");
+        assert_eq!(legacy.evidence, None);
+
+        // A versioned claim carries evidence on every sink.
+        caps.audio_sink_version = Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION);
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks entries require evidence under audio_sink_version")
+        );
+        caps.audio_sinks = vec![
+            sink("truehd", true, Some(receiver)),
+            sink("aac", false, Some(decoder)),
+        ];
+        assert_eq!(caps.validate_audio_sinks(), Ok(()));
+        let round_trip: DeviceCaps =
+            serde_json::from_value(serde_json::to_value(&caps).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(round_trip.audio_sink_version, Some(2));
+        assert_eq!(round_trip.audio_sinks[0].evidence, Some(receiver));
+
+        // The legacy flag must agree with the evidence it summarises.
+        caps.audio_sinks[0].passthrough = false;
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks passthrough must match its evidence")
+        );
+        caps.audio_sinks[0].passthrough = true;
+
+        // Evidence names a way to reproduce the codec.
+        caps.audio_sinks[1].evidence = Some(AudioSinkEvidence::default());
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks evidence must name decode, offload or passthrough")
+        );
+
+        // Objects only for codecs that carry them.
+        caps.audio_sinks[1].evidence = Some(AudioSinkEvidence {
+            objects: true,
+            ..decoder
+        });
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks objects require a codec that carries object audio")
+        );
+        caps.audio_sinks[1].evidence = Some(decoder);
+
+        // Unknown versions and evidence without a version are refused.
+        caps.audio_sink_version = Some(3);
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sink_version is not supported")
+        );
+        caps.audio_sink_version = None;
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks evidence requires audio_sink_version")
+        );
+
+        // The muxed HLS receiver claim stays on its own legacy shape.
+        let hls = DeviceCaps {
+            hls_audio_sinks: vec![sink("truehd", true, Some(receiver))],
+            ..DeviceCaps::default()
+        };
+        assert!(hls.validate_hls_audio().is_err());
+    }
+
+    #[test]
     fn sink_claims_are_bounded_and_unambiguous() {
         let mut caps = DeviceCaps {
             audio_sinks: vec![
                 AudioSink {
+                    evidence: None,
                     codec: "eac3".into(),
                     max_channels: 6,
                     passthrough: true,
                     sample_rates_hz: vec![48_000],
                 },
                 AudioSink {
+                    evidence: None,
                     codec: "EAC3".into(),
                     max_channels: 2,
                     passthrough: false,
@@ -1204,6 +1344,7 @@ mod tests {
     fn v2_sink_claims_feed_the_one_profile_translation() {
         let caps = DeviceCaps {
             audio_sinks: vec![AudioSink {
+                evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 6,
                 passthrough: true,
@@ -1222,6 +1363,7 @@ mod tests {
         for passthrough in [false, true] {
             let caps = DeviceCaps {
                 audio_sinks: vec![AudioSink {
+                    evidence: None,
                     codec: "eac3".into(),
                     max_channels: 6,
                     passthrough,
@@ -1281,6 +1423,7 @@ mod tests {
         caps.audio.clear();
         assert!(claim(&caps, &truehd, 0).is_none());
         caps.hls_audio_sinks = vec![AudioSink {
+            evidence: None,
             codec: "truehd".into(),
             max_channels: 8,
             passthrough: true,
@@ -1292,6 +1435,7 @@ mod tests {
         assert!(claim(&caps, &unsupported_rate, 0).is_none());
         for codec in ["dts", "dts-hd-ma"] {
             caps.hls_audio_sinks.push(AudioSink {
+                evidence: None,
                 codec: codec.into(),
                 max_channels: 8,
                 passthrough: true,

@@ -172,13 +172,21 @@ with the versioned claim in 3.3.
 
 ### 3.3 Object audio and profiles as facts
 
-- **Probe:** add `profile` and `object_audio` to `AudioStream` (TrueHD
-  presentation with Atmos, E-AC-3 JOC with its complexity index, DTS-HD MA,
-  DTS:X, DTS core presence) from stream parameters, not titles.
-- **Claim (versioned) [F-7]:** a new claim version in which each sink entry
-  states its evidence (local decode, qualified hardware offload, receiver
-  passthrough) and whether it renders objects for that codec. Older callers
-  keep their current fields and meaning.
+- **Probe:** `AudioStream.profile` stores ffprobe's bounded, opaque audio
+  profile spelling (for example `Dolby TrueHD + Dolby Atmos`,
+  `Dolby Digital Plus + Dolby Atmos`, `DTS-HD MA + DTS:X`). Object audio is
+  derived from (codec, profile) by `AudioStream::object_audio()` rather than
+  stored, so the classification can improve without a rescan; an absent
+  profile is unknown, never "no objects", and titles are never read. The
+  E-AC-3 JOC complexity index and DTS core presence are not in ffprobe's
+  output and come from the packet parse in the carrier slice.
+- **Claim (versioned) [F-7]:** `DeviceCaps.audio_sink_version = 2` opts a
+  client in. Every `audio_sinks` entry then carries `evidence` (`decode`,
+  `offload`, `passthrough`, `objects`), all or nothing; the legacy
+  `passthrough` flag must agree with it so older readers reach the same
+  answer. Without the version, documents keep their current fields, meaning
+  and serialized bytes. The muxed-HLS `hls_audio_sinks` claim keeps its own
+  shape until the claim fields collapse.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is

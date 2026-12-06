@@ -2970,6 +2970,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
         v: 2,
         audio: vec!["aac".into()],
         audio_sinks: vec![plurx_core::playback::AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,
@@ -3790,6 +3791,7 @@ async fn finite_vod_bitrate_ceiling_is_shared_by_native_recipe_and_worker_identi
         "/finite-budget-fixture.mp4",
         plurx_core::domain::ProbeResult {
             audio_streams: vec![plurx_core::domain::AudioStream {
+                profile: None,
                 index: 0,
                 codec: "aac".into(),
                 channel_layout: None,

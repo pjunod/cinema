@@ -260,6 +260,7 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
     file.width = Some(320);
     file.height = Some(180);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        profile: None,
         index: 0,
         codec: "aac".into(),
         channels: Some(1),

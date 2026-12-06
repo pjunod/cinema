@@ -278,6 +278,7 @@ mod tests {
 
     fn stream(index: i64, codec: &str, channels: i64, default: bool) -> AudioStream {
         AudioStream {
+            profile: None,
             index,
             codec: codec.to_owned(),
             channels: Some(channels),
