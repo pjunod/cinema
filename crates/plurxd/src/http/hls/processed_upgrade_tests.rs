@@ -515,6 +515,7 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     let (intent, run) = take_on_rendering(71, &session, &incarnation).expect("slot is free");
     // Losing the slot is not the session ending: the upgrade waits again.
     assert!(run.displaced("cancelled") && run.displaced(SLOT_HELD));
+    assert!(run.displaced(STORE_UNAVAILABLE));
     assert!(!run.displaced("declined"));
     run.wait_again(intent);
     drop(run);
@@ -526,6 +527,28 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     run.wait_again(intent);
     drop(run);
     assert!(!is_waiting(&session) && !is_running(&session));
+}
+
+#[test]
+fn only_a_store_that_did_not_answer_is_a_planning_store_outage() {
+    use crate::transcode::{
+        catalog_input_error, is_catalog_input_error, is_planning_store_deadline,
+        planning_store_deadline_error,
+    };
+    let outage = planning_store_deadline_error();
+    assert!(is_planning_store_deadline(&outage), "{outage}");
+    // Still a catalog input error for the create's own 503 mapping.
+    assert!(is_catalog_input_error(&outage), "{outage}");
+    // A changed or missing source is a verdict, and so is a failed read: the
+    // store cannot yet tell a lasting failure from a transient one.
+    for verdict in [
+        catalog_input_error("candidate source missing"),
+        catalog_input_error("candidate source or settings changed before admission"),
+        catalog_input_error("database error: malformed row"),
+        format!("{outage} and more"),
+    ] {
+        assert!(!is_planning_store_deadline(&verdict), "{verdict}");
+    }
 }
 
 #[test]

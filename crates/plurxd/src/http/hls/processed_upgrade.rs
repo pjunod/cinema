@@ -646,10 +646,12 @@ impl UpgradeRun {
     }
 
     /// Whether `outcome` only lost the playback's preparation slot to another
-    /// preparation: the run itself (its session's release or supersession)
-    /// was not cancelled, so the session may still be upgraded.
+    /// preparation, or found the store not answering: no verdict on this
+    /// session. The run itself (its session's release or supersession) was
+    /// not cancelled, so the session may still be upgraded.
     fn displaced(&self, outcome: &str) -> bool {
-        (outcome == "cancelled" || outcome == SLOT_HELD) && !self.cancelled.is_cancelled()
+        matches!(outcome, "cancelled" | SLOT_HELD | STORE_UNAVAILABLE)
+            && !self.cancelled.is_cancelled()
     }
 
     /// Only displacement is retryable. A real staging refusal remains a
@@ -697,11 +699,14 @@ impl UpgradeRun {
     }
 
     /// Put the upgrade back to wait for the session's next rendering exchange,
-    /// if the entry is still this run's.
+    /// if the entry is still this run's. A run resumed from a completed
+    /// qualification waits again too: its intent already carries the
+    /// qualified request, and dropping it would turn a displacement into the
+    /// terminal skip its report describes.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
         let mut entries = lock();
         if matches!(entries.get(&self.session_id),
-            Some(Entry::Running { claim, report: None, .. }) if *claim == self.claim)
+            Some(Entry::Running { claim, .. }) if *claim == self.claim)
         {
             entries.insert(
                 self.session_id.clone(),
@@ -943,6 +948,11 @@ pub(super) fn finish_upgrade_run(
 /// The run found another preparation holding the playback's slot before it
 /// claimed it; [`start_upgrade_claim`] puts the upgrade back to wait.
 const SLOT_HELD: &str = "slot_held";
+
+/// The trial's planning read found the store not answering before its
+/// deadline: the store's state, not a verdict on the session, so the upgrade
+/// waits for a later exchange like a held slot does.
+const STORE_UNAVAILABLE: &str = "store_unavailable";
 
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
@@ -1468,6 +1478,11 @@ where
                 }
                 run.skipped("the current reconstruction recipe no longer matches its completed qualification");
                 return "declined";
+            }
+            if crate::transcode::is_planning_store_deadline(&reason) {
+                tracing::info!(target: "plurxd::http::hls", session = %session,
+                    "processed upgrade waits: the store did not answer its planning read in time");
+                return STORE_UNAVAILABLE;
             }
             #[cfg(target_os = "linux")]
             let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)
