@@ -1186,6 +1186,12 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   }
   if(!streamHasVideo(p,spare))
     return exposePreparedReplacement(p,state,v,spare,playbackFilmPositionMs(v,p));
+  // Decoded-frame proof compares pictures at the viewer's rate and refuses a
+  // successor running at any other. An MSE successor primed at the element
+  // default, so a viewer at another rate failed every handoff as lost
+  // alignment. Take the viewer's rate now, as native resume already does.
+  try{ spare.playbackRate=v.playbackRate; }
+  catch(e){ failPreparedReplacement(p,state,"could not match the viewer's rate");return false; }
   // No frame callbacks: the successor still has to show decoded frames at the
   // aligned position before it takes the picture. `readyState` and a landed
   // seek describe the element, not this position.

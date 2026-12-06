@@ -74,7 +74,7 @@ fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
         && req
             .audio_delivery
             .as_ref()
-            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .and_then(crate::copyseg::selected_split_eac3_channels)
             .is_none()
         && may_start_native_fel(req)
 }
@@ -107,7 +107,7 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
+                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
@@ -939,8 +939,9 @@ impl TranscodeManager {
     /// revision its catalog query was accepted for. The trial and the FEL
     /// qualification continuation both decide authority here.
     ///
-    /// `deadline` bounds the planning read, such as an original peer
-    /// preparation's cutoff; `None` takes the create-stage default.
+    /// `deadline` bounds the planning read, such as a processed trial's own
+    /// budget or an original peer preparation's cutoff; `None` takes the
+    /// create-stage default.
     pub(crate) async fn processed_planning_authority(
         &self,
         request: &SessionRequest,
@@ -1001,9 +1002,14 @@ impl TranscodeManager {
         Ok(Some(snapshot))
     }
 
-    /// The current planning snapshot for `file_id`, read under the bounded
-    /// create-stage deadline (2 s unless the caller holds one). Both planning
-    /// authorities revalidate against this one read.
+    /// The current planning snapshot for `file_id`, read under the caller's
+    /// deadline, else the bounded create-stage one (2 s). Both planning
+    /// authorities revalidate against this one read. A store that does not
+    /// answer in time is not a verdict on the source:
+    /// [`super::super::is_planning_store_deadline`] tells its owner to ask
+    /// again rather than treat the source as changed. A failed read stays a
+    /// refusal: the store cannot yet tell a transient failure from a lasting
+    /// one, and retrying a lasting one would never end.
     async fn revalidated_planning_snapshot(
         &self,
         file_id: i64,
@@ -1017,7 +1023,7 @@ impl TranscodeManager {
                 .playback_planning_snapshot(file_id, &super::QUALITY_PLANNING_KEYS),
         )
         .await
-        .map_err(|_| catalog_input_error("planning revalidation deadline"))?
+        .map_err(|_| planning_store_deadline_error())?
         .map_err(|error| catalog_input_error(error.to_string()))
     }
 
@@ -1597,6 +1603,14 @@ impl TranscodeManager {
                 dual_layer_as_copied,
             } => {
                 let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
+                let linux_hdr10_in_band = cfg!(target_os = "linux")
+                    && crate::http::hls::processed_upgrade::linux_picture_splice_admitted(
+                        req.presentation,
+                        req.transport.as_deref(),
+                        req.processed_upgrade_ask()
+                            .as_ref()
+                            .and_then(|ask| ask.canonical_caps.as_ref()),
+                    );
                 let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
                     self.start_copy_with_audio_offset(
                         req.file_id,
@@ -1622,6 +1636,7 @@ impl TranscodeManager {
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
                         req.split_audio,
+                        linux_hdr10_in_band,
                         req.rolling_hls_layout.as_ref(),
                         plan,
                         #[cfg(target_os = "linux")]
@@ -3075,6 +3090,18 @@ impl TranscodeManager {
                 })
                 .transpose()
                 .map_err(|error| error.to_string())?;
+            // One budget for the whole trial, planning included: no viewer
+            // waits on this post-first-frame work, so its planning read is
+            // not held to the create stage's 2 s, and the window the trial
+            // verifies (the viewer's position plus this budget) stays the
+            // one deadline every phase shares. Planning takes at most half of
+            // it, so a slow store reports a deadline its owner retries, never
+            // a trial left too little time to finish.
+            let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
+            let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            let planning_deadline =
+                crate::media_pool::advisory_share(deadline, PROCESSED_UPGRADE_TRIAL_BUDGET);
             let planning = if source.is_some() {
                 self.store
                     .playback_planning_snapshot(request.file_id, &super::QUALITY_PLANNING_KEYS)
@@ -3082,7 +3109,9 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?
                     .ok_or("Source processed planning file missing")?
             } else {
-                let Some(planning) = self.processed_planning_authority(request, cutoff).await?
+                let Some(planning) = self
+                    .processed_planning_authority(request, Some(planning_deadline))
+                    .await?
                 else {
                     return Ok(None);
                 };
@@ -3144,9 +3173,6 @@ impl TranscodeManager {
                 let message = "another processed preparation already holds this node's slot";
                 return Err(vod_refusal_error("processed_worker_capacity", message));
             };
-            let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
-            let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
-            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
             let mut file = planning.file.clone();
             file.audio_offset_ms = if file.audio_streams.is_empty() {
                 0
@@ -4581,8 +4607,10 @@ impl TranscodeManager {
                             if processed_trial { vod_refusal_error("processed_worker_capacity", reason) } else { reason }
                         })?
                     };
-                    let preparation_budget = self.vod_settings(req).await?
-                        .ok_or("DV processing requires the VOD preparation budget")?.block_budget;
+                    let settings = self.vod_settings(req).await?
+                        .ok_or("DV processing requires the VOD preparation budget")?;
+                    let preparation_budget = settings.block_budget;
+                    let materialize_budget = settings.materialize_budget;
                     let mut processed_options = retained.1.clone();
                     processed_options.pipeline = self.live_lookup_options(self.rate_control_snapshot(),
                         Encoder::Software, file, target_height, 0.0, req.audio_index, None, Some(1),
@@ -4689,7 +4717,7 @@ impl TranscodeManager {
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
                             .tempdir_in(&self.runtime_cache).map_err(|e| e.to_string())?),
                         prepared: std::sync::Mutex::new(None), verified_output_grid: None,
-                        window_run: Default::default(), failure_episode, preparation_budget,
+                        window_run: Default::default(), failure_episode, preparation_budget, materialize_budget,
                         report_revision: std::sync::atomic::AtomicU64::new(0),
                         published_receipt: std::sync::Mutex::new(None) };
                     let helper_threads = crate::dv_segment::streaming_helper_cpu_threads(mode, renderer_decode);
@@ -4750,7 +4778,9 @@ impl TranscodeManager {
                         entry, &executable.path, admission,
                         processed_work.map_or_else(|| Arc::new(crate::prodrun::ProducerSlot::new()), |work| Arc::clone(&work.producer)),
                         processed_work.map_or_else(tokio_util::sync::CancellationToken::new, |work| work.cancel.clone()), None,
-                        input, if processed_work.is_some() { None } else { processing_deadline }, Some(source_open_started.elapsed()),
+                        input, crate::vodencode::dv_runtime::WindowDeadline::Preparation(
+                            if processed_work.is_some() { None } else { processing_deadline },
+                        ), Some(source_open_started.elapsed()),
                         processed_cutoff.map(|(_, pending)| pending), &[]).await {
                             // This awaited owner still holds the frozen graph's
                             // admission. Dropping it never reaches this branch;

@@ -27,6 +27,37 @@ pub(crate) enum WindowOutcome<T> {
     Cancelled,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum WindowDeadline {
+    Preparation(Option<tokio::time::Instant>),
+    Rolling(tokio::time::Instant),
+}
+
+#[cfg(target_os = "linux")]
+impl WindowDeadline {
+    fn resolve(self, preparation_budget: std::time::Duration) -> tokio::time::Instant {
+        match self {
+            Self::Preparation(absolute) => {
+                let deadline = crate::media_pool::create_stage_deadline(preparation_budget);
+                absolute.map_or(deadline, |absolute| deadline.min(absolute))
+            }
+            Self::Rolling(deadline) => deadline,
+        }
+    }
+
+    fn rolling_cutoff(
+        started_at: tokio::time::Instant,
+        preparation_budget: std::time::Duration,
+        materialize_budget: std::time::Duration,
+        windows: usize,
+    ) -> tokio::time::Instant {
+        let count = u32::try_from(windows).unwrap_or(u32::MAX);
+        let budget = materialize_budget.min(preparation_budget.saturating_mul(count));
+        (started_at + budget).min(crate::media_pool::create_stage_deadline(budget))
+    }
+}
+
 /// Capture retirement before our own cleanup retires this same registration.
 /// A deliberate stop/restart is not evidence that this backend failed.
 fn private_window_result<T>(
@@ -690,6 +721,7 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) window_run: crate::dv_segment::WindowRunSlot,
     pub(crate) failure_episode: DvDigest,
     pub(crate) preparation_budget: std::time::Duration,
+    pub(crate) materialize_budget: std::time::Duration,
     pub(crate) report_revision: std::sync::atomic::AtomicU64,
     pub(crate) published_receipt: std::sync::Mutex<
         Option<(
@@ -705,6 +737,21 @@ pub(crate) struct RuntimeRecipe {
 
 #[cfg(target_os = "linux")]
 impl RuntimeRecipe {
+    /// One producer budget for the whole unpublished candidate. Its worker
+    /// commitment cannot exceed the sum of the former individual budgets.
+    pub(crate) fn rolling_candidate_deadline(
+        &self,
+        started_at: tokio::time::Instant,
+        windows: usize,
+    ) -> tokio::time::Instant {
+        WindowDeadline::rolling_cutoff(
+            started_at,
+            self.preparation_budget,
+            self.materialize_budget,
+            windows,
+        )
+    }
+
     /// Render exact source intervals under an already owned admission. The
     /// first accepted decision freezes the output for an unpublished prefix.
     #[allow(clippy::too_many_arguments)]
@@ -720,6 +767,7 @@ impl RuntimeRecipe {
         cancellation: &tokio_util::sync::CancellationToken,
         required: Option<&plurx_core::transcode::dv_processing::DvProcessingPlan>,
         reuse_helper: bool,
+        deadline: WindowDeadline,
     ) -> Result<
         (
             Vec<NativeFelWindow>,
@@ -784,7 +832,7 @@ impl RuntimeRecipe {
                         cancellation.child_token(),
                         None,
                         input,
-                        None,
+                        deadline,
                         None,
                         None,
                         following,
@@ -1029,7 +1077,7 @@ impl RuntimeRecipe {
         cancel: tokio_util::sync::CancellationToken,
         registration_hook: Option<RegistrationHook>,
         source_input: crate::source_input::SourceInput,
-        absolute_deadline: Option<tokio::time::Instant>,
+        deadline: WindowDeadline,
         source_open: Option<std::time::Duration>,
         original_pending: Option<&std::sync::atomic::AtomicBool>,
         following: &[plurx_core::segplan::PlanEntry],
@@ -1055,7 +1103,7 @@ impl RuntimeRecipe {
                 producer,
                 cancel,
                 registration_hook,
-                absolute_deadline,
+                deadline,
                 self.display_target,
                 Arc::clone(&source_input),
                 source_open,
@@ -1128,7 +1176,7 @@ impl RuntimeRecipe {
                 producer,
                 cancel,
                 registration_hook,
-                absolute_deadline,
+                WindowDeadline::Preparation(absolute_deadline),
                 display_target,
                 Arc::clone(&source_input),
                 None,
@@ -1156,7 +1204,7 @@ impl RuntimeRecipe {
         producer: Arc<crate::prodrun::ProducerSlot>,
         cancel: tokio_util::sync::CancellationToken,
         registration_hook: Option<RegistrationHook>,
-        absolute_deadline: Option<tokio::time::Instant>,
+        deadline: WindowDeadline,
         display_target: Option<plurx_core::transcode::dv_processing::DvDisplayTarget>,
         source_input: Arc<crate::dv_segment::SourceInputLease>,
         source_open: Option<std::time::Duration>,
@@ -1269,8 +1317,14 @@ impl RuntimeRecipe {
                     .ok()
                     .map(|args| (next.index, args))
             });
-            let deadline = crate::media_pool::create_stage_deadline(self.preparation_budget);
-            let deadline = absolute_deadline.map_or(deadline, |absolute| deadline.min(absolute));
+            let rolling_deadline = match deadline {
+                WindowDeadline::Preparation(_) => None,
+                WindowDeadline::Rolling(deadline) => Some(deadline),
+            };
+            let deadline = deadline.resolve(self.preparation_budget);
+            let acquisition_deadline = rolling_deadline.map_or(deadline, |cutoff| {
+                crate::media_pool::create_stage_deadline(self.preparation_budget).min(cutoff)
+            });
             stages.deadline(deadline);
             let mut renderer_env = self.tools.renderer_env.clone();
             renderer_env.extend([
@@ -1313,10 +1367,11 @@ impl RuntimeRecipe {
                     admission,
                     producer,
                     at: entry.index,
-                    preparation_deadline: deadline,
+                    preparation_deadline: acquisition_deadline,
                     cancel,
                 },
                 renderer_deadline: deadline,
+                rolling_deadline,
                 window: Some(window),
                 stages: Arc::clone(&stages),
             };
@@ -2751,6 +2806,117 @@ mod helper_decoder_tests {
 mod private_window_outcome_tests {
     use super::encoder_diagnostic_tail;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rolling_fel_windows_share_the_producer_deadline() {
+        use super::WindowDeadline;
+        use std::time::Duration;
+
+        let started_at = tokio::time::Instant::now();
+        let block_budget = Duration::from_secs(8);
+        let materialize_budget = Duration::from_secs(30);
+        let cutoff = |start, count| {
+            WindowDeadline::rolling_cutoff(start, block_budget, materialize_budget, count)
+        };
+        let producer_deadline = cutoff(started_at, 4);
+        assert_eq!(producer_deadline, started_at + materialize_budget);
+        assert_eq!(cutoff(started_at, 3), started_at + block_budget * 3);
+        let rolling = WindowDeadline::Rolling(producer_deadline);
+        assert_eq!(
+            WindowDeadline::Preparation(None).resolve(block_budget),
+            started_at + block_budget,
+        );
+        assert_eq!(rolling.resolve(block_budget), producer_deadline);
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(cutoff(started_at, 4), producer_deadline);
+        let next_candidate = tokio::time::Instant::now();
+        assert_eq!(
+            cutoff(next_candidate, 4),
+            next_candidate + materialize_budget
+        );
+        assert_eq!(rolling.resolve(block_budget), producer_deadline);
+        assert_eq!(
+            WindowDeadline::Preparation(Some(producer_deadline)).resolve(block_budget),
+            tokio::time::Instant::now() + block_budget,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rolling_fel_capture_can_finish_after_block_budget_and_reaps_on_cancel() {
+        use super::{capture_private_output, EncoderStreams, WindowDeadline, WindowOutcome};
+        use crate::dv_segment::{supervise_streaming_helper, WindowStageClock};
+        use std::{process::Stdio, sync::Arc, time::Duration};
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::sync::CancellationToken;
+
+        for retire in [false, true] {
+            let slot = Arc::new(crate::prodrun::ProducerSlot::new());
+            let mut child = capture_fixture_encoder(Stdio::piped(), Stdio::piped());
+            let mut input = child.stdin.take().expect("controlled encoder input");
+            let stdout = child.stdout.take().expect("encoder output");
+            let stderr = child.stderr.take().expect("encoder diagnostics");
+            let job = crate::process_control::ChildJob::attach(&child).expect("encoder job");
+            let (registration, writers) =
+                slot.attach_registered_job_owned(child, job, 0, None).await;
+            let cancel = CancellationToken::new();
+            let helper = supervise_streaming_helper(
+                async { Ok(()) },
+                CancellationToken::new(),
+                cancel.clone(),
+                Arc::downgrade(&slot),
+                registration.clone(),
+            );
+            let stages = WindowStageClock::start();
+            let deadline = WindowDeadline::rolling_cutoff(
+                tokio::time::Instant::now(),
+                Duration::from_secs(8),
+                Duration::from_secs(30),
+                4,
+            );
+            let mut reaped = false;
+            let observed = {
+                let capture = capture_private_output(
+                    &slot,
+                    &registration,
+                    writers,
+                    EncoderStreams::Pipes(stdout, stderr),
+                    helper,
+                    &cancel,
+                    deadline,
+                    &stages,
+                    &mut reaped,
+                );
+                tokio::pin!(capture);
+                assert!(futures_util::poll!(capture.as_mut()).is_pending());
+                tokio::time::advance(Duration::from_secs(9)).await;
+                assert!(futures_util::poll!(capture.as_mut()).is_pending());
+                // Let the actual child and pipes finish on real time.
+                tokio::time::resume();
+                if retire {
+                    cancel.cancel();
+                    capture.await
+                } else {
+                    input
+                        .write_all(b"rendered window")
+                        .await
+                        .expect("encoder input");
+                    drop(input);
+                    capture.await
+                }
+            };
+            assert!(reaped, "the helper and exact encoder must be settled");
+            assert!(registration.confirmed_reap().is_some());
+            match observed.expect("capture should succeed or observe typed cancellation") {
+                WindowOutcome::Completed(bytes) if !retire => assert_eq!(bytes, b"rendered window"),
+                WindowOutcome::Cancelled if retire => {}
+                _ => panic!("unexpected capture outcome"),
+            }
+            tokio::time::pause();
+        }
+    }
+
     async fn capture_owned_graph(
         encoder_fails: bool,
         helper_fails: bool,
@@ -2879,6 +3045,19 @@ mod private_window_outcome_tests {
         result
     }
 
+    fn capture_fixture_encoder(
+        output: std::process::Stdio,
+        diagnostic: std::process::Stdio,
+    ) -> tokio::process::Child {
+        tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(output)
+            .stderr(diagnostic)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("owned encoder")
+    }
+
     /// An owned encoder blocked on stdin, without using elapsed time to order
     /// the supervisor and capture boundary. Retirement kills and reaps it.
     async fn capture_boundary_encoder() -> (
@@ -2887,13 +3066,8 @@ mod private_window_outcome_tests {
         crate::prodrun::ProducerWriters,
     ) {
         let slot = std::sync::Arc::new(crate::prodrun::ProducerSlot::new());
-        let child = tokio::process::Command::new("/bin/cat")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("owned encoder");
+        let child =
+            capture_fixture_encoder(std::process::Stdio::null(), std::process::Stdio::null());
         let job = crate::process_control::ChildJob::attach(&child).expect("encoder job");
         let (registration, writers) = slot.attach_registered_job_owned(child, job, 0, None).await;
         (slot, registration, writers)

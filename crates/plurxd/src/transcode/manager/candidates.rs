@@ -270,10 +270,28 @@ impl TranscodeManager {
                 peak = Some(peak.map_or(u64::from(limit), |current| current.min(u64::from(limit))));
             }
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
+            // Without a committed native split, a Profile 8.1 window prefers the
+            // level the source signals: the split copies that stream, so a
+            // session with or without one asks for the same envelope (and one
+            // FEL verdict). Other destinations keep their envelopes unchanged.
+            let source_hevc_level_idc = || {
+                if !profile81 {
+                    return None;
+                }
+                let document = snapshot
+                    .probe_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())?;
+                transcode::source_hevc_level_idc(&document, facts.as_ref()?.input_video_stream())
+            };
             transcode::EnhancementRateLimits {
                 video_peak_bps: video_peak,
                 preferred_hevc_level: incumbent_hevc_level_idc
-                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name),
+                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    .or_else(|| {
+                        source_hevc_level_idc()
+                            .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    }),
                 ..Default::default()
             }
         };
@@ -2997,12 +3015,39 @@ mod snapshot_catalog_regression {
                 .expect("probe JSON");
         probe["streams"][0]["avg_frame_rate"] = serde_json::json!("24000/1001");
         probe["streams"][0]["r_frame_rate"] = serde_json::json!("24000/1001");
+        // First the source signals no level: only a committed split binds one.
+        probe["streams"][0]
+            .as_object_mut()
+            .expect("video stream")
+            .remove("level");
         snapshot.probe_json = Some(probe.to_string());
+        let mut signalled = snapshot.clone();
+        probe["streams"][0]["level"] = serde_json::json!(153);
+        signalled.probe_json = Some(probe.to_string());
         request.dv_processing_destination = Some(DvDestination::Profile81);
         let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
         ask.canonical_caps.as_mut().expect("device caps").video[0]
             .dv_profiles
             .push(8);
+        let envelope_for = |snapshot: &plurx_core::store::PlaybackPlanningSnapshot, level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Profile81,
+                Some(85_237_164),
+                &ask,
+                level,
+            )
+        };
+        // A source that signals level 5.1 asks for the same envelope whether or
+        // not a native split is already committed, so one verdict serves both.
+        assert_eq!(
+            envelope_for(&signalled, None).expect("source-level preference"),
+            envelope_for(&signalled, Some(153)).expect("committed level 5.1"),
+        );
         let envelope_at_level = |level| {
             TranscodeManager::processed_enhancement_envelope_with_ask(
                 &snapshot,

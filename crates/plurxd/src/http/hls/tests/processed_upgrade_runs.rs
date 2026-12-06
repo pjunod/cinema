@@ -358,6 +358,37 @@ async fn a_busy_reconstruction_slot_leaves_the_upgrade_waiting() {
     );
 }
 
+/// 2026-12-05: Knives Out qualified on Apple TV, then its trial's planning
+/// read missed the 2 s create-stage deadline while the cluster's replicated
+/// reads were fencing, and the play kept the ordinary stream for good with
+/// "catalog_input_unavailable: planning revalidation deadline". A store that
+/// did not answer has not judged the session: the upgrade waits for a later
+/// rendering exchange, as it does for a held slot.
+#[tokio::test]
+async fn a_planning_store_that_did_not_answer_leaves_the_upgrade_waiting() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-store-unavailable");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| {
+            std::future::ready(Err(crate::transcode::planning_store_deadline_error()))
+        },
+    )
+    .await;
+    assert_eq!(outcome, "store_unavailable");
+    let completed = super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    assert_eq!(completed, "displaced");
+    assert!(super::processed_upgrade::is_waiting(&session_id));
+    assert!(
+        super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id).is_none()
+    );
+    super::processed_upgrade::cancel_for_session(&session_id);
+}
+
 /// A trial that fails leaves the ordinary session exactly as it was: the same
 /// durable route, its worker's preparation gate, no staged successor, the
 /// playback's one preparation slot free again, and the session still

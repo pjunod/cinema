@@ -38,6 +38,17 @@ async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publ
         None, &manual.audio_claim.as_ref().expect("claim").profile(),
         plurx_core::playback::audio::AudioRoute::Progressive, 0,
     ));
+    // A copy larger than the whole retained-output budget can never be
+    // published: it is not queued at all.
+    let mut cramped = settings();
+    cramped.output_budget_bytes = u64::try_from(file.size).expect("size") - 1;
+    assert_eq!(
+        manager.enqueue_copy_output(&manual, &file, &cramped).await.expect("refusal"),
+        None,
+    );
+    assert!(store.list_jobs(JobQuery { node_id: None, state: None,
+        kind: Some(JobKind::CopyOutputPrepare), after_id: None, limit: 10,
+    }).await.expect("jobs").jobs.is_empty(), "nothing unrunnable is queued");
     manager.enqueue_copy_output(&manual, &file, &settings()).await.expect("enqueue");
     let mut jobs = store.list_jobs(JobQuery { node_id: None, state: None,
         kind: Some(JobKind::CopyOutputPrepare), after_id: None, limit: 10,

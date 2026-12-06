@@ -127,6 +127,7 @@ impl RuntimeRecipe {
         let frames = request.request.shape.max_frames;
         // What the run needs to start the next window's encoder the moment
         // this window's is reaped.
+        let cutoff = request.rolling_deadline;
         let prestart = next_encoder.map(|(at, encoder_args)| crate::dv_segment::PreStartRequest {
             at,
             encoder_args,
@@ -135,6 +136,7 @@ impl RuntimeRecipe {
             mode: request.mode,
             decode: request.decode,
             wait: self.preparation_budget,
+            cutoff,
         });
         // An end requested while this window runs is honoured when it returns.
         let ends = self.window_run.ends();
@@ -151,7 +153,7 @@ impl RuntimeRecipe {
                 match run
                     .ready(
                         &request.request.cancel,
-                        request.request.preparation_deadline,
+                        cutoff.unwrap_or(request.request.preparation_deadline),
                     )
                     .await
                 {
@@ -177,7 +179,7 @@ impl RuntimeRecipe {
                     if let Some(prestart) = prestart {
                         run.prestart(prestart);
                     }
-                    run.rest(self.preparation_budget);
+                    run.rest(self.preparation_budget, cutoff);
                     self.window_run.store(&mut held, run, ends).await;
                 } else {
                     run.kill().await;
@@ -197,6 +199,8 @@ impl RuntimeRecipe {
                     && request.request.source_input.is_some() =>
             {
                 let windows = u32::try_from(later.len() + 1).unwrap_or(u32::MAX);
+                let backstop = tokio::time::Instant::now()
+                    + self.preparation_budget.saturating_mul(2 * windows + 2);
                 Launch::Start(crate::dv_segment::RunLaunch {
                     later,
                     reservation,
@@ -205,8 +209,7 @@ impl RuntimeRecipe {
                     // idle bound (one budget), and either ending kills the
                     // run. N windows and N-1 rests fit in 2N-1 budgets, so
                     // 2N+2 never fails a window on the run's account.
-                    deadline: tokio::time::Instant::now()
-                        + self.preparation_budget.saturating_mul(2 * windows + 2),
+                    deadline: cutoff.map_or(backstop, |cutoff| cutoff.min(backstop)),
                     key,
                 })
             }
@@ -222,7 +225,7 @@ impl RuntimeRecipe {
                 if let Some(prestart) = prestart {
                     run.prestart(prestart);
                 }
-                run.rest(self.preparation_budget);
+                run.rest(self.preparation_budget, cutoff);
                 self.window_run.store(&mut held, run, ends).await;
             } else {
                 run.kill().await;
