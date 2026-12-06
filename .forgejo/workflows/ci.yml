@@ -2358,8 +2358,8 @@ jobs:
         include:
           - arch: amd64
             concurrency_group: plurx-package-{0}-amd64
-            compile_build_arg: ""
             timeout_minutes: 90
+            compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
             kernel_machine: x86_64
@@ -2367,9 +2367,9 @@ jobs:
             runs_on: '["ci-nonvoter-heavy-amd64"]'
           - arch: arm64
             concurrency_group: plurx-apple-silicon-heavy
+            timeout_minutes: 150
             # The native 8-GiB guest needs a serial Cargo job budget for ThinLTO.
             compile_build_arg: CARGO_BUILD_JOBS=1
-            timeout_minutes: 150
             # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
             ready_timeout_seconds: 120
             target: aarch64-unknown-linux-gnu
