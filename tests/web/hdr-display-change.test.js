@@ -14,11 +14,14 @@ function constDeclaration(file,name){
   const node=acorn.parse(source,{ecmaVersion:"latest"}).body.find(n=>n.type==="VariableDeclaration"&&n.declarations.some(d=>d.id.name===name));
   assert.ok(node,name);return source.slice(node.start,node.end);
 }
-function harness({hdr,withListener=true,pqProbed=true}){
+function harness({hdr,videoHdr=false,withListener=true,pqProbed=true}){
   const listeners=[];
-  const query={matches:hdr,addEventListener:withListener?((type,fn)=>{assert.equal(type,"change");listeners.push(fn);}):undefined};
+  const mediaQuery=matches=>({matches,addEventListener:withListener?((type,fn)=>{
+    assert.equal(type,"change");listeners.push(fn);
+  }):undefined});
+  const query=mediaQuery(hdr),videoQuery=mediaQuery(videoHdr);
   const ctx=vm.createContext({console,
-    window:{matchMedia:q=>{assert.equal(q,"(dynamic-range: high)");return query;},MediaSource:{isTypeSupported:t=>/hvc1|avc1/.test(t)}},
+    window:{matchMedia:q=>q==="(video-dynamic-range: high)"?videoQuery:query,MediaSource:{isTypeSupported:t=>/hvc1|avc1/.test(t)}},
     document:{createElement:()=>({canPlayType:t=>/hvc1|avc1/.test(t)?"probably":""})}});
   ctx.MediaSource=ctx.window.MediaSource;
   vm.runInContext([constDeclaration("player/decode-tiers.js","HEVC_TIERS"),
@@ -33,7 +36,7 @@ function harness({hdr,withListener=true,pqProbed=true}){
     PLAY_CAPS.progressiveHevcSampleEntries=["hvc1"];PLAY_CAPS.hlsHevcSampleEntries=["hvc1"];
     let CAPS_Q=capsQuery(PLAY_CAPS);
     this.h={watch:watchDisplayDynamicRange,caps:()=>PLAY_CAPS,q:()=>CAPS_Q};`,ctx);
-  return {...ctx.h,query,fire:()=>listeners.forEach(fn=>fn()),listeners};
+  return {...ctx.h,query,videoQuery,fire:()=>listeners.forEach(fn=>fn()),listeners};
 }
 test("a display that turns HDR after boot is claimed for the next session",()=>{
   const h=harness({hdr:false});
@@ -69,12 +72,14 @@ test("browsers without change events keep the boot answer",()=>{
   assert.equal(h.watch(),false);assert.equal(h.caps().hdr10t,0);
 });
 test("an admitted playback keeps its HDR claim when the browser changes its answer",()=>{
-  const ctx=vm.createContext({hdrNow:false,localStorage:{getItem:()=>null}});
+  const ctx=vm.createContext({hdrNow:false,window:{matchMedia(){}},localStorage:{getItem:()=>null}});
   vm.runInContext([declaration("player/decode-tiers.js","hdrDisplayPeakCaps"),declaration("player/decode-tiers.js","currentCapsDocument")].join("\n")+`
-    const PLAY_CAPS={acodec:"aac"},SERVER={};
+    const PLAY_CAPS={acodec:"aac",hdrDisplay:false},SERVER={};
     function browserAudioSinks(){return [];}function browserOutputChannelsCached(){return null;}
-    function capsDocument(){return {v:2,display:{hdr:hdrNow,dolby_vision:false},video:[]};}
+    function capsDocument(){return {v:2,display:{hdr:PLAY_CAPS.hdrDisplay,dolby_vision:false},video:[]};}
     function decodeLimits(){return [];}function measuredPresentationTarget(){return null;}
+    function displayIsHdr(){return hdrNow;}
+    function rebuildPlayCapsForDisplay(){PLAY_CAPS.hdrDisplay=hdrNow;}
     this.caps=currentCapsDocument;`,ctx);
   const admitted=ctx.caps();assert.equal(admitted.display.hdr,false);
   ctx.hdrNow=true;
@@ -83,4 +88,13 @@ test("an admitted playback keeps its HDR claim when the browser changes its answ
   const hdrAdmitted=ctx.caps();ctx.hdrNow=false;
   assert.equal(ctx.caps({capsSnapshot:hdrAdmitted}).display.hdr,true);
   assert.equal(ctx.caps({capsSnapshot:{display:{}}}).display.hdr,false);
+});
+
+test("video-only HDR enables playback and withdraws when the video output returns to SDR",()=>{
+  const h=harness({hdr:false,videoHdr:true});h.watch();
+  assert.equal(h.caps().hdrDisplay,true);
+  assert.match(h.q(),/&hdr10t=1/);
+  h.videoQuery.matches=false;h.fire();
+  assert.equal(h.caps().hdrDisplay,false);
+  assert.match(h.q(),/&hdr10t=0/);
 });

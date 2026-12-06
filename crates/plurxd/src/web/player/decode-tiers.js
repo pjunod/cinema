@@ -278,9 +278,8 @@ function buildPlayCaps(hevc){
   if(can('audio/flac')||mse('audio/mp4; codecs="flac"')) ac.push("flac");
   if(can('audio/mp4; codecs="ac-3"')) ac.push("ac3");    // Safari: "maybe"; most others ""
   if(can('audio/mp4; codecs="ec-3"')) ac.push("eac3");
-  // Asked once here because the SERVER only ever hears the boot-time answer —
-  // it rides in CAPS_Q and there is no way to re-tell it mid-session. The badge
-  // re-asks per render via the same displayIsHdr(); see its comment.
+  // A newly admitted playback uses the current display answer. An admitted
+  // session keeps the capability snapshot it negotiated at startup.
   const hdrDisplay=displayIsHdr();
   const hdr=hdrDisplay && (vc.includes("hevc")||vc.includes("av1"));
   // Dolby Vision, asked separately from HDR because the two answers differ
@@ -501,12 +500,17 @@ function hdrDisplayPeakCaps(){
   }catch(e){return {};}
 }
 function currentCapsDocument(incumbent=null){
+  const retained=incumbent?.capsSnapshot;
+  // Play can arrive before the browser dispatches its media-query change.
+  if(typeof retained?.display?.hdr!=="boolean"&&typeof window!=="undefined"
+    &&typeof window.matchMedia==="function"&&displayIsHdr()!==!!PLAY_CAPS.hdrDisplay){
+    rebuildPlayCapsForDisplay();
+  }
   const sinks=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
   const caps=capsDocument(sinks.length?Object.assign({}, PLAY_CAPS, {audioSinks:sinks}):PLAY_CAPS,
     decodeLimits());
   // Re-decisions for an admitted playback keep its original peak, including
   // Unknown. Geometry/decoder refreshes must not change the rendering target.
-  const retained=incumbent&&incumbent.capsSnapshot;
   const peak=retained?(retained.display||{}):hdrDisplayPeakCaps();
   // The HDR display claim is part of the rendering target too: the browser can
   // change its answer mid-playback (a window moved to another monitor), and a
@@ -652,7 +656,7 @@ const PLAY_CAPS_READY=(async()=>{
 
 // The display half of the claims, re-asked when the browser changes its mind.
 //
-// `(dynamic-range: high)` is not a constant for the page. Chrome on Linux
+// The video and page dynamic-range queries can differ and can change. Chrome on Linux
 // (Wayland) answers false until its GPU process has started and true a few
 // seconds later, so a plurx tab restored with the browser booted claiming an
 // SDR screen and every session it started was tone-mapped to SDR on an HDR
@@ -672,13 +676,16 @@ function rebuildPlayCapsForDisplay(){
 }
 function watchDisplayDynamicRange(){
   try{
-    const query=window.matchMedia&&window.matchMedia("(dynamic-range: high)");
-    if(!query||typeof query.addEventListener!=="function") return false;
-    query.addEventListener("change",()=>{
-      if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
-    });
+    const queries=["(video-dynamic-range: high)","(dynamic-range: high)"]
+      .map(feature=>window.matchMedia?.(feature))
+      .filter(query=>typeof query?.addEventListener==="function");
+    if(!queries.length) return false;
+    const update=()=>{
+      if(displayIsHdr()!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    };
+    for(const query of queries) query.addEventListener("change",update);
     // The answer may already have changed while MediaCapabilities was probing.
-    if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    update();
     return true;
   }catch(e){ return false; }
 }
