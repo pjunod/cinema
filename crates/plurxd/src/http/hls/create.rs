@@ -264,6 +264,7 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
         Ok((
             PeerResponse {
                 dv_processing_header: None,
+                hdr10plus_header: None,
                 processing_skip_header: None,
                 enhancement_status_header: None,
                 status,
