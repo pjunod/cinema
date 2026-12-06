@@ -126,14 +126,10 @@ function libraryChannelDropOrphanStage(){
   const stage=document.getElementById("lc-stage");
   if(stage&&!(typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage===stage))stage.remove();
 }
-// A row's More menu closes when the viewer clicks elsewhere or presses Esc.
+// A row's More menu closes when the viewer clicks elsewhere; Esc inside it is
+// the shared keyboard adapter's (nav-disclosure in core/keyboard-reach.js).
 document.addEventListener("click",event=>{
   for(const open of document.querySelectorAll(".lc-more[open]"))if(!(event.target instanceof Node&&open.contains(event.target)))open.removeAttribute("open");
-});
-document.addEventListener("keydown",event=>{
-  if(event.key!=="Escape")return;
-  const open=document.querySelector(".lc-more[open]");if(!open)return;
-  open.removeAttribute("open");open.querySelector("summary")?.focus();
 });
 // One flat row per channel: its name, what is on and until when, what is
 // next, and the two ways to watch. Owner tools sit behind More so the row
@@ -145,7 +141,7 @@ function lcChannelRowHtml(channel,picked){
   const nowLine=now?`<span class="lc-on-now">On now</span>${esc(now.title)}<span class="lc-row-time">until ${lcTime(now.ends_at_ms)}</span>`
     :`<span class="muted">${channel.enabled?"No schedule yet":"Off"}</span>`;
   const nextLine=next?`Next ${lcTime(next.starts_at_ms)} · ${esc(next.title)}`:"";
-  const more=channel.can_edit?`<details class="lc-more"><summary aria-label="More for ${esc(channel.name)}">More</summary><div class="lc-more-menu">`
+  const more=channel.can_edit?`<details class="lc-more nav-disclosure"><summary aria-label="More for ${esc(channel.name)}">More</summary><div class="lc-more-menu">`
     +`<button onclick="openLibraryChannelEditor('${id}')">Edit</button>`
     +(now?`<button onclick="rebuildLibraryChannel('${id}',${channel.revision},'next_programme',false)">Apply edits after this programme</button><button onclick="rebuildLibraryChannel('${id}',${channel.revision},'next_rotation',true)">Reshuffle next rotation</button>`:"")
     +`<button class="lc-delete" onclick="deleteLibraryChannelFromList('${id}')">Delete</button></div></details>`:"";

@@ -13,7 +13,7 @@ const media=process.env.WATCH_MEDIA?fs.readFileSync(process.env.WATCH_MEDIA):Buf
 const now=Date.now();
 const lc=(id,name,title,fileId)=>({id,name,enabled:true,favourite:false,can_edit:false,revision:1,
   now:{channel_id:id,title,item_id:fileId-100,file_id:fileId,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null});
-const channels=[lc("lc-1","Coastline","Beyond the horizon",120),lc("lc-2","Harbour","Open water",121)];
+const channels=[lc("lc-1","Coastline","Beyond the horizon",120),{...lc("lc-2","Harbour","Open water",121),can_edit:true}];
 test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
   const browser=await chromium.launch({headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
@@ -56,6 +56,12 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
   try{
     await page.goto("http://watch.test/#/library-channels");
     await page.waitForFunction(()=>document.querySelector(".lc-row"));
+    // A row's More menu closes on Esc through the shared keyboard adapter.
+    await page.click(".lc-more>summary");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(()=>!document.querySelector(".lc-more[open]")&&document.activeElement?.tagName==="SUMMARY"),true,
+      "Esc closes the More menu and returns focus to it");
+
     await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
     await page.waitForFunction(()=>WATCH?.channel&&document.getElementById("modal").classList.contains("open"));
     let s=await state();
@@ -93,6 +99,13 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     s=await state();
     assert.equal(s.mode,"slot","the replacement play takes the same stage");
     assert.match(s.now,/Second programme/,"and the stage follows it");
+
+    // With the channel playing beside the rows, Esc still closes the menu
+    // and leaves the play alone.
+    await page.click(".lc-more>summary");
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await page.evaluate(()=>[!!document.querySelector(".lc-more[open]"),!!WATCH,document.getElementById("modal").classList.contains("open")]),
+      [false,true,true],"Esc in the menu closes only the menu while a channel plays");
 
     await page.evaluate(()=>closePlayer());
     await page.waitForFunction(()=>!document.getElementById("modal").classList.contains("open"));
