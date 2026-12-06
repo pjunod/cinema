@@ -1910,6 +1910,7 @@ printf '%s\n' '{}'
         window_run: Default::default(),
         failure_episode: digest(b"lifecycle failure"),
         preparation_budget: Duration::from_secs(5),
+        materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
     });

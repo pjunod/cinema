@@ -602,7 +602,7 @@ async fn spawn_generation_with_input(
                         }),
                     Some(hook),
                     source_custody,
-                    None,
+                    crate::vodencode::dv_runtime::WindowDeadline::Preparation(None),
                     source_open,
                     processed_original.map(|root| &root.window_pending),
                     // The entries a window run may render after this one.
