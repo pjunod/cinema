@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -131,13 +133,26 @@ fun HomeScreen(
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val features by vm.features.collectAsStateWithLifecycle()
     val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
+    // Marquee's shell carries the destinations this header would repeat
+    // (search, settings, Live TV, recordings, channels, shared libraries).
+    //
+    // Marquee TV focus map (design reference §3):
+    //   default  → first card of the first visible shelf (Continue watching
+    //              when the server's Home order puts it first), once per visit
+    //   Up       → previous shelf (its View all, then its cards); from the
+    //              first shelf, the top tab pill on the selected tab
+    //   Down     → next shelf; the Group by picker is one stop in the chain
+    //   Left/Right → within a shelf; each shelf restores its last card
+    //   Back     → the NavHost (Home is a root, so Back leaves the app)
+    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().semantics { testTagsAsResourceId = true }
         .testTag(if (state.hasContent) "plurx-home-ready" else "plurx-home-loading")) {
-        if (!meridian) HomeTopBar(
+        if (marquee && formFactor != FormFactor.Television) Spacer(Modifier.statusBarsPadding().height(8.dp))
+        if (!meridian && !marquee) HomeTopBar(
             theme = preferences.theme,
             username = vm.username,
             formFactor = formFactor,
@@ -152,7 +167,7 @@ fun HomeScreen(
             features = features,
         )
 
-        if (!meridian && HomeHeaderSection.SharedLibraries in homeHeaderSections(features)) SharedLibrariesEntry(onOpenSharedLibraries)
+        if (!meridian && !marquee && HomeHeaderSection.SharedLibraries in homeHeaderSections(features)) SharedLibrariesEntry(onOpenSharedLibraries)
 
         when {
             // Only a cold start gets a spinner. Once anything has arrived the
@@ -195,7 +210,7 @@ fun HomeScreen(
                     }
                 }
                 RemoteOrder(buildList {
-                    if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else addAll(homeHeaderRemoteKeys(features))
+                    if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
                     sections.forEach { section ->
                         when (section) {
                             is HomeSection.CustomRow -> section.row.items.forEach { add("row:custom-" + section.id + ":item:" + it.id) }
@@ -562,13 +577,13 @@ internal fun HomeTopBar(
                 ThemeId.Terminal -> ":~\$ cinema ▊"
                 ThemeId.Noirr -> "noirr ▬"
                 ThemeId.Meridian -> "Cinema"
+                ThemeId.Marquee -> "cinema"
             },
             color = Accent,
             fontSize = if (formFactor == FormFactor.Television) 32.sp else 26.sp,
             fontWeight = FontWeight.Bold,
         )
     }
-                ThemeId.Marquee -> "cinema"
     val user: @Composable () -> Unit = {
         username?.let {
             Text(it, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 4.dp))
