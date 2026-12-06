@@ -1,7 +1,8 @@
 # Marquee in Cinema — plan, ownership and delivery ledger
 
-**Status:** building; web task started, native tasks waiting on a session
-with lab access · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
+**Status:** building; web task built and merged into the effort locally,
+two count tests still red (§6), native tasks waiting on a session with lab
+access · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
 · **Written:** 2026-12-06 · **Source baseline:** `a36334e` · **Integration
 branch:** `effort/marquee` · **Owner:** Claude (Fable 5.2 coordinating; Opus
 5.5 sessions building)
@@ -106,6 +107,46 @@ screen in the contract's §6 table.
   `effort/marquee` and task W began in a session-local clone of the public
   mirror at `a36334e`. Nothing is landed until the branch is on the forge.
 
+- 2026-12-06 — Web colour mapping: in light mode `--accent` carries the
+  contract's accent-text `#7a4f00`, because the app paints `--accent` as text
+  far more often than as a fill; the amber fill and its ink go through
+  `--action-bg` and `--action-ink`, which `applyTheme` now honours when a
+  palette supplies both and they pass 4.5:1. Only Marquee supplies them. No
+  contract colour changed; every pair passes in dark and light.
+- 2026-12-06 — Web navigation order under Marquee: Home · first movie library
+  · first show library · Shared libraries · Live TV · Recordings · Library
+  channels · Search, with Activity and Settings pinned at the bottom.
+
+### Open — needs the owner or the next session
+
+- **Two existing tests count layout chromes and are red with a fifth
+  layout:** `tests/web/nav-keyboard.test.js:81` expects four
+  `navKeyboardWireOnce();` and `tests/web/settings-sections.test.js:2201`
+  expects four `id="lookmenu"`. Both counts are now five. They were left
+  unmodified because the task rule was "existing tests pass unmodified";
+  changing 4 to 5 is the honest fix and needs a yes.
+- **Settings → Cluster has no job cards.** The page has a streams count per
+  node and no job data; what, why, where and progress live on Activity →
+  Nodes. Showing them on Cluster needs a fetch the non-goals rule out, so a
+  node still expands to its existing status tables.
+- **No separate danger zone on Cluster.** Remove and Leave stay inside each
+  node's drawer, now in the danger colour.
+- **Continue Watching on the TV surface is still posters,** not 16:9 cards;
+  the card renderer is shared with the other layouts.
+- **The library has Rows and Grid only;** List was not added.
+- **Not rendered:** the Live TV mini-guide (the fixture has no Live TV data).
+  **Not compiled:** `http/web.rs`, one added `WEB_ASSETS` row.
+- **Seen in the captures, not yet fixed:** on the TV surface the tab pill
+  runs past the trailing controls when libraries are many, and library
+  badges keep a hard-coded purple.
+
+### What was built from the contract with no rendering
+
+The icon rail, the phone bottom bar and its Libraries sheet, the TV tab pill,
+the item-page hierarchy on desktop, and the Live TV mini-guide.
+
 | Date | Task | Agent-Model · Agent-Session | What happened |
 |---|---|---|---|
 | 2026-12-06 | Plan | Fable 5.2 · `session_01BCWLA32TDVMe4wRbGphidM` | Reference, contract and this plan written; task W dispatched to an Opus 5.5 session |
+| 2026-12-06 | W | Opus 5.5 · same session | `28c0a8a` · `60b2786` · `9feb47e`; focused Node tests, `web-types` at baseline, `contrast-check` 572 pairs, `marquee.browser.cjs` 8/8 and `meridian.browser.cjs` 11/11 in Chromium; two count tests red |
+| 2026-12-06 | Integration | Fable 5.2 · same session | Task W merged into the local effort; Makefile lanes run the three new tests; `WEB_ASSETS` count in ARCHITECTURE.md is 107 |
