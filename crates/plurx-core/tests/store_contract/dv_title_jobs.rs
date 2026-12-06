@@ -10,6 +10,15 @@ use plurx_core::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+fn encoder_class() -> plurx_core::transcode::dv_fel_qualification::EncoderClass {
+    plurx_core::transcode::dv_fel_qualification::EncoderClass {
+        family: "Vaapi".into(),
+        gpu: "0x1002:0x15bf".into(),
+        driver: "Mesa 26.0".into(),
+        ffmpeg: "FFmpeg 8.0".into(),
+    }
+}
+
 fn probe() -> ProbeResult {
     ProbeResult {
         container: Some("mkv".into()),
@@ -699,7 +708,14 @@ async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job()
             .expect("past priority job")
             .is_empty());
         let running = claim(&store, &job_id, 2_000).await;
-        assert!(store
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference after claim"),
+            Some(false)
+        );
+        assert!(!store
             .prioritize_enhancement_job(&job_id, 2_001)
             .await
             .expect("repeat after claim"));
@@ -1040,7 +1056,7 @@ async fn title_priority_observation_requires_live_higher_priority_same_node_work
 }
 
 #[tokio::test]
-async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the_title() {
+async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identity() {
     use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict};
     for_each_backend(|store, backend| async move {
         let scanner = "a".repeat(64);
@@ -1070,7 +1086,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         let identity = q::identity(
             &scanner,
             plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-            &q::encoder_identity("ffmpeg", "Mesa (radeonsi)", "/dev/dri/renderD128"),
+            &encoder_class(),
         );
         let verdict = FelVerdict {
             schema: q::SCHEMA,
@@ -1085,6 +1101,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
             p99_tolerance: 0.0,
             measured_at_ms: 2_000,
             windows: Vec::new(),
+            derived_from: None,
         };
         let value = serde_json::to_value(&verdict).expect("verdict");
         // Another source generation never receives this verdict.
@@ -1137,7 +1154,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         // it is what a renderer change re-qualifies.
         assert!(
             store
-                .dv_fel_stale_titles(&identity, 16)
+                .dv_fel_stale_titles(&identity, &scanner, 16)
                 .await
                 .expect("current")
                 .is_empty(),
@@ -1145,51 +1162,25 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         );
         assert_eq!(
             store
-                .dv_fel_stale_titles(&"b".repeat(64), 16)
+                .dv_fel_stale_titles(&"b".repeat(64), &scanner, 16)
                 .await
                 .expect("stale"),
             vec![file.id],
             "{backend}"
         );
-        assert!(store.dv_fel_stale_titles(&identity, 0).await.is_err());
-        // The settled title has no demand until a play asks for it again.
         assert!(store
-            .dv_title_demands(&scanner, 0, 1_000)
+            .dv_fel_stale_titles(&identity, &scanner, 0)
             .await
-            .expect("settled")
-            .is_empty());
+            .is_err());
+        // Another scanner's settled title is not one a head measurement here
+        // can reopen.
         assert!(
             store
-                .request_dv_fel_requalification(file.id, &scanner, 1)
+                .dv_fel_stale_titles(&"b".repeat(64), &"c".repeat(64), 16)
                 .await
-                .expect("requalify"),
+                .expect("other scanner")
+                .is_empty(),
             "{backend}"
-        );
-        let rerun = demand(&store, file.id, &scanner).await;
-        assert!(rerun.probe_revision > scanned.probe_revision, "{backend}");
-        // While a title job for it is queued or running, a request is a
-        // no-op: rotating the demand would cancel that attempt.
-        let (attempt, attempt_job) = active(&store, file.id, &scanner, 3_000).await;
-        assert!(
-            !store
-                .request_dv_fel_requalification(file.id, &scanner, 1)
-                .await
-                .expect("requalify during a scan"),
-            "{backend}"
-        );
-        assert_eq!(
-            store
-                .background_job(&attempt_job.id)
-                .await
-                .expect("job")
-                .expect("job")
-                .state,
-            JobState::Running,
-            "{backend}: the in-flight scan keeps running"
-        );
-        assert_eq!(
-            demand(&store, file.id, &scanner).await.probe_revision,
-            attempt.probe_revision
         );
         // A verdict is never written for a title without an enhancement layer.
         let plain = seed(&store, "title-fel-verdict-mel").await;
@@ -1473,6 +1464,7 @@ async fn fel_recipe_variants_preserve_peers_and_late_requests_reopen_the_title_o
                 at,
             ),
             request,
+            encoder: Some(encoder_class()),
         };
         assert!(store
             .put_dv_fel_verdict(
@@ -2098,7 +2090,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
                 file.mtime,
                 &serde_json::json!(q::FelRecipeVerdict {
                     request: recipe.clone(),
-                    verdict
+                    verdict,
+                    encoder: Some(encoder_class()),
                 }),
             )
             .await
@@ -2248,6 +2241,136 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
     .await;
 }
 
+/// A pre-v4 verdict row (no encoder class) is listed only under its exact
+/// v3 backend identity and only for the title's current source; carrying it
+/// over stores a v4 row that answers the same request and retires exactly the
+/// row it came from, so the next listing is empty while another node's
+/// pre-v4 row stays for that node to carry over.
+#[tokio::test]
+async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
+    use plurx_core::transcode::dv_fel_qualification as q;
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-fel-legacy").await;
+        let demand = demand(&store, file.id, &scanner).await;
+        let legacy_backend = "c".repeat(64);
+        let mut request = playback_recipe(&demand);
+        request = q::FelRecipeRequest::new(
+            legacy_backend.clone(),
+            request.source_size,
+            request.source_mtime,
+            request.envelope,
+            request.output,
+        );
+        let legacy = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                request.identity.clone(),
+                file.size,
+                file.mtime,
+                1_000,
+            ),
+            request,
+            encoder: None,
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&legacy).expect("legacy")
+            )
+            .await
+            .expect("pre-v4 row"));
+        // Another node's pre-v4 row, under its own v3 identity.
+        let other_backend = "e".repeat(64);
+        let other_request = q::FelRecipeRequest::new(
+            other_backend.clone(),
+            legacy.request.source_size,
+            legacy.request.source_mtime,
+            legacy.request.envelope,
+            legacy.request.output,
+        );
+        let other = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                other_request.identity.clone(),
+                file.size,
+                file.mtime,
+                900,
+            ),
+            request: other_request,
+            encoder: None,
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&other).expect("other legacy")
+            )
+            .await
+            .expect("other node's pre-v4 row"));
+        assert_eq!(
+            store
+                .dv_fel_legacy_verdicts(&legacy_backend, 8)
+                .await
+                .expect("legacy"),
+            vec![(file.id, legacy.clone())],
+            "{backend}"
+        );
+        assert!(
+            store
+                .dv_fel_legacy_verdicts(&"d".repeat(64), 8)
+                .await
+                .expect("another configuration")
+                .is_empty(),
+            "{backend}"
+        );
+        assert!(store
+            .dv_fel_legacy_verdicts(&legacy_backend, 0)
+            .await
+            .is_err());
+        let carried =
+            q::carried_from_v3(&legacy, "b".repeat(64), encoder_class()).expect("exact pre-v4 row");
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&carried).expect("carried")
+            )
+            .await
+            .expect("carry over"));
+        assert!(
+            store
+                .dv_fel_legacy_verdicts(&legacy_backend, 8)
+                .await
+                .expect("retired")
+                .is_empty(),
+            "{backend}"
+        );
+        // Only the carried row is retired: the other node can still carry its own.
+        assert_eq!(
+            store
+                .dv_fel_legacy_verdicts(&other_backend, 8)
+                .await
+                .expect("kept"),
+            vec![(file.id, other.clone())],
+            "{backend}"
+        );
+        let stored = store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        assert_eq!(
+            q::verdict_for(Some(&stored), &carried.request),
+            q::VerdictState::Current(carried.verdict.clone()),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn title_consumed_playback_recipe_returns_to_ordinary_paging() {
     use plurx_core::transcode::dv_fel_qualification as q;
@@ -2271,7 +2394,12 @@ async fn title_consumed_playback_recipe_returns_to_ordinary_paging() {
                 file.id,
                 file.size,
                 file.mtime,
-                &serde_json::to_value(q::FelRecipeVerdict { request, verdict }).expect("receipt")
+                &serde_json::to_value(q::FelRecipeVerdict {
+                    request,
+                    verdict,
+                    encoder: Some(encoder_class()),
+                })
+                .expect("receipt")
             )
             .await
             .expect("independent quality receipt"));
@@ -2389,6 +2517,7 @@ async fn title_viewer_bootstraps_current_work_and_keeps_recipe_interest_exact() 
                 file.mtime,
                 1_005,
             ),
+            encoder: Some(encoder_class()),
         };
         assert!(store
             .put_dv_fel_verdict(

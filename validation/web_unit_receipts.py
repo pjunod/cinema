@@ -37,7 +37,11 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
-MAKEFILE_SHA256 = '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a'
+# PR #2195 adds only the cluster features test to web-unit-check.
+# PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+# PR #2259 adds the Activity controls and Settings Maintenance Node tests to
+# web-unit-check, and the separate activity-browser-check target.
+MAKEFILE_SHA256 = '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

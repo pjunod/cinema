@@ -815,6 +815,7 @@ impl crate::transcode::SessionInfo {
             readrate: _,
             suspended: _,
             suspend_count: _,
+            placement,
         } = self;
         // Selected rolling status has no VOD observation sidecar. Any new
         // shape refuses until its complete owned field inventory is added.
@@ -823,6 +824,7 @@ impl crate::transcode::SessionInfo {
         }
         let mut bytes = add(id.capacity(), item_title.capacity())?;
         bytes = add(bytes, user_name.capacity())?;
+        bytes = add(bytes, placement.requested_heap_bytes())?;
         bytes = add(
             bytes,
             dolby_vision_refit

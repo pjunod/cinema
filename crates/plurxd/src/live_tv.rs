@@ -864,31 +864,60 @@ fn parse_source_dimensions(line: &str) -> (Option<u16>, Option<u16>, Option<Stri
     (None, None, None)
 }
 
+/// The channel count of one of FFmpeg's channel-layout names: a named layout
+/// (`quad`, `hexagonal`, `cube`, ...) or a dotted one with any number of
+/// parts (`5.1`, `5.1.2`, `7.1.4`, `22.2`), whose parts sum to the count. A
+/// name this table does not know is unknown, never a guess.
+fn audio_layout_channels(layout: &str) -> Option<u8> {
+    let named = match layout {
+        "mono" => Some(1),
+        "stereo" | "binaural" | "downmix" => Some(2),
+        "quad" => Some(4),
+        "hexagonal" => Some(6),
+        "octagonal" | "cube" => Some(8),
+        "hexadecagonal" => Some(16),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let mut parts = 0;
+    let mut channels = 0u8;
+    for part in layout.split('.') {
+        channels = channels.checked_add(part.parse::<u8>().ok()?)?;
+        parts += 1;
+    }
+    (parts >= 2 && (1..=32).contains(&channels)).then_some(channels)
+}
+
+/// The layout a source observation publishes for an FFmpeg layout name: the
+/// speaker-bed name without FFmpeg's variant suffix (`5.1(side)` is `5.1`,
+/// `7.1(wide)` is `7.1`), and only a name [`audio_layout_channels`] knows.
+/// Both observations of a session (the tune-time probe and the live FFmpeg
+/// input banner) publish through this rule, so one source never reads as two
+/// layouts depending on which observation a client saw last. The exact
+/// variant stays in the delivery facts, where audio routing needs it.
+fn source_format_audio_layout(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    audio_layout_channels(base)?;
+    normalize_audio_layout(base)
+}
+
 fn parse_source_audio(line: &str) -> (Option<u8>, Option<String>) {
     let lower = line.to_ascii_lowercase();
     for token in lower.split(',').map(str::trim) {
-        let word = token.split_whitespace().next().unwrap_or_default();
-        if word == "mono" {
-            return (Some(1), Some("mono".to_owned()));
-        }
-        if word == "stereo" {
-            return (Some(2), Some("stereo".to_owned()));
-        }
-        let base = word.split('(').next().unwrap_or(word);
-        if let Some((front, rear)) = base.split_once('.') {
-            if let (Ok(front), Ok(rear)) = (front.parse::<u8>(), rear.parse::<u8>()) {
-                if let Some(channels) = front
-                    .checked_add(rear)
-                    .filter(|value| (1..=32).contains(value))
-                {
-                    if let Some(layout) = normalize_audio_layout(base) {
-                        return (Some(channels), Some(layout));
-                    }
-                }
+        let mut words = token.split_whitespace();
+        let word = words.next().unwrap_or_default();
+        if let Some(layout) = source_format_audio_layout(word) {
+            if let Some(channels) = audio_layout_channels(&layout) {
+                return (Some(channels), Some(layout));
             }
         }
-        if let Some(value) = token.strip_suffix(" channels") {
-            if let Ok(channels) = value.trim().parse::<u8>() {
+        // A layout FFmpeg has no name for: `6 channels` or
+        // `6 channels (FL+FR+FC+LFE+BL+BR)`.
+        if words.next().is_some_and(|next| next == "channels") {
+            if let Ok(channels) = word.parse::<u8>() {
                 if (1..=32).contains(&channels) {
                     return (Some(channels), None);
                 }
@@ -898,11 +927,54 @@ fn parse_source_audio(line: &str) -> (Option<u8>, Option<String>) {
     (None, None)
 }
 
-fn parse_live_source_format(descriptor: &[u8], observed_at: i64) -> Option<LiveTvSourceFormat> {
+/// Which audio stream of the tuner input the live FFmpeg maps, addressed the
+/// way its `-map` addresses it: by the container's stream id (the MPEG-TS
+/// PID) when the probe knew it, otherwise by ordinal among the audio streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveInputAudio {
+    Pid(u32),
+    Ordinal(u8),
+}
+
+impl LiveInputAudio {
+    fn for_delivery(delivery: &LiveDeliveryPlan) -> Self {
+        delivery
+            .source
+            .audio_tracks
+            .iter()
+            .find(|track| track.index == delivery.audio_track)
+            .and_then(|track| track.id)
+            .map_or(Self::Ordinal(delivery.audio_track), Self::Pid)
+    }
+}
+
+/// The container stream id FFmpeg prints in an input stream line,
+/// `Stream #0:1[0x32](eng): Audio: ...`.
+fn banner_stream_id(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("Stream #0:")?;
+    let label = rest.split(": ").next()?;
+    let (_, after) = label.split_once('[')?;
+    let (id, _) = after.split_once(']')?;
+    let hex = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X"))?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// FFmpeg's description of the input, read for the streams this session
+/// actually maps: the first video stream and the `audio` stream. A line that
+/// cannot be read leaves its fact unknown; another stream's line never stands
+/// in for it, because that stream is not the one being delivered.
+fn parse_live_source_format(
+    descriptor: &[u8],
+    observed_at: i64,
+    audio: LiveInputAudio,
+) -> Option<LiveTvSourceFormat> {
     let text = String::from_utf8_lossy(descriptor);
     let mut in_input = false;
+    let mut video_seen = false;
+    let mut audio_seen = false;
+    let mut audio_ordinal = 0u8;
     let mut video = (None, None, None);
-    let mut audio = (None, None);
+    let mut audio_facts = (None, None);
     for line in text.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("Input #0") {
@@ -915,13 +987,26 @@ fn parse_live_source_format(descriptor: &[u8], observed_at: i64) -> Option<LiveT
         if trimmed.starts_with("Stream mapping:") || trimmed.starts_with("Output #0") {
             break;
         }
-        if video.0.is_none() && trimmed.starts_with("Stream #0:") && trimmed.contains(" Video:") {
+        if !trimmed.starts_with("Stream #0:") {
+            continue;
+        }
+        if !video_seen && trimmed.contains(" Video:") {
+            video_seen = true;
             video = parse_source_dimensions(trimmed);
         }
-        if audio.0.is_none() && trimmed.starts_with("Stream #0:") && trimmed.contains(" Audio:") {
-            audio = parse_source_audio(trimmed);
+        if trimmed.contains(" Audio:") {
+            let selected = match audio {
+                LiveInputAudio::Pid(pid) => banner_stream_id(trimmed) == Some(pid),
+                LiveInputAudio::Ordinal(index) => audio_ordinal == index,
+            };
+            audio_ordinal = audio_ordinal.saturating_add(1);
+            if selected && !audio_seen {
+                audio_seen = true;
+                audio_facts = parse_source_audio(trimmed);
+            }
         }
     }
+    let audio = audio_facts;
     if video.0.is_none() && video.1.is_none() && audio.0.is_none() && audio.1.is_none() {
         return None;
     }
@@ -1291,6 +1376,23 @@ pub(crate) struct LiveTvActivity {
     pub(crate) programme_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_service: Option<LiveTvOutputService>,
+    /// Activity's stop handle for this viewer: a one-way digest of the
+    /// session capability (`live-<sha256>`), never the capability. Empty from
+    /// a peer that predates it; that row then has no Stop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) stop_id: String,
+}
+
+/// Stop-id prefix for a live-TV viewer on the Activity page.
+pub(crate) const LIVE_STOP_PREFIX: &str = "live";
+
+/// The one-way Activity stop handle for the session `capability` names.
+pub(crate) fn live_stop_id(capability: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{LIVE_STOP_PREFIX}-{}",
+        hex::encode(Sha256::digest(capability.as_bytes()))
+    )
 }
 
 /// A sample of final segment bytes first verified in the original owner's
@@ -3954,6 +4056,12 @@ impl LiveTvManager {
         self.guide_cache.persisted_status()
     }
 
+    /// Whether this node last proved the Live TV device (the
+    /// `plurx_live_tv_device_ready` gauge).
+    pub(crate) fn device_ready(&self) -> bool {
+        self.metrics.device_ready()
+    }
+
     pub(crate) async fn config(&self) -> Result<LiveTvConfig, LiveTvError> {
         self.config_read_at(SettingsReadSite::Request).await
     }
@@ -5051,6 +5159,26 @@ impl LiveTvManager {
             .map(|_| ())
     }
 
+    /// Activity's Stop for one viewer on this owner, named by the one-way
+    /// [`live_stop_id`] its row carries. The same local stop a viewer's own
+    /// `DELETE /live-tv/sessions/{capability}` reaches; the viewer's player
+    /// then finds its session ended. `Ok(false)` when no session here has
+    /// that handle.
+    pub(crate) async fn stop_by_activity_id(&self, stop_id: &str) -> Result<bool, LiveTvError> {
+        let capability = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .keys()
+            .find(|capability| live_stop_id(capability) == stop_id)
+            .cloned();
+        let Some(capability) = capability else {
+            return Ok(false);
+        };
+        self.stop_local(&capability).await.map(|()| true)
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<usize, LiveTvError> {
         let deadline = tokio::time::Instant::now() + SESSION_DRAIN_TIMEOUT;
         self.capture_owners.seal(deadline);
@@ -5633,13 +5761,14 @@ impl LiveTvManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
-            .values()
-            .map(|session| {
+            .iter()
+            .map(|(capability, session)| {
                 let state = session
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 LiveTvActivity {
+                    stop_id: live_stop_id(capability),
                     channel_number: session.channel.guide_number.clone(),
                     channel_name: session.channel.guide_name.clone(),
                     user: session.request.user_name.clone(),
@@ -6717,6 +6846,26 @@ fn guide_skip_delay(source_configured: bool) -> Duration {
 }
 
 impl LiveTvMetrics {
+    /// The `plurx_live_tv_device_ready` gauge as a value: Live TV enabled at
+    /// the current generation and the device proved within its TTL.
+    fn device_ready(&self) -> bool {
+        let projection = self
+            .projection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = tokio::time::Instant::now();
+        let watched = self.settings_watched.load(Ordering::Acquire);
+        let config = projection.config.filter(|(_, _, observed)| {
+            watched || now.duration_since(*observed) <= Duration::from_secs(3)
+        });
+        projection
+            .device
+            .is_some_and(|(generation, observed, _, _)| {
+                config.is_some_and(|(current, enabled, _)| enabled && current == generation)
+                    && now.duration_since(observed) <= SNAPSHOT_TTL
+            })
+    }
+
     pub(crate) fn prometheus(&self) -> String {
         let projection = self
             .projection
@@ -7435,7 +7584,10 @@ async fn run_live_session_inner(
                 }
             }),
             audio_channels: source.audio_channels,
-            audio_layout: source.audio_layout.clone(),
+            audio_layout: source
+                .audio_layout
+                .as_deref()
+                .and_then(source_format_audio_layout),
             observed_at: unix_seconds(),
         };
         session.source_format_expires_at.store(
@@ -7458,7 +7610,11 @@ async fn run_live_session_inner(
         if delivery.audio_track != 0 {
             let selected = LiveTvSourceFormat {
                 audio_channels: delivery.source.audio_channels,
-                audio_layout: delivery.source.audio_layout.clone(),
+                audio_layout: delivery
+                    .source
+                    .audio_layout
+                    .as_deref()
+                    .and_then(source_format_audio_layout),
                 ..observed
             };
             *session
@@ -7567,6 +7723,7 @@ async fn run_live_session_inner(
                 Arc::clone(&session.source_format_expires_at),
                 Arc::clone(&source_format_changed),
                 Arc::clone(&input_format),
+                LiveInputAudio::for_delivery(&transcode_plan.delivery),
             ))
         });
         let Some(stdin) = stdin else {
@@ -7728,17 +7885,28 @@ async fn run_live_session_inner(
                         .clone();
                     if let Some(input) = input {
                         input_checked = true;
-                        if input_contradicts_plan(&source, &input) {
+                        if let Some(contradiction) =
+                            input_contradiction(&transcode_plan.delivery, &input)
+                        {
                             // The facts this viewer planned from do not describe
                             // the bytes it was fed: the transport's facts are
                             // stale, and the next viewer re-probes (§2.4 D5).
+                            tracing::warn!(
+                                target: "plurxd::live_tv",
+                                channel = %session.channel.guide_number,
+                                field = contradiction.field,
+                                planned = contradiction.planned,
+                                observed = contradiction.observed,
+                                audio = ?LiveInputAudio::for_delivery(&transcode_plan.delivery),
+                                "live-TV input contradicts the plan it was started from"
+                            );
                             transport.mark_source_stale();
                             if let Some(owner) = manager.upgrade() {
                                 owner.forget_source_facts(&facts_key);
                             }
-                            break Err(LiveTvError::SourceFormatChanged(
-                            "the broadcast changed format since this channel's tuner was last observed; start the channel again so a fresh delivery route can be selected".into(),
-                        ));
+                            break Err(LiveTvError::SourceFormatChanged(format!(
+                                "the broadcast changed format since this channel's tuner was last observed ({contradiction}); start the channel again so a fresh delivery route can be selected"
+                            )));
                         }
                     }
                 }
@@ -9001,8 +9169,23 @@ fn live_ffmpeg_command_for_output(
             "-hls_fmp4_init_filename",
             "init.mp4",
         ]);
-        if plan.split_av {
-            command.args(["-hls_segment_options", "use_editlist=0"]);
+        let segment_options = match (
+            plan.split_av,
+            plan.delivery.video_action == LiveTrackAction::Copy
+                && plan.delivery.output.video_codec == "hevc",
+        ) {
+            // FFmpeg's HLS inner MP4 muxer enables DASH indexing. To make
+            // adjacent indexes meet, it can rewrite the first packet's PTS
+            // to the previous fragment's presentation end. A copied HEVC
+            // access point can precede pictures with earlier PTS in decode
+            // order. Skip the optional index to preserve those timestamps.
+            (true, true) => Some("use_editlist=0:movflags=+skip_sidx"),
+            (false, true) => Some("movflags=+skip_sidx"),
+            (true, false) => Some("use_editlist=0"),
+            (false, false) => None,
+        };
+        if let Some(options) = segment_options {
+            command.args(["-hls_segment_options", options]);
         }
     }
     command
@@ -9160,6 +9343,7 @@ fn live_source_parameters_changed(text: &str) -> bool {
         || text.contains("reconfiguring filter graph because video parameters changed to ")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_live_stderr(
     mut stderr: impl tokio::io::AsyncRead + Unpin,
     decoder_unavailable: Arc<AtomicBool>,
@@ -9168,6 +9352,7 @@ async fn capture_live_stderr(
     source_format_expires_at: Arc<AtomicI64>,
     source_format_changed: Arc<AtomicBool>,
     input_format: Arc<StdMutex<Option<LiveTvSourceFormat>>>,
+    audio: LiveInputAudio,
 ) {
     // Drain forever without exposing device metadata. Retain only FFmpeg's
     // bounded initial input description and stop parsing at Stream mapping;
@@ -9212,7 +9397,7 @@ async fn capture_live_stderr(
                 descriptor_done = true;
             }
             if descriptor_done {
-                if let Some(format) = parse_live_source_format(&descriptor, unix_seconds()) {
+                if let Some(format) = parse_live_source_format(&descriptor, unix_seconds(), audio) {
                     source_format_expires_at.store(
                         format
                             .observed_at
@@ -9256,7 +9441,7 @@ async fn capture_live_stderr(
         }
     }
     if !descriptor_done {
-        if let Some(format) = parse_live_source_format(&descriptor, unix_seconds()) {
+        if let Some(format) = parse_live_source_format(&descriptor, unix_seconds(), audio) {
             source_format_expires_at.store(
                 format
                     .observed_at
@@ -9403,7 +9588,11 @@ fn session_source_format(
             }
         }),
         audio_channels: delivery.source.audio_channels,
-        audio_layout: delivery.source.audio_layout.clone(),
+        audio_layout: delivery
+            .source
+            .audio_layout
+            .as_deref()
+            .and_then(source_format_audio_layout),
         observed_at: unix_seconds(),
     }
 }
@@ -9535,22 +9724,78 @@ fn warm_plan_agrees(
     (argv(running).ok()? == argv(&probed_plan).ok()?).then_some(delivery)
 }
 
-/// Whether the input a viewer's FFmpeg opened contradicts the facts its plan
+/// A fact the plan was made from that the input FFmpeg opened states
+/// differently: which fact, and both values, so the refusal and its log say
+/// what disagreed instead of leaving it to be reconstructed from a capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputContradiction {
+    field: &'static str,
+    planned: u16,
+    observed: u16,
+}
+
+impl std::fmt::Display for InputContradiction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} planned {}, observed {}",
+            self.field, self.planned, self.observed
+        )
+    }
+}
+
+/// Where the input a viewer's FFmpeg opened contradicts the facts its plan
 /// was made from (plan L-03 §2.4 D5). A joiner plans from its transport's
 /// probe but is fed the live edge, so this is the check that the two agree.
 ///
-/// Only facts the plan is sized from, and only where both sides state them:
-/// frame size (output height, scaling and encode admission) and audio channel
-/// count. Scan is left out: FFmpeg's banner omits field order where FFprobe
-/// reports `unknown`, and the session maps `unknown` to progressive, so
-/// comparing it would refuse starts whose plan is right.
-fn input_contradicts_plan(planned: &LiveSourceFacts, input: &LiveTvSourceFormat) -> bool {
-    fn differs<T: PartialEq>(planned: Option<T>, input: Option<T>) -> bool {
-        matches!((planned, input), (Some(planned), Some(input)) if planned != input)
+/// Only facts the plan is sized from, and only where both sides state them.
+/// Frame size always: it sizes the output, scaling and encode admission.
+/// Audio channel count fully when the selected track is copied, because then
+/// the delivered layout is the source's. An encoded track's count only sizes
+/// the output's ceiling, `min(player AAC limit, source channels, 6)`, and the
+/// encode negotiates the real layout below it from the first decoded frame
+/// (`encoded_channel_layouts`). So on encode only one direction matters: an
+/// input with more channels than planned, where the planned count is what
+/// capped the output below 5.1, would be downmixed by stale facts. Fewer
+/// observed channels never are, and FFmpeg's shallow live open may state an
+/// AC-4 layout before its first random-access frame. The input side is the
+/// stream the session maps (see `parse_live_source_format`), so another
+/// track's line can never be compared. Scan is left out: FFmpeg's banner
+/// omits field order where FFprobe reports `unknown`, and the session maps
+/// `unknown` to progressive, so comparing it would refuse starts whose plan
+/// is right.
+fn input_contradiction(
+    plan: &LiveDeliveryPlan,
+    input: &LiveTvSourceFormat,
+) -> Option<InputContradiction> {
+    fn differs(
+        field: &'static str,
+        planned: Option<u16>,
+        observed: Option<u16>,
+    ) -> Option<InputContradiction> {
+        match (planned, observed) {
+            (Some(planned), Some(observed)) if planned != observed => Some(InputContradiction {
+                field,
+                planned,
+                observed,
+            }),
+            _ => None,
+        }
     }
-    differs(planned.width, input.video_width)
-        || differs(planned.height, input.video_height)
-        || differs(planned.audio_channels, input.audio_channels)
+    let planned = &plan.source;
+    differs("video_width", planned.width, input.video_width)
+        .or_else(|| differs("video_height", planned.height, input.video_height))
+        .or_else(|| {
+            let channels = differs(
+                "audio_channels",
+                planned.audio_channels.map(u16::from),
+                input.audio_channels.map(u16::from),
+            )?;
+            let capped_by_source = channels.observed > channels.planned
+                && u16::from(plan.output.audio_channels) >= channels.planned
+                && plan.output.audio_channels < 6;
+            (plan.audio_action == LiveTrackAction::Copy || capped_by_source).then_some(channels)
+        })
 }
 
 struct ScratchObservation {

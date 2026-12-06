@@ -238,6 +238,11 @@ fn selected_copy_request(
     )
     .map_err(|error| format!("selected copy command: {error}"))?;
     let Metric::Known(cpu_ns_per_second) = capacity.cpu_ns_per_second else {
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            crate::cluster_features::AdmissionDimension::Cpu,
+            true,
+        );
         return Err("selected copy CPU capacity is unknown".into());
     };
     if cpu_ns_per_second == 0 {
@@ -2461,6 +2466,7 @@ impl TranscodeManager {
             )),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -2520,6 +2526,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -2856,6 +2863,7 @@ impl TranscodeManager {
             false,
             false,
             false,
+            false,
             None,
             None,
             #[cfg(target_os = "linux")]
@@ -2907,6 +2915,7 @@ impl TranscodeManager {
         source_telemetry: bool,
         allow_native_split: bool,
         allow_basic_split: bool,
+        linux_hdr10_in_band: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
@@ -2953,7 +2962,7 @@ impl TranscodeManager {
             && audio_offset_ms == 0
             && options.convert_dolby_vision
             && takeover.is_none();
-        let native_fel_eac3_channels = audio_delivery.and_then(copyseg::native_fel_eac3_channels);
+        let split_eac3_channels = audio_delivery.and_then(copyseg::selected_split_eac3_channels);
         #[cfg(target_os = "linux")]
         let preferred_native = prepared_native_fel.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -2962,7 +2971,7 @@ impl TranscodeManager {
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
         } else if native_split_requested
-            && native_fel_eac3_channels.is_none()
+            && split_eac3_channels.is_none()
             && start_seconds == 0.0
             && recovery.is_some()
         {
@@ -3455,6 +3464,13 @@ impl TranscodeManager {
             && start_seconds > 0.0
             && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
         #[cfg(target_os = "linux")]
+        let witness_hdr10_resume = native_split
+            && basic_split_requested
+            && !options.preserve_dolby_vision
+            && file.dolby_vision.profile == Some(7)
+            && file.dolby_vision.el_present == Some(true)
+            && hdr10plus_video_index.is_none();
+        #[cfg(target_os = "linux")]
         let native_cra_resume = if resumed_split
             && allow_native_split
             && expected_layout.is_none()
@@ -3914,11 +3930,12 @@ impl TranscodeManager {
                 .with_writer_layout()
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
                 .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_eac3_channels(split_eac3_channels)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {
-                    split.with_eac3_channels(native_fel_eac3_channels)
+                    split
                 } else {
-                    split.with_unprocessed_projection()
+                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
@@ -3930,6 +3947,7 @@ impl TranscodeManager {
             }),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -3980,6 +3998,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -4106,7 +4125,7 @@ impl TranscodeManager {
                         .ok_or("legacy copy arguments are absent")?;
                     #[cfg(target_os = "linux")]
                     let clock_output = resume_video_index
-                        .filter(|_| resumed_split)
+                        .filter(|_| resumed_split || witness_hdr10_resume)
                         .or(hdr10plus_video_index)
                         .and_then(|video_index| {
                             source_input

@@ -133,26 +133,55 @@ pub(crate) enum LocalDirectFailure {
 fn admission_refused(
     runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
     stage: &'static str,
+    typed: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     refusal: &str,
 ) -> LocalDirectFailure {
-    let unknown = runtime.accounting().map_or_else(
-        |error| format!("ledger unavailable: {error:?}"),
-        |snapshot| snapshot.capacity.describe_unknown(),
+    let accounting = runtime.accounting();
+    let (dimension, unknown_ceiling) = crate::cluster_features::classify_ledger_refusal(
+        typed,
+        accounting.as_ref().ok().map(|snapshot| &snapshot.capacity),
+    );
+    crate::cluster_features::record_admission_refusal(
+        crate::cluster_features::AdmissionPath::LocalDirect,
+        dimension,
+        unknown_ceiling,
+    );
+    let (unknown, observation_age_ms) = accounting.map_or_else(
+        |error| (format!("ledger unavailable: {error:?}"), String::new()),
+        |snapshot| {
+            (
+                snapshot.capacity.describe_unknown(),
+                format!("{:?}", snapshot.capacity_observation_age_ms),
+            )
+        },
     );
     tracing::warn!(
         target: "plurxd::transcode",
         stage,
         refusal,
         unknown_capacity = %unknown,
+        capacity_observation_age_ms = %observation_age_ms,
         "local direct read refused by resource admission"
     );
     LocalDirectFailure::Unavailable
 }
 
-impl From<()> for LocalDirectFailure {
-    fn from(_: ()) -> Self {
-        Self::Unavailable
-    }
+/// Every other step of a local direct open that refuses logs which step it
+/// was and the error's class, so a 503 (or 404) names its cause instead of
+/// arriving as an anonymous "direct source unavailable".
+pub(crate) fn direct_refused(
+    stage: &'static str,
+    error_class: &str,
+    outcome: LocalDirectFailure,
+) -> LocalDirectFailure {
+    tracing::warn!(
+        target: "plurxd::transcode",
+        stage,
+        error_class,
+        outcome = ?outcome,
+        "local direct read refused"
+    );
+    outcome
 }
 
 impl TranscodeManager {
@@ -257,29 +286,47 @@ impl TranscodeManager {
         file: &MediaFile,
         deadline: Instant,
     ) -> Result<LocalDirectOpen, LocalDirectFailure> {
-        if file.id <= 0 || Instant::now() >= deadline {
-            return Err(LocalDirectFailure::Unavailable);
+        use LocalDirectFailure::Unavailable;
+        if file.id <= 0 {
+            return Err(direct_refused("request", "invalid file id", Unavailable));
         }
-        let runtime = state.resource_runtime.as_ref().ok_or(())?;
+        if Instant::now() >= deadline {
+            return Err(direct_refused("request", "deadline elapsed", Unavailable));
+        }
+        let runtime = state
+            .resource_runtime
+            .as_ref()
+            .ok_or_else(|| direct_refused("capacity", "no resource runtime", Unavailable))?;
         let epoch = runtime
             .refresh_admission_capacity(deadline)
             .await
-            .map_err(|refusal| admission_refused(runtime, "capacity", &format!("{refusal:?}")))?;
-        let request = Self::local_direct_request(binding, file, epoch).ok_or(())?;
+            .map_err(|refusal| {
+                admission_refused(runtime, "capacity", Some(refusal), &format!("{refusal:?}"))
+            })?;
+        let request = Self::local_direct_request(binding, file, epoch)
+            .ok_or_else(|| direct_refused("request", "unrepresentable request", Unavailable))?;
         let mut protection = self
             .admissions()
             .acquire_protected_playback_lane(deadline)
             .await
-            .map_err(|_| LocalDirectFailure::Unavailable)?;
+            .map_err(|reason| direct_refused("protected lane", reason, Unavailable))?;
         // Claim an inline slot and keep its mutex through synchronous core
         // prepare and original task registration. No await separates them.
         let observe_service = matches!(&request.binding, DirectSourceBinding::Local { .. });
         let (owner, entry) = {
-            let mut entries = self.local_direct_owners.entries.lock().map_err(|_| ())?;
-            let slot = entries.iter_mut().find(|slot| slot.is_none()).ok_or(())?;
+            let mut entries =
+                self.local_direct_owners.entries.lock().map_err(|_| {
+                    direct_refused("owner slot", "owner table poisoned", Unavailable)
+                })?;
+            let slot = entries
+                .iter_mut()
+                .find(|slot| slot.is_none())
+                .ok_or_else(|| {
+                    direct_refused("owner slot", "every owner slot is held", Unavailable)
+                })?;
             let (owner, lease) = runtime
                 .prepare_direct_source(request, deadline)
-                .map_err(|error| admission_refused(runtime, "reserve", &error.to_string()))?;
+                .map_err(|error| admission_refused(runtime, "reserve", None, &error.to_string()))?;
             let owner = Arc::new(owner);
             let service_generation = if observe_service {
                 self.local_direct_owners
@@ -316,20 +363,27 @@ impl TranscodeManager {
             (owner, entry)
         };
         let guard = LocalDirectGuard(entry);
-        if owner.open(deadline).await.is_err() {
-            return Err(
-                if owner.known_open_error_kind() == Some(std::io::ErrorKind::NotFound) {
-                    LocalDirectFailure::NotFound
-                } else {
-                    LocalDirectFailure::Unavailable
-                },
-            );
+        if let Err(error) = owner.open(deadline).await {
+            let outcome = if owner.known_open_error_kind() == Some(std::io::ErrorKind::NotFound) {
+                LocalDirectFailure::NotFound
+            } else {
+                Unavailable
+            };
+            return Err(direct_refused("owner.open", &error.to_string(), outcome));
         }
-        let length = owner.length().map_err(|_| ())?;
+        let length = owner
+            .length()
+            .map_err(|error| direct_refused("length", &error.to_string(), Unavailable))?;
         if length != file.size.max(0) as u64 {
-            return Err(LocalDirectFailure::LengthMismatch);
+            return Err(direct_refused(
+                "length",
+                "length differs from the scanned size",
+                LocalDirectFailure::LengthMismatch,
+            ));
         }
-        owner.unchanged().map_err(|_| ())?;
+        owner
+            .unchanged()
+            .map_err(|error| direct_refused("unchanged", &error.to_string(), Unavailable))?;
         Ok(LocalDirectOpen {
             owner,
             guard,

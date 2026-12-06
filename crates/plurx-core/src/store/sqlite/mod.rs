@@ -1408,6 +1408,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
+    // v152: personal access tokens and API-key end dates.
+    super::access_tokens::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2089,6 +2091,7 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::access_tokens::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

@@ -282,6 +282,16 @@ impl FixedPlanningProbeRequest {
 #[derive(Debug)]
 pub struct FixedPlanningProbeError(pub(crate) super::operations::OperationError);
 impl FixedPlanningProbeError {
+    /// The ledger's typed refusal, when admission is what refused.
+    pub fn admission_refusal(&self) -> Option<crate::adaptive_resources::AdmissionRefusal> {
+        match &self.0 {
+            super::operations::OperationError::Admission(refusal)
+            | super::operations::OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::Admission(refusal),
+            ) => Some(*refusal),
+            _ => None,
+        }
+    }
     /// Only this exact upstream tag proves refusal before P/M reservation.
     /// A generic constructor error may already retain original obligations;
     /// absence of a returned owner is never native or never-acquired proof.

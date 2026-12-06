@@ -104,6 +104,8 @@ pub use downloaded_subtitles::{
     valid_downloaded_vtt, MAX_DOWNLOADED_SUBTITLES, MAX_DOWNLOADED_SUBTITLE_BYTES,
 };
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
+pub mod access_tokens;
+pub use access_tokens::AccessTokenStore;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -275,6 +277,8 @@ pub mod background_jobs;
 pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
 mod background_job_turns;
+#[cfg(test)]
+mod background_jobs_activity_tests;
 pub mod background_jobs_artwork;
 mod background_jobs_copy_output;
 mod background_jobs_delivery;
@@ -481,6 +485,10 @@ pub enum TokenAuthentication {
 pub struct TokenAuthenticationProof {
     pub authentication: TokenAuthentication,
     pub lease: Option<TokenAuthenticationLease>,
+    /// The bearer is a personal access token, not a sign-in. It must never
+    /// stand in as a cached proof of any kind: its end date, revocation and
+    /// password check are read from the Store on every request.
+    pub personal_access_token: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +550,20 @@ impl TokenAuthenticationProof {
         Self {
             authentication,
             lease: None,
+            personal_access_token: false,
+        }
+    }
+
+    /// A native miss on `tokens`: a live personal access token's account, or
+    /// unknown. Never cacheable (see [`Self::personal_access_token`]).
+    pub fn personal_access_token(user: Option<User>) -> Self {
+        match user {
+            Some(user) => Self {
+                authentication: TokenAuthentication::Authenticated(user),
+                lease: None,
+                personal_access_token: true,
+            },
+            None => Self::uncached(TokenAuthentication::Unknown),
         }
     }
 
@@ -565,6 +587,7 @@ impl TokenAuthenticationProof {
             expires_at.min(policy.expires_at(last_seen_at))
         });
         Self {
+            personal_access_token: false,
             authentication: TokenAuthentication::Authenticated(user),
             lease: (expires_at > observed_at).then_some(TokenAuthenticationLease {
                 observed_at,
@@ -2354,6 +2377,16 @@ pub mod keys {
     pub const JOB_LAST_PROBE_RETRY: &str = "jobs.last_probe_retry";
     pub const JOB_LAST_TRANSCODE_CLEANUP: &str = "jobs.last_transcode_cleanup";
     pub const JOB_LAST_ARTWORK_RETRY: &str = "jobs.last_artwork_retry";
+    /// What each Maintenance job last did: a JSON run record (when it started
+    /// and finished, which node ran it, what it found or why it failed) for
+    /// Settings › Maintenance's Status column. The stamps above stay the
+    /// scheduler's clock; these are the report. The transcode-cleanup record
+    /// is node-local (suffixed `.node.<id>`) like its stamp.
+    pub const JOB_RUN_PROBE_RETRY: &str = "jobs.run.probe_retry";
+    pub const JOB_RUN_ARTWORK_RETRY: &str = "jobs.run.artwork_retry";
+    pub const JOB_RUN_TRANSCODE_CLEANUP: &str = "jobs.run.transcode_cleanup";
+    pub const JOB_RUN_SCAN_ON_STARTUP: &str = "jobs.run.scan_on_startup";
+    pub const JOB_RUN_CACHE_PRODUCE: &str = "jobs.run.cache_produce";
     /// Node-local playback telemetry retention, in days. Missing means
     /// [`TELEMETRY_RETAIN_DEFAULT_DAYS`]; `0` disables both writes and pruning.
     /// This is deliberately on by default: it is bounded local bookkeeping and
@@ -7072,6 +7105,7 @@ pub trait Store:
     + FileGrantStore
     + PlaybackHandoffStore
     + DelegationStore
+    + AccessTokenStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7136,6 +7170,7 @@ impl<T> Store for T where
         + FileGrantStore
         + PlaybackHandoffStore
         + DelegationStore
+        + AccessTokenStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore
@@ -7643,6 +7678,12 @@ pub struct CatalogueReader {
 }
 
 #[cfg(feature = "hiqlite-store")]
+static BOUNDED_LOCAL_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "hiqlite-store")]
+static BOUNDED_LEADER_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "hiqlite-store")]
 #[derive(Clone)]
 struct BoundedCatalogueReader {
     store: Arc<HiqliteAuthStore>,
@@ -7694,6 +7735,21 @@ impl CatalogueReader {
             return bounded.enabled;
         }
         true
+    }
+
+    /// Bounded catalogue reads served from the local replica and those that
+    /// fell back to the leader, since process start, while the operator's
+    /// switch was on. `None` without a replicated reader (SQLite).
+    #[must_use]
+    pub fn bounded_read_counts(&self) -> Option<(u64, u64)> {
+        #[cfg(feature = "hiqlite-store")]
+        if self.bounded.is_some() {
+            return Some((
+                BOUNDED_LOCAL_READS.load(std::sync::atomic::Ordering::Relaxed),
+                BOUNDED_LEADER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            ));
+        }
+        None
     }
 
     /// Advisory observation only; every actual read obtains its own permit.
@@ -7780,6 +7836,40 @@ impl CatalogueReader {
         Fut: std::future::Future<Output = Result<T, StoreError>>,
     {
         let bounded = self.bounded.as_ref()?;
+        let switched_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .bounded_attempt(
+                bounded,
+                min_applied_index,
+                local_read,
+                Arc::clone(&switched_off),
+            )
+            .await;
+        // The operator's switch being off is not a fallback; it is off.
+        if !switched_off.load(std::sync::atomic::Ordering::Relaxed) {
+            let counter = if result.is_some() {
+                &BOUNDED_LOCAL_READS
+            } else {
+                &BOUNDED_LEADER_FALLBACKS
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    #[cfg(feature = "hiqlite-store")]
+    async fn bounded_attempt<T, R, F, Fut>(
+        &self,
+        bounded: &BoundedCatalogueReader,
+        min_applied_index: R,
+        local_read: F,
+        switched_off: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<T>
+    where
+        R: FnOnce(&HiqliteAuthStore) -> Option<u64>,
+        F: FnOnce(Arc<HiqliteAuthStore>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, StoreError>>,
+    {
         let min_applied_index = min_applied_index(&bounded.store)?;
         let store = Arc::clone(&bounded.store);
         #[cfg(feature = "cluster-read-cost-validation")]
@@ -7801,6 +7891,7 @@ impl CatalogueReader {
                     let result = if store.local_bounded_reads_enabled(bounded.enabled).await? {
                         local_read(store).await.map(Some)
                     } else {
+                        switched_off.store(true, std::sync::atomic::Ordering::Relaxed);
                         Ok(None)
                     };
                     #[cfg(feature = "cluster-read-cost-validation")]

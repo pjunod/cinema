@@ -91,7 +91,7 @@
         "anchor": "for _ in 0..8 {",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "table": "11 lost reply resolution",
@@ -355,7 +355,7 @@
         "anchor": "pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
         "scope": "item",
         "item": "impl JobManager > fn schedule_loop",
-        "item_sha256": "0fa20cf7287b9d4969f92b851e673095ec14c3ffd173919a19e9039cc098a490"
+        "item_sha256": "2135e9f395e4206bb18bfdc68003dfeb3173305f0549a7af1eebff4f04e8a488"
       },
       {
         "table": "43 daemon worker loop no token",
@@ -371,7 +371,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "2bb41892e5d7075d828babe6680bce9de494de80514210bb2d232bd7603f1a8e"
+        "item_sha256": "a9d0ccc1e5585470a640131b6072a0bdd5d4af92b5fa732a945c12d1254dd1fa"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -1011,7 +1011,7 @@
         "anchor": "async fn scan_on_startup(self: &Arc<Self>) {",
         "scope": "item",
         "item": "impl JobManager > fn scan_on_startup",
-        "item_sha256": "2565799ddfb823bc0158192938c29727852e736d989e22e4cfe6428080400d9b"
+        "item_sha256": "771c62561563761a899c93d5b4ec68f578eda4144f46426830da0037a6320cda"
       },
       {
         "table": "same-file dependency of background_work_loop: state.rs fn background_work_loop_with_ready",

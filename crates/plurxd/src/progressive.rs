@@ -63,6 +63,10 @@ pub struct Stream {
     /// number into a name would put a store read on a page that re-polls every
     /// couple of seconds.
     pub user_name: String,
+    /// [`crate::delivery::client_label`] of the request that opened it.
+    pub client: Option<&'static str>,
+    /// The player's latest progress beat for this item, if any.
+    position: Mutex<Option<crate::delivery::ReportedPosition>>,
     pub file_id: i64,
     /// Carried from the already-loaded file at stream start so a frequent
     /// activity poll never needs a file lookup merely to discover its parent.
@@ -79,6 +83,9 @@ pub struct Stream {
     started_unix: i64,
     /// Registration order, so the per-user cap can evict the oldest.
     seq: i64,
+    /// Cancelled by an administrator's Activity Stop. The remux's process
+    /// owner ends the child and the response body on it.
+    pub(crate) stop: tokio_util::sync::CancellationToken,
 }
 
 /// What the player asks for while its stats overlay is open.
@@ -130,6 +137,14 @@ pub struct Streams {
     live: Mutex<HashMap<String, Arc<Stream>>>,
     recent_marker_ambiguities: Mutex<RecentMarkerAmbiguities>,
     seq: AtomicI64,
+    stopped: crate::delivery::StopTombstones,
+}
+
+/// Stop-id prefix for progressive remuxes (`remux-<sha256>`).
+pub(crate) const REMUX_STOP_PREFIX: &str = "remux";
+
+fn stop_id(user_id: i64, id: &str) -> String {
+    crate::delivery::one_way_stop_id(REMUX_STOP_PREFIX, user_id, id)
 }
 
 impl Streams {
@@ -144,7 +159,7 @@ impl Streams {
         self: &Arc<Self>,
         id: &str,
         user_id: i64,
-        user_name: &str,
+        (user_name, client): (&str, Option<&'static str>),
         file_id: i64,
         item_id: i64,
         readrate: f64,
@@ -152,6 +167,8 @@ impl Streams {
         let stream = Arc::new(Stream {
             user_id,
             user_name: user_name.to_owned(),
+            client,
+            position: Mutex::new(None),
             file_id,
             item_id,
             readrate,
@@ -160,6 +177,7 @@ impl Streams {
             delivery: Meter::for_method("remux"),
             started_unix: now_unix(),
             seq: self.seq.fetch_add(1, Relaxed),
+            stop: tokio_util::sync::CancellationToken::new(),
         });
         {
             let mut live = self.live.lock().expect("streams mutex");
@@ -187,8 +205,58 @@ impl Streams {
             streams: Arc::clone(self),
             id: id.to_owned(),
             seq: stream.seq,
+            stop: stream.stop.clone(),
         };
         (stream, guard)
+    }
+
+    /// Whether `id` may start a remux for this user. `false` for
+    /// [`crate::delivery::STOP_TOMBSTONE_TTL`] after an administrator stopped
+    /// that stream: a seek or retry re-opens under the same id and must not
+    /// quietly resume what an operator ended. A fresh play has a fresh id.
+    pub fn admits(&self, id: &str, user_id: i64) -> bool {
+        !self.stopped.stopped(&stop_id(user_id, id))
+    }
+
+    /// An administrator's Activity Stop for the remux `stop_id` names: its
+    /// process owner kills ffmpeg and ends the response body, which then
+    /// deregisters it exactly as a closed connection would.
+    pub fn stop(&self, stop_id_wanted: &str) -> bool {
+        if !crate::delivery::valid_stop_id(REMUX_STOP_PREFIX, stop_id_wanted) {
+            return false;
+        }
+        let Ok(live) = self.live.lock() else {
+            return false;
+        };
+        let Some(stream) = live
+            .iter()
+            .find(|(id, stream)| stop_id(stream.user_id, id) == stop_id_wanted)
+            .map(|(_, stream)| Arc::clone(stream))
+        else {
+            return false;
+        };
+        drop(live);
+        self.stopped.remember(stop_id_wanted);
+        stream.stop.cancel();
+        true
+    }
+
+    /// A progress beat from this viewer for this item: every remux of it is
+    /// at `position_ms` now. The beat carries the absolute film position (the
+    /// player adds its stream's start offset), which is what the page shows.
+    pub fn note_position(&self, user_id: i64, item_id: i64, position_ms: i64) {
+        let Ok(live) = self.live.lock() else {
+            return;
+        };
+        let at = Instant::now();
+        for stream in live
+            .values()
+            .filter(|stream| stream.user_id == user_id && stream.item_id == item_id)
+        {
+            if let Ok(mut position) = stream.position.lock() {
+                *position = Some(crate::delivery::ReportedPosition { position_ms, at });
+            }
+        }
     }
 
     /// Status for `id`, but only for the user who owns it.
@@ -307,9 +375,22 @@ impl Streams {
         let mut out: Vec<StreamListing> = selected
             .into_iter()
             .filter_map(|id| live.get(&id).map(|stream| (id, stream)))
-            .map(|(id, s)| StreamListing {
+            .map(|(id, s)| {
+                let fresh = s
+                    .position
+                    .lock()
+                    .ok()
+                    .and_then(|position| *position)
+                    .and_then(|position| position.fresh(Instant::now()));
+                (id, s, fresh)
+            })
+            .map(|(id, s, fresh)| StreamListing {
+                stop_id: stop_id(s.user_id, &id),
                 id: id.clone(),
                 user_name: s.user_name.clone(),
+                client: s.client,
+                position_ms: fresh.map(|(position, _)| position),
+                position_age_ms: fresh.map(|(_, age)| age),
                 file_id: s.file_id,
                 item_id: s.item_id,
                 started_unix: s.started_unix,
@@ -330,7 +411,13 @@ impl Streams {
 #[derive(Debug, Clone)]
 pub struct StreamListing {
     pub id: String,
+    /// One-way Activity stop handle (`remux-<sha256>`); never the stream id.
+    pub stop_id: String,
     pub user_name: String,
+    pub client: Option<&'static str>,
+    /// Last progress beat within [`crate::delivery::POSITION_FRESHNESS`].
+    pub position_ms: Option<i64>,
+    pub position_age_ms: Option<i64>,
     pub file_id: i64,
     pub item_id: i64,
     pub started_unix: i64,
@@ -346,6 +433,16 @@ pub struct StreamGuard {
     streams: Arc<Streams>,
     id: String,
     seq: i64,
+    /// The registered stream's admin stop: whoever owns the process behind
+    /// this registration ends it when an admin stops the stream.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl StreamGuard {
+    /// The admin stop of the stream this guard registered.
+    pub fn stop(&self) -> &tokio_util::sync::CancellationToken {
+        &self.stop
+    }
 }
 
 impl Drop for StreamGuard {
@@ -361,7 +458,7 @@ mod tests {
     #[test]
     fn a_stream_is_visible_to_its_owner_and_gone_when_dropped() {
         let streams = Streams::new();
-        let (stream, guard) = streams.register("pb-1", 7, "paul", 42, 5, 4.0);
+        let (stream, guard) = streams.register("pb-1", 7, ("paul", None), 42, 5, 4.0);
         assert_eq!(
             stream.delivery.method(),
             "remux",
@@ -391,9 +488,9 @@ mod tests {
         // playback id. Two entries would mean the overlay could read the dead
         // one's frozen numbers.
         let streams = Streams::new();
-        let (first, g1) = streams.register("pb-1", 7, "paul", 42, 5, 4.0);
+        let (first, g1) = streams.register("pb-1", 7, ("paul", None), 42, 5, 4.0);
         first.delivery.note(999);
-        let (_second, _g2) = streams.register("pb-1", 7, "paul", 42, 5, 4.0);
+        let (_second, _g2) = streams.register("pb-1", 7, ("paul", None), 42, 5, 4.0);
         assert_eq!(streams.list().len(), 1);
         assert_eq!(
             streams.status("pb-1", 7).expect("live").delivered_bytes,
@@ -415,7 +512,7 @@ mod tests {
         let streams = Streams::new();
         let mut guards = Vec::new();
         for n in 0..(MAX_PER_USER + 4) {
-            let (_s, g) = streams.register(&format!("pb-{n}"), 7, "paul", 42, 5, 4.0);
+            let (_s, g) = streams.register(&format!("pb-{n}"), 7, ("paul", None), 42, 5, 4.0);
             guards.push(g);
         }
         assert_eq!(streams.list().len(), MAX_PER_USER);
@@ -429,7 +526,7 @@ mod tests {
         let mut guards = Vec::new();
         for n in 0..600_i64 {
             let id = format!("pb-{n:04}");
-            let (stream, guard) = streams.register(&id, n, "viewer", n, n, 4.0);
+            let (stream, guard) = streams.register(&id, n, ("viewer", None), n, n, 4.0);
             drop(stream);
             let mut live = streams.live.lock().expect("streams mutex");
             Arc::get_mut(live.get_mut(&id).expect("registered stream"))
@@ -473,5 +570,24 @@ mod tests {
             streams.contains_delivery(-1, -1),
             "an unrepresented retirement makes every placeholder ambiguous"
         );
+    }
+
+    #[test]
+    fn an_admin_stop_cancels_the_remux_and_refuses_its_reopen() {
+        let streams = Streams::new();
+        let (stream, guard) = streams.register("player-1", 7, ("paul", None), 42, 5, 1.0);
+        let listing = streams.list();
+        let stop_id = listing[0].stop_id.clone();
+        assert!(crate::delivery::valid_stop_id(REMUX_STOP_PREFIX, &stop_id));
+        assert!(!stop_id.contains("player-1"), "the stop handle is one-way");
+        assert!(!streams.stop("remux-0"));
+        assert!(streams.stop(&stop_id));
+        assert!(stream.stop.is_cancelled(), "the process owner ends on it");
+        assert!(!streams.admits("player-1", 7), "a seek cannot reopen it");
+        assert!(streams.admits("player-1", 8), "another user's id is theirs");
+        assert!(streams.admits("player-2", 7), "a fresh play is unaffected");
+        drop(guard);
+        assert!(streams.list().is_empty());
+        assert!(!streams.stop(&stop_id));
     }
 }

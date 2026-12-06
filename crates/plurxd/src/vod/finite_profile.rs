@@ -145,7 +145,14 @@ pub(super) fn compile(
     let unspent_cpu_ns_per_second = match capacity.cpu_ns_per_second {
         Metric::Known(value) if value > 0 => value,
         Metric::Known(_) => return Err("finite software CPU capacity is zero".into()),
-        Metric::Unknown(_) => return Err("finite software CPU capacity is unknown".into()),
+        Metric::Unknown(_) => {
+            crate::cluster_features::record_admission_refusal(
+                crate::cluster_features::AdmissionPath::FiniteVod,
+                crate::cluster_features::AdmissionDimension::Cpu,
+                true,
+            );
+            return Err("finite software CPU capacity is unknown".into());
+        }
     };
     let software_threads = encoder_threads(
         unspent_cpu_ns_per_second,

@@ -65,6 +65,60 @@ async fn a_staged_successor_resumes_at_the_accepted_playhead_not_the_fetch_front
     );
 }
 
+#[tokio::test]
+async fn a_prepared_browser_successor_keeps_the_normal_release_grace() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let (fixture, session_id, route) =
+        staging_fixture_for_playback(dir.path(), &unique_playback_id("prepare-transport")).await;
+    let mut candidate = staged_candidate_request();
+    candidate.playback_id.clone_from(&route.playback_id);
+    candidate.transport = Some("hlsjs".to_owned());
+    let source = staged_source_file();
+    candidate.hdr10 = false;
+    assert_eq!(
+        super::preparation::prepared_transport(&candidate, &source).as_deref(),
+        Some("hlsjs")
+    );
+    candidate.hdr10 = true;
+    stage_prepared_successor(
+        &fixture.state,
+        &session_id,
+        &route,
+        &staged_predecessor_recipe(&route),
+        &candidate,
+        Some(&source),
+        AcceptedAsk {
+            platform: Some(crate::playback_control::ClientPlatform::Web),
+            prepared_proof: None,
+            planning_registration: None,
+            quality_intent: None,
+            planning_cancellation: None,
+            film_time_ms: RESUME_ACCEPTED_PLAYHEAD_MS,
+            desired_digest: None,
+        },
+    )
+    .await;
+
+    let staged = fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger read")
+        .expect("a successor is staged");
+    let successor = fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&staged.staged_incarnation_id)
+        .await
+        .expect("staged route")
+        .expect("successor");
+    assert_eq!(
+        exact_release_class(&successor),
+        crate::transcode::ReleaseClass::Conservative
+    );
+}
+
 /// The same proof at the **production control-to-staging boundary**.
 ///
 /// The helper test above would still pass if the exchange handed it the
@@ -344,6 +398,7 @@ fn preparation_row(
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -481,6 +536,7 @@ async fn activate_superseding_route(
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -856,6 +912,7 @@ async fn delivery_preparation_says_offered_with_the_prepare_action() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -939,6 +996,7 @@ async fn delivery_preparation_says_none_when_the_slot_is_empty() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -1191,6 +1249,7 @@ async fn a_second_ask_supersedes_a_preparation_in_the_registration_window() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1394,6 +1453,7 @@ async fn a_committed_successor_survives_the_predecessors_retirement() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -1844,6 +1904,7 @@ async fn a_supersession_in_the_registration_window_still_frees_the_preparation()
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1950,6 +2011,7 @@ async fn same_selection_retry_cannot_revive_cancelled_planning_at_registration()
         continuous_media: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         playback_id: playback_id.clone(),
         ..staged_candidate_request()
     };
@@ -2451,6 +2513,7 @@ fn staged_candidate_request() -> crate::transcode::SessionRequest {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,

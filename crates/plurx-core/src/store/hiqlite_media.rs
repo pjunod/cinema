@@ -4512,7 +4512,7 @@ impl MediaStore for HiqliteAuthStore {
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError> {
         // A local replica read (`query_map`): this only picks candidates. The
-        // graft that follows is fenced on size and mtime and fills the field
+        // graft that follows is fenced on size and mtime and fills the field (or replaces a stale one, `needs_read_sql`)
         // only while it is absent, so a lagging page costs nothing.
         files(
             self.client()
@@ -4523,9 +4523,10 @@ impl MediaStore for HiqliteAuthStore {
                           WHERE video_codec = 'hevc' AND dv_profile IN (5,7,8) \
                             AND dv_rpu_present = 1 \
                             AND probe_json IS NOT NULL \
-                            AND json_type(probe_json, '$.plurx_dv_levels_v1') IS NULL \
+                            AND {needs_read} \
                             AND id > $1 \
-                          ORDER BY id LIMIT $2"
+                          ORDER BY id LIMIT $2",
+                        needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"),
                     ),
                     params!(after_id, limit.max(0)),
                 )

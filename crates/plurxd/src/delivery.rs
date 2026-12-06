@@ -43,6 +43,9 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
 /// How often a player reports its position (`POST /items/{id}/progress`),
 /// taken from the slowest client that ships: Android beats every 10s
 /// (`PlayerScreen.kt`, `delay(10_000)`) and Apple every 10s of advanced
@@ -66,6 +69,173 @@ pub const IDLE_TIMEOUT: Duration = idle_timeout(BEACON_INTERVAL, MISSED_BEACONS)
 /// A person has one player per device; reaching this means a client is
 /// rotating playback ids, and an unbounded map is how that becomes a leak.
 const MAX_PER_USER: usize = 8;
+
+/// How long an administrator's Stop keeps refusing the same player. A
+/// stopped player's own retry logic (a browser re-issuing its range request,
+/// a remux re-opened on the same stream id) must not quietly resume what an
+/// operator just ended; a fresh play mints a fresh playback id and is
+/// unaffected. Only players with a playback id are remembered: a `file:{id}`
+/// key is shared by every later play of that file, so it gets no tombstone
+/// (see [`DirectPlays::stop`]). Ten minutes outlasts every client retry
+/// ladder that ships.
+pub(crate) const STOP_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Bound on remembered stops. Each is one admin click, so reaching this means
+/// something is clicking in a loop; the oldest is forgotten first.
+const MAX_STOP_TOMBSTONES: usize = 256;
+
+/// How long a progress beat's position stays worth showing. Players beat
+/// every 5-10 s ([`BEACON_INTERVAL`]); a position older than this is a
+/// paused or vanished player's last word, not where it is now.
+pub const POSITION_FRESHNESS: Duration = Duration::from_secs(60);
+
+/// The last position a player reported, and when it arrived.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReportedPosition {
+    pub position_ms: i64,
+    pub at: Instant,
+}
+
+impl ReportedPosition {
+    /// `(position_ms, age_ms)` while the report is fresh, else `None`.
+    pub(crate) fn fresh(self, now: Instant) -> Option<(i64, i64)> {
+        let age = now.saturating_duration_since(self.at);
+        (age <= POSITION_FRESHNESS).then(|| {
+            (
+                self.position_ms,
+                i64::try_from(age.as_millis()).unwrap_or(i64::MAX),
+            )
+        })
+    }
+}
+
+/// A short, human label for the client that made a media request, from a
+/// closed vocabulary: "Apple TV", "iPhone", "iPad", "Mac", "Android TV",
+/// "Android", "Web", or `None` when the request does not say.
+///
+/// Closed on purpose. The `User-Agent` is caller text and can carry anything,
+/// so only these fixed words ever reach the Activity page; the header itself
+/// is never echoed. Native players are recognised by their media stacks
+/// (`AppleCoreMedia`, ExoPlayer/Media3) and by the device they name.
+pub fn client_label(headers: &axum::http::HeaderMap) -> Option<&'static str> {
+    let agent = headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?;
+    client_label_for(agent)
+}
+
+/// The vocabulary [`client_label`] answers from, for checking a peer's label.
+pub(crate) fn known_client_label(label: &str) -> Option<&'static str> {
+    [
+        "Apple TV",
+        "iPhone",
+        "iPad",
+        "Mac",
+        "Android TV",
+        "Android",
+        "Web",
+    ]
+    .into_iter()
+    .find(|known| *known == label)
+}
+
+pub(crate) fn client_label_for(agent: &str) -> Option<&'static str> {
+    let has = |needle: &str| agent.contains(needle);
+    if has("AppleTV") || has("Apple TV") || has("tvOS") {
+        return Some("Apple TV");
+    }
+    if has("iPad") {
+        return Some("iPad");
+    }
+    if has("iPhone") || has("iPod") {
+        return Some("iPhone");
+    }
+    if has("Android") || has("ExoPlayer") || has("Media3") || has("Dalvik") {
+        let tv = has("Android TV")
+            || has("AndroidTV")
+            || has("AFT")
+            || has("BRAVIA")
+            || has("SHIELD")
+            || has("GoogleTV")
+            || has("Chromecast");
+        return Some(if tv { "Android TV" } else { "Android" });
+    }
+    if has("Macintosh") || has("Mac OS X") || has("macOS") {
+        return Some(if has("Mozilla/") && !has("AppleCoreMedia") {
+            "Web"
+        } else {
+            "Mac"
+        });
+    }
+    if has("Mozilla/") {
+        return Some("Web");
+    }
+    None
+}
+
+/// Stop-id prefix for direct plays; progressive remuxes use `remux`.
+pub(crate) const DIRECT_STOP_PREFIX: &str = "direct";
+
+/// The Activity page's stop handle for a delivery with no session: a one-way
+/// digest of the registry identity, never the playback id itself (a Jellyfin
+/// play id behind it is a capability). `prefix` names the registry so one
+/// `kind: "direct"` stop can find the row in either.
+pub(crate) fn one_way_stop_id(prefix: &str, user_id: i64, id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(prefix.as_bytes());
+    digest.update([0]);
+    digest.update(user_id.to_le_bytes());
+    digest.update([0]);
+    digest.update(id.as_bytes());
+    format!("{prefix}-{}", hex::encode(digest.finalize()))
+}
+
+/// Whether `id` has the exact shape [`one_way_stop_id`] produces for
+/// `prefix`: a peer row or a request body naming anything else is refused.
+pub(crate) fn valid_stop_id(prefix: &str, id: &str) -> bool {
+    id.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+/// Stops an administrator made, by stop id, until [`STOP_TOMBSTONE_TTL`].
+#[derive(Debug, Default)]
+pub(crate) struct StopTombstones {
+    entries: Mutex<HashMap<String, Instant>>,
+}
+
+impl StopTombstones {
+    pub(crate) fn remember(&self, stop_id: &str) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        entries.retain(|_, expires| *expires > now);
+        if entries.len() >= MAX_STOP_TOMBSTONES && !entries.contains_key(stop_id) {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(id, _)| id.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(stop_id.to_owned(), now + STOP_TOMBSTONE_TTL);
+    }
+
+    /// A poisoned lock admits: a stop that cannot be read back must not
+    /// refuse every viewer on the server.
+    pub(crate) fn stopped(&self, stop_id: &str) -> bool {
+        let Ok(entries) = self.entries.lock() else {
+            return false;
+        };
+        entries
+            .get(stop_id)
+            .is_some_and(|expires| *expires > Instant::now())
+    }
+}
 
 /// The timeout a beacon cadence implies. A `const fn` so the number above is
 /// a derivation anyone can check, not a constant somebody once chose.
@@ -181,11 +351,27 @@ impl Key {
         };
         Key { user_id, id }
     }
+
+    /// Whether the client named this player, rather than the key falling
+    /// back to `file:{id}`.
+    fn has_playback_id(&self) -> bool {
+        !self.id.starts_with("file:")
+    }
+
+    /// The one-way Activity stop handle for this player.
+    pub fn stop_id(&self) -> String {
+        one_way_stop_id(DIRECT_STOP_PREFIX, self.user_id, &self.id)
+    }
 }
 
 #[derive(Debug)]
 struct Entry {
     user_name: String,
+    /// The first request's [`client_label`]; a player is one device however
+    /// many requests it makes.
+    client: Option<&'static str>,
+    /// The latest progress beat for this player, if any has arrived.
+    position: Option<ReportedPosition>,
     file_id: i64,
     item_id: i64,
     started_unix: i64,
@@ -198,11 +384,18 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     pub registry_id: String,
+    /// One-way stop handle for Activity (`direct-<sha256>`).
+    pub stop_id: String,
     pub user_name: String,
+    pub client: Option<&'static str>,
     pub file_id: i64,
     pub item_id: i64,
     pub started_unix: i64,
     pub idle_seconds: u64,
+    /// The player's last reported position and that report's age, present
+    /// only within [`POSITION_FRESHNESS`].
+    pub position_ms: Option<i64>,
+    pub position_age_ms: Option<i64>,
 }
 
 /// The registry. See the module doc for why the lock is synchronous.
@@ -210,6 +403,11 @@ pub struct Live {
 pub struct DirectPlays {
     live: Mutex<HashMap<Key, Entry>>,
     seq: std::sync::atomic::AtomicU64,
+    /// One stop token per player while any of its range bodies is in flight.
+    /// Held by the bodies, not by the listing: a long range read can outlive
+    /// the listing's idle expiry, and a Stop must still reach it.
+    bodies: Mutex<HashMap<Key, std::sync::Weak<CancellationToken>>>,
+    stopped: StopTombstones,
 }
 
 impl DirectPlays {
@@ -223,16 +421,120 @@ impl DirectPlays {
     /// and a version of this that inserted afresh each time would restart the
     /// "started" clock on every seek — an hour into a film the page would say
     /// it began four seconds ago.
-    pub fn record(&self, key: Key, user_name: &str, file_id: i64, item_id: i64) {
-        self.record_at(key, user_name, file_id, item_id, Instant::now());
+    ///
+    /// A player an administrator stopped is not re-listed, whichever request
+    /// of its storm arrives late.
+    pub fn record(
+        &self,
+        key: Key,
+        user_name: &str,
+        client: Option<&'static str>,
+        file_id: i64,
+        item_id: i64,
+    ) {
+        self.record_at(key, user_name, client, file_id, item_id, Instant::now());
     }
 
-    fn record_at(&self, key: Key, user_name: &str, file_id: i64, item_id: i64, now: Instant) {
+    /// Whether this player may be served. `false` for
+    /// [`STOP_TOMBSTONE_TTL`] after an administrator stopped it.
+    pub fn admits(&self, key: &Key) -> bool {
+        !self.stopped.stopped(&key.stop_id())
+    }
+
+    /// The token one range body of this player ends on. Shared by every body
+    /// of the player in flight; `None` once the player has been stopped.
+    pub fn body_stop(&self, key: &Key) -> Option<Arc<CancellationToken>> {
+        if !self.admits(key) {
+            return None;
+        }
+        let Ok(mut bodies) = self.bodies.lock() else {
+            return Some(Arc::new(CancellationToken::new()));
+        };
+        if let Some(token) = bodies.get(key).and_then(std::sync::Weak::upgrade) {
+            return Some(token);
+        }
+        bodies.retain(|_, token| token.strong_count() > 0);
+        let token = Arc::new(CancellationToken::new());
+        bodies.insert(key.clone(), Arc::downgrade(&token));
+        Some(token)
+    }
+
+    /// An administrator's Stop: end every in-flight body of the player
+    /// `stop_id` names and take it off the page. A direct play has no process
+    /// to kill; the bytes it is being handed are the stream, so ending them
+    /// is ending playback.
+    ///
+    /// Only a player with its own playback id is also refused further range
+    /// requests for [`STOP_TOMBSTONE_TTL`]: its next play mints a new id, so
+    /// the refusal reaches that one player alone. A player without one is
+    /// keyed by `file:{id}`, which every later play of that file by that
+    /// person shares — refusing the key would refuse a fresh play too — so
+    /// its Stop ends the bodies and keeps no tombstone.
+    pub fn stop(&self, stop_id: &str) -> bool {
+        if !valid_stop_id(DIRECT_STOP_PREFIX, stop_id) {
+            return false;
+        }
+        let mut matched: Vec<Key> = self
+            .live
+            .lock()
+            .map(|live| {
+                live.keys()
+                    .filter(|key| key.stop_id() == stop_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(bodies) = self.bodies.lock() {
+            matched.extend(
+                bodies
+                    .iter()
+                    .filter(|(key, token)| token.strong_count() > 0 && key.stop_id() == stop_id)
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+        if matched.is_empty() {
+            return false;
+        }
+        // Tombstone before cancelling, so a request racing this Stop is
+        // refused rather than handed a fresh token after the old one ended.
+        if matched.iter().any(Key::has_playback_id) {
+            self.stopped.remember(stop_id);
+        }
+        if let Ok(mut live) = self.live.lock() {
+            live.retain(|key, _| key.stop_id() != stop_id);
+        }
+        if let Ok(mut bodies) = self.bodies.lock() {
+            bodies.retain(|key, token| {
+                if key.stop_id() != stop_id {
+                    return true;
+                }
+                if let Some(token) = token.upgrade() {
+                    token.cancel();
+                }
+                false
+            });
+        }
+        true
+    }
+
+    fn record_at(
+        &self,
+        key: Key,
+        user_name: &str,
+        client: Option<&'static str>,
+        file_id: i64,
+        item_id: i64,
+        now: Instant,
+    ) {
+        if !self.admits(&key) {
+            return;
+        }
         let Ok(mut live) = self.live.lock() else {
             return; // a poisoned lock must not take the stream down with it
         };
         if let Some(entry) = live.get_mut(&key) {
             entry.last_seen = now;
+            entry.client = entry.client.or(client);
             return;
         }
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -241,6 +543,8 @@ impl DirectPlays {
             key,
             Entry {
                 user_name: user_name.to_owned(),
+                client,
+                position: None,
                 file_id,
                 item_id,
                 started_unix: now_unix(),
@@ -276,7 +580,10 @@ impl DirectPlays {
     /// the beacon they would drop off the page while still sitting in front of
     /// it — and the beacon is the only signal that arrives from a player that
     /// has stopped fetching.
-    pub fn touch_item(&self, user_id: i64, item_id: i64) {
+    ///
+    /// `position_ms` is the beat's own position, kept so the Activity page can
+    /// say where a direct play is; `None` for a heartbeat that carries none.
+    pub fn touch_item(&self, user_id: i64, item_id: i64, position_ms: Option<i64>) {
         let Ok(mut live) = self.live.lock() else {
             return;
         };
@@ -287,14 +594,27 @@ impl DirectPlays {
             .map(|(_, e)| e)
         {
             entry.last_seen = now;
+            if let Some(position_ms) = position_ms {
+                entry.position = Some(ReportedPosition {
+                    position_ms,
+                    at: now,
+                });
+            }
         }
     }
 
     /// Compatibility heartbeats and stop target only their validated native key.
-    pub fn touch_key(&self, key: &Key) {
+    pub fn touch_key(&self, key: &Key, position_ms: Option<i64>) {
         if let Ok(mut live) = self.live.lock() {
             if let Some(entry) = live.get_mut(key) {
-                entry.last_seen = Instant::now();
+                let now = Instant::now();
+                entry.last_seen = now;
+                if let Some(position_ms) = position_ms {
+                    entry.position = Some(ReportedPosition {
+                        position_ms,
+                        at: now,
+                    });
+                }
             }
         }
     }
@@ -345,11 +665,15 @@ impl DirectPlays {
             .filter_map(|(_, key)| live.get(&key).map(|entry| (key, entry)))
             .map(|(key, entry)| Live {
                 registry_id: format!("{}:{}", key.user_id, key.id),
+                stop_id: key.stop_id(),
                 user_name: entry.user_name.clone(),
+                client: entry.client,
                 file_id: entry.file_id,
                 item_id: entry.item_id,
                 started_unix: entry.started_unix,
                 idle_seconds: now.saturating_duration_since(entry.last_seen).as_secs(),
+                position_ms: entry.position.and_then(|p| p.fresh(now)).map(|p| p.0),
+                position_age_ms: entry.position.and_then(|p| p.fresh(now)).map(|p| p.1),
             })
             .collect::<Vec<_>>();
         out.sort_by(|left, right| {
@@ -371,11 +695,15 @@ impl DirectPlays {
             .iter()
             .map(|(key, e)| Live {
                 registry_id: format!("{}:{}", key.user_id, key.id),
+                stop_id: key.stop_id(),
                 user_name: e.user_name.clone(),
+                client: e.client,
                 file_id: e.file_id,
                 item_id: e.item_id,
                 started_unix: e.started_unix,
                 idle_seconds: now.saturating_duration_since(e.last_seen).as_secs(),
+                position_ms: e.position.and_then(|p| p.fresh(now)).map(|p| p.0),
+                position_age_ms: e.position.and_then(|p| p.fresh(now)).map(|p| p.1),
             })
             .collect();
         // A HashMap hands entries back in whatever order it likes, and an
@@ -397,6 +725,9 @@ impl DirectPlays {
         };
         for entry in live.values_mut() {
             entry.last_seen -= by;
+            if let Some(position) = entry.position.as_mut() {
+                position.at -= by;
+            }
         }
     }
 }
@@ -457,15 +788,15 @@ mod tests {
         let pb = DirectPlays::new();
         // Forty range requests for one file, the shape a seeking browser makes.
         for _ in 0..40 {
-            pb.record(Key::new(7, 42, None), "paul", 42, 5);
+            pb.record(Key::new(7, 42, None), "paul", None, 42, 5);
         }
         assert_eq!(pb.list().len(), 1, "one player, not forty");
         // A second player on the same account is a second viewer, and only
         // because it identified itself.
-        pb.record(Key::new(7, 42, Some("pb-tab-2")), "paul", 42, 5);
+        pb.record(Key::new(7, 42, Some("pb-tab-2")), "paul", None, 42, 5);
         assert_eq!(pb.list().len(), 2);
         // As is somebody else entirely.
-        pb.record(Key::new(8, 42, None), "sam", 42, 5);
+        pb.record(Key::new(8, 42, None), "sam", None, 42, 5);
         assert_eq!(pb.list().len(), 3);
     }
 
@@ -473,7 +804,7 @@ mod tests {
     fn an_entry_expires_after_the_idle_timeout_and_a_beacon_saves_it() {
         let pb = DirectPlays::new();
         let start = Instant::now();
-        pb.record_at(Key::new(7, 42, None), "paul", 42, 5, start);
+        pb.record_at(Key::new(7, 42, None), "paul", None, 42, 5, start);
 
         // Two beats of silence: still watching, just quiet.
         assert_eq!(pb.list_at(start + BEACON_INTERVAL * 2).len(), 1);
@@ -482,8 +813,8 @@ mod tests {
 
         // A beacon inside the window resets the clock — this is the paused
         // player that has buffered the whole film and fetches nothing.
-        pb.record_at(Key::new(7, 42, None), "paul", 42, 5, start);
-        pb.touch_item(7, 5);
+        pb.record_at(Key::new(7, 42, None), "paul", None, 42, 5, start);
+        pb.touch_item(7, 5, None);
         assert_eq!(pb.list().len(), 1, "the beacon kept it");
         pb.backdate(IDLE_TIMEOUT);
         assert!(pb.list().is_empty(), "and only the beacon was keeping it");
@@ -492,15 +823,15 @@ mod tests {
     #[test]
     fn a_beacon_for_another_item_does_not_keep_this_one_alive() {
         let pb = DirectPlays::new();
-        pb.record(Key::new(7, 42, None), "paul", 42, 5);
+        pb.record(Key::new(7, 42, None), "paul", None, 42, 5);
         pb.backdate(IDLE_TIMEOUT - Duration::from_secs(1));
-        pb.touch_item(7, 999); // a different item
+        pb.touch_item(7, 999, None); // a different item
         pb.backdate(Duration::from_secs(1));
         assert!(pb.list().is_empty());
         // And a beacon from another viewer of the same item does not either.
-        pb.record(Key::new(7, 42, None), "paul", 42, 5);
+        pb.record(Key::new(7, 42, None), "paul", None, 42, 5);
         pb.backdate(IDLE_TIMEOUT - Duration::from_secs(1));
-        pb.touch_item(8, 5);
+        pb.touch_item(8, 5, None);
         pb.backdate(Duration::from_secs(1));
         assert!(pb.list().is_empty());
     }
@@ -509,11 +840,12 @@ mod tests {
     fn the_started_clock_survives_a_seek() {
         let pb = DirectPlays::new();
         let start = Instant::now();
-        pb.record_at(Key::new(7, 42, None), "paul", 42, 5, start);
+        pb.record_at(Key::new(7, 42, None), "paul", None, 42, 5, start);
         let began = pb.list().first().expect("live").started_unix;
         pb.record_at(
             Key::new(7, 42, None),
             "paul",
+            None,
             42,
             5,
             start + IDLE_TIMEOUT / 2,
@@ -529,7 +861,13 @@ mod tests {
     fn one_user_cannot_grow_the_registry_without_bound() {
         let pb = DirectPlays::new();
         for n in 0..(MAX_PER_USER + 4) {
-            pb.record(Key::new(7, 42, Some(&format!("pb-{n}"))), "paul", 42, 5);
+            pb.record(
+                Key::new(7, 42, Some(&format!("pb-{n}"))),
+                "paul",
+                None,
+                42,
+                5,
+            );
         }
         assert_eq!(pb.list().len(), MAX_PER_USER, "the oldest were evicted");
     }
@@ -538,7 +876,7 @@ mod tests {
     fn bounded_direct_listing_keeps_the_actual_newest_entries() {
         let pb = DirectPlays::new();
         for n in 0..600_i64 {
-            pb.record(Key::new(n, n, None), "viewer", n, n);
+            pb.record(Key::new(n, n, None), "viewer", None, n, n);
         }
         {
             let mut live = pb.live.lock().expect("direct-play registry");
@@ -582,5 +920,102 @@ mod tests {
             all.iter().filter(|m| m.needs_registry()).count() == 1,
             "only the delivery with no machinery of its own is registered here"
         );
+    }
+
+    #[test]
+    fn an_admin_stop_ends_the_players_bodies_and_refuses_its_retries() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, Some("jellyfin-direct:capability-like"));
+        pb.record(key.clone(), "paul", None, 42, 5);
+        let listed = pb.list();
+        let stop_id = listed[0].stop_id.clone();
+        assert!(valid_stop_id(DIRECT_STOP_PREFIX, &stop_id), "{stop_id}");
+        assert!(
+            !stop_id.contains("capability-like"),
+            "the stop handle is one-way"
+        );
+        let body = pb.body_stop(&key).expect("an unstopped player is served");
+        let second = pb.body_stop(&key).expect("one token per player");
+        assert!(Arc::ptr_eq(&body, &second));
+
+        assert!(!pb.stop("direct-not-a-digest"));
+        assert!(pb.stop(&stop_id));
+        assert!(body.is_cancelled(), "in-flight bodies end on the stop");
+        assert!(pb.list().is_empty(), "the row leaves the page");
+        assert!(!pb.admits(&key));
+        assert!(pb.body_stop(&key).is_none(), "a retry is refused");
+        pb.record(key.clone(), "paul", None, 42, 5);
+        assert!(pb.list().is_empty(), "a late request does not re-list it");
+        assert!(
+            pb.admits(&Key::new(7, 42, Some("a-fresh-play"))),
+            "a fresh play is not affected"
+        );
+        assert!(!pb.stop(&stop_id), "nothing left to stop");
+    }
+
+    #[test]
+    fn a_stop_without_a_playback_id_keeps_no_tombstone() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, None);
+        pb.record(key.clone(), "paul", None, 42, 5);
+        let body = pb.body_stop(&key).expect("served");
+        assert!(pb.stop(&key.stop_id()));
+        assert!(body.is_cancelled(), "the stop still ends the bytes");
+        assert!(pb.list().is_empty(), "and takes the row off the page");
+        assert!(
+            pb.admits(&key),
+            "a later play of the same file shares the key and is not refused"
+        );
+        let next = pb.body_stop(&key).expect("a fresh play is served");
+        assert!(!next.is_cancelled());
+    }
+
+    #[test]
+    fn a_stop_reaches_a_body_that_outlived_its_listing() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, None);
+        pb.record(key.clone(), "paul", None, 42, 5);
+        let body = pb.body_stop(&key).expect("served");
+        pb.backdate(IDLE_TIMEOUT);
+        assert!(pb.list().is_empty());
+        assert!(pb.stop(&key.stop_id()));
+        assert!(body.is_cancelled());
+    }
+
+    #[test]
+    fn a_direct_play_names_its_client_and_its_fresh_position() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, Some("pb-1"));
+        pb.record(key.clone(), "dana", Some("Apple TV"), 42, 5);
+        let row = pb.list().remove(0);
+        assert_eq!(row.client, Some("Apple TV"));
+        assert_eq!(row.position_ms, None, "no beat yet");
+        pb.touch_item(7, 5, Some(61_000));
+        let row = pb.list().remove(0);
+        assert_eq!(row.position_ms, Some(61_000));
+        assert!(row.position_age_ms.is_some_and(|age| age < 1_000));
+        pb.touch_key(&key, Some(72_000));
+        assert_eq!(pb.list()[0].position_ms, Some(72_000));
+        // Still listed (a range request keeps it live) but the beat is stale.
+        pb.backdate(POSITION_FRESHNESS + Duration::from_secs(1));
+        pb.record(key, "dana", None, 42, 5);
+        let row = pb.list().remove(0);
+        assert_eq!(row.client, Some("Apple TV"), "the first label is kept");
+        assert_eq!((row.position_ms, row.position_age_ms), (None, None));
+    }
+
+    #[test]
+    fn client_labels_come_from_a_closed_vocabulary() {
+        for (agent, label) in [
+            ("AppleCoreMedia/1.0.0.21J354 (Apple TV; U; CPU OS 17_0 like Mac OS X; en_us)", Some("Apple TV")),
+            ("AppleCoreMedia/1.0.0.21A329 (iPhone; U; CPU OS 17_0 like Mac OS X; en_us)", Some("iPhone")),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15", Some("Web")),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0 Safari/537.36", Some("Web")),
+            ("ExoPlayerLib/2.19.1 (Linux; Android 12; SHIELD Android TV)", Some("Android TV")),
+            ("plurx/1.0 (Linux; Android 14; Pixel 8)", Some("Android")),
+            ("curl/8.4.0 10.0.0.5 secret-token", None),
+        ] {
+            assert_eq!(client_label_for(agent), label, "{agent}");
+        }
     }
 }

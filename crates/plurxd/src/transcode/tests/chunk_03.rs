@@ -3532,6 +3532,7 @@
             media_sequence: 4,
             discontinuity_sequence: 1,
             owner_epoch: 2,
+            predecessor_node_id: None,
         };
         let first = String::from_utf8(
             served_live_playlist(raw.as_bytes().to_vec(), Some(4), None, Some(&takeover))
@@ -3576,6 +3577,7 @@
             media_sequence: 2_000_000,
             discontinuity_sequence: 1,
             owner_epoch: 2,
+            predecessor_node_id: None,
         };
         let served = String::from_utf8(
             served_live_playlist(raw.as_bytes().to_vec(), None, None, Some(&takeover))

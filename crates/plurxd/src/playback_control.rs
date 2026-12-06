@@ -16083,6 +16083,22 @@ impl Drop for RelayMetricGuard {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
         CONTROL_RELAY_OUTCOMES[self.outcome].fetch_add(1, Ordering::Relaxed);
+        let (reason, detail) = match self.outcome {
+            RELAY_VALID_RESPONSE => (crate::cluster_features::Reason::Relayed, ""),
+            RELAY_INVALID_RESPONSE => (
+                crate::cluster_features::Reason::Failed,
+                "owner's control answer was invalid",
+            ),
+            _ => (
+                crate::cluster_features::Reason::Failed,
+                "owner could not be reached",
+            ),
+        };
+        crate::cluster_features::record(
+            crate::cluster_features::Feature::ControlRelay,
+            reason,
+            detail,
+        );
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let bucket = RELAY_BUCKETS_MS
             .iter()

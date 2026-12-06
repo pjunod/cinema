@@ -267,6 +267,7 @@ impl HlsDeliveryFixture {
                     .saturating_mul(crate::media_sessions::TAKEOVER_SEQUENCE_STRIDE),
                 discontinuity_sequence: owner_epoch.saturating_sub(1),
                 owner_epoch,
+                predecessor_node_id: None,
             }),
             false,
             false,
@@ -924,6 +925,7 @@ fn test_session_with_optional_child(
         native_split: None,
         publication_worker_started: AtomicBool::new(false),
         flow_worker_started: AtomicBool::new(false),
+        client: std::sync::OnceLock::new(),
         file_id: 1,
         item_id: 1,
         item_title: "T".into(),
@@ -972,6 +974,7 @@ fn test_session_with_optional_child(
         suspended: AtomicBool::new(false),
         suspended_at: Mutex::new(None),
         suspend_count: AtomicU64::new(0),
+        placed_by: std::sync::OnceLock::new(),
         takeover: None,
         first_slide_logged: AtomicBool::new(false),
     }

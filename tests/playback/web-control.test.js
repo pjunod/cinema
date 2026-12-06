@@ -4357,7 +4357,9 @@ async function main() {
         "function raisePlaybackSurface(source,fault){surfaceRaised.push({source,fault:fault||{}});return null;}",
         "function playbackSurfaceGeneration(p){return (p&&p.attemptId)||null;}",
         "function tok(url){return url;}",
-        "function preferNativeHls(){return nativeHls;}",
+        options.nativePolicy ? ["function useNativeHls(){return true;}",
+          shippedSource("hlsJsSupported"), shippedSource("streamIsHevc"),
+          shippedSource("preferNativeHls")].join("\n") : "function preferNativeHls(){return nativeHls;}",
         "function bufferTargets(){return {fwd:20,back:10,budgeted:false};}",
         shippedSource("bufferRunway"),
         "function vodClientContract(){return {fragLoadPolicy:{}};}",
@@ -4612,6 +4614,24 @@ async function main() {
     const preparedPlayer=overrides=>({offset:0,vod:true,hls:null,prepared:null,priorKbps:0,
       controlAcknowledgement:null,pendingMediaChange:null,wantsPlayback:true,...overrides});
     return Promise.all([
+    test("Safari chooses prepared HLS transport from the offered delivery",()=>{
+      for(const offered of [
+        {range:"hdr10",codec:"server_selected",native:true},
+        {range:"dolby_vision",codec:"server_selected",native:true},
+        {range:"hdr10",codec:"source",native:true},
+        {range:"sdr",codec:"server_selected",native:false},
+      ]){
+        const h=preparedHarness({nativePolicy:true});
+        h.set(preparedPlayer({method:offered.native?"transcode":"remux",copyHls:!offered.native,
+          source:{video_codec:"hevc"}}));
+        const state=h.handle(prepareAction({effective_selection:{...PREPARE_FIXTURE.effective_selection,
+          codec:offered.codec,dynamic_range:offered.range}}));
+        assert.ok(state);
+        assert.equal(h.instances.length,offered.native?0:1);
+        assert.equal(state.hls===null,offered.native);
+      }
+    }),
+
     test("prepared delivery adopts verified Profile 8.1 over the candidate HDR10 base",()=>{
     for(const catalogPresent of [true,false]){
       const h=preparedHarness();
@@ -4952,7 +4972,7 @@ async function main() {
   // incumbent is not touched. `attachHls` opens by DESTROYING the incumbent
   // (index.html's teardown-first rule), which is why this path exists beside it
   // rather than through it.
-  {
+  await test("a prepared handoff takes the picture at the viewer's 1.5x rate and intent", async () => {
     const h = preparedHarness();
     const incumbent = { bandwidthEstimate: 5_000_000, destroyed: false, destroy() { this.destroyed = true; } };
     const predecessorHealth = { id: "incumbent", server_ready_seconds: 12 };
@@ -5054,7 +5074,7 @@ async function main() {
     h.fireAll();
     assert.equal(h.adopted.filter(([kind]) => kind === "render").length, paintsBeforeDrain + 1,
       "direct retirement still refreshes attached delivery badges later");
-  }
+  });
 
   // A pause while both decoders are proving frames leaves the original
   // picture authoritative; the preparation cannot turn playback back on.
@@ -5450,7 +5470,7 @@ async function main() {
     assert.equal(settled.demand, "end",
       "a non-commit settlement closes in the same retryable exchange");
   }
-  {
+  await test("a stopping reporter resends a commit whose response was lost, then its end", async () => {
     // A commit cannot share end, and a stopping reporter cannot rely on its
     // ordinary cadence (the server may set that to a minute). A lost first
     // response retries the exact active commit, then an accepted response
@@ -5518,7 +5538,7 @@ async function main() {
       "a missing terminal response retries the exact end request too");
     assert.deepEqual(h.sent.slice(before).map((request) => request.demand),
       ["active", "active", "end", "end"], "commit retry completes before terminal demand");
-  }
+  });
   {
     // Stopping can race an ordinary exchange that was already in flight. Its
     // response must not stop the reporter and drop the queued settlement; it

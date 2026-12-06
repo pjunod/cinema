@@ -67,6 +67,250 @@ pub struct ActivitySnapshot {
     /// empty snapshot means the peer supports them and currently owns no sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dvr: Option<crate::live_tv::dvr::DvrObservationSnapshot>,
+    /// Streams this node placed on a worker, with the attempts that chose it.
+    /// The worker reports the stream; the page joins these onto its row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<StreamPlacement>,
+    /// This node's own work beside its streams: child processes, retained
+    /// output, the pre-transcode pass, offline packages and library scans.
+    /// Absent from a peer that predates it; the page then shows those lists
+    /// for the nodes that did answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_work: Option<NodeWork>,
+}
+
+/// Rows per [`NodeWork`] list. The lists are operator views of one machine,
+/// and the whole family shares [`NODE_WORK_RESPONSE_RESERVE_BYTES`].
+pub(crate) const MAX_NODE_WORK_ROWS: usize = 64;
+const NODE_WORK_RESPONSE_RESERVE_BYTES: usize = 64 * 1024;
+
+/// One node's work besides streams, in exactly the row shapes the detail
+/// response has always used for the local node (`processes`,
+/// `retained_output`, `producing`, `offline`, `scans`), so the page renders a
+/// peer's rows with the same code as its own.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NodeWork {
+    #[serde(default)]
+    pub processes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub retained_output: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub producing: Option<serde_json::Value>,
+    #[serde(default)]
+    pub offline: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub scans: Vec<serde_json::Value>,
+}
+
+impl NodeWork {
+    pub(crate) fn bounded(&self) -> bool {
+        let rows = [
+            &self.processes,
+            &self.retained_output,
+            &self.offline,
+            &self.scans,
+        ];
+        rows.iter().all(|list| {
+            list.len() <= MAX_NODE_WORK_ROWS && list.iter().all(serde_json::Value::is_object)
+        }) && self
+            .producing
+            .as_ref()
+            .is_none_or(serde_json::Value::is_object)
+            && serde_json::to_vec(self)
+                .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+    }
+
+    /// Cap every list, then drop trailing rows, the longest list first, until
+    /// the family fits its share of the wire.
+    pub(crate) fn fit(mut self) -> Self {
+        for list in [
+            &mut self.processes,
+            &mut self.retained_output,
+            &mut self.offline,
+            &mut self.scans,
+        ] {
+            list.truncate(MAX_NODE_WORK_ROWS);
+        }
+        while !serde_json::to_vec(&self)
+            .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+        {
+            let longest = [
+                &mut self.processes,
+                &mut self.retained_output,
+                &mut self.offline,
+                &mut self.scans,
+            ]
+            .into_iter()
+            .max_by_key(|list| list.len());
+            match longest {
+                Some(list) if !list.is_empty() => {
+                    list.pop();
+                }
+                _ => {
+                    self.producing = None;
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// The operator-only lists emptied, for a household member's read.
+    pub(crate) fn for_household(mut self) -> Self {
+        self.processes.clear();
+        self.retained_output.clear();
+        self
+    }
+}
+
+/// One stream this node coordinated: who runs it and every node asked first.
+/// `session_id` is the one-way `session_log_id`, never the capability.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamPlacement {
+    pub session_id: String,
+    pub worker_node_id: String,
+    pub attempts: Vec<PlacementAttempt>,
+}
+
+impl StreamPlacement {
+    fn bounded(&self) -> bool {
+        valid_session_log_id(&self.session_id)
+            && self.worker_node_id.len() <= MAX_NODE_ID_BYTES
+            && self.attempts.len() <= MAX_PLACEMENT_ATTEMPTS
+            && self.attempts.iter().all(PlacementAttempt::bounded)
+    }
+}
+
+fn valid_session_log_id(id: &str) -> bool {
+    id.strip_prefix("s-").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+const MAX_STREAM_PLACEMENTS: usize = 32;
+const PLACEMENT_RESPONSE_RESERVE_BYTES: usize = 48 * 1024;
+
+/// The coordinator's recent placements, newest last. Bounded by count, not
+/// by stream lifetime: a stream that outlives 32 newer placements loses its
+/// attempts, never its row, and the page then shows the path without them.
+static STREAM_PLACEMENTS: std::sync::Mutex<std::collections::VecDeque<StreamPlacement>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Record the attempts that placed one stream, once the chosen worker has
+/// answered with its session id. The placement loop calls this; attempts
+/// beyond [`MAX_PLACEMENT_ATTEMPTS`] keep the newest, and every text field is
+/// clipped to the wire bounds so a recorded entry always serializes.
+pub(crate) fn record_stream_placement(
+    session_id: &str,
+    worker_node_id: &str,
+    mut attempts: Vec<PlacementAttempt>,
+) {
+    let skip = attempts.len().saturating_sub(MAX_PLACEMENT_ATTEMPTS);
+    attempts.drain(..skip);
+    for attempt in &mut attempts {
+        attempt.node_id = bounded_text(std::mem::take(&mut attempt.node_id), MAX_NODE_ID_BYTES);
+        attempt.outcome = bounded_text(
+            std::mem::take(&mut attempt.outcome),
+            MAX_PLACEMENT_OUTCOME_BYTES,
+        );
+        attempt.detail = attempt
+            .detail
+            .take()
+            .map(|detail| bounded_text(detail, MAX_PLACEMENT_DETAIL_BYTES));
+    }
+    let placement = StreamPlacement {
+        session_id: crate::transcode::session_log_id(session_id),
+        worker_node_id: bounded_text(worker_node_id.to_owned(), MAX_NODE_ID_BYTES),
+        attempts,
+    };
+    let mut placements = STREAM_PLACEMENTS.lock().expect("stream placements");
+    placements.retain(|known| known.session_id != placement.session_id);
+    if placements.len() >= MAX_STREAM_PLACEMENTS {
+        placements.pop_front();
+    }
+    placements.push_back(placement);
+}
+
+/// The ingress's notes on one placement loop: each peer it passed over, with
+/// the outcome `media_pool::record_remote_placement` gave that attempt (so the
+/// stream's events and the cluster features table always agree), then the
+/// worker that took the stream. Nothing is kept unless the stream left this
+/// node or a peer was passed over.
+#[derive(Default)]
+pub(crate) struct PlacementLog {
+    notes: crate::media_pool::RemotePlacementNotes,
+}
+
+impl PlacementLog {
+    /// The collector to scope over the calls that record remote placement
+    /// outcomes (`REMOTE_PLACEMENT_NOTES`).
+    pub(crate) fn notes(&self) -> crate::media_pool::RemotePlacementNotes {
+        self.notes.clone()
+    }
+
+    /// `worker` took the stream as `session_id`.
+    pub(crate) fn placed(self, session_id: &str, worker: &str, local_node_id: &str) {
+        use crate::cluster_features::Reason;
+        let notes = std::mem::take(
+            &mut *self
+                .notes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        let unix = unix_ms() / 1000;
+        let mut attempts: Vec<PlacementAttempt> = notes
+            .into_iter()
+            // The chosen worker's own `placed` is added below, once.
+            .filter(|(reason, _, _)| *reason != Reason::Placed)
+            .map(|(reason, node_id, detail)| PlacementAttempt {
+                unix,
+                node_id,
+                outcome: reason.label().to_owned(),
+                detail: (!detail.is_empty()).then_some(detail),
+            })
+            .collect();
+        if worker == local_node_id && attempts.is_empty() {
+            return;
+        }
+        attempts.push(PlacementAttempt {
+            unix,
+            node_id: worker.to_owned(),
+            outcome: Reason::Placed.label().to_owned(),
+            detail: None,
+        });
+        record_stream_placement(session_id, worker, attempts);
+    }
+}
+
+pub(crate) fn recent_stream_placements() -> Vec<StreamPlacement> {
+    STREAM_PLACEMENTS
+        .lock()
+        .expect("stream placements")
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Attach each coordinator's attempts to the worker's row for the same
+/// stream. The worker must match too: a takeover successor reuses nothing
+/// of the original placement and must not inherit its attempts.
+pub(crate) fn join_stream_placements<'a>(
+    route: &mut ActivityRoute,
+    session_id: Option<&str>,
+    reporting_node_id: &str,
+    placements: impl IntoIterator<Item = &'a StreamPlacement>,
+) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if route.via == Some(ActivityVia::Takeover) || !route.placement_attempts.is_empty() {
+        return;
+    }
+    if let Some(found) = placements.into_iter().find(|placement| {
+        placement.session_id == session_id && placement.worker_node_id == reporting_node_id
+    }) {
+        route.placement_attempts = found.attempts.clone();
+    }
 }
 
 /// Source-owned hardware work, including the trial before a VOD session exists.
@@ -297,10 +541,178 @@ pub struct ActivityDelivery {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Activity's stop handle for a delivery with no session (direct play,
+    /// progressive remux): `direct-<sha256>` or `remux-<sha256>`, one-way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<String>,
     pub started_unix: i64,
     pub idle_seconds: u64,
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// Which device and where in the title; absent from a peer that
+    /// predates it.
+    #[serde(flatten)]
+    pub viewer: DeliveryViewer,
+    /// The cluster path this stream took (CLUSTER-FEATURE-VISIBILITY.md,
+    /// "Activity roles"). Absent from a peer that predates it; the page then
+    /// falls back to the single serving node it always showed.
+    #[serde(flatten)]
+    pub route: ActivityRoute,
+}
+
+/// What a sessionless delivery (direct play, progressive remux) knows about
+/// its viewer beyond the account: the device, and the position its player
+/// last reported. Every field is optional on the wire.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryViewer {
+    /// A short device label from [`crate::delivery::client_label`]'s closed
+    /// vocabulary ("Apple TV", "Web", ...). A peer's value outside that
+    /// vocabulary is dropped rather than shown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_client_label"
+    )]
+    pub client: Option<String>,
+    /// The last progress-beat position, ms into the title, when that beat is
+    /// at most [`crate::delivery::POSITION_FRESHNESS`] old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<i64>,
+    /// How old that beat was when this row was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_age_ms: Option<i64>,
+}
+
+fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
+}
+
+/// How one delivery crossed the cluster: the node the viewer talks to, the
+/// node that does the work, and why they differ. Every field is optional on
+/// the wire so mixed-version peers keep parsing each other's snapshots.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<ActivityVia>,
+    /// For `via: takeover`, the owner whose lease expired, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_node_id: Option<String>,
+    /// The placement attempts that chose `worker_node_id`, oldest first,
+    /// at most [`MAX_PLACEMENT_ATTEMPTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement_attempts: Vec<PlacementAttempt>,
+}
+
+/// Why the worker is not the viewer's node. A value this build does not know
+/// (a newer peer) reads as `Other` rather than failing the whole snapshot.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityVia {
+    Local,
+    RemotePlacement,
+    SourceForward,
+    ReceiverForward,
+    Takeover,
+    #[serde(other)]
+    Other,
+}
+
+pub const MAX_PLACEMENT_ATTEMPTS: usize = 8;
+const MAX_PLACEMENT_OUTCOME_BYTES: usize = 32;
+const MAX_PLACEMENT_DETAIL_BYTES: usize = 160;
+
+/// One node a coordinator asked to run this stream. `outcome` is a
+/// `remote_placement` reason from the feature registry (`placed`,
+/// `admission_refused`, `worker_failed`, `clock_skipped`, `grant_refused`);
+/// `detail` is a short code-written sentence and never names a title, path,
+/// user or session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlacementAttempt {
+    pub unix: i64,
+    pub node_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl PlacementAttempt {
+    fn bounded(&self) -> bool {
+        self.node_id.len() <= MAX_NODE_ID_BYTES
+            && !self.outcome.is_empty()
+            && self.outcome.len() <= MAX_PLACEMENT_OUTCOME_BYTES
+            && self
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.len() <= MAX_PLACEMENT_DETAIL_BYTES)
+    }
+}
+
+impl ActivityRoute {
+    /// A stream this node accepted and runs itself.
+    pub(crate) fn local(node_id: &str) -> Self {
+        Self {
+            ingress_node_id: Some(node_id.to_owned()),
+            worker_node_id: Some(node_id.to_owned()),
+            via: Some(ActivityVia::Local),
+            ..Self::default()
+        }
+    }
+
+    /// A transcode session's path, from what the session itself recorded
+    /// when it was created on this node (`node_id`, the worker).
+    pub(crate) fn for_session(
+        placement: &crate::transcode::SessionPlacement,
+        node_id: &str,
+    ) -> Self {
+        if let Some(predecessor) = &placement.taken_over_from {
+            // A successor is reproduced here because the owner stopped
+            // answering; which node the viewer reaches it through is a
+            // relay fact this node does not hold, so it is not guessed.
+            return Self {
+                ingress_node_id: placement.placed_by_node_id.clone(),
+                worker_node_id: Some(node_id.to_owned()),
+                via: Some(ActivityVia::Takeover),
+                predecessor_node_id: predecessor.clone(),
+                placement_attempts: Vec::new(),
+            };
+        }
+        match &placement.placed_by_node_id {
+            Some(placed_by) => Self {
+                ingress_node_id: Some(placed_by.clone()),
+                worker_node_id: Some(node_id.to_owned()),
+                via: Some(ActivityVia::RemotePlacement),
+                ..Self::default()
+            },
+            None => Self::local(node_id),
+        }
+    }
+
+    pub(crate) fn bounded(&self) -> bool {
+        self.ingress_node_id
+            .as_ref()
+            .is_none_or(|id| id.len() <= MAX_NODE_ID_BYTES)
+            && self
+                .worker_node_id
+                .as_ref()
+                .is_none_or(|id| id.len() <= MAX_NODE_ID_BYTES)
+            && self
+                .predecessor_node_id
+                .as_ref()
+                .is_none_or(|id| id.len() <= MAX_NODE_ID_BYTES)
+            && self.placement_attempts.len() <= MAX_PLACEMENT_ATTEMPTS
+            && self
+                .placement_attempts
+                .iter()
+                .all(PlacementAttempt::bounded)
+    }
 }
 
 #[allow(dead_code)] // consumed by #326 once this dependency merges
@@ -391,19 +803,38 @@ fn record_aggregation(path: usize) {
     ACTIVITY_AGGREGATIONS[path].fetch_add(1, Ordering::Relaxed);
 }
 
-fn record_peer_outcome(outcome: &PeerActivityOutcome) {
-    let slot = match outcome {
-        PeerActivityOutcome::Answered(_) => 0,
-        PeerActivityOutcome::Unhealthy => 1,
-        PeerActivityOutcome::Unsupported => 2,
-        PeerActivityOutcome::Unreachable => 3,
-        PeerActivityOutcome::TimedOut => 4,
-        PeerActivityOutcome::Refused => 5,
-        PeerActivityOutcome::HttpError => 6,
-        PeerActivityOutcome::InvalidResponse => 7,
-        PeerActivityOutcome::LocalUnavailable => 8,
+fn record_peer_outcome(peer_node_id: &str, outcome: &PeerActivityOutcome) {
+    use crate::cluster_features::{Feature, Reason};
+    let (slot, reason, detail) = match outcome {
+        PeerActivityOutcome::Answered(_) => (0, Reason::Reported, "answered"),
+        PeerActivityOutcome::Unhealthy => (1, Reason::Unreachable, "peer is not healthy"),
+        PeerActivityOutcome::Unsupported => {
+            (2, Reason::Unreachable, "peer has no Activity snapshot")
+        }
+        PeerActivityOutcome::Unreachable => {
+            (3, Reason::Unreachable, "peer did not accept the connection")
+        }
+        PeerActivityOutcome::TimedOut => (4, Reason::Unreachable, "peer did not answer in time"),
+        PeerActivityOutcome::Refused => (5, Reason::Unreachable, "peer refused the request"),
+        PeerActivityOutcome::HttpError => {
+            (6, Reason::Unreachable, "peer answered with an HTTP error")
+        }
+        PeerActivityOutcome::InvalidResponse => (
+            7,
+            Reason::Unreachable,
+            "peer answer was not a valid snapshot",
+        ),
+        PeerActivityOutcome::LocalUnavailable => {
+            (8, Reason::Unreachable, "this node could not ask peers")
+        }
     };
     ACTIVITY_PEER_OUTCOMES[slot].fetch_add(1, Ordering::Relaxed);
+    crate::cluster_features::record_peer(
+        Feature::ActivityAggregation,
+        reason,
+        detail,
+        peer_node_id,
+    );
 }
 
 /// Render process-lifetime Activity fanout and peer-outcome counters.
@@ -508,8 +939,8 @@ impl PeerActivityClient {
                     fetch_peer_activity(client.clone(), peer, deadline)
                 })
                 .await;
-                for (_, outcome) in &outcomes {
-                    record_peer_outcome(outcome);
+                for (peer_node_id, outcome) in &outcomes {
+                    record_peer_outcome(peer_node_id, outcome);
                 }
                 outcomes
             },
@@ -546,7 +977,7 @@ impl PeerActivityClient {
             }
             None => PeerActivityOutcome::Unsupported,
         };
-        record_peer_outcome(&outcome);
+        record_peer_outcome(owner_node_id, &outcome);
         gate.clear();
         gate.insert(
             owner_node_id.to_owned(),
@@ -866,7 +1297,7 @@ pub async fn stop_source_processed(
     signed_activity_response(&state, &auth, SOURCE_STOP_PATH, status, Vec::new())
 }
 
-fn signed_activity_response(
+pub(super) fn signed_activity_response(
     state: &AppState,
     auth: &plurx_core::cluster::membership::InternalPeerAuth,
     path: &str,
@@ -947,8 +1378,11 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                             .is_none_or(|reason| reason.len() <= 64)
                 })
         })
+        && snapshot.node_work.as_ref().is_none_or(NodeWork::bounded)
         && snapshot.live_tv.iter().all(|live| {
-            live.owner_node_id == snapshot.node_id
+            (live.stop_id.is_empty()
+                || crate::delivery::valid_stop_id(crate::live_tv::LIVE_STOP_PREFIX, &live.stop_id))
+                && live.owner_node_id == snapshot.node_id
                 && live.channel_number.len() <= 32
                 && live.channel_name.len() <= 256
                 && live.user.len() <= MAX_USER_BYTES
@@ -964,7 +1398,13 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     .is_none_or(|title| title.len() <= 256)
         })
         && snapshot.deliveries.iter().all(|delivery| {
-            delivery.method.len() <= 32
+            // A peer reports only the streams it runs itself.
+            delivery
+                .route
+                .worker_node_id
+                .as_ref()
+                .is_none_or(|worker| *worker == snapshot.node_id)
+                && delivery.method.len() <= 32
                 && delivery.user.len() <= MAX_USER_BYTES
                 && delivery.title.len() <= MAX_TITLE_BYTES
                 && delivery.session_id.as_ref().is_none_or(|id| {
@@ -972,11 +1412,18 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                     })
                 })
+                && delivery.stop_id.as_ref().is_none_or(|id| {
+                    crate::delivery::valid_stop_id(crate::delivery::DIRECT_STOP_PREFIX, id)
+                        || crate::delivery::valid_stop_id(crate::progressive::REMUX_STOP_PREFIX, id)
+                })
                 && delivery
                     .vod_observation
                     .as_ref()
                     .is_none_or(|facts| facts.bounded())
+                && delivery.route.bounded()
         })
+        && snapshot.placements.len() <= MAX_STREAM_PLACEMENTS
+        && snapshot.placements.iter().all(StreamPlacement::bounded)
         && snapshot.source_processed.iter().all(|row| {
             row.node_id == snapshot.node_id
                 && valid_source_stop_id(&row.stop_id)
@@ -1061,6 +1508,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
         .map(|detail| (detail.0.id.clone(), detail))
         .collect::<HashMap<_, _>>();
     let mut deliveries = Vec::with_capacity(candidates.len());
+    let sharing_sources = state.transcode.source_session_ids();
     let titles = candidate_titles(&candidates, |ids| async move {
         state.store.item_titles(&ids).await
     })
@@ -1072,6 +1520,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                 let Some((session, method)) = transcode_details.remove(&candidate.id) else {
                     continue;
                 };
+                let route = ActivityRoute::for_session(&session.placement, &state.node_id);
                 deliveries.push(ActivityDelivery {
                     vod_observation: session.vod_observation.clone(),
                     method: method.as_str().to_owned(),
@@ -1081,28 +1530,29 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     item_id: session.item_id,
                     title: bounded_text(session.item_title, MAX_TITLE_BYTES),
                     session_id: Some(crate::transcode::session_log_id(&session.id)),
+                    stop_id: None,
                     started_unix: session.started_unix,
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
                     delivered_bps: session.delivered_bps,
+                    viewer: DeliveryViewer {
+                        client: candidate.client.map(str::to_owned),
+                        ..DeliveryViewer::default()
+                    },
+                    route,
                 });
             }
             ActivityCandidate::Vod(session) => {
-                let session = *session;
-                deliveries.push(ActivityDelivery {
-                    vod_observation: session.observation.clone(),
-                    method: session.method.as_str().to_owned(),
-                    presentation: Some("vod".to_owned()),
-                    user: bounded_text(session.user_name, MAX_USER_BYTES),
-                    file_id: session.file_id,
-                    item_id: session.item_id,
-                    title: bounded_text(session.item_title, MAX_TITLE_BYTES),
-                    session_id: Some(crate::transcode::session_log_id(&session.id)),
-                    started_unix: session.started_unix,
-                    idle_seconds: session.idle_seconds,
-                    delivered_bytes: Some(session.delivered_bytes),
-                    delivered_bps: session.delivered_bps,
-                });
+                let route = vod_route(
+                    &session.id,
+                    &crate::transcode::SessionPlacement {
+                        placed_by_node_id: session.placed_by_node_id.clone(),
+                        taken_over_from: None,
+                    },
+                    &sharing_sources,
+                    &state.node_id,
+                );
+                deliveries.push(vod_delivery(*session, route));
             }
             ActivityCandidate::Remux(stream) => {
                 deliveries.push(ActivityDelivery {
@@ -1117,10 +1567,17 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(stream.stop_id),
                     started_unix: stream.started_unix,
                     idle_seconds: (stream.delivered_idle_ms.max(0) / 1_000) as u64,
                     delivered_bytes: Some(stream.delivered_bytes),
                     delivered_bps: stream.delivered_bps,
+                    viewer: DeliveryViewer {
+                        client: stream.client.map(str::to_owned),
+                        position_ms: stream.position_ms,
+                        position_age_ms: stream.position_age_ms,
+                    },
+                    route: ActivityRoute::local(&state.node_id),
                 });
             }
             ActivityCandidate::Direct(play) => {
@@ -1136,10 +1593,17 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(play.stop_id),
                     started_unix: play.started_unix,
                     idle_seconds: play.idle_seconds,
                     delivered_bytes: None,
                     delivered_bps: None,
+                    viewer: DeliveryViewer {
+                        client: play.client.map(str::to_owned),
+                        position_ms: play.position_ms,
+                        position_age_ms: play.position_age_ms,
+                    },
+                    route: ActivityRoute::local(&state.node_id),
                 });
             }
         }
@@ -1175,8 +1639,39 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     attach_workers(&mut snapshot, local_workers(state).await);
     attach_live_tv(&mut snapshot, state.live_tv.activities());
     attach_dvr_snapshot(&mut snapshot, state.live_tv.capture_observation_snapshot());
+    // Bounded by its own reserve and charged before the variable lists.
+    snapshot.node_work = Some(super::system::local_node_work(state).await.fit());
     fill_snapshot(&mut snapshot, deliveries, analysis);
+    // Attempts decorate rows; they take only what the rows left.
+    attach_placements(&mut snapshot, recent_stream_placements());
     snapshot
+}
+
+/// One HLS/VOD session's Activity row.
+fn vod_delivery(
+    session: crate::vodserve::VodDeliveryInfo,
+    route: ActivityRoute,
+) -> ActivityDelivery {
+    ActivityDelivery {
+        vod_observation: session.observation.clone(),
+        method: session.method.as_str().to_owned(),
+        presentation: Some("vod".to_owned()),
+        user: bounded_text(session.user_name, MAX_USER_BYTES),
+        file_id: session.file_id,
+        item_id: session.item_id,
+        title: bounded_text(session.item_title, MAX_TITLE_BYTES),
+        session_id: Some(crate::transcode::session_log_id(&session.id)),
+        stop_id: None,
+        started_unix: session.started_unix,
+        idle_seconds: session.idle_seconds,
+        delivered_bytes: Some(session.delivered_bytes),
+        delivered_bps: session.delivered_bps,
+        viewer: DeliveryViewer {
+            client: session.client.map(str::to_owned),
+            ..DeliveryViewer::default()
+        },
+        route,
+    }
 }
 
 #[derive(Debug)]
@@ -1262,6 +1757,27 @@ fn empty_snapshot(node_id: String) -> ActivitySnapshot {
         analysis: Vec::new(),
         live_tv: Vec::new(),
         dvr: None,
+        placements: Vec::new(),
+        node_work: None,
+    }
+}
+
+fn attach_placements(snapshot: &mut ActivitySnapshot, placements: Vec<StreamPlacement>) {
+    let mut bytes = serde_json::to_vec(snapshot).map_or(MAX_RESPONSE_BYTES, |wire| wire.len());
+    let limit = bytes
+        .saturating_add(PLACEMENT_RESPONSE_RESERVE_BYTES)
+        .min(MAX_RESPONSE_BYTES);
+    // Newest first, so a tight budget drops the oldest streams' attempts.
+    for placement in placements.into_iter().rev().take(MAX_STREAM_PLACEMENTS) {
+        let Ok(wire) = serde_json::to_vec(&placement) else {
+            continue;
+        };
+        let added = wire.len() + usize::from(!snapshot.placements.is_empty()) + 16;
+        if bytes.saturating_add(added) > limit {
+            break;
+        }
+        bytes += added;
+        snapshot.placements.push(placement);
     }
 }
 
@@ -1442,7 +1958,22 @@ fn attach_dvr_snapshot(
     snapshot.dvr = Some(bounded);
 }
 
-#[allow(dead_code)]
+/// A VOD session's path. One that serves a sharing source viewer reached
+/// this node through the share's ingress, which it does not record, so it
+/// carries no path rather than a false "local".
+pub(crate) fn vod_route(
+    session_id: &str,
+    placement: &crate::transcode::SessionPlacement,
+    sharing_sources: &std::collections::HashSet<String>,
+    node_id: &str,
+) -> ActivityRoute {
+    if sharing_sources.contains(session_id) {
+        ActivityRoute::default()
+    } else {
+        ActivityRoute::for_session(placement, node_id)
+    }
+}
+
 fn unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1456,6 +1987,72 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// The redesign's per-node work and stop handles cross the peer wire:
+    /// a local snapshot carries them, a peer decodes them, an old peer's
+    /// snapshot without them still decodes, and an oversized or malformed
+    /// family makes the snapshot invalid rather than truncating silently.
+    #[tokio::test]
+    async fn node_work_and_stop_handles_cross_the_peer_wire_bounded() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
+        state
+            .direct_plays
+            .record(player.clone(), "paul", None, 42, 5);
+        let (_stream, _guard) = state
+            .streams
+            .register("remux-1", 7, ("paul", None), 43, 6, 1.0);
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60").kill_on_drop(true);
+        let (_child, _job) = crate::process_control::spawn_job_owned(
+            &mut command,
+            crate::process_control::ChildWork::background("activity snapshot wire test"),
+        )
+        .expect("spawn");
+
+        let local = local_snapshot(&state).await;
+        let work = local.node_work.clone().expect("this build sends node work");
+        assert!(work
+            .processes
+            .iter()
+            .any(|row| row["purpose"] == "activity snapshot wire test"));
+        let wire = serde_json::to_vec(&local).expect("encode");
+        assert!(wire.len() <= MAX_RESPONSE_BYTES);
+        let PeerActivityOutcome::Answered(decoded) = decode_snapshot(&wire, &state.node_id) else {
+            panic!("a local snapshot is a valid peer snapshot");
+        };
+        assert_eq!(decoded.node_work, local.node_work);
+        let stop_ids = decoded
+            .deliveries
+            .iter()
+            .filter_map(|row| row.stop_id.clone())
+            .collect::<Vec<_>>();
+        assert!(stop_ids.contains(&player.stop_id()), "{stop_ids:?}");
+        assert!(stop_ids.iter().any(|id| id.starts_with("remux-")));
+
+        let old: ActivitySnapshot =
+            serde_json::from_value(serde_json::json!({"node_id": "old", "deliveries": []}))
+                .expect("an old peer still decodes");
+        assert!(old.node_work.is_none());
+
+        let mut forged = decoded.as_ref().clone();
+        forged.deliveries[0].stop_id = Some("direct-not-a-digest".to_owned());
+        assert!(!snapshot_is_bounded(&forged, &state.node_id));
+
+        let mut flooded = decoded.as_ref().clone();
+        flooded.node_work = Some(NodeWork {
+            scans: vec![serde_json::json!({"library": "x"}); MAX_NODE_WORK_ROWS + 1],
+            ..NodeWork::default()
+        });
+        assert!(!snapshot_is_bounded(&flooded, &state.node_id));
+        let fitted = NodeWork {
+            scans: vec![serde_json::json!({"library": "x".repeat(4_096)}); MAX_NODE_WORK_ROWS],
+            ..NodeWork::default()
+        }
+        .fit();
+        assert!(fitted.bounded(), "fit brings any family under its reserve");
+        assert!(!fitted.scans.is_empty());
+    }
 
     #[tokio::test]
     async fn worker_observations_are_bounded_and_old_peers_remain_unknown() {
@@ -1674,6 +2271,8 @@ mod tests {
             analysis: Vec::new(),
             live_tv: Vec::new(),
             dvr: None,
+            placements: Vec::new(),
+            node_work: None,
         };
         assert!(snapshot_is_bounded(&snapshot, "node-b"));
         assert!(!snapshot_is_bounded(&snapshot, "node-c"));
@@ -1691,6 +2290,8 @@ mod tests {
             analysis: vec![row.clone()],
             live_tv: vec![],
             dvr: None,
+            placements: Vec::new(),
+            node_work: None,
         };
         assert!(
             snapshot_is_bounded(&snapshot, "node"),
@@ -1745,6 +2346,8 @@ mod tests {
                 recording_transports: 1,
                 storage_free_bytes: Some(1_000_000_000),
             }),
+            placements: Vec::new(),
+            node_work: None,
         };
         let body = serde_json::to_vec(&snapshot).expect("snapshot JSON");
 
@@ -1863,6 +2466,7 @@ mod tests {
     #[test]
     fn producer_obeys_the_exact_json_byte_budget_after_escaping() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -1875,6 +2479,8 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
+            route: ActivityRoute::default(),
         };
         let snapshot = bounded_snapshot(
             "node-b".to_owned(),
@@ -1891,6 +2497,7 @@ mod tests {
     fn live_tv_activity_reservation_handles_escaped_rows_and_checks_owner_identity() {
         let node_id = "\0".repeat(MAX_NODE_ID_BYTES);
         let row = crate::live_tv::LiveTvActivity {
+            stop_id: String::new(),
             channel_number: "\0".repeat(32),
             channel_name: "\0".repeat(256),
             user: "\0".repeat(MAX_USER_BYTES),
@@ -1909,6 +2516,7 @@ mod tests {
             }),
         };
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "direct".into(),
             presentation: None,
@@ -1921,6 +2529,8 @@ mod tests {
             idle_seconds: 0,
             delivered_bytes: None,
             delivered_bps: None,
+            viewer: DeliveryViewer::default(),
+            route: ActivityRoute::default(),
         };
         let mut snapshot = empty_snapshot(node_id.clone());
         attach_live_tv(&mut snapshot, vec![row; 4]);
@@ -1962,6 +2572,7 @@ mod tests {
     #[test]
     fn saturated_deliveries_preserve_analysis_progress_within_the_wire_budget() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -1974,6 +2585,8 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
+            route: ActivityRoute::default(),
         };
         let progress =
             crate::state::AnalysisProgress::test_row("shared-cache", &"\0".repeat(MAX_TITLE_BYTES));
@@ -2047,6 +2660,7 @@ mod tests {
             &mut snapshot,
             vec![
                 crate::live_tv::LiveTvActivity {
+                    stop_id: String::new(),
                     channel_number: "\0".repeat(32),
                     channel_name: "\0".repeat(256),
                     user: "\0".repeat(MAX_USER_BYTES),
@@ -2106,6 +2720,7 @@ mod tests {
             &mut snapshot,
             vec![
                 ActivityDelivery {
+                    stop_id: None,
                     vod_observation: None,
                     method: "x".repeat(32),
                     presentation: Some("live-recovery".into()),
@@ -2118,6 +2733,8 @@ mod tests {
                     idle_seconds: u64::MAX,
                     delivered_bytes: Some(i64::MAX),
                     delivered_bps: Some(i64::MAX),
+                    viewer: DeliveryViewer::default(),
+                    route: ActivityRoute::default(),
                 };
                 MAX_DELIVERIES
             ],
@@ -2150,12 +2767,17 @@ mod tests {
             .map(|index| crate::transcode::DeliveryCandidate {
                 id: format!("transcode-{index:04}"),
                 started_unix: index as i64,
+                client: None,
             })
             .collect();
         let remuxes = (0..MAX_DELIVERIES)
             .map(|index| crate::progressive::StreamListing {
+                stop_id: String::new(),
                 id: format!("remux-{index:04}"),
                 user_name: "viewer".to_owned(),
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
                 file_id: index as i64,
                 item_id: index as i64,
                 started_unix: MAX_DELIVERIES as i64 + index as i64,
@@ -2166,12 +2788,16 @@ mod tests {
             .collect();
         let direct = (0..MAX_DELIVERIES)
             .map(|index| crate::delivery::Live {
+                stop_id: String::new(),
                 registry_id: format!("direct-{index:04}"),
                 user_name: "viewer".to_owned(),
                 file_id: index as i64,
                 item_id: index as i64,
                 started_unix: (MAX_DELIVERIES * 2) as i64 + index as i64,
                 idle_seconds: 0,
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
             })
             .collect();
 
@@ -2181,6 +2807,37 @@ mod tests {
         assert!(selected
             .iter()
             .all(|candidate| matches!(candidate, ActivityCandidate::Direct(_))));
+    }
+
+    #[test]
+    fn an_hls_vod_delivery_row_names_its_client() {
+        let session = crate::vodserve::VodDeliveryInfo {
+            dolby_vision_refit: None,
+            dv_refit_digest: None,
+            dv_refit_identity_reason: None,
+            observation: None,
+            delivered_bytes: 0,
+            delivered_bps: None,
+            delivered_idle_ms: 0,
+            placed_by_node_id: None,
+            id: "vod-session".to_owned(),
+            method: crate::delivery::Method::Transcode,
+            file_id: 7,
+            item_id: 9,
+            item_title: "VOD title".to_owned(),
+            user_name: "Dana".to_owned(),
+            client: crate::delivery::client_label_for("AppleCoreMedia/1.0 (Apple TV; tvOS 18.0)"),
+            target_height: 1080,
+            started_unix: 20,
+            idle_seconds: 3,
+        };
+        let row = vod_delivery(session, ActivityRoute::local("node-a"));
+        assert_eq!(row.viewer.client.as_deref(), Some("Apple TV"));
+        // A peer's snapshot carries it to the node that renders the page.
+        let wire = serde_json::to_value(&row).expect("activity wire");
+        assert_eq!(wire["client"], "Apple TV");
+        let peer: ActivityDelivery = serde_json::from_value(wire).expect("peer row");
+        assert_eq!(peer.viewer.client.as_deref(), Some("Apple TV"));
     }
 
     #[test]
@@ -2195,12 +2852,14 @@ mod tests {
             delivered_bytes: 4_096,
             delivered_bps: Some(12_000_000),
             delivered_idle_ms: 250,
+            placed_by_node_id: None,
             id: "vod-session".to_owned(),
             method: crate::delivery::Method::Transcode,
             file_id: 7,
             item_id: 9,
             item_title: "VOD title".to_owned(),
             user_name: "viewer".to_owned(),
+            client: None,
             target_height: 1080,
             started_unix: 20,
             idle_seconds: 3,
@@ -2209,6 +2868,7 @@ mod tests {
             vec![crate::transcode::DeliveryCandidate {
                 id: "historical-live".to_owned(),
                 started_unix: 10,
+                client: None,
             }],
             vec![session],
             Vec::new(),
@@ -2227,12 +2887,16 @@ mod tests {
         let candidates = (0..MAX_DELIVERIES)
             .map(|index| {
                 ActivityCandidate::Direct(crate::delivery::Live {
+                    stop_id: String::new(),
                     registry_id: format!("direct-{index:04}"),
                     user_name: "viewer".to_owned(),
                     file_id: index as i64,
                     item_id: index as i64,
                     started_unix: index as i64,
                     idle_seconds: 0,
+                    client: None,
+                    position_ms: None,
+                    position_age_ms: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -2264,6 +2928,8 @@ mod tests {
             analysis: Vec::new(),
             live_tv: Vec::new(),
             dvr: None,
+            placements: Vec::new(),
+            node_work: None,
         })
         .expect("snapshot JSON");
         assert_eq!(
@@ -2583,6 +3249,279 @@ mod tests {
         assert_eq!(
             completed_ms, 100,
             "the ninth peer received time beyond the shared deadline"
+        );
+    }
+
+    fn placement_attempt(node: &str, outcome: &str, detail: Option<&str>) -> PlacementAttempt {
+        PlacementAttempt {
+            unix: 1_764_789_720,
+            node_id: node.to_owned(),
+            outcome: outcome.to_owned(),
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn activity_route_is_additive_for_mixed_version_peers() {
+        // A peer that predates activity roles sends none of the fields.
+        let old = serde_json::json!({"method":"transcode","user":"viewer","file_id":1,
+            "item_id":2,"title":"fixture","started_unix":1,"idle_seconds":0,
+            "delivered_bytes":0,"delivered_bps":null});
+        let delivery: ActivityDelivery = serde_json::from_value(old).expect("old peer");
+        assert_eq!(delivery.route, ActivityRoute::default());
+        let wire = serde_json::to_value(&delivery).expect("re-encode");
+        for absent in [
+            "ingress_node_id",
+            "worker_node_id",
+            "via",
+            "placement_attempts",
+        ] {
+            assert!(
+                wire.get(absent).is_none(),
+                "{absent} stays off an empty route"
+            );
+        }
+
+        // Every field round-trips, flat on the delivery as the contract names it.
+        let mut new = delivery.clone();
+        new.route = ActivityRoute {
+            ingress_node_id: Some("node-a".into()),
+            worker_node_id: Some("node-b".into()),
+            via: Some(ActivityVia::RemotePlacement),
+            predecessor_node_id: None,
+            placement_attempts: vec![
+                placement_attempt(
+                    "node-c",
+                    "admission_refused",
+                    Some("memory capacity unknown"),
+                ),
+                placement_attempt("node-b", "placed", None),
+            ],
+        };
+        let wire = serde_json::to_value(&new).expect("new peer");
+        assert_eq!(wire["via"], "remote_placement");
+        assert_eq!(wire["ingress_node_id"], "node-a");
+        assert_eq!(
+            wire["placement_attempts"][0]["outcome"],
+            "admission_refused"
+        );
+        let back: ActivityDelivery = serde_json::from_value(wire.clone()).expect("round trip");
+        assert_eq!(back, new);
+
+        // An older consumer ignores them; a newer peer's unknown path is not fatal.
+        #[derive(serde::Deserialize)]
+        struct OldConsumer {
+            method: String,
+        }
+        let old_consumer: OldConsumer = serde_json::from_value(wire.clone()).expect("old reader");
+        assert_eq!(old_consumer.method, "transcode");
+        let mut future = wire;
+        future["via"] = serde_json::Value::String("satellite_uplink".into());
+        let future: ActivityDelivery = serde_json::from_value(future).expect("future via");
+        assert_eq!(future.route.via, Some(ActivityVia::Other));
+    }
+
+    #[test]
+    fn every_via_value_has_its_wire_name() {
+        for (via, name) in [
+            (ActivityVia::Local, "local"),
+            (ActivityVia::RemotePlacement, "remote_placement"),
+            (ActivityVia::SourceForward, "source_forward"),
+            (ActivityVia::ReceiverForward, "receiver_forward"),
+            (ActivityVia::Takeover, "takeover"),
+        ] {
+            assert_eq!(serde_json::to_value(via).expect("encode"), name);
+            let back: ActivityVia = serde_json::from_value(name.into()).expect("decode");
+            assert_eq!(back, via);
+        }
+    }
+
+    #[test]
+    fn session_placement_maps_to_each_cluster_path() {
+        use crate::transcode::SessionPlacement;
+        let local = ActivityRoute::for_session(&SessionPlacement::default(), "node-b");
+        assert_eq!(local.via, Some(ActivityVia::Local));
+        assert_eq!(local.ingress_node_id.as_deref(), Some("node-b"));
+        assert_eq!(local.worker_node_id.as_deref(), Some("node-b"));
+
+        let placed = ActivityRoute::for_session(
+            &SessionPlacement {
+                placed_by_node_id: Some("node-a".into()),
+                taken_over_from: None,
+            },
+            "node-b",
+        );
+        assert_eq!(placed.via, Some(ActivityVia::RemotePlacement));
+        assert_eq!(placed.ingress_node_id.as_deref(), Some("node-a"));
+        assert_eq!(placed.worker_node_id.as_deref(), Some("node-b"));
+
+        let taken = ActivityRoute::for_session(
+            &SessionPlacement {
+                placed_by_node_id: None,
+                taken_over_from: Some(Some("node-c".into())),
+            },
+            "node-b",
+        );
+        assert_eq!(taken.via, Some(ActivityVia::Takeover));
+        assert_eq!(taken.predecessor_node_id.as_deref(), Some("node-c"));
+        assert_eq!(taken.worker_node_id.as_deref(), Some("node-b"));
+        assert_eq!(taken.ingress_node_id, None, "the relay is not guessed");
+
+        // A sharing source session records no path here, so it claims none.
+        let sources = std::collections::HashSet::from(["shared".to_owned()]);
+        let none = SessionPlacement::default();
+        assert_eq!(
+            vod_route("shared", &none, &sources, "node-b"),
+            ActivityRoute::default()
+        );
+        assert_eq!(
+            vod_route("own", &none, &sources, "node-b"),
+            ActivityRoute::local("node-b")
+        );
+        let placed_vod = vod_route(
+            "own",
+            &SessionPlacement {
+                placed_by_node_id: Some("node-a".into()),
+                taken_over_from: None,
+            },
+            &sources,
+            "node-b",
+        );
+        assert_eq!(
+            placed_vod.via,
+            Some(ActivityVia::RemotePlacement),
+            "a placed VOD is not local"
+        );
+    }
+
+    #[test]
+    fn placement_log_reuses_the_remote_placement_outcomes() {
+        use crate::media_pool::{
+            record_remote_placement, RemotePlacementOutcome, REMOTE_PLACEMENT_NOTES,
+        };
+        let recorded = |session: &str| {
+            let id = crate::transcode::session_log_id(session);
+            recent_stream_placements()
+                .into_iter()
+                .find(|placement| placement.session_id == id)
+        };
+
+        PlacementLog::default().placed("placement-log-local", "node-a", "node-a");
+        assert!(
+            recorded("placement-log-local").is_none(),
+            "nothing to explain"
+        );
+
+        let log = PlacementLog::default();
+        REMOTE_PLACEMENT_NOTES.sync_scope(log.notes(), || {
+            record_remote_placement(
+                RemotePlacementOutcome::ClockSkipped,
+                "node-c",
+                "clock out of step",
+            );
+            record_remote_placement(RemotePlacementOutcome::AdmissionRefused, "node-d", "");
+            record_remote_placement(RemotePlacementOutcome::Failed, "node-e", "worker exited");
+            record_remote_placement(RemotePlacementOutcome::Placed, "node-b", "");
+        });
+        // Outside the scope nothing is collected.
+        record_remote_placement(RemotePlacementOutcome::GrantRefused, "node-f", "");
+        log.placed("placement-log-remote", "node-b", "node-a");
+        let placement = recorded("placement-log-remote").expect("recorded");
+        assert_eq!(placement.worker_node_id, "node-b");
+        let steps: Vec<_> = placement
+            .attempts
+            .iter()
+            .map(|attempt| {
+                (
+                    attempt.node_id.as_str(),
+                    attempt.outcome.as_str(),
+                    attempt.detail.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("node-c", "clock_skipped", Some("clock out of step")),
+                ("node-d", "admission_refused", None),
+                ("node-e", "worker_failed", Some("worker exited")),
+                ("node-b", "placed", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_peer_read_is_an_activity_aggregation_outcome() {
+        use crate::cluster_features::{count, Feature, Reason};
+        let reported = count(Feature::ActivityAggregation, Reason::Reported);
+        let unreachable = count(Feature::ActivityAggregation, Reason::Unreachable);
+        record_peer_outcome(
+            "node-b",
+            &PeerActivityOutcome::Answered(Box::new(empty_snapshot("node-b".into()))),
+        );
+        record_peer_outcome("node-c", &PeerActivityOutcome::TimedOut);
+        record_peer_outcome("node-c", &PeerActivityOutcome::InvalidResponse);
+        assert!(count(Feature::ActivityAggregation, Reason::Reported) > reported);
+        assert!(count(Feature::ActivityAggregation, Reason::Unreachable) >= unreachable + 2);
+    }
+
+    #[test]
+    fn stream_placements_are_bounded_and_join_only_their_worker() {
+        let id = crate::transcode::session_log_id("capability-route-test");
+        let long = "x".repeat(400);
+        let attempts = (0..12)
+            .map(|index| {
+                placement_attempt(&format!("node-{index}"), "admission_refused", Some(&long))
+            })
+            .collect();
+        record_stream_placement("capability-route-test", "node-11", attempts);
+        let recorded = recent_stream_placements()
+            .into_iter()
+            .find(|placement| placement.session_id == id)
+            .expect("recorded");
+        assert_eq!(recorded.attempts.len(), MAX_PLACEMENT_ATTEMPTS);
+        assert_eq!(
+            recorded.attempts[0].node_id, "node-4",
+            "the newest attempts are kept"
+        );
+        assert!(recorded.bounded(), "clipped to the wire bounds");
+
+        let mut route = ActivityRoute::for_session(
+            &crate::transcode::SessionPlacement {
+                placed_by_node_id: Some("node-a".into()),
+                taken_over_from: None,
+            },
+            "node-11",
+        );
+        join_stream_placements(&mut route, Some(&id), "node-other", [&recorded]);
+        assert!(
+            route.placement_attempts.is_empty(),
+            "another worker's row stays bare"
+        );
+        join_stream_placements(&mut route, Some(&id), "node-11", [&recorded]);
+        assert_eq!(route.placement_attempts.len(), MAX_PLACEMENT_ATTEMPTS);
+
+        let mut successor = ActivityRoute {
+            via: Some(ActivityVia::Takeover),
+            worker_node_id: Some("node-11".into()),
+            ..ActivityRoute::default()
+        };
+        join_stream_placements(&mut successor, Some(&id), "node-11", [&recorded]);
+        assert!(
+            successor.placement_attempts.is_empty(),
+            "a takeover inherits no attempts"
+        );
+
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_placements(&mut snapshot, vec![recorded]);
+        assert_eq!(snapshot.placements.len(), 1);
+        assert!(snapshot_is_bounded(&snapshot, "node-a"));
+        snapshot.placements[0]
+            .attempts
+            .push(placement_attempt("node-z", "placed", None));
+        assert!(
+            !snapshot_is_bounded(&snapshot, "node-a"),
+            "nine attempts is off the wire"
         );
     }
 }

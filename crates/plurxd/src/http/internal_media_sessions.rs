@@ -858,6 +858,11 @@ pub(crate) async fn start(
 ) -> Result<Response, RemoteStartError> {
     let start_deadline = tokio::time::Instant::now() + START_DEADLINE;
     authorize(&state, &headers, START_PATH, &body).await?;
+    // The authenticated caller is the node that placed this work here; the
+    // Activity page shows it as the viewer's node for the stream.
+    let placed_by = exact_auth_from_headers(&headers)
+        .map(|auth| auth.node_id)
+        .filter(|node_id| *node_id != state.node_id);
     let restart_admission = state
         .cluster
         .try_restart_admission()
@@ -1041,6 +1046,7 @@ pub(crate) async fn start(
                 &user.username,
                 start_deadline,
                 admitted_serving_generation,
+                placed_by.as_deref(),
                 plan.as_ref(),
             );
             let started = crate::vodserve::INITIAL_HARDWARE_START
@@ -1249,11 +1255,19 @@ pub(crate) async fn start(
         })?;
     let status = remote_start_success_status(&headers, created);
     let processed_header = response.processed_dv_header();
+    let hdr10plus_header = response.hdr10plus_header();
     let mut output = (status, Json(response)).into_response();
     if let Some(value) =
         processed_header.and_then(|value| axum::http::HeaderValue::from_str(&value).ok())
     {
         output.headers_mut().insert("x-plurx-dv-processing", value);
+    }
+    if let Some(value) =
+        hdr10plus_header.and_then(|value| axum::http::HeaderValue::from_str(&value).ok())
+    {
+        output
+            .headers_mut()
+            .insert(crate::media_sessions::REMOTE_START_HDR10PLUS_HEADER, value);
     }
     Ok(output)
 }

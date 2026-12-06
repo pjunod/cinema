@@ -157,6 +157,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
@@ -203,6 +204,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover: None,
             first_slide_logged: AtomicBool::new(false),
         });

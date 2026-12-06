@@ -141,12 +141,13 @@ async function main() {
 
 }
 
-// 5. The option reaches the two call sites that need it, and only those. A
+// 5. The option reaches the call sites that read cluster status (Settings and
+//    Activity › Nodes), and only those. A
 //    working `api` with the flag never passed is the same bug again.
 assert.equal(
   (SHIPPED_UI.match(/api\("\/cluster\/status",\{keepSessionOn401:true\}\)/g) || []).length,
-  3,
-  "every /cluster/status read — first load, tick, and restart poll — carries the option",
+  4,
+  "every /cluster/status read — first load, tick, restart poll and Activity › Nodes — carries the option",
 );
 assert.ok(
   !/api\("\/cluster\/status"\)/.test(SHIPPED_UI),

@@ -462,6 +462,7 @@ impl UserStore for SqliteStore {
                 None => TokenAuthentication::Unknown,
             }));
         }
+        let native = audience == crate::store::TokenAudience::Native;
         let audience = audience.as_str();
         let token_hash = token_hash.to_owned();
         let read_hash = token_hash.clone();
@@ -512,9 +513,19 @@ impl UserStore for SqliteStore {
             })
             .await?;
         let Some((user, last_seen_at, policy, now)) = found else {
-            return Ok(crate::store::TokenAuthenticationProof::uncached(
-                TokenAuthentication::Unknown,
-            ));
+            // Not a sign-in. A native bearer may still be a personal access
+            // token, which lives in its own table and follows its own end
+            // date rather than the idle policy.
+            let personal = if native {
+                crate::store::AccessTokenStore::personal_access_token_authenticate(
+                    self,
+                    &token_hash,
+                )
+                .await?
+            } else {
+                None
+            };
+            return Ok(crate::store::TokenAuthenticationProof::personal_access_token(personal));
         };
         if let Some(policy) = policy.filter(|policy| policy.is_expired(last_seen_at, now)) {
             // No touch: refreshing an expired token would revive it.

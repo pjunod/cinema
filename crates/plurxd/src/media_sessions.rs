@@ -102,6 +102,7 @@ pub(crate) const MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub(crate) const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
 pub(crate) const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
+pub(crate) const REMOTE_START_HDR10PLUS_HEADER: &str = "x-plurx-start-hdr10plus";
 /// Durable marker carried by a prepared successor's persisted start response.
 ///
 /// The preparation ledger authorizes media before commit. Commit removes that
@@ -1024,6 +1025,23 @@ impl Drop for TakeoverMetricGuard {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
         TAKEOVER_METRICS.outcomes[self.method][self.outcome].fetch_add(1, Ordering::Relaxed);
+        // A lost race is another node's takeover; that node records it.
+        let feature = match self.outcome {
+            TAKEOVER_WON => Some((crate::cluster_features::Reason::TakenOver, "")),
+            TAKEOVER_SKIPPED => Some((
+                crate::cluster_features::Reason::Refused,
+                "takeover skipped: clock or settlement refused it",
+            )),
+            TAKEOVER_FAILED => Some((crate::cluster_features::Reason::Failed, "takeover failed")),
+            _ => None,
+        };
+        if let Some((reason, detail)) = feature {
+            crate::cluster_features::record(
+                crate::cluster_features::Feature::SessionTakeover,
+                reason,
+                detail,
+            );
+        }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let bucket = TAKEOVER_BUCKETS_MS
             .iter()
@@ -2455,13 +2473,11 @@ pub(crate) struct RemoteStartResponse {
     /// to the owner's effective-processing report for the indicator.
     #[serde(skip)]
     pub processed_fel: Option<bool>,
-    /// Whether the encoding carries the source's HDR10+ messages. Local to
-    /// the node that holds the encoding, like `processed_fel`; `None` at an
-    /// ingress for a remote owner, which then shows no HDR10+ row for a
-    /// re-encode rather than a guessed one.
+    /// Whether the owner observed HDR10+ in the served encoding. Kept outside
+    /// the strict legacy Start body and relayed in its optional header.
     #[serde(skip)]
     pub hdr10plus_carried: Option<bool>,
-    /// Whether that HDR10+ is generated; local like `hdr10plus_carried`.
+    /// Whether that HDR10+ is generated.
     #[serde(skip)]
     pub hdr10plus_generated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3197,6 +3213,9 @@ fn decode_remote_start_response(
                 .dv_processing_header
                 .as_deref()
                 .and_then(|header| info.processed_dv_profile_from_header(header));
+            if let Some(header) = response.hdr10plus_header.as_deref() {
+                info.read_hdr10plus_header(header);
+            }
             info
         })
         .filter(RemoteStartResponse::is_valid)
@@ -3236,6 +3255,38 @@ impl From<StartInfo> for RemoteStartResponse {
 }
 
 impl RemoteStartResponse {
+    /// Report the owner's observed carriage without changing the strict Start body.
+    pub(crate) fn hdr10plus_header(&self) -> Option<String> {
+        let state = match (self.hdr10plus_carried?, self.hdr10plus_generated?) {
+            (false, false) => "absent",
+            (true, false) => "carried",
+            (true, true) => "generated",
+            (false, true) => return None,
+        };
+        Some(format!("{}:{state}", self.session_id))
+    }
+
+    fn read_hdr10plus_header(&mut self, header: &str) {
+        let Some((session, state)) = header.split_once(':') else {
+            return;
+        };
+        if session != self.session_id {
+            return;
+        }
+        // Copy starts use Sdr as an encoder-grade sentinel. Their actual
+        // dynamic range comes from the delivered source and copy options.
+        let can_carry =
+            self.grade == OutputGrade::Hdr10 || matches!(self.kind, SessionKind::Copy { .. });
+        let (carried, generated) = match state {
+            "absent" => (false, false),
+            "carried" if can_carry => (true, false),
+            "generated" if can_carry => (true, true),
+            _ => return,
+        };
+        self.hdr10plus_carried = Some(carried);
+        self.hdr10plus_generated = Some(generated);
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn adaptive_preview_requested_heap_bytes(&self) -> Option<usize> {
         // This preview binds the single muxed index. Negotiated layouts have
@@ -8929,6 +8980,7 @@ pub(crate) fn takeover_eligible_route(session_id: &str, incarnation_id: &str) ->
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -9143,6 +9195,7 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         media_sequence: start_number,
         discontinuity_sequence: route.discontinuity_sequence.saturating_add(1),
         owner_epoch: next_epoch,
+        predecessor_node_id: Some(route.owner_node_id.clone()),
     };
     let settlement_state = state.clone();
     tokio::spawn(async move {

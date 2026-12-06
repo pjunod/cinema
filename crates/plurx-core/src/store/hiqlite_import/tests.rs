@@ -513,6 +513,10 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // Playback handoff codes and tokens are durable account state.
     assert!(names.contains(&"playback_handoffs"));
     assert!(names.contains(&"playback_handoffs_tokens"));
+    // Personal access tokens and API-key end dates are durable account state.
+    assert!(names.contains(&"access_tokens_personal"));
+    assert!(names.contains(&"access_tokens_key_expiry"));
+    assert!(!names.contains(&"access_tokens_schema"));
     // SQLite v122 preserves source reservations, suspended work and its
     // service credits; v133 replaces the two v1 owner tables with leases.
     assert!(!names.contains(&"foreground_source_owners"));
@@ -578,7 +582,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // v140), leaving the count unchanged. Progressive subtitle operations,
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
-    assert_eq!(names.len(), 128, "review every imported durable table");
+    // 130 with personal access tokens and API-key end dates (SQLite v152).
+    assert_eq!(names.len(), 130, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

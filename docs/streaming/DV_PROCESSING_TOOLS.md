@@ -18,12 +18,13 @@ Linux with a C11 compiler, pkg-config and the following dependency installations
 |---|---|---|
 | FFmpeg | `bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa` | Static avcodec/avformat/avutil; HEVC decoder/parser; dovi_split, hevc_mp4toannexb and extract_extradata BSFs; Matroska/HEVC/MOV demuxers; Matroska/NUT/MP4 muxers; file protocol. No network, automatic dependency discovery, programs, avfilter or hardware decoder. |
 | libplacebo | release `v7.387.0`, API 387 — the release the native player's reconstruction builds ([upstream.lock](../../clients/linux-player/packaging/upstream.lock)) | Vulkan, glslang, dovi and xxhash enabled; libdovi integration, OpenGL, D3D11, demos and tests disabled. |
-| libdovi | dovi_tool `83e1fdad6dcd5995556235946e7c5c0f9010d5a1` | Static `dolby_vision` C API with the corresponding reviewed `libdovi/rpu_parser.h`. |
+| libdovi | dovi_tool 2.3.3 `d1abe0e27ff2c7ab3339614d06db9f8a058af6b2` with plurx's vendored, patched `dolby_vision` 3.4.0 ([prepare-dovi-source.sh](../../tools/dv_processing/prepare-dovi-source.sh), [PLURX-PATCH.md](../../vendor/dolby_vision/PLURX-PATCH.md)) | Static `dolby_vision` C API with the reviewed DoViBaker `libdovi/rpu_parser.h` (`ffba39830b694ddca0bf5f73dcf1b462713bb7f4`). |
 
 The [renderer source fetcher](../../tools/dv_processing/fetch_renderer_sources.py),
 [FFmpeg source lock](../../tools/dv_quality/backends/decoded-layers/source-lock.json)
-and [parser source lock](../../tools/dv_quality/backends/parsed-rpu/source-lock.json)
-record archive identities. The parser lock also identifies the C header source.
+and the parser preparation script record archive identities;
+[build-dependencies.sh](../../tools/dv_processing/build-dependencies.sh) pins
+the C header.
 Do not mix system FFmpeg headers with these static libraries. Reuse the existing
 source-only dependency build described in the
 [combined controls guide](DV_HDR_COMBINED_CONTROLS.md); enable the additional
@@ -89,7 +90,8 @@ Cargo dependencies, static FFmpeg libraries, helper source and build scripts.
 `licenses/` retains the upstream and linked Rust crate notices. To rebuild the
 bundle from its accompanying source directory, install the documented Linux
 build dependencies and hash-pinned `build-requirements.txt`, then set
-`PLURX_DV_BUILD_INPUTS` to the absolute `sources/build-inputs` directory before
+`PLURX_DV_VENDOR` to an absolute directory holding the vendored `dolby_vision`
+and `bitvec_helpers` (they are in `sources/dovi-source.tar.gz`) before
 running `build-dependencies.sh` with a new absolute prefix. Run
 `build-bundle.sh` with that prefix and a new absolute output directory. The
 scripts verify every downloaded archive or header; a mismatch refuses the

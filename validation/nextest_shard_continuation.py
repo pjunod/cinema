@@ -142,9 +142,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # prints one report frame per batch from the executors' checked results; validation/fanout/**
 # joins every crate's key. Without the variable every command, filter, image and bound is
 # unchanged, and a fan-out log still yields exactly its report frames.
+# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
+# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
+# the container overlay that resource custody refuses; its nextest command, filters, image
+# and bounds are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '27b3ea222d934c88111eacf862ba9e73e16837e1882e451cd388f8426793185c',
+ '.github/workflows/rust-units.yml': '4a35d81caab9f1f98974bd94648e40869fbcd744c9bd9c85aff2406688e45e30',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
@@ -152,7 +156,9 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
-RELOCATED_RUST_INPUTS_SHA256 = 'a6b61b8dee76d26077b4e3459044e6966214f24279452012125caf5c48e9036f'
+# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
+# fan-out above); the pin follows those bytes.
+RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

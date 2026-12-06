@@ -436,7 +436,11 @@ function beginPreparedReplacement(p,action,sharedContext=null){
         if(preparedState(p)===state) state.warmFrameReady=true;
       }); }catch(e){}
     }
-    if(preferNativeHls(spare)||!window.Hls||!Hls.isSupported()) preparedNativeAttach(p,state,spare);
+    const native=preferNativeHls(spare,state.selection)||!window.Hls||!Hls.isSupported();
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"attachment",
+      message:`attaching ${native?"native HLS":"MSE"} `+
+        `for ${preparedSelectionText(state.selection)}`},playbackContext()));
+    if(native) preparedNativeAttach(p,state,spare);
     else preparedHlsAttach(p,state,spare);
   }catch(error){
     failPreparedReplacement(p,state,String(error&&error.message||error));
@@ -1616,7 +1620,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // needed; the already-playing hls.js successor needs no second play call
     // at the compositor boundary, where reactivating its audio can delay the
     // first visible frame. The first-frame watchdog still owns rollback.
-    if(preferNativeHls(spare)||spare.paused)
+    if(!state.hls||spare.paused)
       try{ const resumed=spare.play(); if(resumed&&resumed.catch) resumed.catch(()=>{}); }catch(e){}
   }else{
     try{ spare.pause(); }catch(e){}

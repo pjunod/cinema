@@ -124,6 +124,10 @@ pub async fn mint(
             "subtitle must be a stream index or -1 (off)".into(),
         ));
     }
+    // A handoff is owned by the sign-in that started it and ends with it.
+    // A personal access token is not a sign-in row, so say so plainly
+    // instead of failing the insert into a 401 that reads as "signed out".
+    super::access_tokens::require_interactive(&source_token)?;
     state
         .store
         .get_file(request.file_id)

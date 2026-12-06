@@ -17,7 +17,7 @@ const DEVELOPER_MOVED={"cinema-sharing-settings":"sharing","jellyfin-compatibili
   "enable-dolby-vision-processing":"playback","enable-display-target-hdr10":"playback","enable-output-preparation":"playback",
   "enable-vod-reorder":"playback","enable-auto-quality":"playback","enable-display-auto":"playback","enable-content-encoding":"playback",
   "enable-sdr-codecs":"playback","enable-indexing-while-serving":"analysis","enable-applied-view":"cluster","create-plan":"playback",
-  "settings-https":"system","settings-source-launch":"system"};
+  "settings-https":"system"};
 // Every section is a route: #/settings/<section>. The bare #/settings (and
 // the older #/admin) land on the last section this browser visited, so the
 // address bar names the section and the back button walks between them.
@@ -104,10 +104,11 @@ function renderSettings(){
   if(!manifest.required.every(key=>SETTINGS_LOADED.has(key))) return;
   const keep=SETTINGS_PENDING_KEEP&&SETTINGS_PENDING_KEEP.tab===tab?SETTINGS_PENDING_KEEP:captureSettingsMounts(tab);
   SETTINGS_PENDING_KEEP=null;
-  document.getElementById("main").innerHTML=`<div class="setlayout"><nav class="settabs" aria-label="Settings sections">${settingsTabsHtml(tab)}</nav><div class="adminwrap${tab==="cluster"?" clusterwrap":""}" id="setbody">${settingsPanel(tab,d)}</div></div>`;
+  document.getElementById("main").innerHTML=`<div class="setlayout"><nav class="settabs" aria-label="Settings sections">${settingsTabsHtml(tab)}</nav><div class="adminwrap${tab==="cluster"?" clusterwrap":tab==="maintenance"?" maintwrap":""}" id="setbody">${settingsPanel(tab,d)}</div></div>`;
   restoreSettingsMounts(keep);
   revealSettingsAnchor(tab);
   if(tab==="remotes")cinemaRemoteLoadManagement();
+  if(tab==="integrations")accessTokensMount();
   if(tab==="cluster"&&settingsClusterEnabled()) return refreshClusterLogs();
 }
 function settingsPanel(tab,d){
@@ -116,9 +117,9 @@ function settingsPanel(tab,d){
   if(tab==="subtitles")    return aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles);
   if(tab==="livetv")       return liveTvPanel(d.settings,d.developerReadiness);
   if(tab==="analysis")     return analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness);
-  if(tab==="maintenance")  return maintenancePanel(d.settings,d.dvConversions,d.developerReadiness);
+  if(tab==="maintenance")  return maintenancePanel(d.settings,d.dvConversions,d.developerReadiness,d.maintenance);
   if(tab==="users")        return usersPanel(d.users,d.settings);
-  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch));
+  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https));
   if(tab==="cluster")      return clusterPanel(d);
   if(tab==="sharing")      return sharingManagementPanel(d);
   if(tab==="remotes")      return remotesPanel(d.settings,d.developerReadiness);
@@ -195,112 +196,333 @@ const RETRY_EVERY=[[0,"Never"],[360,"6 hours"],[720,"12 hours"],[1440,"Daily"],[
 // poster is visible on every screen the item appears on.
 const ART_EVERY=[[0,"Never"],[30,"30 minutes"],[60,"Hourly"],[360,"6 hours"],[1440,"Daily"]];
 const CLEAN_EVERY=[[0,"Never"],[60,"Hourly"],[360,"6 hours"],[1440,"Daily"]];
-function maintenancePanel(settings,dv,readiness){
-  if(!ME||!ME.is_admin||!settings) return '';
-  const jobs=setCard(`${cardHead("Scheduled jobs","All off by default except missing-artwork retries. Each one leaves no trace a normal scan would notice, which is why it needs a timer of its own.")}
-    ${togSelect("job-probe","Retry unreadable files","Re-probe anything scanned without codec or duration — the fix (permissions, a remounted share) is invisible to a scan.",RETRY_EVERY,settings.probe_retry_mins,"Re-run ffprobe on files whose media details were never read")}
-    ${togSelect("job-art","Retry missing artwork","Re-fetch posters a provider matched but never delivered, so a blank card does not stay blank until someone refreshes the library by hand.",ART_EVERY,settings.artwork_retry_mins,"Re-fetch posters for items a provider matched but that never got an image")}
-    ${togSelect("job-clean","Clean transcode cache","Delete working directories a crash or a host reboot left behind, which no live session will ever claim.",CLEAN_EVERY,settings.transcode_cleanup_mins,"Delete leftover transcode working directories no session owns")}
-    ${togRow("job-boot","Scan every library at startup","About 30 seconds after the server starts — a server switched off while files landed doesn't notice them until its next scheduled run.",settings.scan_on_startup)}
-    ${setCardFoot("saveMaintenance")}`);
-  return `${setHead("Maintenance","Background work this node does on its own: what is scheduled, what it costs, and where to turn it off.")}
-    <div class="setgrid2">${jobs}${precachePanel(settings)}${subtitleStorePanel(settings)}${subtitleStoredSourcesCard(settings,readiness)}${dvDiskPanel(settings,dv)}${windowsServerCard(settings,readiness)}${telemetryPanel(settings)}</div>`;
-}
 const PRODUCE_EVERY=[[0,"Never"],[360,"6 hours"],[720,"12 hours"],[1440,"Daily"]];
 const CACHE_SIZES=[0,10,25,50,100,250,500,1000];
-function precachePanel(settings){
-  const used=settings.cache_used_bytes||0;
-  const state = settings.cache_max_gb
-    ? `${fmtBytes(used)} of ${settings.cache_max_gb} GB used`
-    : `off${used?` — ${fmtBytes(used)} still stored, cleared on the next sweep`:""}`;
-  return setCard(`${cardHead("Playback cache","One disk budget for playback renditions, pre-transcodes, subtitles and temporary playback output. Old unused files are evicted first; active playback stays protected.",`<span class="pill${settings.cache_max_gb?" ok":""}">${esc(state)}</span>`)}
-    <div class="setfields">
-      <div><label for="cache-produce">Look for work</label>${everySelect("cache-produce",PRODUCE_EVERY,settings.cache_produce_mins,"How often to check what's worth encoding ahead of time")}</div>
-      <div><label for="cache-gb">Disk budget</label><select id="cache-gb" class="every" title="Total disk space all playback caches may occupy before unused files are evicted">
-          ${CACHE_SIZES.map(n=>`<option value="${n}"${Number(settings.cache_max_gb)===n?' selected':''}>${n?n+" GB":"Off"}</option>`).join("")}
-        </select></div>
-    </div>
-    <div class="hint"><b>It shares the encoder with live playback and always loses:</b> the moment anyone presses play it stops and hands the hardware over, picking up later from where it stopped. Only sources nothing plays natively are worth it (4K, HDR, HEVC); an ordinary 1080p file is skipped. A budget of <b>Off</b> stops new cache writes and clears unused cached files. Active files stay protected until released. What it is doing right now is on Activity.</div>
-    ${setCardFoot("savePrecache")}`);
+// ---- Settings › Maintenance ------------------------------------------------
+// A plain settings list (docs/mockups/maintenance-redesign.html): one row is
+// one setting — its name, one sentence, its control, and what it last did.
+// A change saves when it is made; there is no Save button. The only things
+// that open are the two readiness check tables, and they open in place to the
+// checks alone. Readiness is advice: no result changes a switch.
+//
+// The markup is a function of the loaded data and MAINT_UI, so any repaint
+// draws the same open tables and the same save feedback.
+const MAINT_UI={open:new Set(),feedback:{},pending:{},runError:{},pollAt:0};
+const MAINT_POLL_MS=2000;
+// Each saved field: its control, how to read it, and its row.
+const MAINT_FIELDS={
+  probe_retry_mins:{id:"job-probe",num:true},
+  artwork_retry_mins:{id:"job-art",num:true},
+  transcode_cleanup_mins:{id:"job-clean",num:true},
+  scan_on_startup:{id:"job-boot"},
+  cache_max_gb:{id:"cache-gb",num:true},
+  cache_produce_mins:{id:"cache-produce",num:true},
+  subtitle_stored_sources:{id:"subsrc"},
+  telemetry_retain_days:{id:"telemetry-retain",num:true},
+  dv_disk_keep_original:{id:"dv-keep-original"},
+  dv_disk_convert_parallel:{id:"dv-parallel",num:true},
+  dolby_vision_convert:{id:"dvwin"},
+};
+const TELEMETRY_DAYS=[[0,"Off"],[7,"7 days"],[14,"14 days"],[30,"30 days"],[60,"60 days"],[90,"90 days"]];
+const MAINT_CHECKS={
+  subsrc:{item:"subtitle_stored_sources",note:"Advisory. No result changes the switch.",rows:[
+    ["stored_source_producer","Something fills the store"],
+    ["stored_source_self_test","Startup self-test"],
+    ["stored_source_local_cache","Cache is on a local disk"],
+    ["stored_source_free_space","Cache has room"],
+    ["stored_source_lookups","Lookups use the store"]]},
+  win:{item:"windows_server",note:"Advisory. No result changes the switch; a failed hardware check means the software encoder is used.",rows:[
+    ["native_runtime","Windows runtime"],
+    ["ffmpeg_runtime","FFmpeg"],
+    ["nvenc","NVIDIA NVENC"],
+    ["qsv","Intel Quick Sync"]]},
+};
+function maintAgo(ts){
+  const s=Math.max(0,Math.floor(Date.now()/1000)-Number(ts||0));
+  if(s<90) return "just now";
+  if(s<5400) return `${Math.round(s/60)} min ago`;
+  if(s<172800) return `${Math.round(s/3600)} h ago`;
+  return `${Math.round(s/86400)} d ago`;
 }
-// Stored subtitle tracks: the subtitle-source store's footprint on this node,
-// and what its producer — the fragment-index pass keeping each PGS track it
-// reads — is doing now. Background work on real disks says here what it is,
-// why it chose the work, what it costs, whether it can run, and where to turn
-// it off. Read-only: the switch is the next card, beside its readiness rows,
-// and the link lands on it.
-function subtitleStorePanel(settings){
-  const SUBSRC_SWITCH_LINK=`<a href="#/settings/maintenance/subsrccard">Keep and read stored PGS tracks</a>`;
-  const d=settings.subtitle_store||{};
-  const on=settings.subtitle_stored_sources!==false;
-  const gate=d.gate||{open:true};
-  const concern=on&&gate.open===false;
-  const fp=d.footprint;
-  const plural=(n,word)=>`${n} ${word}${n===1?"":"s"}`;
-  const size=fp?`${fmtBytes(fp.bytes)||"0 B"} · ${plural(fp.directories,"file")}`:"not measured yet";
-  const pill=!on?`<span class="pill">off</span>`
-    :concern?`<span class="pill warn">readiness concern</span>`
-    :`<span class="pill ok">${esc(size)}</span>`;
-  const why=concern?`<div class="setwarn">⚠ <b>Review stored-track readiness:</b> ${esc(gate.reason||"a requirement is not met")}. The observations are advisory on ${SUBSRC_SWITCH_LINK}.</div>`:"";
-  const ago=d.footprint_age_ms!=null?` (measured ${fmtDur(d.footprint_age_ms)||"just now"}${d.footprint_age_ms>=1000?" ago":""})`:"";
-  const measured=fp
-    ? `<p class="hint">On this node the store holds <b>${esc(size)}</b>${esc(ago)}, within the shared ${fmtBytes(d.cap_bytes)||"—"} playback budget; unused files compete with the other playback caches for eviction.</p>`
-    : Number(settings.vod_index_mins)===0
-      ? `<p class="hint">The store's size on this node is not measured: background analysis is paused (Settings → Analysis), and the sweep that measures the store runs with each analysis pass. Stored tracks share the ${fmtBytes(d.cap_bytes)||"—"} playback budget.</p>`
-      : `<p class="hint">The store's size on this node is not measured yet: the next background analysis pass's sweep measures it. Stored tracks share the ${fmtBytes(d.cap_bytes)||"—"} playback budget.</p>`;
-  const riding=d.riding||[];
-  const rideTitle=r=>{
-    const name=esc(r.title||`File ${r.file_id}`);
-    return r.item_id?`<a href="#/item/${esc(r.item_id)}">${name}</a>`:name;
-  };
-  const rides=riding.length
-    ? `<ul class="subsrc-rides">${riding.map(r=>`<li><b>${rideTitle(r)}</b>: keeping ${plural(r.tracks,"PGS track")}, ${fmtBytes(r.bytes_written)||"0 B"} written so far · running ${fmtDur(r.running_ms)||"just now"}</li>`).join("")}</ul>`
-    : `<p class="hint">No index pass on this node is keeping PGS tracks right now.</p>`;
-  const since=`Since this process started: ${plural(d.tracks_attempted||0,"track")} attempted — ${d.kept||0} kept, ${d.empty||0} with no cues, ${d.malformed||0} malformed, ${d.transient||0} to retry — and ${fmtBytes(d.bytes_written)||"0 B"} written${d.files_not_riding?`; ${plural(d.files_not_riding,"file")} indexed without it after a riding pass failed`:""}${d.discarded_switch_off?`; ${d.discarded_switch_off} riding pass${d.discarded_switch_off===1?"":"es"} finished after it was turned off and kept nothing`:""}.`;
-  return setCard(`${cardHead("Stored subtitle tracks","While a file is indexed on this node, the index pass also keeps each PGS subtitle track it reads, so a burned or overlaid PGS subtitle never has to read the whole file again.",pill)}
-    ${why}
-    <div class="hint"><b>Why this work:</b> the index pass already reads every packet of the file, so keeping the subtitle packets costs a few megabytes of disk per film and no extra read.</div>
-    ${measured}
-    ${rides}
-    <p class="hint">${esc(since)}</p>
-    <div class="hint"><b>To turn it off:</b> ${SUBSRC_SWITCH_LINK}. Off takes effect at once: playback stops reading stored tracks, a pass already running finishes its index but publishes none of the tracks it kept, and later passes keep none. What is already stored stays on disk until the size cap or the sweep removes it.</div>`,{id:"subsrcstore"});
+function maintPlural(n,word){ return `${n} ${word}${Number(n)===1?"":"s"}`; }
+// What a finished run found, in the row's words.
+function maintRunFound(run){
+  const r=run.result||{};
+  if(r.kind==="probe_retry") return r.attempted?`${r.repaired} of ${maintPlural(r.attempted,"file")} fixed`:"nothing to retry";
+  if(r.kind==="artwork_retry") return r.repaired?`${maintPlural(r.repaired,"poster")} fetched`:"nothing fetched";
+  if(r.kind==="transcode_cleanup") return r.coalesced?"another sweep was already running":r.bytes_freed>0?`${fmtBytes(r.bytes_freed)} freed`:r.removed?`${maintPlural(r.removed,"folder")} removed`:"nothing to remove";
+  if(r.kind==="scan_on_startup") return r.libraries?`${r.libraries} ${r.libraries===1?"library":"libraries"} scanned`:"no libraries to scan";
+  if(r.kind==="cache_produce") return r.enqueued?`${maintPlural(r.enqueued,"title")} queued`:"nothing new to queue";
+  return "finished";
 }
-function telemetryPanel(settings){
-  return setCard(`${cardHead("Playback telemetry","Bounded, node-local playback measurements behind the Playback (7 days) card on System.")}
-    <div class="setfields"><div><label for="telemetry-retain">Retain events</label>
-        <select id="telemetry-retain" class="every" title="How long node-local playback measurements are kept">
-          ${[[0,"Off"],[7,"7 days"],[14,"14 days"],[30,"30 days"],[60,"60 days"],[90,"90 days"]].map(([n,label])=>`<option value="${n}"${Number(settings.telemetry_retain_days)===n?' selected':''}>${label}</option>`).join("")}
-        </select></div></div>
-    <div class="hint">Off keeps the existing client log lines but writes and prunes no telemetry rows.</div>
-    ${setCardFoot("saveTelemetry")}`);
+// The Status cell for a timed job: what its last run did, or that it is off.
+// `self` is this node's id: a cluster-wide job's last run may be another
+// node's, and the page is headed "Settings for <this node>".
+function maintRunStatus(run,on,self){
+  const where=run&&self&&run.node_id&&run.node_id!==self?" · on another node":"";
+  if(run&&run.finished_at==null) return `<span class="mt-running">Running · started ${esc(maintAgo(run.started_at))}${where}</span>`;
+  if(run&&run.error) return `${esc(maintAgo(run.finished_at))} · <span class="bad">failed: ${esc(run.error)}</span>${where}`;
+  const last=run?`${esc(maintAgo(run.finished_at))} · ${esc(maintRunFound(run))}${where}`:"";
+  if(!on) return `<span class="muted">Off</span>${last?` · last ran ${last}`:""}`;
+  return last||`<span class="muted">Not run yet</span>`;
 }
-async function saveTelemetry(btn){
-  btn.disabled=true;
+// A refused Run now stays on its row until the next Run now of that job.
+function maintJobStatus(job,run,on,self){
+  const refused=MAINT_UI.runError[job];
+  const status=maintRunStatus(run,on,self);
+  return refused?`<span class="bad">${esc(refused)}</span> · ${status}`:status;
+}
+function maintRuns(){ return (SETTINGS_DATA.maintenance&&SETTINGS_DATA.maintenance.runs)||{}; }
+function maintRunActive(runs){ return Object.values(runs||{}).some(run=>run&&run.finished_at==null); }
+function maintRunButton(job){
+  const run=maintRuns()[job], running=run&&run.finished_at==null;
+  return `<button class="ghost sm" data-mrun-button="${job}" onclick="runMaintenanceJob('${job}',this)"${running?" disabled":""}>${running?"Running…":"Run now"}</button>`;
+}
+function maintSelect(field,options,value,label){
+  const id=MAINT_FIELDS[field].id;
+  return `<select id="${id}" class="every" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${field in MAINT_UI.pending?" disabled":""}>${
+    options.map(([v,text])=>`<option value="${v}"${Number(value)===v?" selected":""}>${esc(text)}</option>`).join("")}</select>`;
+}
+function maintSwitch(field,on,label){
+  const id=MAINT_FIELDS[field].id;
+  return `<label class="mt-tgl" for="${id}"><input type="checkbox" id="${id}" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${on?" checked":""}${field in MAINT_UI.pending?" disabled":""}><i></i><span>${on?"On":"Off"}</span></label>`;
+}
+// The save feedback under a control: "Saved" for a moment, or why it failed.
+function maintFeedback(field){
+  const f=MAINT_UI.feedback[field];
+  if(!f) return `<div class="mt-save" data-mfeedback="${field}" role="status"></div>`;
+  return `<div class="mt-save${f.ok?" ok":" bad"}" data-mfeedback="${field}" role="${f.ok?"status":"alert"}">${esc(f.text)}</div>`;
+}
+function maintGroup(title,right){
+  return `<tr class="mt-grp"><td colspan="4"><b>${esc(title)}</b>${right?`<span class="mt-grpright">${right}</span>`:""}</td></tr>`;
+}
+function maintRow(o){
+  return `<tr class="mt-row"${o.id?` id="${o.id}"`:""}><td><div class="mt-t">${esc(o.name)}</div><div class="mt-d">${esc(o.what)}</div></td>
+    <td class="mt-ctl">${o.control}${o.field?maintFeedback(o.field):""}</td><td class="mt-stat"${o.statusId?` id="${o.statusId}"`:""}${o.run?` data-mrun="${o.run}"`:""}>${o.status||""}</td><td class="mt-act">${o.action||""}</td></tr>`;
+}
+// One check's result, in the rendering's two words for the common answers.
+function maintCheckResult(found,readiness){
+  if(readiness&&readiness.unavailable) return `<span class="mt-st warn"><span class="dot warn"></span>Unavailable</span>`;
+  if(!found) return readiness?`<span class="mt-st warn"><span class="dot warn"></span>Not reported</span>`:`<span class="mt-st"><span class="dot"></span>Checking…</span>`;
+  if(found.status==="met") return `<span class="mt-st"><span class="dot good"></span>Met</span>`;
+  if(found.status==="unmet") return `<span class="mt-st warn"><span class="dot warn"></span>Review</span>`;
+  return `<span class="mt-st"><span class="dot"></span>${esc(DEV_READINESS_LABEL[found.status]||"Unknown")}</span>`;
+}
+function maintCheckSummary(key,readiness){
+  const spec=MAINT_CHECKS[key];
+  if(!readiness) return "Checks…";
+  if(readiness.unavailable) return `<span class="warn">Checks unavailable</span>`;
+  const met=spec.rows.filter(([id])=>(devReadinessRow(readiness,spec.item,id)||{}).status==="met").length;
+  const text=`${met} of ${maintPlural(spec.rows.length,"check")} met`;
+  return met===spec.rows.length?esc(text):`<span class="warn">${esc(text)}</span>`;
+}
+function maintChecksLink(key,readiness){
+  const open=MAINT_UI.open.has(key);
+  return `<button class="mt-lnk" type="button" data-mchecks="${key}" aria-expanded="${open}" aria-controls="mt-checks-${key}" onclick="toggleMaintenanceChecks('${key}')">${maintCheckSummary(key,readiness)}</button>`;
+}
+function maintChecksTable(key,readiness){
+  const spec=MAINT_CHECKS[key];
+  const rows=spec.rows.map(([id,title])=>{
+    const found=devReadinessRow(readiness,spec.item,id);
+    const measured=readiness&&readiness.unavailable?`The reading failed: ${readiness.unavailable}`:found?found.evidence:readiness?"This server did not report on this check.":"";
+    return `<tr><td>${esc(title)}</td><td>${maintCheckResult(found,readiness)}</td><td>${esc(measured)}</td></tr>`;
+  }).join("");
+  return `<div class="mt-box"><div class="mt-boxhead"><b>Checks</b><span>${esc(spec.note)}</span></div>
+    <table class="mt-checks"><colgroup><col style="width:30%"><col style="width:12%"><col style="width:58%"></colgroup>
+    <thead><tr><th>Check</th><th>Result</th><th>What was measured</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function maintChecksDrawer(key,readiness){
+  return `<tr class="mt-drawer" id="mt-checks-${key}"${MAINT_UI.open.has(key)?"":" hidden"}><td colspan="4">${maintChecksTable(key,readiness)}</td></tr>`;
+}
+function toggleMaintenanceChecks(key){
+  if(MAINT_UI.open.has(key)) MAINT_UI.open.delete(key); else MAINT_UI.open.add(key);
+  const open=MAINT_UI.open.has(key);
+  const drawer=document.getElementById(`mt-checks-${key}`);
+  if(drawer) drawer.hidden=!open;
+  document.querySelectorAll(`[data-mchecks="${key}"]`).forEach(link=>link.setAttribute("aria-expanded",String(open)));
+}
+// The readiness document arrives after the page paints; fill the summaries
+// and the tables without touching a control.
+function patchMaintenanceChecks(readiness){
+  for(const key of Object.keys(MAINT_CHECKS)){
+    document.querySelectorAll(`[data-mchecks="${key}"]`).forEach(link=>{ link.innerHTML=maintCheckSummary(key,readiness); });
+    const drawer=document.getElementById(`mt-checks-${key}`);
+    if(drawer) drawer.firstElementChild.innerHTML=maintChecksTable(key,readiness);
+  }
+}
+// Recovery guards, as one status line. The server supplies the counts and the
+// bounded list from one Store snapshot; the line still trusts the larger of
+// the two, so a projection regression can never hide a concrete record.
+function dvRecoveryGuardsHtml(dv){
+  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
+  const active=Number(summary.active||0);
+  const pending=Number(summary.intent||0)+Number(summary.guard_removed||0);
+  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
+  const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
+  const detail=`${active} active · ${pending} transitions pending · ${Number(summary.intent||0)} recording · ${Number(summary.guard_removed||0)} awaiting scratch cleanup · ${Number(summary.scratch_removed||0)} ready for ledger retirement`;
+  const parts=[`${maintPlural(active,"recovery guard")} active`];
+  if(pending) parts.push(`${maintPlural(pending,"transition")} pending`);
+  return `<span title="${esc(detail)}">${esc(parts.join(" · "))} · ${orphaned?`<span class="warn">${orphaned} orphaned</span>`:"none orphaned"}</span>`;
+}
+// Orphaned records list under the conversion row, and only when there are any.
+function dvOrphanRowsHtml(dv){
+  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
+  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
+  const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
+  if(!orphaned) return "";
+  const rows=orphans.map(guard=>`<tr><td>${esc(guard.state||"unknown")}</td><td><code>${esc(guard.source_path||"unknown")}</code></td><td><code>${esc(guard.recovery_path||"unknown")}</code></td><td><code>${esc(guard.guard_id||"unknown")}</code></td></tr>`).join("");
+  const missing=orphans.length?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
+  const truncated=guards.orphans_truncated?`<div class="mt-boxnote">Showing ${orphans.length} of ${orphaned} orphaned records.</div>`:"";
+  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box"><div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
+    ${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
+}
+// Called on the settings tick with a fresh /dv-conversions snapshot.
+function paintMaintenanceDv(snapshot){
+  const guards=document.getElementById("dv-recovery-guards");
+  if(guards) guards.innerHTML=dvRecoveryGuardsHtml(snapshot);
+  const old=document.getElementById("dv-orphans"), html=dvOrphanRowsHtml(snapshot);
+  if(old) old.outerHTML=html||"";
+  else if(html){
+    const row=document.getElementById("dv-parallel-row");
+    if(row) row.insertAdjacentHTML("afterend",html);
+  }
+}
+function maintCacheLine(settings){
+  const used=Number(settings.cache_used_bytes||0), max=Number(settings.cache_max_gb||0);
+  if(!max) return `<span class="mt-cache">Off${used?` · ${esc(fmtBytes(used))} still stored, cleared on the next sweep`:""}</span>`;
+  const pct=Math.min(100,Math.round(used/(max*1024*1024*1024)*1000)/10);
+  return `<span class="mt-cache"><span class="mt-bar" role="img" aria-label="${pct}% of the budget used"><i style="width:${pct}%"></i></span>${esc(`${fmtBytes(used)||"0 B"} of ${max} GB used`)}</span>`;
+}
+function maintStoreSize(settings){
+  const fp=(settings.subtitle_store||{}).footprint;
+  return fp?`${fmtBytes(fp.bytes)||"0 B"} · ${maintPlural(fp.directories,"file")}`:"Size not measured yet";
+}
+function maintDvTools(dv){
+  const c=dv&&dv.capabilities;
+  if(!c) return "";
+  return c.available?`<span class="good">Conversion tools available</span>`
+    :`<span class="bad">Conversion tools unavailable: ${esc(c.reason||"dovi_tool or mkvmerge is unavailable")}</span>`;
+}
+function maintenanceBody(saved,dv,readiness,info){
+  // A change still being saved shows as made (and its control stays
+  // disabled) when another row's save repaints the list.
+  const settings={...saved,...MAINT_UI.pending};
+  const runs=(info&&info.runs)||{}, self=info&&info.node_id;
+  const windows=!!(info&&info.platform==="windows");
+  const subsrcOn=settings.subtitle_stored_sources!==false;
+  const rows=[
+    maintGroup("Scheduled jobs"),
+    maintRow({name:"Retry unreadable files",what:"Re-probe files that were scanned without codec or duration.",field:"probe_retry_mins",
+      control:maintSelect("probe_retry_mins",RETRY_EVERY,settings.probe_retry_mins,"Retry unreadable files"),
+      run:"probe_retry",status:maintJobStatus("probe_retry",runs.probe_retry,Number(settings.probe_retry_mins)>0,self),action:maintRunButton("probe_retry")}),
+    maintRow({name:"Retry missing artwork",what:"Re-fetch posters a provider matched but never delivered.",field:"artwork_retry_mins",
+      control:maintSelect("artwork_retry_mins",ART_EVERY,settings.artwork_retry_mins,"Retry missing artwork"),
+      run:"artwork_retry",status:maintJobStatus("artwork_retry",runs.artwork_retry,Number(settings.artwork_retry_mins)>0,self),action:maintRunButton("artwork_retry")}),
+    maintRow({name:"Clean transcode cache",what:"Delete working folders a crash or reboot left behind.",field:"transcode_cleanup_mins",
+      control:maintSelect("transcode_cleanup_mins",CLEAN_EVERY,settings.transcode_cleanup_mins,"Clean transcode cache"),
+      run:"transcode_cleanup",status:maintJobStatus("transcode_cleanup",runs.transcode_cleanup,Number(settings.transcode_cleanup_mins)>0,self),action:maintRunButton("transcode_cleanup")}),
+    maintRow({name:"Scan libraries at startup",what:"Runs about 30 seconds after the server starts.",field:"scan_on_startup",
+      control:maintSwitch("scan_on_startup",!!settings.scan_on_startup,"Scan libraries at startup"),
+      run:"scan_on_startup",status:maintJobStatus("scan_on_startup",runs.scan_on_startup,!!settings.scan_on_startup,self)}),
+    maintGroup("Playback cache",maintCacheLine(settings)),
+    maintRow({name:"Disk budget",what:"Shared by renditions, pre-transcodes, subtitles and temporary output.",field:"cache_max_gb",
+      control:maintSelect("cache_max_gb",CACHE_SIZES.map(n=>[n,n?`${n} GB`:"Off"]),settings.cache_max_gb,"Playback cache disk budget"),
+      status:Number(settings.cache_max_gb)?"Oldest unused files are removed first":"Nothing new is cached"}),
+    maintRow({name:"Prepare titles ahead of time",what:"Encodes 4K, HDR and HEVC titles early. Yields when someone presses play.",field:"cache_produce_mins",
+      control:maintSelect("cache_produce_mins",PRODUCE_EVERY,settings.cache_produce_mins,"Prepare titles ahead of time"),
+      run:"cache_produce",status:maintJobStatus("cache_produce",runs.cache_produce,Number(settings.cache_produce_mins)>0,self),
+      action:`<button class="ghost sm" type="button" onclick="location.hash='#/activity'">Activity →</button>`}),
+    maintRow({id:"subsrccard",name:"Keep PGS subtitle tracks",what:"Saved while a file is indexed, so subtitles never read the whole file again.",field:"subtitle_stored_sources",
+      control:maintSwitch("subtitle_stored_sources",subsrcOn,"Keep PGS subtitle tracks"),
+      statusId:"subsrcstore",status:`${esc(maintStoreSize(settings))} · ${maintChecksLink("subsrc",readiness)}`}),
+    maintChecksDrawer("subsrc",readiness),
+    maintRow({name:"Keep playback measurements",what:"Feeds the Playback summary on System. Stored on this node only.",field:"telemetry_retain_days",
+      control:maintSelect("telemetry_retain_days",TELEMETRY_DAYS,settings.telemetry_retain_days,"Keep playback measurements")}),
+    maintGroup("Dolby Vision conversion",maintDvTools(dv)),
+    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig.",field:"dv_disk_keep_original",
+      control:maintSwitch("dv_disk_keep_original",!!settings.dv_disk_keep_original,"Keep the Profile 7 original")}),
+    maintRow({id:"dv-parallel-row",name:"Files converted at once",what:"On this node. A file is never converted by two nodes.",field:"dv_disk_convert_parallel",
+      control:maintSelect("dv_disk_convert_parallel",[1,2,3,4,5,6,7,8].map(n=>[n,String(n)]),settings.dv_disk_convert_parallel||1,"Files converted at once"),
+      statusId:"dv-recovery-guards",status:dvRecoveryGuardsHtml(dv),action:`<button class="ghost sm" type="button" onclick="location.hash='#/settings/libraries'">Libraries →</button>`}),
+    dvOrphanRowsHtml(dv),
+  ];
+  if(windows) rows.push(
+    maintRow({name:"Allow permanent conversion on Windows",what:"Converts Profile 7 files to a verified Profile 8.1 replacement.",field:"dolby_vision_convert",
+      control:maintSwitch("dolby_vision_convert",!!settings.dolby_vision_convert,"Allow permanent conversion on Windows"),
+      status:maintChecksLink("win",readiness)}),
+    maintChecksDrawer("win",readiness));
+  return `<section class="mt-list"><table class="mt"><colgroup><col style="width:42%"><col style="width:17%"><col style="width:29%"><col style="width:12%"></colgroup>
+    <thead><tr><th>Setting</th><th>Set to</th><th>Status</th><th class="mt-act">Run now</th></tr></thead><tbody>${rows.join("")}</tbody></table></section>`;
+}
+function maintenancePanel(settings,dv,readiness,info){
+  if(!ME||!ME.is_admin||!settings) return '';
+  const node=info&&(info.hostname||info.node_id);
+  return `${setHead("Maintenance","Background work this server does on its own. Changes save as you make them.",node?`<span class="mt-node">Settings for <b>${esc(node)}</b> (this node)</span>`:"")}
+    <div id="maintenance-list">${maintenanceBody(settings,dv,readiness,info)}</div>`;
+}
+// Repaint the list in place; the open tables and save feedback live in
+// MAINT_UI, so they come back as they were, and focus returns to its control.
+function repaintMaintenance(){
+  const mount=document.getElementById("maintenance-list");
+  if(!mount||!SETTINGS_DATA.settings) return;
+  const focused=document.activeElement&&mount.contains(document.activeElement)?document.activeElement.id:null;
+  mount.innerHTML=maintenanceBody(SETTINGS_DATA.settings,SETTINGS_DATA.dvConversions,SETTINGS_DATA.developerReadiness||DEVELOPER_READINESS,SETTINGS_DATA.maintenance);
+  if(focused){ const el=document.getElementById(focused); if(el&&el.focus) el.focus(); }
+}
+// Save one setting the moment it changes. A refusal puts the control back to
+// the saved value and says why on the row.
+async function saveMaintenanceSetting(control){
+  const field=control.dataset.field, spec=MAINT_FIELDS[field];
+  if(!spec) return;
+  const value=control.type==="checkbox"?control.checked:spec.num?Number(control.value):control.value;
+  control.disabled=true;
+  MAINT_UI.pending[field]=value;
+  clearTimeout(MAINT_UI.feedback[field]&&MAINT_UI.feedback[field].timer);
   try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      telemetry_retain_days:Number(document.getElementById("telemetry-retain").value)}}));
-    toast("Playback telemetry saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+    const saved=await api("/settings",{method:"PUT",body:{[field]:value}});
+    // Take only this field from the answer: a save that finished earlier but
+    // answered later must not put another row's older value back.
+    cacheSettings({...SETTINGS_DATA.settings,[field]:saved[field]});
+    const snapshot=SETTINGS_DATA.dvConversions;
+    if(snapshot&&field==="dv_disk_keep_original") snapshot.keep_original=saved.dv_disk_keep_original;
+    if(snapshot&&field==="dv_disk_convert_parallel") snapshot.parallel=saved.dv_disk_convert_parallel;
+    const timer=setTimeout(()=>{ delete MAINT_UI.feedback[field]; const node=document.querySelector(`[data-mfeedback="${field}"]`); if(node){ node.textContent=""; node.className="mt-save"; } },2500);
+    MAINT_UI.feedback[field]={ok:true,text:"Saved",timer};
+  }catch(e){
+    MAINT_UI.feedback[field]={ok:false,text:`Not saved: ${e.message||"the server refused the change"}`};
+  }
+  delete MAINT_UI.pending[field];
+  control.disabled=false;
+  // Drawn from the saved settings, so a refused change is undone here too.
+  repaintMaintenance();
 }
-async function saveMaintenance(btn){
+async function runMaintenanceJob(job,btn){
   btn.disabled=true;
+  delete MAINT_UI.runError[job];
   try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      probe_retry_mins:Number(document.getElementById("job-probe").value),
-      artwork_retry_mins:Number(document.getElementById("job-art").value),
-      transcode_cleanup_mins:Number(document.getElementById("job-clean").value),
-      scan_on_startup:document.getElementById("job-boot").checked}}));
-    toast("Maintenance schedule saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+    const run=await api(`/maintenance/jobs/${job}/run`,{method:"POST"});
+    const info=SETTINGS_DATA.maintenance||(SETTINGS_DATA.maintenance={runs:{}});
+    info.runs=info.runs||{};
+    info.runs[job]=run;
+    MAINT_UI.pollAt=Date.now()+MAINT_POLL_MS;
+    repaintMaintenance();
+  }catch(e){
+    MAINT_UI.runError[job]=e.message||"Couldn't start it";
+    repaintMaintenance();
+  }
 }
-async function savePrecache(btn){
-  btn.disabled=true;
-  try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      cache_produce_mins:Number(document.getElementById("cache-produce").value),
-      cache_max_gb:Number(document.getElementById("cache-gb").value)}}));
-    toast("Pre-transcoding saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+// The settings tick: while any run is open, read the records again and
+// repaint the Status and Run now cells only.
+async function refreshMaintenanceRuns(){
+  MAINT_UI.pollAt=Date.now()+MAINT_POLL_MS;
+  const info=await api("/maintenance");
+  SETTINGS_DATA.maintenance=info; SETTINGS_LOADED.add("maintenance");
+  const settings=SETTINGS_DATA.settings||{};
+  const on={probe_retry:Number(settings.probe_retry_mins)>0,artwork_retry:Number(settings.artwork_retry_mins)>0,
+    transcode_cleanup:Number(settings.transcode_cleanup_mins)>0,scan_on_startup:!!settings.scan_on_startup,cache_produce:Number(settings.cache_produce_mins)>0};
+  document.querySelectorAll("[data-mrun]").forEach(cell=>{ const job=cell.dataset.mrun; cell.innerHTML=maintJobStatus(job,info.runs[job],on[job],info.node_id); });
+  document.querySelectorAll("[data-mrun-button]").forEach(button=>{ button.outerHTML=maintRunButton(button.dataset.mrunButton); });
+  return info;
 }
 function dvProgressText(progress){
   if(!progress) return "No eligible files found";
@@ -345,8 +567,7 @@ function paintDvConversionProgress(snapshot){
     const mount=document.getElementById(`dv-progress-${library.id}`);
     if(mount) mount.textContent=unavailable?`Unavailable: ${reason}`:dvProgressText(snapshot.progress_by_library&&snapshot.progress_by_library[String(library.id)]);
   }
-  const recovery=document.getElementById("dv-recovery-guards");
-  if(recovery) recovery.innerHTML=dvRecoveryGuardsHtml(snapshot);
+  paintMaintenanceDv(snapshot);
 }
 function noteDvLibraryQueueResult(id,result){
   const queued=Math.max(0,Number(result&&result.queued||0));
@@ -373,55 +594,6 @@ async function convertDvLibrary(id,btn){
     renderSettings();
   }catch(e){ toast(e.message||"Couldn't queue Dolby Vision conversion"); }
   finally{ btn.disabled=false; }
-}
-async function saveDvDiskSettings(btn){
-  btn.disabled=true;
-  try{
-    const saved=await api("/settings",{method:"PUT",body:{
-      dv_disk_keep_original:document.getElementById("dv-keep-original").checked,
-      dv_disk_convert_parallel:Number(document.getElementById("dv-parallel").value)}});
-    cacheSettings(saved);
-    const snapshot=SETTINGS_DATA.dvConversions;
-    if(snapshot){
-      snapshot.keep_original=saved.dv_disk_keep_original;
-      snapshot.parallel=saved.dv_disk_convert_parallel;
-    }
-    toast("Dolby Vision conversion settings saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save Dolby Vision settings"); btn.disabled=false; }
-}
-function dvRecoveryGuardsHtml(dv){
-  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
-  const pending=Number(summary.intent||0)+Number(summary.guard_removed||0);
-  const orphaned=Math.max(0,Number(summary.orphaned||0));
-  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
-  // The server supplies these from one Store snapshot. Keep the renderer
-  // fail-visible as well: a future projection regression must never hide a
-  // concrete recovery record merely because its count disagrees.
-  const visibleOrphaned=Math.max(orphaned,orphans.length);
-  const orphanRows=orphans.map(guard=>`<li><b>${esc(guard.state||"unknown")}</b> · former source <code>${esc(guard.source_path||"unknown")}</code><br>
-      <span class="muted">Recorded recovery path <code>${esc(guard.recovery_path||"unknown")}</code> · guard <code>${esc(guard.guard_id||"unknown")}</code></span></li>`).join("");
-  const orphanList=visibleOrphaned?`<details open><summary>Review orphaned recovery records (${visibleOrphaned})</summary>
-      <p class="hint">An orphan no longer belongs to a conversion row. Leave its recorded path alone while the recovery worker automatically verifies and retires it; deleting it manually can remove the last verified link.</p>
-      ${orphanRows?`<ul>${orphanRows}</ul>`:`<div class="problem">The orphan count is non-zero, but this bounded snapshot returned no records.</div>`}
-      ${guards.orphans_truncated?`<div class="muted">Showing ${orphans.length} of ${visibleOrphaned} orphaned records in this bounded snapshot.</div>`:""}</details>`
-    :`<div class="hint">No orphaned recovery records.</div>`;
-  return `<h3 class="section">Recovery guard lifecycle</h3>
-    <div aria-live="polite"><b>${Number(summary.active||0)}</b> active guards · <b>${pending}</b> transitions pending · ${Number(summary.intent||0)} recording · ${Number(summary.guard_removed||0)} awaiting scratch cleanup · ${Number(summary.scratch_removed||0)} ready for ledger retirement</div>
-    ${orphanList}`;
-}
-function dvDiskPanel(settings,dv){
-  const capabilities=dv&&dv.capabilities;
-  const reason=capabilities&&!capabilities.available?capabilities.reason:"";
-  const pill=capabilities?(capabilities.available?`<span class="pill ok">tools available</span>`:`<span class="pill bad">conversion unavailable</span>`):"";
-  return setCard(`${cardHead("Dolby Vision on disk","Profile 7 files are copied to a verified Profile 8.1 replacement before their public path changes. Each library's mode is set from its row in Libraries.",pill)}
-    ${reason?`<div class="setwarn">⚠ <b>Conversion unavailable.</b> ${esc(reason)}</div>`:""}
-    ${togRow("dv-keep-original","Keep the Profile 7 original as <code>.p7.orig</code>","Safest, and on by default.",settings&&settings.dv_disk_keep_original)}
-    <div class="setfields">
-      <label class="schedpair" for="dv-parallel">Parallel files on this node <select id="dv-parallel" class="every">${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}"${Number(settings&&settings.dv_disk_convert_parallel||1)===n?' selected':''}>${n}</option>`).join("")}</select></label>
-    </div>
-    <div class="hint">Each file is leased cluster-wide, while parallelism limits work on this node.</div>
-    <div id="dv-recovery-guards">${dvRecoveryGuardsHtml(dv)}</div>
-    <div class="setfoot"><button class="primary sm" disabled aria-label="Save Dolby Vision conversion settings" onclick="saveDvDiskSettings(this)">Save</button><span class="setstate">Saved</span></div>`);
 }
 function libRow(l,status,dv){
   const paths=(l.paths||[]).map(p=>`<span class="pathchip">${esc(p)}</span>`).join(" ")||'<span class="muted">—</span>';
@@ -819,71 +991,574 @@ function metadataPanel(settings,readiness){
 // calendar seam; both are the opposite direction of the Metadata providers,
 // which is why they no longer share a page with them.
 function integrationsPanel(settings,trakt){
-  return `${setHead("Integrations","Other services plurx talks to.")}${apiTokenCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
+  return `${setHead("Integrations","Other services plurx talks to.")}${accessTokensCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
 }
 
-function apiTokenCard(){
-  return `<section class="card" id="cinema-api-tokens">
-    ${cardHead("Cinema API access tokens","Give another application access to the Cinema API.")}
-    <div style="padding:16px">
-      <form onsubmit="event.preventDefault();generateApiToken(this)">
-        <label for="cinema-token-name">Token name</label>
-        <input id="cinema-token-name" name="tokenName" placeholder="e.g. Curator" required autocomplete="off">
-        <fieldset><legend>Permissions</legend>
-          <div><label class="chk"><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label></div>
-          <div><label class="chk"><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label></div>
-          <div><label class="chk"><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label></div>
-        </fieldset>
-        <button type="submit" class="sm">Generate token</button>
-        <p role="status"></p>
-      </form>
-      <div class="token-result" hidden>
-        <label>API access token · copy it now. Cinema shows it once.
-          <input readonly autocomplete="off" spellcheck="false" onclick="this.select()">
-        </label>
-        <button class="ghost sm" onclick="dismissApiToken(this)">Done</button>
-      </div>
-    </div></section>`;
+// ---- Access tokens -----------------------------------------------------------
+// Every credential that can call the Cinema API on someone's behalf, in one
+// card: personal access tokens, API keys, app connections, node join tokens and
+// sign-ins. The Integrations section keeps this mount across its repaints
+// (SETTINGS_KEPT_MOUNTS), so the section draws only a stable shell; the card
+// fills itself from GET /access-tokens and repaints its own parts from
+// ACCESS_TOKENS. A secret lives in that state only while its panel is open,
+// and a fresh visit to the section starts over without it.
+const TOK_KINDS={
+  access:{label:"Personal access tokens",one:"Personal access token",blurb:"Act as the account that made them, with everything it may do."},
+  key:{label:"API keys",one:"API key",blurb:"For another application. Limited to the permissions ticked."},
+  app:{label:"App connections",one:"App connection",blurb:"Applications that sign people in with their Cinema account."},
+  join:{label:"Node join tokens",one:"Node join token",blurb:"Admit one new node to this cluster. Single use."},
+  signin:{label:"Sign-ins",one:"Sign-in",blurb:"Issued when someone signs in on a device. Listed so they can be revoked."},
+};
+const TOK_ORDER=["access","key","app","join","signin"];
+const TOK_TYPES=[
+  ["access","Personal access token","Acts as you, with everything your account may do: the whole API for an admin. For development sessions, scripts and the <code>plurxd</code> command line."],
+  ["key","API key","For another application such as Curator. It can do only what you tick and can never act as a person."],
+  ["app","App connection","Lets an application sign people in with their Cinema account. Used by Curator household requests."],
+  ["join","Node join token","Admits one new node to this cluster. Works once and lasts minutes."],
+];
+// [scope, row label, permission, what it allows, ticked on a new key]
+const TOK_SCOPES=[
+  ["scan:trigger","Trigger scans","Trigger library scans","tell Cinema a file has landed",true],
+  ["status:read","Read scan status","Read scan status","the progress of any scan request",true],
+  ["playback:read","Read playback devices","Read playback devices","what every account's devices can play",false],
+];
+// Values are days, "date" or "never".
+const TOK_EXPIRY={
+  access:[["1","After 1 day"],["7","After 7 days"],["30","After 30 days"],["90","After 90 days"],["date","On a date…"],["never","Never"]],
+  key:[["never","Never"],["30","After 30 days"],["90","After 90 days"],["365","After 1 year"],["date","On a date…"]],
+};
+const TOK_VIA={jellyfin:"Jellyfin compatibility",playback_handoff:"Open in Player"};
+function tokFresh(){
+  return {data:null,rows:[],filter:"all",query:"",open:null,confirm:null,edit:null,panel:"",secret:null,seq:0};
 }
-
-async function generateApiToken(form){
-  const button=form.querySelector('button[type="submit"]');
-  if(button.disabled)return;
-  const data=new FormData(form);
-  const name=String(data.get("tokenName")||"").trim(),scopes=data.getAll("scope");
-  const status=form.querySelector('[role="status"]');
-  if(!name||!scopes.length){
-    status.textContent=!name?"Enter a token name.":"Select at least one permission.";
+let ACCESS_TOKENS=tokFresh();
+// A just-made secret is bearer material: drop it on the same exits that drop a
+// minted join token (leaving Settings, switching section, a reset), so it
+// lives only while its panel is on screen.
+function forgetAccessTokenSecret(){
+  ACCESS_TOKENS.secret=null;
+  if(ACCESS_TOKENS.panel==="secret") ACCESS_TOKENS.panel="";
+}
+function accessTokensCard(){
+  const generate=`<button class="primary sm" data-generate-open disabled>Generate token</button>`;
+  return `<section class="card tok-card" id="cinema-api-tokens" data-state="loading" onclick="tokClick(event)" oninput="tokInput(event)" onchange="tokChange(event)">${cardHead("Access tokens","Everything that can call the Cinema API on someone's behalf. Secrets are shown once, when they are made; after that only a fingerprint is kept.",generate)}<div data-panel-slot></div><div data-tok-body><div class="empty">Loading access tokens…</div></div></section>`;
+}
+// Called after every Integrations paint. A kept card (ready, or showing its
+// error) is left exactly as it was; only a freshly drawn shell loads.
+function accessTokensMount(){
+  const mount=tokMount();
+  if(!mount||mount.dataset.state!=="loading") return;
+  const seq=ACCESS_TOKENS.seq;
+  ACCESS_TOKENS=tokFresh(); ACCESS_TOKENS.seq=seq;
+  return tokLoad();
+}
+function tokMount(){ return document.getElementById("cinema-api-tokens"); }
+function tokEl(id){ return /** @type {HTMLInputElement|null} */(document.getElementById(id)); }
+async function tokLoad(){
+  const generation=PAGE_RENDER_GENERATION, seq=++ACCESS_TOKENS.seq;
+  try{
+    const data=await api("/access-tokens");
+    if(seq!==ACCESS_TOKENS.seq||!settingsCurrent(generation,"integrations")) return;
+    const mount=tokMount(); if(!mount) return;
+    ACCESS_TOKENS.data=data; ACCESS_TOKENS.rows=tokRows(data);
+    const kinds=new Set(ACCESS_TOKENS.rows.map(r=>r.kind));
+    if(ACCESS_TOKENS.filter!=="all"&&!kinds.has(ACCESS_TOKENS.filter)) ACCESS_TOKENS.filter="all";
+    if(ACCESS_TOKENS.open&&!tokRow(ACCESS_TOKENS.open)){ ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null; }
+    mount.dataset.state="ready";
+    tokPaintList(); tokPaintPanel();
+  }catch(error){
+    if(error&&error.status===401) return;
+    if(seq!==ACCESS_TOKENS.seq||!settingsCurrent(generation,"integrations")) return;
+    const mount=tokMount(); if(!mount) return;
+    const message=error&&error.message||"request failed";
+    if(ACCESS_TOKENS.data){ toast(`Access tokens could not be refreshed: ${message}`); return; }
+    mount.dataset.state="error";
+    const body=mount.querySelector("[data-tok-body]");
+    if(body) body.innerHTML=`<div class="empty">Access tokens are unavailable: ${esc(message)}<div style="margin-top:12px"><button class="ghost sm" data-retry>Retry</button></div></div>`;
+  }
+}
+// ---- the rows ----------------------------------------------------------------
+function tokDate(at){ return new Date(at*1000).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"}); }
+function tokDay(at,now){
+  const same=new Date(at*1000).getFullYear()===new Date(now*1000).getFullYear();
+  return new Date(at*1000).toLocaleDateString("en-GB",same?{day:"numeric",month:"short"}:{day:"numeric",month:"short",year:"numeric"});
+}
+function tokAgo(at,now){
+  if(at==null) return "Not used yet";
+  const s=Math.max(0,now-at);
+  if(s<90) return "just now";
+  if(s<3600) return `${Math.round(s/60)} min ago`;
+  if(s<86400) return `${Math.round(s/3600)} h ago`;
+  if(s<172800) return "yesterday";
+  if(s<30*86400) return `${Math.floor(s/86400)} days ago`;
+  return tokDate(at);
+}
+function tokMade(at,now){ return now-at<86400?tokAgo(at,now):tokDate(at); }
+function tokUntil(at,now){
+  const s=at-now;
+  if(s<3600) return `in ${Math.max(1,Math.round(s/60))} min`;
+  if(s<86400){ const h=Math.floor(s/3600),m=Math.round(s%3600/60); return m?`in ${h} h ${m} min`:`in ${h} h`; }
+  if(s<172800) return "tomorrow";
+  return `in ${Math.round(s/86400)} days`;
+}
+// When a dated credential ends: "Never", "in 41 days", or "Expired 2 Dec".
+function tokEnd(at,now,expired,warnWithin){
+  if(at==null) return {expires:"Never",expiresAt:""};
+  if(expired||at<=now) return {expires:`Expired ${tokDay(at,now)}`,expiresAt:tokDate(at),state:"expired"};
+  return {expires:tokUntil(at,now),expiresAt:tokDate(at),tone:at-now<warnWithin?"warn":""};
+}
+function tokDays(n){ return `${n} day${n===1?"":"s"}`; }
+function tokSignInEnd(s,now,idle){
+  const fixed=s.expires_at!=null, end=s.ends_at??s.expires_at??null;
+  if(s.expired) return {state:"expired",expiresAt:end!=null?tokDate(end):"",
+    expires:fixed?`Expired ${tokDay(end,now)}`:idle?`Signed out · unused ${tokDays(idle)}`:"Signed out"};
+  if(fixed) return {expires:tokUntil(end,now),expiresAt:tokDate(end)};
+  if(idle) return {expires:`${tokDays(idle)} after last use`,expiresAt:""};
+  if(end!=null) return {expires:tokUntil(end,now),expiresAt:tokDate(end)};
+  return {expires:"Never",expiresAt:""};
+}
+const tokRole=admin=>admin?"admin":"user";
+function tokRows(d){
+  const now=d.now, me=ME&&ME.id, idle=d.sign_in_idle_days??null, rows=[];
+  for(const t of d.personal_access_tokens||[]) rows.push({id:`access:${t.fingerprint}`,kind:"access",raw:t,name:t.name,fp:t.fingerprint,
+    access:`${t.username} · ${tokRole(t.is_admin)}`,created:tokMade(t.created_at,now),by:t.username,used:tokAgo(t.last_used_at,now),
+    own:t.user_id===me,...tokEnd(t.expires_at,now,t.expired,172800)});
+  for(const k of d.api_keys||[]){
+    const end=tokEnd(k.expires_at,now,false,172800);
+    rows.push({id:`key:${k.id}`,kind:"key",raw:k,name:k.name,fp:String(k.id),
+      access:(k.scopes||[]).map(s=>(TOK_SCOPES.find(row=>row[0]===s)||[s,s])[1]).join(" · "),scopes:k.scopes||[],
+      created:tokMade(k.created_at,now),used:tokAgo(k.last_used_at,now),...end,state:end.state||(k.disabled?"disabled":undefined)});
+  }
+  for(const c of d.app_connections||[]) rows.push({id:`app:${c.id}`,kind:"app",raw:c,name:c.name,fp:c.id,
+    access:"Sign-in for household requests",redirect:c.redirect,used:`${c.people} ${c.people===1?"person":"people"} connected`,expires:"Never",expiresAt:""});
+  for(const j of d.join_tokens||[]){
+    const made=Math.floor((j.created_at_ms??j.created_at)/1000), ends=Math.floor((j.expires_at_ms??j.expires_at)/1000);
+    const role=j.role==="learner"?"learner":"voter";
+    rows.push({id:`join:${j.fingerprint}`,kind:"join",raw:j,name:`${role==="learner"?"Learner":"Voter"} · node ${j.raft_id}`,fp:j.fingerprint,
+      access:`Join this cluster as a ${role}`,created:tokMade(made,now),used:"Not used yet",...tokEnd(ends,now,false,900)});
+  }
+  for(const s of d.sign_ins||[]){
+    const handoff=s.kind==="playback_handoff";
+    rows.push({id:`signin:${s.user_id}:${s.fingerprint}`,kind:"signin",raw:s,name:handoff?"Playback handoff":s.device||"Unknown device",fp:s.fingerprint,
+      access:`${s.username} · ${handoff?"one file":tokRole(s.is_admin)}`,via:TOK_VIA[s.kind]||"",created:tokMade(s.created_at,now),
+      used:tokAgo(s.last_seen_at,now),here:!!s.current,...tokSignInEnd(s,now,idle)});
+  }
+  return rows;
+}
+function tokRow(id){ return ACCESS_TOKENS.rows.find(r=>r.id===id)||null; }
+// ---- the list ----------------------------------------------------------------
+function tokStatePill(r){
+  return r.state==="expired"?`<span class="pill warn">expired</span>`:r.state==="disabled"?`<span class="pill">disabled</span>`:r.here?`<span class="pill ok">this browser</span>`:"";
+}
+function tokActions(r){
+  const id=esc(r.id);
+  if(r.kind==="signin") return r.here?`<button class="ghost sm" data-signout>Sign out</button>`:`<button class="danger sm" data-revoke="${id}">Revoke</button>`;
+  if(r.state==="expired") return `<button class="ghost sm" data-remove="${id}">Remove</button>`;
+  return `<button class="ghost sm" data-open="${id}">Manage</button>`;
+}
+// What may be changed: everything for your own token, key or connection;
+// another account's personal token can only be revoked.
+function tokCan(r){
+  const mine=r.kind!=="access"||r.own;
+  return {rename:mine&&["access","key","app"].includes(r.kind),expiry:mine&&["access","key"].includes(r.kind),
+    scopes:r.kind==="key",toggle:r.kind==="key",replace:mine&&["access","key","app"].includes(r.kind)};
+}
+function tokScopeBoxes(prefix,ticked){
+  return `<fieldset class="tok-scopes"><legend>Permissions</legend>${TOK_SCOPES.map(([scope,,label,note],i)=>
+    `<label class="chk"><input type="checkbox" id="${prefix}-${i}" value="${scope}"${ticked(scope)?" checked":""}><span>${label}<small><code>${scope}</code> · ${note}</small></span></label>`).join("")}</fieldset>`;
+}
+function tokSel(id,label,options,value,extra){
+  return `<div><label for="${id}">${label}</label><select id="${id}">${options.map(([v,text])=>`<option value="${v}"${v===value?" selected":""}>${esc(text)}</option>`).join("")}</select>${extra||""}</div>`;
+}
+function tokExpirySel(id,label,kind,value,date){
+  return tokSel(id,label,TOK_EXPIRY[kind],value,`<input type="date" id="${id}-date" aria-label="End date" value="${esc(date||"")}"${value==="date"?"":" hidden"}>`);
+}
+function tokTxt(id,label,value,placeholder,wide){
+  return `<div${wide?' class="tok-wide"':""}><label for="${id}">${label}</label><input id="${id}" value="${esc(value||"")}" placeholder="${esc(placeholder||"")}" autocomplete="off"></div>`;
+}
+function tokIsoDate(at){
+  const d=new Date(at*1000);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+function tokEditor(r,edit){
+  const raw=r.raw, foot=label=>`<div class="err" id="tk-ed-err" role="alert"></div><div class="row tok-tools"><button class="primary sm" data-save="${edit}">${label}</button><button class="ghost sm" data-edit-cancel>Cancel</button></div>`;
+  if(edit==="rename") return `<div class="setfields tok-edit">${tokTxt("tk-ed-name","Name",r.name,"",true)}</div>${foot("Save name")}`;
+  if(edit==="expiry"){
+    const at=raw.expires_at;
+    // Making a token last longer is as good as minting it again, so the
+    // server asks for the password then; shortening needs none.
+    const password=r.kind==="access"&&at!=null?`<div><label for="tk-ed-pw">Your password</label><input id="tk-ed-pw" type="password" autocomplete="current-password"><div class="hint">Needed only to make it last longer.</div></div>`:"";
+    return `<div class="setfields tok-edit">${tokExpirySel("tk-ed-exp","Expires",r.kind,at==null?"never":"date",at==null?"":tokIsoDate(at))}${password}</div>${foot("Save expiry")}`;
+  }
+  if(edit==="scopes") return `${tokScopeBoxes("tk-ed-scope",scope=>(r.scopes||[]).includes(scope))}${foot("Save permissions")}`;
+  const noun=TOK_KINDS[r.kind].one.toLowerCase();
+  const password=r.kind==="access"?`<div class="setfields"><div><label for="tk-ed-pw">Your password</label><input id="tk-ed-pw" type="password" autocomplete="current-password"></div></div>`:"";
+  return `<div class="tok-confirm" role="alertdialog"><b>Replace the secret of “${esc(r.name)}”?</b><span>Cinema issues a new secret and the old one stops working on its next request. Update everything that uses this ${noun}.</span>${password}<div class="err" id="tk-ed-err" role="alert"></div><span class="row"><button class="primary sm" data-save="replace">Replace secret</button><button class="ghost sm" data-edit-cancel>Keep it</button></span></div>`;
+}
+function tokDrawer(r,confirm,edit){
+  const facts=[["Type",TOK_KINDS[r.kind].one+(r.via?` · ${esc(r.via)}`:"")],
+    [r.kind==="key"?"Key ID":r.kind==="app"?"Client":"Fingerprint",`<code>${esc(r.fp)}</code>`],
+    r.created?["Created",`${esc(r.created)}${r.by?` by ${esc(r.by)}`:""}`]:null,
+    [r.kind==="app"?"In use":"Last used",esc(r.used)],
+    r.scopes?["Permissions",r.scopes.map(s=>`<code>${esc(s)}</code>`).join(" ")]:r.redirect?["Redirect",`<code>${esc(r.redirect)}</code>`]:["Acts as",esc(r.access)],
+    ["Expires",esc(r.expiresAt&&r.expires!=="Never"?`${r.expiresAt} (${r.expires})`:r.expires)]].filter(Boolean);
+  const kv=`<div class="tok-kv">${facts.map(([k,v])=>`<span>${k}</span><span>${v}</span>`).join("")}</div>`;
+  const noun=TOK_KINDS[r.kind].one.toLowerCase(), id=esc(r.id), can=tokCan(r);
+  const tools=confirm?`<div class="tok-confirm" role="alertdialog"><b>Revoke “${esc(r.name)}”?</b><span>Anything using this ${noun} stops working on its next request. This cannot be undone.</span><div class="err" id="tk-ed-err" role="alert"></div><span class="row"><button class="danger sm" data-confirm-revoke="${id}">Revoke ${noun}</button><button class="ghost sm" data-keep>Keep it</button></span></div>`
+    :edit?tokEditor(r,edit)
+    :`<div class="row tok-tools">${can.rename?`<button class="ghost sm" data-edit="rename">Rename</button>`:""}${can.expiry?`<button class="ghost sm" data-edit="expiry">Change expiry</button>`:""}${can.scopes?`<button class="ghost sm" data-edit="scopes">Edit permissions</button>`:""}${can.toggle?`<button class="ghost sm" data-toggle="${id}">${r.state==="disabled"?"Enable":"Disable"}</button>`:""}${can.replace?`<button class="ghost sm" data-edit="replace" title="Issues a new secret and ends the old one">Replace secret</button>`:""}<button class="danger sm" data-revoke="${id}">Revoke</button></div>`;
+  return `<tr class="setdrawer" data-kind="${r.kind}" data-drawer="${id}"><td colspan="5">${kv}${tools}</td></tr>`;
+}
+function tokRowHtml(r){
+  const s=ACCESS_TOKENS, open=s.open===r.id;
+  return `<tr class="tok-row${open?" setopen":""}${r.state?" tok-dim":""}" data-kind="${r.kind}" data-row="${esc(r.id)}">
+    <td class="tok-name" data-label="Name"><b>${esc(r.name)}</b> ${tokStatePill(r)}${r.via?`<small>${esc(r.via)}</small>`:""}</td>
+    <td data-label="Access">${esc(r.access)}</td>
+    <td class="muted" data-label="Last used">${esc(r.used)}</td>
+    <td class="${r.tone==="warn"?"tok-warn":"muted"}" data-label="Expires">${esc(r.expires)}</td>
+    <td class="rowactions"><div class="row" style="justify-content:flex-end">${tokActions(r)}</div></td></tr>${open?tokDrawer(r,s.confirm===r.id,s.edit):""}`;
+}
+function tokMatches(r,query){
+  if(!query) return true;
+  return [r.name,r.access,r.via,r.fp,r.used,r.expires].some(v=>String(v||"").toLowerCase().includes(query));
+}
+function tokFilterHtml(){
+  const s=ACCESS_TOKENS, rows=s.rows, count=k=>rows.filter(r=>r.kind===k).length;
+  const chip=(k,label,n)=>`<button class="tok-chip${s.filter===k?" on":""}" data-filter="${k}" aria-pressed="${s.filter===k}">${label} <span>${n}</span></button>`;
+  return `<div class="tok-filter" role="group" aria-label="Show">${chip("all","All",rows.length)}${TOK_ORDER.filter(k=>count(k)).map(k=>chip(k,TOK_KINDS[k].label,count(k))).join("")}<input class="tok-search" type="search" data-tok-search value="${esc(s.query)}" placeholder="Find by name, account or fingerprint" aria-label="Find a token"></div>`;
+}
+function tokTableHtml(){
+  const s=ACCESS_TOKENS, active=s.filter, query=s.query.trim().toLowerCase();
+  const body=TOK_ORDER.map(k=>{
+    const list=s.rows.filter(r=>r.kind===k&&(active==="all"||active===k)&&tokMatches(r,query));
+    if(!list.length) return "";
+    if(k==="signin"&&active==="all"&&!query&&list.length>1){
+      const accounts=new Set(list.map(r=>r.raw.user_id)).size, here=list.some(r=>r.here);
+      return `<tr class="tok-group tok-fold" data-kind="${k}"><td colspan="5"><div><b>${TOK_KINDS[k].label}</b><em>${list.length}</em><span>${list.length} devices signed in across ${accounts} account${accounts===1?"":"s"}${here?", including this browser":""}.</span> <button class="ghost sm" data-filter-go="signin">Show them</button></div></td></tr>`;
+    }
+    return `<tr class="tok-group" data-kind="${k}"><td colspan="5"><div><b>${TOK_KINDS[k].label}</b><em>${list.length}</em><span>${TOK_KINDS[k].blurb}</span></div></td></tr>${list.map(tokRowHtml).join("")}`;
+  }).join("")||`<tr><td colspan="5" class="muted">Nothing matches “${esc(s.query.trim())}”.</td></tr>`;
+  const idle=s.data&&s.data.sign_in_idle_days;
+  const foot=`<p class="hint tok-foot">${idle?`Sign-ins that go unused for ${tokDays(idle)} are signed out`:"Sign-ins stay signed in however long they go unused"} · <a href="#/settings/users/sign-ins">change in Users</a>. Access tokens and API keys follow their own expiry.</p>`;
+  return `<table class="tok-table"><thead><tr><th>Name</th><th>Access</th><th>Last used</th><th>Expires</th><th></th></tr></thead><tbody>${body}</tbody></table>${foot}`;
+}
+function tokBodyHtml(){
+  if(!ACCESS_TOKENS.rows.length) return `<div class="tok-empty"><b>No tokens yet.</b><span>Generate one for a development session, a script or another application.</span></div>`;
+  return `<div data-tok-filter>${tokFilterHtml()}</div><div data-tok-table>${tokTableHtml()}</div>`;
+}
+// ---- generating ----------------------------------------------------------------
+function tokPickHtml(){
+  const types=TOK_TYPES.filter(([k])=>k!=="join"||(ACCESS_TOKENS.data&&ACCESS_TOKENS.data.join_tokens!=null));
+  return `<div class="tok-panel" data-panel="pick"><div class="tok-panel-head"><b>What kind of token?</b><button class="ghost sm" data-cancel>Cancel</button></div>
+  <div class="tok-types">${types.map(([k,t,d])=>`<button class="tok-type" data-pick="${k}"><b>${t}</b><span>${d}</span></button>`).join("")}</div>
+  <p class="hint">Sharing invitations are created in <a href="#/settings/sharing">Sharing</a> and remotes are paired in <a href="#/settings/remotes">Remotes &amp; devices</a>; both are pairings between two devices, not tokens you paste somewhere.</p></div>`;
+}
+function tokFormHead(k){
+  return `<div class="tok-panel-head"><b>New ${TOK_TYPES.find(t=>t[0]===k)[1].replace(/^(Personal|App|Node)/,m=>m.toLowerCase())}</b><span class="row"><button class="ghost sm" data-back>Change type</button><button class="ghost sm" data-cancel>Cancel</button></span></div>`;
+}
+function tokFormFoot(label){
+  return `<div class="err" id="tk-err" role="alert"></div><div class="tok-panel-foot"><button class="primary sm" data-generate>${label}</button><span class="muted">The secret is shown once, on the next screen.</span></div>`;
+}
+function tokFormHtml(k){
+  if(k==="access") return `<div class="tok-panel" data-panel="access">${tokFormHead("access")}
+    <div class="setfields">${tokTxt("tk-name","Name","","What it is for")}
+    ${tokExpirySel("tk-exp","Expires","access","90","")}
+    <div><label for="tk-pw">Your password</label><input id="tk-pw" type="password" autocomplete="current-password"></div></div>
+    <p class="hint"><span class="tok-warn" id="tk-never" hidden>A token that never expires works until someone revokes it here. </span>Acts as <b>${esc(ME&&ME.username)} · ${tokRole(ME&&ME.is_admin)}</b> (you) and follows the account: demote or delete the account, or change its password, and the token ends. To make one for another account, sign in as that account.</p>${tokFormFoot("Generate token")}</div>`;
+  if(k==="key") return `<div class="tok-panel" data-panel="key">${tokFormHead("key")}
+    <div class="setfields">${tokTxt("tk-kname","Name","","e.g. Curator")}${tokExpirySel("tk-kexp","Expires","key","never","")}</div>
+    ${tokScopeBoxes("tk-scope",scope=>TOK_SCOPES.find(row=>row[0]===scope)[4])}${tokFormFoot("Generate API key")}</div>`;
+  if(k==="app") return `<div class="tok-panel" data-panel="app">${tokFormHead("app")}
+    <div class="setfields">${tokTxt("tk-aname","Application name","","e.g. Curator household requests")}${tokTxt("tk-redir","Where it returns people after sign-in","","https://…/api/v1/auth/cinema/callback",true)}</div>
+    <p class="hint">Must be an HTTPS address ending in <code>/api/v1/auth/cinema/callback</code>. Cinema gives you a client ID and a client secret to paste into the application.</p>${tokFormFoot("Create connection")}</div>`;
+  return `<div class="tok-panel" data-panel="join">${tokFormHead("join")}
+    <div class="setfields">${tokSel("tk-role","The new node joins as",[["voter","Voter · counts toward the majority"],["learner","Learner · follows without voting"]],"voter")}${tokSel("tk-ttl","Valid for",[["300","5 minutes"],["600","10 minutes"],["1800","30 minutes"],["3600","1 hour"]],"600")}</div>
+    <p class="hint">The new node reads it from its join token file on first start. It works once; until then it is listed below.</p>${tokFormFoot("Generate join token")}</div>`;
+}
+function tokCopyRow(label,value,multi){
+  return `<div class="tok-copy"><span>${label}</span>${multi?`<pre>${esc(value)}</pre>`:`<input readonly value="${esc(value)}" onclick="this.select()" spellcheck="false">`}<button class="ghost sm" data-copy>Copy</button></div>`;
+}
+function tokSecretHtml(s){
+  const ends=at=>at==null?"never expires":`expires ${tokDate(at)}`;
+  const once=`<p class="tok-once">Copy it now. Cinema keeps only a fingerprint and cannot show it again.</p>`;
+  const head=`<div class="tok-panel-head"><b>✓ ${esc(s.title)}</b></div>`;
+  const ways=rows=>`<details class="setdetails" open><summary>Ways to use it</summary><div class="setdetails-body">${rows}</div></details>`;
+  const foot=text=>`<div class="tok-panel-foot"><button class="primary sm" data-cancel>Done</button><span class="muted">${text}</span></div>`;
+  let body="";
+  if(s.kind==="access") body=`${once}${tokCopyRow("Token",s.secret)}${ways(
+    tokCopyRow("In a shell",`export PLURX_ADMIN_TOKEN=${s.secret}`)+
+    tokCopyRow("Check that it works",`curl -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" ${location.origin}/api/v1/me`,true)+
+    tokCopyRow("For the plurxd command line",`umask 077; printf %s "$PLURX_ADMIN_TOKEN" > ~/.plurx-admin-token\nexport PLURX_ADMIN_TOKEN_FILE=~/.plurx-admin-token`,true))}
+    ${foot(`Acts as ${esc(s.username)} · ${ends(s.expiresAt)} · fingerprint <code>${esc(s.fingerprint)}</code>`)}`;
+  else if(s.kind==="key") body=`${once}${tokCopyRow("API key",s.secret)}${ways(
+    tokCopyRow("In a shell",`export PLURX_API_KEY=${s.secret}`)+
+    tokCopyRow("As a request header",`X-Api-Key: ${s.secret}`))}
+    ${foot(`Can ${(s.scopes||[]).map(scope=>`<code>${esc(scope)}</code>`).join(" · ")} · ${ends(s.expiresAt)} · key ID <code>${esc(s.id)}</code>`)}`;
+  else if(s.kind==="app") body=`<p class="tok-once">Copy the client secret now. Cinema keeps only a digest and cannot show it again.</p>${tokCopyRow("Issuer",s.issuer)}${tokCopyRow("Client ID",s.clientId)}${tokCopyRow("Client secret",s.secret)}
+    ${foot(`Returns people to <code>${esc(s.redirect)}</code>`)}`;
+  else{
+    const mins=Math.max(0,Math.round((s.expiresMs-Date.now())/60000)), role=s.role==="learner"?"a non-voting read worker":"a voting member";
+    body=`<p class="tok-once">Copy it now. Cinema keeps only its digest and cannot show it again.</p>${tokCopyRow("Token",s.secret)}
+    <p class="hint">Until it is redeemed or expires it carries the complete authority to join a node to this cluster: treat it like a password, and do not paste it into a chat, an issue, or a shell transcript. It admits exactly one node as ${role}, Raft id ${esc(String(s.raftId))}.</p>
+    <p class="hint">On the new machine — a fresh data directory with no existing plurx database — save this into an owner-only file, point <code>cluster.join_token_file</code> at it, give that node its own reachable <code>cluster.advertise_host</code>, and start plurxd. It joins on its own and deletes the file once it has finished. Full runbook: docs/OPERATIONS.md.</p>
+    ${foot(`Joins as a ${s.role==="learner"?"learner":"voter"} · node ${esc(String(s.raftId))} · expires in about ${mins} min`)}`;
+  }
+  return `<div class="tok-panel tok-secret" data-panel="secret">${head}${body}</div>`;
+}
+function tokPanelHtml(){
+  const p=ACCESS_TOKENS.panel;
+  if(!p) return "";
+  if(p==="pick") return tokPickHtml();
+  if(p==="secret") return ACCESS_TOKENS.secret?tokSecretHtml(ACCESS_TOKENS.secret):"";
+  return tokFormHtml(p);
+}
+// ---- painting --------------------------------------------------------------------
+function tokPaintPanel(){
+  const mount=tokMount(); if(!mount) return;
+  const slot=mount.querySelector("[data-panel-slot]");
+  if(slot) slot.innerHTML=tokPanelHtml();
+  const open=/** @type {HTMLButtonElement|null} */(mount.querySelector("[data-generate-open]"));
+  if(open) open.disabled=!ACCESS_TOKENS.data||!!ACCESS_TOKENS.panel;
+}
+function tokPaintList(){
+  const mount=tokMount(); if(!mount) return;
+  const body=mount.querySelector("[data-tok-body]");
+  if(body) body.innerHTML=tokBodyHtml();
+}
+function tokPaintTable(){
+  const mount=tokMount(); if(!mount) return;
+  const table=mount.querySelector("[data-tok-table]");
+  if(table) table.innerHTML=tokTableHtml(); else tokPaintList();
+}
+function tokError(id,message){ const el=tokEl(id); if(el) el.textContent=message; }
+// "never" → null; a number of days or a picked date → Unix seconds, which the
+// server takes only between a minute from now and ten years out.
+function tokExpiryFrom(selectId){
+  const select=tokEl(selectId), choice=select?select.value:"never";
+  if(choice==="never") return {at:null};
+  const now=Math.floor(Date.now()/1000);
+  let at;
+  if(choice==="date"){
+    const raw=(tokEl(`${selectId}-date`)||{value:""}).value;
+    if(!raw) return {error:"Pick the date it ends."};
+    at=Math.floor(new Date(`${raw}T23:59:59`).getTime()/1000);
+  }else at=now+Number(choice)*86400;
+  if(!(at>=now+60)) return {error:"Pick an end date after today."};
+  if(at>now+3650*86400) return {error:"Pick an end date within ten years, or Never."};
+  return {at};
+}
+function tokTicked(prefix){
+  return TOK_SCOPES.map((row,i)=>tokEl(`${prefix}-${i}`)).filter(box=>box&&box.checked).map(box=>box.value);
+}
+function tokShowSecret(secret){
+  ACCESS_TOKENS.secret=secret; ACCESS_TOKENS.panel="secret";
+  tokPaintPanel();
+  const slot=tokMount()?.querySelector("[data-panel-slot]");
+  if(slot&&slot.scrollIntoView) slot.scrollIntoView({block:"nearest"});
+}
+async function tokGenerate(button){
+  const kind=ACCESS_TOKENS.panel, generation=PAGE_RENDER_GENERATION, value=id=>String((tokEl(id)||{value:""}).value||"").trim();
+  tokError("tk-err","");
+  let request;
+  if(kind==="access"){
+    const name=value("tk-name"), password=(tokEl("tk-pw")||{value:""}).value, end=tokExpiryFrom("tk-exp");
+    if(!name) return tokError("tk-err","Give it a name.");
+    if(end.error) return tokError("tk-err",end.error);
+    if(!password) return tokError("tk-err","Enter your password to confirm.");
+    request=async()=>{
+      const made=await api("/me/access-tokens",{method:"POST",body:{name,expires_at:end.at,password}});
+      return {kind,title:`Personal access token “${made.token.name}” created`,secret:made.secret,fingerprint:made.token.fingerprint,username:made.token.username,expiresAt:made.token.expires_at};
+    };
+  }else if(kind==="key"){
+    const name=value("tk-kname"), scopes=tokTicked("tk-scope"), end=tokExpiryFrom("tk-kexp");
+    if(!name) return tokError("tk-err","Give it a name.");
+    if(!scopes.length) return tokError("tk-err","Tick at least one permission.");
+    if(end.error) return tokError("tk-err",end.error);
+    request=async()=>{
+      // One request: the server writes the key and its end date together,
+      // so a key never exists without the end it was made with.
+      const made=await api("/keys",{method:"POST",body:end.at!=null?{name,scopes,expires_at:end.at}:{name,scopes}});
+      return {kind,title:`API key “${made.name}” created`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt:made.expires_at??null};
+    };
+  }else if(kind==="app"){
+    const name=value("tk-aname"), redirect=value("tk-redir");
+    if(!name) return tokError("tk-err","Give the application a name.");
+    if(!redirect) return tokError("tk-err","Enter the address it returns people to.");
+    request=async()=>{
+      const made=await api("/delegation/clients",{method:"POST",body:{name,redirect}});
+      return {kind,title:`App connection “${made.client.name}” created`,secret:made.clientSecret,clientId:made.client.id,issuer:made.issuer,redirect:made.client.redirect};
+    };
+  }else if(kind==="join"){
+    const role=value("tk-role")==="learner"?"learner":"voter", expires_in_seconds=Number(value("tk-ttl"))||600;
+    request=async()=>{
+      const made=await api(role==="learner"?"/cluster/learner-join-tokens":"/cluster/join-tokens",{method:"POST",body:{expires_in_seconds}});
+      return {kind,title:"Node join token created",secret:made.token,role,raftId:made.raft_id,expiresMs:made.expires_at};
+    };
+  }else return;
+  button.disabled=true;
+  let secret;
+  try{ secret=await request(); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(error&&error.status===403&&error.code==="password_incorrect"){
+      const pw=tokEl("tk-pw"); if(pw){ pw.value=""; pw.focus(); }
+      return tokError("tk-err","That password is not right.");
+    }
+    return tokError("tk-err",error&&error.message||"It could not be generated.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  tokShowSecret(secret);
+  return tokLoad();
+}
+// ---- managing ----------------------------------------------------------------------
+function tokDeletePath(r){
+  const raw=r.raw, fp=encodeURIComponent(r.fp);
+  if(r.kind==="access") return r.own?`/me/access-tokens/${fp}`:`/users/${raw.user_id}/access-tokens/${fp}`;
+  if(r.kind==="key") return `/keys/${raw.id}`;
+  if(r.kind==="app") return `/delegation/clients/${encodeURIComponent(raw.id)}`;
+  if(r.kind==="join") return `/cluster/join-tokens/${fp}`;
+  return `/users/${raw.user_id}/devices/${fp}`;
+}
+async function tokRevoke(button,id){
+  const r=tokRow(id); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION, removing=r.state==="expired"&&r.kind!=="signin";
+  button.disabled=true;
+  try{ await api(tokDeletePath(r),{method:"DELETE"}); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(tokEl("tk-ed-err")) return tokError("tk-ed-err",error.message||"It could not be revoked.");
+    return toast(error.message||"It could not be removed.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  toast(`${TOK_KINDS[r.kind].one} ${removing?"removed":"revoked"}`);
+  ACCESS_TOKENS.rows=ACCESS_TOKENS.rows.filter(row=>row.id!==id);
+  if(ACCESS_TOKENS.open===id) ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null;
+  if(ACCESS_TOKENS.filter!=="all"&&!ACCESS_TOKENS.rows.some(row=>row.kind===ACCESS_TOKENS.filter)) ACCESS_TOKENS.filter="all";
+  tokPaintList();
+  return tokLoad();
+}
+async function tokSave(button,what){
+  const r=tokRow(ACCESS_TOKENS.open); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION, raw=r.raw;
+  const base=r.kind==="access"?`/me/access-tokens/${encodeURIComponent(r.fp)}`:r.kind==="key"?`/keys/${raw.id}`:`/delegation/clients/${encodeURIComponent(raw.id)}`;
+  tokError("tk-ed-err","");
+  let request;
+  if(what==="rename"){
+    const name=String((tokEl("tk-ed-name")||{value:""}).value||"").trim();
+    if(!name) return tokError("tk-ed-err","Give it a name.");
+    request=()=>api(base,{method:"PATCH",body:{name}});
+  }else if(what==="expiry"){
+    const end=tokExpiryFrom("tk-ed-exp");
+    if(end.error) return tokError("tk-ed-err",end.error);
+    const body={expires_at:end.at};
+    if(r.kind==="access"&&raw.expires_at!=null&&(end.at==null||end.at>raw.expires_at)){
+      const password=(tokEl("tk-ed-pw")||{value:""}).value;
+      if(!password) return tokError("tk-ed-err","Enter your password to make it last longer.");
+      body.password=password;
+    }
+    request=()=>api(base,{method:"PATCH",body});
+  }else if(what==="scopes"){
+    const scopes=tokTicked("tk-ed-scope");
+    if(!scopes.length) return tokError("tk-ed-err","Tick at least one permission.");
+    request=()=>api(base,{method:"PATCH",body:{scopes}});
+  }else if(what==="replace"){
+    if(r.kind==="access"){
+      const password=(tokEl("tk-ed-pw")||{value:""}).value;
+      if(!password) return tokError("tk-ed-err","Enter your password to confirm.");
+      request=async()=>{ const made=await api(`${base}/replace`,{method:"POST",body:{password}});
+        return {kind:"access",title:`New secret for “${made.token.name}”`,secret:made.secret,fingerprint:made.token.fingerprint,username:made.token.username,expiresAt:made.token.expires_at}; };
+    }else if(r.kind==="key") request=async()=>{ const made=await api(`${base}/replace`,{method:"POST"});
+      return {kind:"key",title:`New secret for “${made.name}”`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt:made.expires_at??null}; };
+    else request=async()=>{ const made=await api(`${base}/secret`,{method:"POST"});
+      return {kind:"app",title:`New secret for “${made.client.name}”`,secret:made.clientSecret,clientId:made.client.id,issuer:made.issuer,redirect:made.client.redirect}; };
+  }else return;
+  button.disabled=true;
+  let result;
+  try{ result=await request(); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(error&&error.status===403&&error.code==="password_incorrect"){
+      const pw=tokEl("tk-ed-pw"); if(pw){ pw.value=""; pw.focus(); }
+      return tokError("tk-ed-err","That password is not right.");
+    }
+    return tokError("tk-ed-err",error&&error.message||"It could not be saved.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  ACCESS_TOKENS.edit=null;
+  if(what==="replace"){
+    ACCESS_TOKENS.open=null;
+    tokPaintTable();
+    tokShowSecret(result);
+  }else{
+    toast("Saved");
+    tokPaintTable();
+  }
+  return tokLoad();
+}
+async function tokToggleKey(button,id){
+  const r=tokRow(id); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION;
+  button.disabled=true;
+  try{ await api(`/keys/${r.raw.id}`,{method:"PATCH",body:{disabled:!r.raw.disabled}}); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(settingsCurrent(generation,"integrations")){ button.disabled=false; toast(error.message||"It could not be changed."); }
     return;
   }
-  button.disabled=true;
-  status.textContent="Generating token…";
-  try{
-    const created=await api("/keys",{method:"POST",body:{name,scopes}});
-    if(!form.isConnected)return;
-    const result=form.parentElement.querySelector(".token-result");
-    const input=result.querySelector("input");
-    input.value=created.key_secret;
-    status.textContent="";
-    form.reset();
-    form.hidden=true;
-    result.hidden=false;
-    input.focus();
-    input.select();
-  }catch(error){
-    status.textContent=error.message||"Could not generate token.";
-  }finally{
-    button.disabled=false;
-  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  toast(r.raw.disabled?"API key enabled":"API key disabled");
+  return tokLoad();
 }
-
-function dismissApiToken(button){
-  const result=button.closest(".token-result");
-  result.querySelector("input").value="";
-  result.hidden=true;
-  const form=result.parentElement.querySelector("form");
-  form.hidden=false;
-  form.querySelector("input").focus();
+async function tokCopy(button){
+  const box=button.closest(".tok-copy"), field=/** @type {HTMLInputElement|null} */(box&&box.querySelector("input,pre"));
+  if(!field) return;
+  const text=field.tagName==="PRE"?field.textContent:field.value;
+  try{ await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch(e){ toast("This browser won't copy over plain HTTP — select the text to copy it"); }
+}
+// ---- events: one delegated handler per kind on the card ---------------------------
+function tokClick(event){
+  const t=event.target&&event.target.closest?event.target.closest("button"):null;
+  if(!t||t.disabled) return;
+  const d=t.dataset, s=ACCESS_TOKENS;
+  const closeDrawer=()=>{ s.open=s.confirm=s.edit=null; };
+  if(d.filter||d.filterGo){ s.filter=d.filter||d.filterGo; closeDrawer(); return tokPaintList(); }
+  if("generateOpen" in d){ s.panel="pick"; s.secret=null; return tokPaintPanel(); }
+  if(d.pick){ s.panel=d.pick; tokPaintPanel(); const first=tokEl({access:"tk-name",key:"tk-kname",app:"tk-aname",join:"tk-role"}[d.pick]); if(first&&first.focus) first.focus(); return; }
+  if("back" in d){ s.panel="pick"; return tokPaintPanel(); }
+  if("cancel" in d){ s.panel=""; s.secret=null; return tokPaintPanel(); }
+  if("generate" in d) return tokGenerate(t);
+  if("copy" in d) return tokCopy(t);
+  if(d.open){ const same=s.open===d.open; closeDrawer(); if(!same) s.open=d.open; return tokPaintTable(); }
+  if(d.revoke){ s.open=d.revoke; s.confirm=d.revoke; s.edit=null; return tokPaintTable(); }
+  if("keep" in d){ const r=tokRow(s.open); s.confirm=null; if(r&&r.kind==="signin") s.open=null; return tokPaintTable(); }
+  if(d.confirmRevoke) return tokRevoke(t,d.confirmRevoke);
+  if(d.remove) return tokRevoke(t,d.remove);
+  if(d.edit){ s.edit=d.edit; s.confirm=null; return tokPaintTable(); }
+  if("editCancel" in d){ s.edit=null; return tokPaintTable(); }
+  if(d.save) return tokSave(t,d.save);
+  if(d.toggle) return tokToggleKey(t,d.toggle);
+  if("signout" in d) return logout();
+  if("retry" in d){ const mount=tokMount(); if(mount) mount.dataset.state="loading"; return accessTokensMount(); }
+}
+function tokInput(event){
+  const t=event.target;
+  if(!t||!t.dataset||!("tokSearch" in t.dataset)) return;
+  ACCESS_TOKENS.query=t.value; ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null;
+  tokPaintTable();
+}
+// An expiry select reveals its date field; Never adds the warning on a token.
+function tokChange(event){
+  const t=event.target;
+  if(!t||!t.id||!["tk-exp","tk-kexp","tk-ed-exp"].includes(t.id)) return;
+  const date=tokEl(`${t.id}-date`); if(date) date.hidden=t.value!=="date";
+  const warn=t.id==="tk-exp"?tokEl("tk-never"):null; if(warn) warn.hidden=t.value!=="never";
 }
 
 async function openSubtitleProvider(button){
@@ -935,7 +1610,7 @@ function analysisSettingsPanel(settings,snapshot,readiness){
       </div>
       <div class="err" id="an-error"></div>
       ${setCardFoot("saveAnalysisSettings")}`);
-  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/analysis" style="text-decoration:none">Open analysis workspace</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{enabled:false},"settings")}</div>
+  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/activity/analysis" style="text-decoration:none">Analysis queue in Activity</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{enabled:false},"settings")}</div>
     ${card}${subtitleBackfillCard(settings,readiness)}
     <div class="card"><h2 class="section" style="margin-top:0">How a file becomes VOD HLS ready</h2>
       <div class="analysis-diag-grid"><b>1 · Verify</b><span>Read and hash the exact source without blocking playback.</span><b>2 · Index</b><span>Build a complete fragment timeline on an eligible media worker.</span><b>3 · Publish</b><span>Store the content-addressed artifact and mark the file VOD HLS ready.</span></div>
@@ -996,62 +1671,7 @@ function searchSettingsCard(readiness){
     <button class="ghost" onclick="showSearchSettings()">Search settings</button>`);
 }
 
-function windowsServerCard(settings,readiness){
-  return setCard(`${cardHead("Windows server","Native runtime, media engine and measured hardware status.",`<span class="pill">advisory</span>`)}
-      ${togRow("dvwin","Enable permanent Dolby Vision conversion","Allows Profile 7 media to be converted to a verified Profile 8.1 replacement on Windows. This saved choice is authoritative; readiness below is advice only.",settings.dolby_vision_convert)}
-      <div class="hint">These readings never enable or disable a feature. A failed or absent hardware probe keeps the ordinary software encoder available.</div>
-      <details class="setdetails"><summary>Runtime and hardware readiness</summary><div class="setdetails-body">
-      ${devReq(readiness,"windows_server","native_runtime","Native Windows runtime","The Windows build requires x64 Windows 10 1809 or Server 2019+, NTFS/ReFS managed storage, Job Objects and the embedded long-path manifest.")}
-      ${devReq(readiness,"windows_server","ffmpeg_runtime","FFmpeg runtime","Point PLURX_FFMPEG and PLURX_FFPROBE at the packaged jellyfin-ffmpeg build. The exact binaries are measured at startup.")}
-      ${devReq(readiness,"windows_server","nvenc","NVIDIA NVENC","NVENC is admitted only when the installed driver and this FFmpeg pass the ordinary startup and forced-IDR probes.")}
-      ${devReq(readiness,"windows_server","qsv","Intel Quick Sync","Quick Sync is admitted only when D3D11 device initialization, encode and forced-IDR probes succeed on this node.")}
-      <p class="devcheck-note">Advisory only. Unmet hardware rows mean software fallback, not a hidden gate.</p>
-      </div></details>
-      <div class="err" id="winerr" role="alert"></div>${setCardFoot("saveWindowsCompatibility")}`);
-}
-
-// Stored PGS tracks (Maintenance) and subtitle backfill (Analysis) graduated
-// from Developer on 2026-10-10.
-// Stored PGS tracks.
-//
-// Both halves of the subtitle-source store, behind one switch: the
-// fragment-index pass keeps every PGS track it reads, and the overlay and the
-// burn path read a kept track instead of demuxing the whole source again. On
-// by default. Off stops the pass keeping tracks and makes both paths ignore
-// what is stored, which is how a wrong stored artifact is taken out of service
-// without a redeploy. The startup self-test and cache probes are advisory
-// readings for the operator; they never override the saved switch.
-function subtitleStoredSourcesCard(s,readiness){
-  const enabled=s.subtitle_stored_sources!==false;
-  const state=enabled
-    ? `<span class="pill" style="color:var(--good);border-color:var(--good)">enabled</span>`
-    : `<span class="pill">disabled</span>`;
-  return setCard(`${cardHead("Keep and read stored PGS tracks","Keep each PGS track while a file is indexed, and serve the PGS overlay and burned PGS subtitles from it instead of reading the whole source again.",state)}
-      ${togRow("subsrc",`Use stored PGS tracks`,`Applies immediately to the next index pass, new overlay preparations and burned sessions. This checkbox is authoritative: nothing below turns it on or off.`,enabled)}
-      <div class="hint">On by default. Off stops the index pass keeping tracks and makes both consumers ignore the store and read the source as they always have.</div>
-      <details class="setdetails"><summary>What it needs</summary><div class="setdetails-body">
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_producer","Something fills the store","The fragment-index pass keeps each PGS track as it reads the file, with the tracks attempted and their verdicts since this process started.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_self_test","The startup self-test passed","At startup the configured ffmpeg runs the index argv with the tee over a tiny synthetic file with one corrupted track. Review its result before relying on stored tracks.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_local_cache","The cache is on a local filesystem","A stage on NFS, SMB or FUSE could stall the demuxer shared with the index pass.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_free_space","The cache has room for the stage","Keep at least 1 GiB or 2% free, whichever is larger; stages share the index cache disk.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_lookups","Lookups answered from the store","How many overlay and burn lookups this process served from a stored track, answered as having no cues, or passed through to extraction.")}
-      <p class="devcheck-note">Advisory only: no result disables the switch or overrides your saved choice.</p>
-      </div></details>
-      <div class="err" id="subsrcerr" role="alert"></div>
-      ${setCardFoot("saveSubtitleStoredSources")}`,{id:"subsrccard"});
-}
-async function saveSubtitleStoredSources(btn){
-  const err=document.getElementById("subsrcerr"); err.textContent="";
-  if(btn) btn.disabled=true;
-  try{
-    const saved=await api("/settings",{method:"PUT",body:{
-      subtitle_stored_sources:(/** @type {HTMLInputElement} */ (document.getElementById("subsrc"))).checked}});
-    cacheSettings(saved);
-    toast("Stored subtitle track setting saved"); if(btn) setCardSaved(btn);
-    const card=document.getElementById("subsrccard");
-    if(card) card.outerHTML=subtitleStoredSourcesCard(saved,DEVELOPER_READINESS);
-  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
-}
+// Subtitle backfill (Analysis) graduated from Developer on 2026-10-10.
 function subtitleBackfillCard(s,readiness){
   const enabled=!!s.subtitle_backfill;
   return setCard(`${cardHead("Backfill subtitle tracks","Use otherwise idle analysis capacity to prepare uncovered subtitle tracks.",`<span class="pill${enabled?" ok":""}">${enabled?"enabled":"off"}</span>`)}

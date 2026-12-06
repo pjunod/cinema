@@ -765,14 +765,7 @@ mod tests {
         // real selected singleton Store: the peer answer must carry exactly
         // the quote this node computes, and nothing else may strip it.
         let base = crate::test_tempdir().expect("fixture root");
-        let mut config = plurx_core::config::Config::default();
-        config.storage.data_dir = base.path().join("database");
-        let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture Raft port");
-        let api = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture API port");
-        config.cluster.raft_bind = raft.local_addr().expect("Raft address");
-        config.cluster.api_bind = api.local_addr().expect("API address");
-        config.cluster.advertise_host = "localhost".into();
-        drop((raft, api));
+        let mut config = crate::owned_cluster_config(&base.path().join("database"));
         crate::canonicalize_storage_roots(&mut config).expect("storage preflight");
         let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await

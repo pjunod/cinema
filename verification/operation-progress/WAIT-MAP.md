@@ -885,3 +885,5 @@ independent default capacity and optional explicit aggregate-domain limits.
 Dispatch and claim source-admission predicates share the same macros. This
 changes which concrete resource can admit a reader, not the modeled wait
 transitions. Root-path/configuration correctness remains outside this model.
+
+Scoped review on 2026-12-04 of `spawn_background_loops` (cluster feature visibility, #2198): one added spawn, `cluster_features::background_loop(state, background_shutdown)`, which refreshes the resource ledger's admission capacity sample every 15 s under a 500 ms budget and exits on the shutdown token. It holds no job lease, claims no work and waits on nothing the model represents. The selected `background_work_loop` spawn and its argument are unchanged. Refresh only the live Table44 correspondence. No modeled wait, scheduling, shutdown, configuration, anchor or qualification identity changes; this source review is not execution evidence.

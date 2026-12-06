@@ -980,7 +980,13 @@ async fn malformed_output_fails_terminally_until_retried() {
         );
         if name == "garbage" {
             fx.store
-                .retry_background_job(&job.id, &uuid::Uuid::new_v4().to_string(), 1, now_ms())
+                .retry_background_job(
+                    &job.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    1,
+                    now_ms(),
+                    None,
+                )
                 .await
                 .expect("retry")
                 .expect("retried");
