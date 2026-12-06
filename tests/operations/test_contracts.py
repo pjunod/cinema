@@ -3607,7 +3607,11 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
-        run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
+        steps = workflow_step_blocks(job)
+        media_tools = workflow_step_literal(steps["Verify the cluster fixture media tools"], "run")
+        self.assertIn('test -x "$PLURX_BOUND_FFPROBE"', media_tools)
+        run = steps["Run real-daemon activation and activity contracts"]
         self.assertEqual(workflow_step_scalar(run, "shell"), "bash")
         commands = workflow_step_literal(run, "run")
         self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
@@ -3616,6 +3620,19 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
+
+    def test_debug_fixture_checks_use_the_rust_test_stack(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        full_test = jobs["check"]
+        stack = re.search(r'RUST_MIN_STACK: "[0-9]+"', full_test).group()
+        steps = (
+            ("cluster_daemon", "Run real-daemon activation and activity contracts"),
+            ("web_layout", "Check every affected web layout"),
+        )
+        for job, name in steps:
+            run = workflow_step_blocks(jobs[job])[name]
+            self.assertIn(stack, run)
+        self.assertNotIn("RUST_MIN_STACK", jobs["package_smoke"])
 
     def test_release_package_smoke_binds_the_host_identity_its_unit_binds(self):
         # v0.9.1's Linux packages failed their install smoke because plurxd,
@@ -4165,6 +4182,17 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual(re.findall(r"(?m)^          builder: ([^\n]+)$", step),
                              ["${{ steps.buildx-cache.outputs.builder-name }}"])
 
+    def test_arm_package_serializes_cargo_in_binary_export(self):
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
+        matrix = package.split("    steps:\n", 1)[0]
+        amd64, arm64 = matrix.split("- arch: arm64", 1)
+        self.assertIn('compile_build_arg: ""', amd64)
+        self.assertIn("compile_build_arg: CARGO_BUILD_JOBS=1", arm64)
+        build = workflow_step_blocks(package)["Compile and export the exact candidate binaries"]
+        self.assertIn("target: release-binaries", build)
+        self.assertIn("build-args: |\n            ${{ matrix.compile_build_arg }}", build)
+        self.assertIn("ARG CARGO_BUILD_JOBS", read("Dockerfile"))
+
     def test_required_arm_package_is_native_and_serialized_with_apple(self):
         workflow = read(".forgejo/workflows/ci.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
@@ -4433,7 +4461,7 @@ assert.equal(context.ACT_TIMER, null);
             "else", "  make cluster-wal-check", "fi",
         ])
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
-        self.assertIn("name: Verify the cluster fixture generator", daemon)
+        self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)
         self.assertNotIn("spikes/hiqlite-m0/target", workflow)
         self.assertIn("name: cluster-topology-semantic", topology)

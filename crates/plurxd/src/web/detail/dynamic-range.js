@@ -5,12 +5,15 @@
 // differ constantly — a DV disc remux tone-mapped to an SDR H.264 transcode
 // still showed a full-colour "DV P7".
 //
-// Asked live for the badge's capability note; negotiation keeps its existing
-// boot-time answer. CSS dynamic-range describes capability, not whether HDR
-// mode is active or the actual HDMI/display output. A missing query means the
-// browser did not report HDR capability, not an observed SDR rendering path.
+// Use the browser's video presentation capability and retain the general
+// display query for browsers that expose only that answer. The badge and the
+// player share these signals. Neither query observes presented pixels.
 function displayIsHdr(){
-  try{ return !!(window.matchMedia && window.matchMedia("(dynamic-range: high)").matches); }
+  try{
+    return !!(window.matchMedia && (
+      window.matchMedia("(video-dynamic-range: high)").matches ||
+      window.matchMedia("(dynamic-range: high)").matches));
+  }
   catch(e){ return false; }
 }
 // The coarse grade of a source, in the server's own vocabulary, so source and
