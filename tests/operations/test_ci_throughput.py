@@ -37,6 +37,9 @@ def load_script(name: str):
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    # Registered before it runs: a dataclass in it looks its module up in
+    # sys.modules (Python 3.12 fails on an unregistered one).
+    sys.modules[spec.name] = module
     loader.exec_module(module)
     return module
 
