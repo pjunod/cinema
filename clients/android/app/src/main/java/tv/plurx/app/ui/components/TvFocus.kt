@@ -25,6 +25,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -133,12 +138,31 @@ enum class TvFocusStyle { Standard, Marquee }
 
 val LocalTvFocusStyle = androidx.compose.runtime.staticCompositionLocalOf { TvFocusStyle.Standard }
 
+/** Marquee focus is white in dark and light mode alike (contract §5): never the text colour, never amber. */
+internal val MarqueeFocusWhite = Color.White
+
+/** Ink on a white Marquee focus fill, and the hairline that keeps a white ring visible on a light surface. */
+internal val MarqueeFocusEdge = Color(0xFF0E0F13)
+
 /**
- * Marquee focus (contract §5, "TV focus"): a solid ring in the theme's text
- * colour — white in dark mode — scale up to 1.06 and a drop shadow. Never the
- * amber accent, which is reserved for progress. Rows that ask for a smaller
- * scale keep it so a full-width row stays on screen; ring and shadow are the
- * two cues there.
+ * A dark hairline just outside the element's [shape], so a white focus ring
+ * or fill still reads on Marquee's light surfaces. It is drawn outside the
+ * bounds and changes no layout.
+ */
+internal fun Modifier.marqueeFocusEdge(shape: Shape, width: Dp = 1.5.dp): Modifier = drawWithContent {
+    drawContent()
+    val stroke = width.toPx()
+    val outset = stroke / 2f
+    val outline = shape.createOutline(Size(size.width + 2 * outset, size.height + 2 * outset), layoutDirection, this)
+    translate(-outset, -outset) { drawOutline(outline, MarqueeFocusEdge, style = Stroke(stroke)) }
+}
+
+/**
+ * Marquee focus (contract §5, "TV focus"): a 4 dp white ring in both modes,
+ * with a dark hairline outside it so it holds on the light surface, scale up
+ * to 1.06 and a drop shadow. Never the amber accent, which is reserved for
+ * progress. Rows that ask for a smaller scale keep it so a full-width row
+ * stays on screen; ring and shadow are the two cues there.
  */
 @Composable
 private fun Modifier.marqueeFocus(shape: Shape?, focusedScale: Float, showRing: Boolean): Modifier {
@@ -146,13 +170,12 @@ private fun Modifier.marqueeFocus(shape: Shape?, focusedScale: Float, showRing: 
     val target = focusedScale.coerceAtMost(1.06f)
     val scale by animateFloatAsState(if (focused) target else 1f, label = "marquee-focus-scale")
     val resolvedShape = shape ?: MaterialTheme.shapes.medium
-    val ring = MaterialTheme.colorScheme.onBackground
     return this
         .onFocusChanged { focused = it.hasFocus }
         .zIndex(if (focused) 1f else 0f)
         .scale(scale)
         .then(if (focused) Modifier.shadow(12.dp, resolvedShape, clip = false) else Modifier)
-        .then(if (focused && showRing) Modifier.border(3.dp, ring, resolvedShape) else Modifier)
+        .then(if (focused && showRing) Modifier.marqueeFocusEdge(resolvedShape).border(4.dp, MarqueeFocusWhite, resolvedShape) else Modifier)
         .semantics { tvFocusVisible = focused }
 }
 
