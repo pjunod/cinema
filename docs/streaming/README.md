@@ -69,7 +69,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [MACOS-VIDEO-PROCESSING-DESIGN.md](MACOS-VIDEO-PROCESSING-DESIGN.md) | Proposed native Mac acceleration: shared-memory cost model, VideoToolbox/Metal processing, Jellyfin dependency preservation, P5 hardware-decode experiment, contracts and measured acceptance. | open |
 | [MACOS-VIDEO-PROCESSING-IMPLEMENTATION.md](MACOS-VIDEO-PROCESSING-IMPLEMENTATION.md) | Build handoff: package proof, milestone owners, regressions, rollout and independent codec extensions. | open |
 | [MACOS-METAL-HDR-ACCEPTANCE-2026-10-12.md](MACOS-METAL-HDR-ACCEPTANCE-2026-10-12.md) | Accepted five-part HDR10 Metal/CPU comparison; broader playback follow-ups remain open. | open |
-| [Metal HDR evidence manifest](evidence/macos-metal-hdr-20261012/evidence-manifest.json) · [all text receipts](evidence/macos-metal-hdr-20261012/text-receipts.tar.gz) | Checksum-indexed captures, logs and API/CI/landing receipts; screenshots kept privately on PR #1038. | done |
+| [Metal HDR evidence manifest](evidence/macos-metal-hdr-20261012/evidence-manifest.json) · [all text receipts](evidence/macos-metal-hdr-20261012/text-receipts.tar.gz) | Checksum-indexed captures, logs and receipts; screenshots are private on PR #1038. | done |
 | [MACOS-VIDEO-PROCESSING-STATUS.md](MACOS-VIDEO-PROCESSING-STATUS.md) | Completed supported implementation and hardware qualification; final QSV closeout PR, exact evidence, decisions and separate broader acceptance. | done |
 | [MACOS-VIDEO-PROCESSING-EVIDENCE.md](MACOS-VIDEO-PROCESSING-EVIDENCE.md) | Processing, subtitle/font, Linux SDK and AMD evidence, dependency identities and retained failures. | open |
 | [Active-font release and API evidence](evidence/macos-video-20261008/font-active-e9fd-evidence.tar.gz) | Matched release/symbols and actual native subtitle delivery while inactive font configuration changes; performance remains separate. | open |
@@ -80,7 +80,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Merged Mac release and API evidence](evidence/macos-video-20261008/final-c10-release-api-evidence.tar.gz) | Exact merged release/symbols and focused subtitle/caption API delivery; interrupted timing results remain unqualified. | open |
 | [Complete subtitle performance evidence](evidence/macos-video-20261008/final-c10-subtitle-performance-evidence.tar.gz) | Eight uninterrupted CPU/GPU complete-graph comparisons with frame/timestamp validation, exact timing/child-CPU medians and measurement limits. | open |
 | [Intel strict-P5 evidence](evidence/macos-video-20261008/intel-strict-p5-evidence.tar.gz) | Intel strict-P5 and 64×64 QSV findings; NVIDIA/deployment remain unqualified. | open |
-| [QSV shipping dependency evidence](evidence/macos-video-20261008/qsv-shipping-dependency-evidence.tar.gz) | Exact installer and both shipping-stage builds preserve audited providers while removing the competing Debian Media SDK; paired Intel hardware acceptance is retained below. | done |
+| [QSV shipping dependency evidence](evidence/macos-video-20261008/qsv-shipping-dependency-evidence.tar.gz) | Installer and both shipping builds keep audited providers and drop the Debian Media SDK; Intel acceptance is below. | done |
 | [Intel QSV shipping qualification](evidence/macos-video-20261008/intel-qsv-shipping-qualification-evidence.tar.gz) | Shipping image passes all 32 raw controls and forced-QSV ordinary-API delivery; daemon control, runtime identities and cleanup retained. | done |
 | [MACOS-VIDEO-PROCESSING-REVIEW.md](MACOS-VIDEO-PROCESSING-REVIEW.md) | Proposal and implementation review, findings and dispositions. | open |
 | [CODEC-AND-GPU-QUALIFICATION.md](CODEC-AND-GPU-QUALIFICATION.md) | Codec/GPU corpus, typed output contract, VUI/scoring, rolling-output census and separate graph/device acceptance. | open |
@@ -96,9 +96,8 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [TONE-MAP-CENSUS.md](TONE-MAP-CENSUS.md) | Operator census of each GPU/encoder graph against the CPU chain on authored PQ signals; feeds ruling R2. | built |
 | [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: the hardware-download metadata test first, then MaxCLL at scan, explicit `peak=`, gamut before curve, dither, with an image-comparison protocol. | open |
 | [INTERLACE-IN-THE-MEDIA-CONTRACT.md](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
-| [AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md) | Plan for independent audio negotiation through recipes, manifests and handoffs. | open |
-| [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy the soundtrack whenever the route can take it, best supported quality otherwise, the same on every transport. | building |
-| [AUDIO-CARRIER-QUALIFICATION.md](AUDIO-CARRIER-QUALIFICATION.md) | Which packager may copy which codec, per player build, and the receipt each cell needs. | open |
+| [AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
+| [Audio transport parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy when possible, else best quality, on every transport; [carriers](AUDIO-CARRIER-QUALIFICATION.md). | building |
 | [AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md](AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md) | Shipped Jellyfin 8.1.3 per-side synthetic downmix measurements, clipping and AAC limiter margin; no real-content, listening, device or output enablement claim. | open |
 | [AUDIO-DOWNMIX-REAL-CONTENT-QUALIFICATION.md](AUDIO-DOWNMIX-REAL-CONTENT-QUALIFICATION.md) | Stereo downmix on real content: the incumbent fold clipped and AC-3/E-AC-3 applied stored levels; shipped float matrix with a −4 dBFS limiter, its encoded-VOD join proof. | open |
 | [VOD-BFRAMES-TIMELINE-DESIGN.md](VOD-BFRAMES-TIMELINE-DESIGN.md) | Strict presentation-grid implementation and optional signed-offset software B-frames; no-reorder default, per-family/client qualification and remaining evidence. | open |
@@ -129,7 +128,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Seek scratch reservations receipt](../evidence/seek-scratch-reservations-receipt-2026-09-20.md) | Base/compiler, accounting and release proofs, regression mapping, failures and remaining acceptance. | open |
 | [FFmpeg HLS write boundary receipt](../evidence/ffmpeg-hls-write-boundary-receipt-2026-09-24.md) | The loopback muxer's per-piece reservation, hole repair and proofs. | open |
 | [FFMPEG-SCRATCH-SINK-IMPLEMENTATION.md](FFMPEG-SCRATCH-SINK-IMPLEMENTATION.md) | Historical design proposal for the owned FFmpeg write boundary; use the receipt above for the implemented mechanism and proof. | done |
-| [MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md](MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md) | Why one valid MKV was denied immutable VOD, why its rolling fallback violated AVFoundation's playlist-update deadline, packet-duration plus sliding-HLS repair contracts. | open |
+| [MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md](MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md) | Why one MKV was denied immutable VOD, why its rolling fallback missed AVFoundation's playlist-update deadline, and the repair contracts. | open |
 | [MKV-DURATION-AND-SLIDING-HLS-IMPLEMENTATION.md](MKV-DURATION-AND-SLIDING-HLS-IMPLEMENTATION.md) | Build contract for MKV admission, packet evidence, publication timing and acceptance. | open |
 | [MKV-DURATION-AND-SLIDING-HLS-STATUS.md](MKV-DURATION-AND-SLIDING-HLS-STATUS.md) | Live package, compiler, review, qualification, production-authorization ledger for the MKV-duration and sliding-HLS repair. | open |
 | [APPLE-TV-FORWARD-SKIPS-STATUS.md](APPLE-TV-FORWARD-SKIPS-STATUS.md) | Live implementation, review, focused-proof, fast-lane and merge ledger for cumulative rolling-publication pacing and Apple TV position continuity. | open |
@@ -205,7 +204,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [DISPLAY-TARGETED-DV-TRIM-CONTRACT.md](DISPLAY-TARGETED-DV-TRIM-CONTRACT.md) | Superseded stub: the never-merged Annex B.3 RGB trim candidate, replaced by the closed-form display management of the build plan's phase 2. | superseded |
 | [DV-ENHANCEMENTS-NOT-YET-BUILT.md](DV-ENHANCEMENTS-NOT-YET-BUILT.md) | Unbuilt Dolby Vision enhancements (HDR10+ from L1, DV→SDR trims, MEL, P5, more routes) and their cost. | open |
 | [DV_HDR_REPAIR_LOG.md](DV_HDR_REPAIR_LOG.md) | Running log of the fleet HDR repair (`effort/dv-hdr-repair`): reproduced failures, repair rounds R1 onward, acceptance still owed. | open |
-| [DV fixture recipes](../evidence/dv-processing-2026-10-09/dv-fixture-reproduction.tar.gz) · [archive receipt](../evidence/dv-processing-2026-10-09/fixture-archive-receipt.json) | Reproduce and verify the synthetic acceptance sources (no generated or private media). | built |
+| [DV fixture recipes](../evidence/dv-processing-2026-10-09/dv-fixture-reproduction.tar.gz) · [archive receipt](../evidence/dv-processing-2026-10-09/fixture-archive-receipt.json) | Reproduce the synthetic acceptance sources (no private media). | built |
 | [DV_HDR_BACKEND_CONTROLS.md](DV_HDR_BACKEND_CONTROLS.md) | Reproduce reviewed synthetic libplacebo and DoViBaker pixel controls; exact build evidence and limits. | open |
 | [Parsed metadata and authoring controls](DV_HDR_AUTHORING_CONTROLS.md) | Reproduce parsed-RPU rendering and synthetic reconstructed-base authoring; completed mechanics versus timing, nonlinear and conformance gaps. | open |
 | [DV_HDR_DECODED_LAYER_CONTROLS.md](DV_HDR_DECODED_LAYER_CONTROLS.md) | Reproduce reviewed encoded BL/EL/RPU association, B-frame timing, stale-metadata refusal and accepted-frame rendering controls. | open |
@@ -237,4 +236,4 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 
 ## Notes moved from the front of the docs index
 
-DV final bounded serving evidence: [HTTP summary](../evidence/dv-processing-2026-10-09/http-summary.json) and [artifact manifest](../evidence/dv-processing-2026-10-09/http-manifest.json) — retained local synthetic results and failed attempts; full promotion evidence belongs to PR #968.
+DV final bounded serving evidence: [HTTP summary](../evidence/dv-processing-2026-10-09/http-summary.json) and [artifact manifest](../evidence/dv-processing-2026-10-09/http-manifest.json) — local synthetic results and failed attempts; promotion evidence is on PR #968.

@@ -1,6 +1,8 @@
 # Audio carrier qualification matrix
 
-Status: open. Effort E-7C1CCB6AAD, brief
+**Status:** open — no new cell is qualified yet.
+
+Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
 
 The carrier table (`crates/plurx-core/src/playback/carrier.rs`) decides which
