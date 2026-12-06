@@ -880,14 +880,27 @@ fn audio_layout_channels(layout: &str) -> Option<u8> {
     (parts >= 2 && (1..=32).contains(&channels)).then_some(channels)
 }
 
+/// The layout a source observation publishes for an FFmpeg layout name: the
+/// speaker-bed name without FFmpeg's variant suffix (`5.1(side)` is `5.1`,
+/// `7.1(wide)` is `7.1`), and only a name [`audio_layout_channels`] knows.
+/// Both observations of a session (the tune-time probe and the live FFmpeg
+/// input banner) publish through this rule, so one source never reads as two
+/// layouts depending on which observation a client saw last. The exact
+/// variant stays in the delivery facts, where audio routing needs it.
+fn source_format_audio_layout(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    audio_layout_channels(base)?;
+    normalize_audio_layout(base)
+}
+
 fn parse_source_audio(line: &str) -> (Option<u8>, Option<String>) {
     let lower = line.to_ascii_lowercase();
     for token in lower.split(',').map(str::trim) {
         let mut words = token.split_whitespace();
         let word = words.next().unwrap_or_default();
-        let base = word.split('(').next().unwrap_or(word);
-        if let Some(channels) = audio_layout_channels(base) {
-            if let Some(layout) = normalize_audio_layout(base) {
+        if let Some(layout) = source_format_audio_layout(word) {
+            if let Some(channels) = audio_layout_channels(&layout) {
                 return (Some(channels), Some(layout));
             }
         }
@@ -1353,6 +1366,23 @@ pub(crate) struct LiveTvActivity {
     pub(crate) programme_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_service: Option<LiveTvOutputService>,
+    /// Activity's stop handle for this viewer: a one-way digest of the
+    /// session capability (`live-<sha256>`), never the capability. Empty from
+    /// a peer that predates it; that row then has no Stop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) stop_id: String,
+}
+
+/// Stop-id prefix for a live-TV viewer on the Activity page.
+pub(crate) const LIVE_STOP_PREFIX: &str = "live";
+
+/// The one-way Activity stop handle for the session `capability` names.
+pub(crate) fn live_stop_id(capability: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{LIVE_STOP_PREFIX}-{}",
+        hex::encode(Sha256::digest(capability.as_bytes()))
+    )
 }
 
 /// A sample of final segment bytes first verified in the original owner's
@@ -5105,6 +5135,26 @@ impl LiveTvManager {
             .map(|_| ())
     }
 
+    /// Activity's Stop for one viewer on this owner, named by the one-way
+    /// [`live_stop_id`] its row carries. The same local stop a viewer's own
+    /// `DELETE /live-tv/sessions/{capability}` reaches; the viewer's player
+    /// then finds its session ended. `Ok(false)` when no session here has
+    /// that handle.
+    pub(crate) async fn stop_by_activity_id(&self, stop_id: &str) -> Result<bool, LiveTvError> {
+        let capability = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .keys()
+            .find(|capability| live_stop_id(capability) == stop_id)
+            .cloned();
+        let Some(capability) = capability else {
+            return Ok(false);
+        };
+        self.stop_local(&capability).await.map(|()| true)
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<usize, LiveTvError> {
         let deadline = tokio::time::Instant::now() + SESSION_DRAIN_TIMEOUT;
         self.capture_owners.seal(deadline);
@@ -5687,13 +5737,14 @@ impl LiveTvManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
-            .values()
-            .map(|session| {
+            .iter()
+            .map(|(capability, session)| {
                 let state = session
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 LiveTvActivity {
+                    stop_id: live_stop_id(capability),
                     channel_number: session.channel.guide_number.clone(),
                     channel_name: session.channel.guide_name.clone(),
                     user: session.request.user_name.clone(),
@@ -7509,7 +7560,10 @@ async fn run_live_session_inner(
                 }
             }),
             audio_channels: source.audio_channels,
-            audio_layout: source.audio_layout.clone(),
+            audio_layout: source
+                .audio_layout
+                .as_deref()
+                .and_then(source_format_audio_layout),
             observed_at: unix_seconds(),
         };
         session.source_format_expires_at.store(
@@ -7532,7 +7586,11 @@ async fn run_live_session_inner(
         if delivery.audio_track != 0 {
             let selected = LiveTvSourceFormat {
                 audio_channels: delivery.source.audio_channels,
-                audio_layout: delivery.source.audio_layout.clone(),
+                audio_layout: delivery
+                    .source
+                    .audio_layout
+                    .as_deref()
+                    .and_then(source_format_audio_layout),
                 ..observed
             };
             *session
@@ -9087,8 +9145,23 @@ fn live_ffmpeg_command_for_output(
             "-hls_fmp4_init_filename",
             "init.mp4",
         ]);
-        if plan.split_av {
-            command.args(["-hls_segment_options", "use_editlist=0"]);
+        let segment_options = match (
+            plan.split_av,
+            plan.delivery.video_action == LiveTrackAction::Copy
+                && plan.delivery.output.video_codec == "hevc",
+        ) {
+            // FFmpeg's HLS inner MP4 muxer enables DASH indexing. To make
+            // adjacent indexes meet, it can rewrite the first packet's PTS
+            // to the previous fragment's presentation end. A copied HEVC
+            // access point can precede pictures with earlier PTS in decode
+            // order. Skip the optional index to preserve those timestamps.
+            (true, true) => Some("use_editlist=0:movflags=+skip_sidx"),
+            (false, true) => Some("movflags=+skip_sidx"),
+            (true, false) => Some("use_editlist=0"),
+            (false, false) => None,
+        };
+        if let Some(options) = segment_options {
+            command.args(["-hls_segment_options", options]);
         }
     }
     command
@@ -9491,7 +9564,11 @@ fn session_source_format(
             }
         }),
         audio_channels: delivery.source.audio_channels,
-        audio_layout: delivery.source.audio_layout.clone(),
+        audio_layout: delivery
+            .source
+            .audio_layout
+            .as_deref()
+            .and_then(source_format_audio_layout),
         observed_at: unix_seconds(),
     }
 }

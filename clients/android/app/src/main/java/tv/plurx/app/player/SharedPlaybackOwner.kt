@@ -647,9 +647,13 @@ internal class SharedPlaybackOwner(
     private suspend fun attach(next: SharedPlaybackPlan, positionMs: Long, playWhenReady: Boolean, permitted: () -> Boolean = { !closing }) {
         check(permitted())
         val previous = session
+        // The initial Start carries the viewer's start clock and re-posts the
+        // same request on B's typed "not yet", as Local's create does. A
+        // reopen or change keeps one attempt: its predecessor still plays.
+        val ladder = if (previous == null) SharedStartLadder(clock) else null
         var started: SharedBoundSession
         if (next.direct) {
-            val direct = client.startDirect(next.subject.context, next.request)
+            val direct = startOnce(ladder, permitted) { client.startDirect(next.subject.context, next.request) }
             if (direct.playable) {
                 started = direct
                 try {
@@ -667,15 +671,21 @@ internal class SharedPlaybackOwner(
                 val hls = sharedPlaybackPlan(next.subject, SharedDecisionClient.Result(next.decision, next.caps), next.selection,
                     next.request.playback_id, UUID.randomUUID().toString(), allowDirect = false)
                 check(permitted())
-                started = attachHls(hls, positionMs, playWhenReady, permitted)
+                started = attachHls(hls, positionMs, playWhenReady, permitted, ladder)
             }
-        } else started = attachHls(next, positionMs, playWhenReady, permitted)
+        } else started = attachHls(next, positionMs, playWhenReady, permitted, ladder)
         if (previous != null && previous.sessionId != started.sessionId) runCatching { client.end(previous) }
     }
 
-    private suspend fun attachHls(next: SharedPlaybackPlan, positionMs: Long, playWhenReady: Boolean, permitted: () -> Boolean = { !closing }): SharedStartedPlayback {
+    /** One Start POST, through [ladder] when this is the initial Start. Only
+     *  the POST is retried: nothing attached or committed is ever re-run. */
+    private suspend fun <T> startOnce(ladder: SharedStartLadder?, permitted: () -> Boolean, start: suspend () -> T): T =
+        if (ladder == null) start() else ladder.run { check(permitted()); start() }
+
+    private suspend fun attachHls(next: SharedPlaybackPlan, positionMs: Long, playWhenReady: Boolean, permitted: () -> Boolean = { !closing },
+                                  ladder: SharedStartLadder? = null): SharedStartedPlayback {
         check(permitted())
-        val started = client.start(next.subject.context, next.request)
+        val started = startOnce(ladder, permitted) { client.start(next.subject.context, next.request) }
         try {
             check(permitted())
             renderer.attachHls(client.playlistUrl(started), positionMs, playWhenReady, started.start.response)

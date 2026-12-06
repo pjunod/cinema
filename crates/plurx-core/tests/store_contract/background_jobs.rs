@@ -1058,24 +1058,104 @@ async fn background_retry_is_new_audited_interest_idempotent_and_source_fenced()
         let input = preparation_request(&file, &original_id, 1000);
         store.enqueue_job(input.clone()).await.expect("enqueue");
         let request_id = uuid::Uuid::new_v4().to_string();
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1001).await.expect("active conflict"), Some(EnqueueOutcome::Conflict)), "{backend}");
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1001, None).await.expect("active conflict"), Some(EnqueueOutcome::Conflict)), "{backend}");
         store.cancel_job(CancelJob { job_id: original_id.clone(), now_ms: 1002 }).await.expect("cancel");
-        let result = store.retry_background_job(&original_id, &request_id, user_id, 1003).await.expect("retry");
+        let result = store.retry_background_job(&original_id, &request_id, user_id, 1003, None).await.expect("retry");
         let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else { panic!("{backend}: retry: {result:?}"); };
         assert_ne!(job_id, original_id);
         let retried = store.background_job(&job_id).await.expect("read").expect("new job");
         assert_eq!(retried.priority, 2);
         assert_eq!(retried.failed_attempts, 0);
         assert_eq!(store.background_job(&original_id).await.expect("original").expect("original").state, JobState::Cancelled);
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1004).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1004, None).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
         let waiters = store.job_waiters(WaiterQuery { job_id: job_id.clone(), after: None, limit: 100 }).await.expect("audit");
         assert_eq!(waiters.waiters.len(), 1);
         assert_eq!(waiters.waiters[0].consumer_ref, original_id);
         assert_eq!(waiters.waiters[0].scope, format!("user:{user_id}"));
         store.upsert_file(file.item_id, file.path.to_str().expect("path"), file.size + 1, file.mtime + 1, &Default::default()).await.expect("replace source");
-        assert!(matches!(store.retry_background_job(&original_id, &uuid::Uuid::new_v4().to_string(), user_id, 1005).await.expect("source refusal"), Some(EnqueueOutcome::SourceChanged)), "{backend}");
+        assert!(matches!(store.retry_background_job(&original_id, &uuid::Uuid::new_v4().to_string(), user_id, 1005, None).await.expect("source refusal"), Some(EnqueueOutcome::SourceChanged)), "{backend}");
         // The original retry receipt is still stable after replacement.
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006).await.expect("replay after replacement"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006, None).await.expect("replay after replacement"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
+    }).await;
+}
+
+/// The Activity page's controls on every backend: a pinned retry is placed
+/// in its own enqueue's transaction, front and pin move queued work, and the
+/// list and overview read it back.
+#[tokio::test]
+async fn background_retry_pins_to_one_node_in_its_enqueue() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "background-retry-pinned").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let original_id = uuid::Uuid::new_v4().to_string();
+        store.enqueue_job(preparation_request(&file, &original_id, 1000)).await.expect("enqueue");
+        store.cancel_job(CancelJob { job_id: original_id.clone(), now_ms: 1002 }).await.expect("cancel");
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let result = store
+            .retry_background_job(&original_id, &request_id, user_id, 1003, Some("node-b"))
+            .await
+            .expect("pinned retry");
+        let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else { panic!("{backend}: retry: {result:?}"); };
+        let listed = |node: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .job_candidates(CandidateQuery {
+                        node_id: node.into(),
+                        kinds: vec![JobKind::TranscodePrepare],
+                        after: None,
+                        now_ms: 1004,
+                        limit: 10,
+                        admissible_only: false,
+                    })
+                    .await
+                    .expect("candidates")
+                    .jobs
+                    .into_iter()
+                    .map(|job| job.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(listed("node-a").await.is_empty(), "{backend}: another node never sees it");
+        assert_eq!(listed("node-b").await, std::slice::from_ref(&job_id), "{backend}");
+        // A replay finds the same pinned job.
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1005, Some("node-b")).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
+        // Moving it: pin elsewhere and put it at the front.
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin"), "{backend}");
+        assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}");
+        // A replay after the move answers with the same job and never pins
+        // it back where the original request asked.
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006, Some("node-b")).await.expect("replay after move"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
+        assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}: the move stands");
+        assert!(listed("node-b").await.is_empty(), "{backend}: not re-pinned");
+        // Unpinning hands it back to every node.
+        assert!(store.pin_background_job(&job_id, None, 1006).await.expect("unpin"), "{backend}");
+        assert_eq!(listed("node-b").await, std::slice::from_ref(&job_id), "{backend}: unpinned");
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin again"), "{backend}");
+        assert_eq!(store.front_background_job(&job_id, 1006).await.expect("front"), FrontOutcome::Fronted, "{backend}");
+        let page = store
+            .list_job_rows(JobListQuery {
+                state: Some(JobListState::Active),
+                group: Some("prep".into()),
+                limit: 10,
+                now_ms: 1007,
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        assert_eq!(page.total, 1, "{backend}");
+        let row = &page.rows[0];
+        assert_eq!((row.job.id.as_str(), row.front, row.position), (job_id.as_str(), true, Some(1)), "{backend}");
+        assert_eq!((row.group.as_str(), row.requested_by.as_str()), ("prep", "manual"), "{backend}");
+        assert_eq!(row.target_node_id.as_deref(), Some("node-a"), "{backend}");
+        assert_eq!(row.item_id, Some(file.item_id), "{backend}");
+        let overview = store.job_overview(1007).await.expect("overview");
+        assert!(overview.kinds.iter().any(|kind| kind.kind == "transcode_prepare" && kind.queued == 1), "{backend}");
+        assert_eq!(
+            overview.nodes,
+            vec![NodeJobCount { node_id: "node-a".into(), running: 0, queued_pinned: 1 }],
+            "{backend}: per-node counts"
+        );
     }).await;
 }
 

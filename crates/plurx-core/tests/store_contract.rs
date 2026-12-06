@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -918,6 +920,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "enqueue_job",
     "enqueue_job_fenced",
     "retry_background_job",
+    // The Activity page: background_retry_pins_to_one_node_in_its_enqueue
+    // (both backends) and store::background_jobs_activity_tests (SQLite).
+    "front_background_job",
+    "pin_background_job",
+    "job_overview",
+    "list_job_rows",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -20719,6 +20727,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",
@@ -23076,12 +23086,15 @@ fn contract_inventory_matches_every_store_method() {
     // (a play or sweep no longer rescans a title to measure it) and adds
     // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
     // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
-    // 677 -> 678: `refresh_output_job_catalog` hands a queued, never-claimed
+    // 677 -> 681: the Settings Activity batch adds `front_background_job`,
+    // `pin_background_job`, `job_overview`, and `list_job_rows`. They are
+    // already named in BACKGROUND_JOB_METHODS with both-backend coverage.
+    // 681 -> 682: `refresh_output_job_catalog` hands a queued, never-claimed
     // complete-output preparation the newest joining playback's catalog, so
     // one job serves an output across playbacks. Named in
     // BACKGROUND_JOB_METHODS and exercised on both backends by
     // background_jobs::a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog.
-    assert_eq!(declared.len(), 678, "review the Store method count");
+    assert_eq!(declared.len(), 682, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

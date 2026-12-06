@@ -708,7 +708,14 @@ async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job()
             .expect("past priority job")
             .is_empty());
         let running = claim(&store, &job_id, 2_000).await;
-        assert!(store
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference after claim"),
+            Some(false)
+        );
+        assert!(!store
             .prioritize_enhancement_job(&job_id, 2_001)
             .await
             .expect("repeat after claim"));

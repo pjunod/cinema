@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "67f8042d5cd067a187378b089126f5d121771e45b2bf503162682fc2fd310ab7"
+        "item_sha256": "64b54e257188ca09832f43963b1cfd32fb4f1a2352459e34894c3f15a6760527"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "1b63d669a6ad25018e5625e6b0c324664dfa4f9186e3f3e0489733cfde306cd4"
+        "item_sha256": "4c478ad62f173605b6a3e750edb09274f1226e3ea56ba974b5cc4b287fcf8319"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -131,7 +131,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:532",
         "scope": "item",
         "item": "macro_rules! claim_state",
-        "item_sha256": "1e8c6d95505891ee58c71256ecc74d2487a19e073e2efbf2749c0a03d325bd54"
+        "item_sha256": "959ad94011a15147d4f4e1e76cc835e0b4bdf1e8541010cd2455b528e6ea30ff"
       },
       {
         "anchor": "    AND job.lease_expires_ms > now_ms AND job.state = 'running'",
@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "4c0c3728b7b3cee1d5d11317a2c053a069d42b639b88202c1925d410e9e92b30"
+        "item_sha256": "696421b81bed75c61ced2c6752b73b71dd7fbec0eff1424c00c05be53ba0b4d7"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "2028fa96dea9b753f491139883220a2f3eab3decfb238dbed1c38d1502eef3e5"
+        "item_sha256": "ae83e8981f301ded151b42d9e5d67a04f45c401846b7490320a50b08b49eb429"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -699,7 +699,7 @@
         "table": "proposal \u00a74.1 library worker",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "anchor": "            Request::Bind => {",
@@ -723,7 +723,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/library_work.rs:434",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "anchor": "    async fn run_targeted(",
@@ -755,7 +755,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6430",
         "scope": "item",
         "item": "impl JobManager > fn artwork_retry_pass",
-        "item_sha256": "d82b4c599e4c99927574a8ebe39278bfd8d692ad9d19592ac39af380e3ec5cf9"
+        "item_sha256": "d7afbe6a310e0d64d194ad67e3832a37add2da3229381c84e786a656f3b0ab3c"
       },
       {
         "anchor": "        let lease = match self.acquire_job(\"provider:genres\".to_owned()).await {",
@@ -1547,7 +1547,7 @@
         "anchor": "async fn claim_attempt<T: QueueSql + ?Sized>(",
         "scope": "item",
         "item": "fn claim_attempt",
-        "item_sha256": "681c35e7fc597e6f03b8303151c0e7a7f5ec6f6007d448f2e9492ad3a948ca16"
+        "item_sha256": "a8f4a4d823d653d975a9fc27ba8897815750920386f412ada740d3e411d1cbc6"
       },
       {
         "table": "same-file dependency of claim_job: background_jobs.rs fn local_claim_verdict",
