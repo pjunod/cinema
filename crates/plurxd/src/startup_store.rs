@@ -266,9 +266,9 @@ mod tests {
     #[tokio::test]
     async fn native_startup_retires_settled_custody_from_a_real_single_voter() {
         let root = crate::test_tempdir().expect("legacy test root");
-        let mut config = crate::owned_cluster_config(root.path());
+        let (mut config, listener) = crate::owned_loopback_config(root.path());
         config.cluster.advertise_host = "127.0.0.1".to_owned();
-        let observation = StartupObservationHttp::new(config.server.bind);
+        let observation = StartupObservationHttp::from_std_listener(listener).expect("owned HTTP");
         let mut selected = StartupStore::open(&config, &observation)
             .await
             .expect("activate a real private voter");

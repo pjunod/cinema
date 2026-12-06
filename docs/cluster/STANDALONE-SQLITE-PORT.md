@@ -36,8 +36,11 @@ Take a backup before upgrading if you need the existing library or its history.
 A private legacy voter must have loopback Raft and API addresses. A concrete
 network address could come from an old HTTP bind or explicit cluster intent.
 The daemon preserves either case as clustered storage. It also refuses to
-retire a voter with unverified or unsettled physical resource custody. Start
-the clustered installation and reconcile its custody before trying again.
+retire a voter with unverified or unsettled physical resource custody. To
+reconcile it, start the cluster-enabled daemon against the same data
+directory with `cluster.advertise_host` set to the old voter's loopback
+host, such as `127.0.0.1`. Stop the daemon after custody is reconciled and
+remove the temporary cluster setting to retry the standalone upgrade.
 
 Allow free space for a copy of the closed replica and its WAL in the data
 directory. The inspection reads that copy and leaves the old databases
