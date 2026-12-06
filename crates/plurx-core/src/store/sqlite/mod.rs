@@ -1965,13 +1965,19 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
-            if version == 153
-                && (!Self::contracted_source_lease_schema_matches(&tx, true)?
-                    || super::source_leases::job_resources_installed(&catalogue(&tx)?)?)
-            {
-                return Err(StoreError::Migration(
-                    "incompatible per-job required resources predecessor".into(),
-                ));
+            if version == 153 {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue; damage there is reported as what it is.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
             }
             tx.execute_batch(sql)
                 .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
