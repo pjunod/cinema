@@ -4165,6 +4165,17 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual(re.findall(r"(?m)^          builder: ([^\n]+)$", step),
                              ["${{ steps.buildx-cache.outputs.builder-name }}"])
 
+    def test_arm_package_serializes_cargo_in_binary_export(self):
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
+        matrix = package.split("    steps:\n", 1)[0]
+        amd64, arm64 = matrix.split("- arch: arm64", 1)
+        self.assertIn('compile_build_arg: ""', amd64)
+        self.assertIn("compile_build_arg: CARGO_BUILD_JOBS=1", arm64)
+        build = workflow_step_blocks(package)["Compile and export the exact candidate binaries"]
+        self.assertIn("target: release-binaries", build)
+        self.assertIn("build-args: |\n            ${{ matrix.compile_build_arg }}", build)
+        self.assertIn("ARG CARGO_BUILD_JOBS", read("Dockerfile"))
+
     def test_required_arm_package_is_native_and_serialized_with_apple(self):
         workflow = read(".forgejo/workflows/ci.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
