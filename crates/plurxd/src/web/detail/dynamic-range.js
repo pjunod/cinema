@@ -196,6 +196,7 @@ function setPlayerEnhancementStatus(p,status){
 }
 const PREPARED_ENHANCEMENT_FAILURES={
   attach_failed:"The browser could not attach the enhanced stream.",
+  playlist_parse_error:"The browser could not read the enhanced stream’s playlist.",
   manifest_error:"The browser could not load the enhanced stream’s playlist.",
   network_error:"The browser could not load part of the enhanced stream.",
   decode_error:"The browser could not decode the enhanced stream.",

@@ -538,8 +538,12 @@ function preparedHlsAttach(p,state,spare){
   hls.on(Hls.Events.ERROR,(_,d)=>{
     if(!current()||!d||!d.fatal) return;
     const {error_code}=playbackControlHlsFatal(d,state.metadata).observation;
-    const reason={manifest:"manifest_error",network:"network_error",decoder:"decode_error",media:"media_error"}[error_code];
-    failPreparedReplacement(p,state,String(d.details||d.type||"hls.js fatal error"),reason||"stream_error");
+    const detail=String(d.details||d.type||"hls.js fatal error");
+    // A playlist parse failure is about the playlist even when hls.js
+    // groups it with media failures in the broader playback diagnostic.
+    const reason=/^(manifest|level|playlist)ParsingError$/i.test(detail)?"playlist_parse_error":
+      {manifest:"manifest_error",network:"network_error",decoder:"decode_error",media:"media_error"}[error_code];
+    failPreparedReplacement(p,state,detail,reason||"stream_error");
   });
 }
 // After the first visible frame, the successor needs the same recovery and
@@ -798,7 +802,8 @@ function notePreparedBuffer(p,state){
   if(!v||!spare) return;
   if(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent)
     &&(p.waitAt||v.seeking||(!v.paused&&bufferRunway(v)<10))){
-    failPreparedReplacement(p,state,"incumbent pressure during voluntary trial","incumbent_pressure");
+    failPreparedReplacement(p,state,"incumbent pressure during voluntary trial",
+      v.seeking?"intent_changed":"incumbent_pressure");
     return;
   }
   if(p.directedChange&&p.directedChange.autoMove&&p.directedChange.autoMove.retainIncumbent){

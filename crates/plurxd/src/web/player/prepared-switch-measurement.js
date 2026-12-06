@@ -386,7 +386,7 @@ function failPreparedReplacement(p,state,detail,reasonCode,driftMs){
   state.state="failed";
   queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
   clientLog(Object.assign({level:"warn",event:"prepared_replacement",detail:"failed",
-    message:`preparation of ${state.sessionId} failed: ${detail}`},playbackContext()));
+    message:`preparation of ${state.sessionId} failed: ${detail} (reason_code=${reasonCode})`},playbackContext()));
   // §3.3 row 18, the same reason as the abandonment above: the successor never
   // took the picture, so nothing the viewer can see has changed.
   raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});

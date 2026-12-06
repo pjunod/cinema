@@ -6334,6 +6334,7 @@ async function main() {
 
   for (const [type, details, code, message] of [
     ["networkError", "manifestLoadError", "manifest_error", /could not load the enhanced stream’s playlist/],
+    ["networkError", "manifestParsingError", "playlist_parse_error", /could not read the enhanced stream’s playlist/],
     ["networkError", "fragLoadError", "network_error", /could not load part of the enhanced stream/],
     ["mediaError", "bufferAppendError", "media_error", /could not process the enhanced media/],
   ]) {
@@ -6346,7 +6347,7 @@ async function main() {
     assert.equal(p.enhancementStatus.reason_code, code);
     assert.match(h.chip(), message);
     assert.ok(!h.chip().includes(details), "the library diagnostic belongs in the log");
-    assert.ok(h.logs.some(row => row.message?.includes(details)));
+    assert.ok(h.logs.some(row => row.message?.includes(details) && row.message.includes(`reason_code=${code}`)));
   }
 
   // ---- §7.3: alignment finishes before the successor is exposed ------------
