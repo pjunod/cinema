@@ -3381,18 +3381,21 @@ impl CopyPublicationSink for SessionDir {
                 return Ok(());
             }
             match self.picture_clock.take() {
-                Some(mut pipe) => pipe
-                    .read_opening(init, fragment)
-                    .await
-                    .map(|records| (pipe, records)),
-                None => Err("copy_picture_clock_pipe_missing"),
+                Some(mut pipe) => Some(
+                    pipe.read_opening(init, fragment)
+                        .await
+                        .map(|records| (pipe, records)),
+                ),
+                None => None,
             }
         };
         #[cfg(target_os = "linux")]
         if let Some(split) = split {
             let clock = opening
                 .as_ref()
-                .map_err(|reason| *reason)
+                .map_or(Err("resume_clock_pipe_missing"), |opening| {
+                    opening.as_ref().map_err(|reason| *reason)
+                })
                 .and_then(|(pipe, records)| {
                     pipe.bind_split_opening(
                         init,
@@ -3445,10 +3448,12 @@ impl CopyPublicationSink for SessionDir {
                 .and_then(|split| split.source_clock.get())
             {
                 Some(resume) => Ok(resume.clock.clone()),
-                None => opening.and_then(|(_, records)| {
-                    fmp4::video_splice::observe_copy_picture_timing(fragment, init, &records)
-                        .map_err(|_| "resume_clock_mismatch")
-                }),
+                None => opening
+                    .unwrap_or(Err("hdr10plus_clock_pipe_missing"))
+                    .and_then(|(_, records)| {
+                        fmp4::video_splice::observe_copy_picture_timing(fragment, init, &records)
+                            .map_err(|_| "resume_clock_mismatch")
+                    }),
             };
             #[cfg(not(target_os = "linux"))]
             let bound: Result<fmp4::video_splice::CopiedPictureClock, &'static str> = {
