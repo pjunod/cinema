@@ -1165,6 +1165,8 @@ pub(crate) struct StreamingSegmentRequest {
     pub(crate) background: bool,
     /// Renderer completion must be bounded even after encoder handoff.
     pub(crate) renderer_deadline: Instant,
+    /// An owned rolling candidate keeps the same cutoff across its windows.
+    pub(crate) rolling_deadline: Option<Instant>,
     pub(crate) window: Option<SegmentWindow>,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode its layers. It decides the
@@ -1662,7 +1664,10 @@ async fn launch_streaming(
         }
     };
     let encoded = check_source(&resources.source).and_then(|()| {
-        if cancel.is_cancelled() || Instant::now() >= request.preparation_deadline {
+        let deadline = stream
+            .rolling_deadline
+            .unwrap_or(request.preparation_deadline);
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             return Err("streaming segment cancelled before encoder".into());
         }
         spawn_streaming_encoder(
@@ -1942,6 +1947,7 @@ async fn probe_spawn(request: SegmentRequest, streaming: bool) -> Result<Segment
             decode: RendererDecode::Software,
             request,
             renderer_deadline: Instant::now() + Duration::from_secs(30),
+            rolling_deadline: None,
             window: std::env::var("PLURX_DV_SEGMENT_WINDOW_START")
                 .ok()
                 .map(|start| {

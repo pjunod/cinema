@@ -491,8 +491,11 @@
   .lt-mini{height:3px;border-radius:2px;background:var(--line);margin:6px 0 2px;overflow:hidden}
   .lt-mini i{display:block;height:100%;background:var(--accent)}
   .lt-star{color:var(--accent);font-size:13px}
-  .lt-badges{display:inline-flex;gap:4px;flex-wrap:wrap;vertical-align:middle;margin-left:7px}
-  .lt-fbadge{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:999px;
+  .lt-badges{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;vertical-align:middle;margin-left:7px}
+  /* A badge is one unbreakable label: never shrunk below its text or wrapped
+     inside (Safari shrinks flex items in the nowrap guide row until "AC3 5.1"
+     breaks at its spaces); a row too narrow clips at its edge instead. */
+  .lt-fbadge{flex:none;white-space:nowrap;display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:999px;
     padding:1px 5px;color:var(--muted);font-size:9px;font-weight:700;line-height:1.35;letter-spacing:.04em}
 
   .lt-stage{border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:var(--panel)}
@@ -4427,7 +4430,8 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
    One row shape, one in-place detail block, one lane, used by every tab. The
    approved renderings are docs/mockups/activity-redesign.html. */
 #activity-root{container-type:inline-size;font-size:15px;line-height:1.5;--act-busy:#5b8def}
-#activity-root button{font:inherit;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13px;background:var(--panel2);color:var(--text);font-weight:600;white-space:nowrap;min-height:0}
+#activity-root button,#activity-root a.act-btn{font:inherit;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13px;background:var(--panel2);color:var(--text);font-weight:600;white-space:nowrap;min-height:0}
+#activity-root a.act-btn{display:inline-block;text-decoration:none;line-height:1.5}
 #activity-root button:disabled{opacity:.45;cursor:default}
 #activity-root button.pri{background:var(--accent);color:var(--btn-ink);border-color:transparent}
 #activity-root button.danger{color:var(--bad)}
@@ -4527,9 +4531,9 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .act-phase i{display:block;height:100%}
 i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{background:#fbbf24}i.p5{background:#f472b6}
 .act-routebars{display:grid;grid-template-columns:92px minmax(0,1fr) 52px;gap:4px 10px;align-items:center;font-size:12.5px}
-.act-routebars .rb{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.act-routebars .rb i{display:block;height:100%;background:var(--accent)}
+.act-routebars .rb{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.act-routebars .rb i{display:block;height:100%;background:var(--act-busy)}
 /* Nodes and every table that opens in place */
-.act-mini{display:flex;gap:8px;align-items:center;min-width:92px}.act-mini .rb{flex:1;height:7px;border-radius:4px;background:var(--line);overflow:hidden;min-width:40px}.act-mini .rb i{display:block;height:100%;background:var(--accent)}.act-mini .rb.full i{background:var(--warn)}.act-mini span{font:600 12px var(--font-mono);font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
+.act-mini{display:flex;gap:8px;align-items:center;min-width:92px}.act-mini .rb{flex:1;height:7px;border-radius:4px;background:var(--line);overflow:hidden;min-width:40px}.act-mini .rb i{display:block;height:100%;background:var(--act-busy)}.act-mini .rb.full i{background:var(--warn)}.act-mini span{font:600 12px var(--font-mono);font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
 #activity-root .act-ntable td{vertical-align:middle}#activity-root .act-ntable td.act-racts{text-align:right;white-space:nowrap}#activity-root .act-starts td:last-child{white-space:nowrap}#activity-root .act-ntable td.act-racts>*+*{margin-left:6px}#activity-root .act-ntable tr.nrow{cursor:pointer}#activity-root .act-ntable tr.nrow:hover>td{background:color-mix(in srgb,var(--panel2) 50%,var(--panel))}
 #activity-root .chev{padding:0 5px;font-size:17px;line-height:1;border:0;color:var(--muted);background:transparent}
 #activity-root .act-ntable tr.drawer>td{padding:4px 14px 16px 44px;background:var(--bg);white-space:normal}
@@ -4540,7 +4544,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 #activity-root .act-dtab{table-layout:fixed}#activity-root .act-dtab th{background:transparent;padding:7px 14px 5px;font-size:10.5px;border-bottom:1px solid var(--line)}
 #activity-root .act-dtab td{padding:7px 14px;height:38px;vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 #activity-root .act-dtab tr:last-child td{border-bottom:0}
-#activity-root .act-dtab .r{text-align:right;overflow:visible}#activity-root .act-dtab td.mono{font-size:12.5px}#activity-root .act-dtab td button{padding:2px 10px;font-size:12px}#activity-root .act-dtab .act-mini{max-width:170px}
+#activity-root .act-dtab .r{text-align:right;overflow:visible}#activity-root .act-dtab td.mono{font-size:12.5px}#activity-root .act-dtab td button,#activity-root .act-dtab td a.act-btn{padding:2px 10px;font-size:12px}#activity-root .act-dtab .act-mini{max-width:170px}
 .act-dfacts{display:grid;gap:4px 16px;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line)}.act-dfacts span{display:block;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted)}.act-dbox .act-dfacts+.act-dsec .act-dhead{border-top:0}
 .act-dempty{color:var(--muted);font-size:13px;padding:9px 14px}
 .act-pbar{display:flex;gap:10px;align-items:center}.act-pbar .act-bar{flex:0 0 96px;margin:0}.act-pbar span{font-size:12.5px;color:var(--muted);white-space:nowrap}

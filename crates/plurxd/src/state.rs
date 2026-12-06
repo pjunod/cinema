@@ -7853,6 +7853,7 @@ impl JobManager {
             upkeep.maintain_background_queue().await;
         });
         let libraries = self.store.list_libraries().await?;
+        let (vod_index_mins, last_vod_index) = self.analysis_discovery().await;
         let global = GlobalSchedule {
             probe_retry_mins: self.job_interval(keys::JOB_PROBE_RETRY_MINS).await,
             last_probe_retry: self.job_stamp(keys::JOB_LAST_PROBE_RETRY).await,
@@ -7877,13 +7878,8 @@ impl JobManager {
                 .await,
             cache_produce_mins: self.job_interval(keys::JOB_CACHE_PRODUCE_MINS).await,
             last_cache_produce: self.job_stamp(keys::JOB_LAST_CACHE_PRODUCE).await,
-            // VOD is the only HLS presentation, so an absent index cadence
-            // cannot mean "leave the library permanently unplayable". An
-            // explicit stored zero still pauses indexing.
-            vod_index_mins: self.job_interval_or(keys::VOD_INDEX_MINS, 15).await,
-            last_vod_index: self
-                .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
-                .await,
+            vod_index_mins,
+            last_vod_index,
         };
         for job in due_jobs(now(), &libraries, global) {
             match job {
@@ -15254,6 +15250,21 @@ impl JobManager {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(default_value)
             .max(0)
+    }
+
+    /// This node's pass that looks for new files to analyze: its interval in
+    /// minutes (0 pauses it) and when it last ran on this node, in Unix
+    /// seconds. The scheduler and Activity read it from here, so the time the
+    /// page names is the time the scheduler uses.
+    pub(crate) async fn analysis_discovery(&self) -> (i64, Option<i64>) {
+        // VOD is the only HLS presentation, so an absent index cadence
+        // cannot mean "leave the library permanently unplayable". An
+        // explicit stored zero still pauses indexing.
+        let mins = self.job_interval_or(keys::VOD_INDEX_MINS, 15).await;
+        let last = self
+            .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
+            .await;
+        (mins, last)
     }
 
     async fn job_stamp(&self, key: &str) -> Option<i64> {

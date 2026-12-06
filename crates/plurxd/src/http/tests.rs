@@ -9194,6 +9194,56 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     assert_eq!(status, StatusCode::OK, "{admin_view}");
     assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
     assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    // Starting the title takes it off the front. Asking again while it runs
+    // is already met: a 200 that says so, and the job is not put back.
+    use plurx_core::store::background_jobs::{ClaimJob, ClaimOutcome, JobKind};
+    let queued = state
+        .store
+        .background_job(&job_id)
+        .await
+        .expect("title job read")
+        .expect("title job");
+    let claimed = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: queued.revision,
+            node_id: "title-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::DvTitleScan,
+            payload_version: 1,
+            now_ms: crate::state::clock_ms(),
+            dispatched_at_ms: crate::state::clock_ms(),
+        })
+        .await
+        .expect("claim title");
+    assert!(
+        matches!(claimed, ClaimOutcome::Claimed { .. }),
+        "{claimed:?}"
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
+    let (status, running) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    assert_eq!(
+        running,
+        json!({"id": job_id, "prioritized": false, "running": true})
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
     for missing in [
         format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
         "/api/v1/enhancement-work/not-a-job".to_owned(),
@@ -11019,6 +11069,46 @@ async fn tone_map_census_routes_are_admin_only_and_report_idle() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn activity_names_when_this_node_next_looks_for_new_files() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let discovery = |detail: &Value| detail["analysis"]["discovery"].clone();
+
+    let before = crate::state::clock_ms() / 1000 * 1000;
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let after = crate::state::clock_ms();
+    let fresh = discovery(&detail);
+    assert_eq!(
+        fresh["every_mins"], 15,
+        "an absent cadence is the 15 min default: {fresh}"
+    );
+    assert!(
+        fresh["last_ms"].is_null(),
+        "this node has not looked yet: {fresh}"
+    );
+    let next = fresh["next_ms"]
+        .as_i64()
+        .expect("a pass that never ran is due now");
+    assert!(
+        (before..=after).contains(&next),
+        "due now, not later: {next} in {before}..={after}"
+    );
+
+    state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .await
+        .expect("pause the pass");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let paused = discovery(&detail);
+    assert_eq!(paused["every_mins"], 0);
+    assert!(
+        paused["next_ms"].is_null(),
+        "a paused pass names no next time: {paused}"
+    );
 }
 
 #[tokio::test]
