@@ -86,13 +86,13 @@ final class ViewerDestinationController: UIViewController {
         #if os(tvOS)
         let rail = layout == .meridian
         let railWidth: CGFloat = expanded ? 232 : 88
-        let barHeight: CGFloat = 80
+        let barHeight: CGFloat = layout == .marquee ? MarqueeTVMetrics.barHeight : 80
         #else
         let rail = bounds.width >= 600
-        let railWidth: CGFloat = layout == .standard ? 288 : (bounds.width >= 1100 ? 232 : 88)
+        let railWidth: CGFloat = layout != .meridian ? 288 : (bounds.width >= 1100 ? 232 : 88)
         let barHeight: CGFloat = accessibilityNavigation ? 96 : 72
         #endif
-        header?.view.isHidden = !rail || layout == .standard
+        header?.view.isHidden = !rail || layout != .meridian
         header?.view.isUserInteractionEnabled = !expanded
         header?.view.accessibilityElementsHidden = expanded
         if rail {
@@ -205,7 +205,18 @@ struct ViewerNavigationChrome: View {
         tab == .recordings && attention > 0 ? "Recordings · \(attention) need attention" : tab.title
     }
     private var tabs: [HomeTab] { HomeTab.viewerTabs.filter { $0.isVisible(model.features) } }
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if model.layout == .marquee {
+            MarqueeTVTopBar(tabs: tabs, selected: navigation.selectedTab, attention: attention, select: select)
+                .environment(\.remoteNavigationScope, navigation.rootScope)
+        } else { railOrBar }
+        #else
+        railOrBar
+        #endif
+    }
+
+    private var railOrBar: some View {
         GeometryReader { geometry in
             #if os(tvOS)
             let rail = model.layout == .meridian
@@ -214,7 +225,7 @@ struct ViewerNavigationChrome: View {
             #endif
             Group {
                 if rail {
-                    if model.layout == .standard {
+                    if model.layout != .meridian {
                         List {
                             Section("Cinema") {
                                 ForEach(tabs, id: \.self) { tab in
@@ -467,8 +478,17 @@ struct SwiftUIViewerDestinationHost: View {
 
     private var configuration: SwiftUITabChromeConfiguration {
         SwiftUITabChromeConfiguration(layout: layout,
-            hideBar: layout == .meridian || hidesStandardBar, expanded: expanded,
+            hideBar: layout == .meridian || marqueeOwnsBar || hidesStandardBar, expanded: expanded,
             chromeFocusRequested: layout == .meridian && chromeFocusRequested)
+    }
+    /// Marquee draws its own top tab pill on tvOS; on iPhone and iPad it uses
+    /// the native tab container (`.sidebarAdaptable`), so it keeps that bar.
+    private var marqueeOwnsBar: Bool {
+        #if os(tvOS)
+        layout == .marquee
+        #else
+        false
+        #endif
     }
     private var hidesStandardBar: Bool {
         #if os(tvOS)
@@ -492,17 +512,26 @@ struct SwiftUIViewerDestinationHost: View {
             #endif
             let headerHeight: CGFloat = rail ? 64 : 0
             let bottomHeight: CGFloat = meridian && !rail ? barHeight : 0
+            // Marquee's top bar is on a destination's root screen only; a
+            // pushed screen takes the full height, as Standard's tabs do.
+            let marqueeBar = marqueeOwnsBar && !standardNavigationIsPushed
+            let topHeight: CGFloat = marqueeBar ? MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap : 0
 
             // The tab view always occupies the same structural position. Layout
             // changes alter its bounds, never its type, identity, or parent.
             ZStack(alignment: .topLeading) {
                 nativeTabs
                     .frame(width: max(0, geometry.size.width - railWidth),
-                           height: max(0, geometry.size.height - headerHeight - bottomHeight))
-                    .offset(x: railWidth, y: headerHeight)
+                           height: max(0, geometry.size.height - headerHeight - bottomHeight - topHeight))
+                    .offset(x: railWidth, y: headerHeight + topHeight)
                     .disabled(expanded)
                     .allowsHitTesting(!expanded)
                     .accessibilityHidden(expanded)
+
+                if marqueeBar {
+                    chrome
+                        .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
+                }
 
                 if meridian {
                     chrome
