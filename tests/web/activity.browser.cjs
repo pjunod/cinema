@@ -109,6 +109,9 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     await waitFor(page,"search applied",()=>ACTIVITY_UI.work.q==="n"&&ACTIVITY_DATA.work&&new URLSearchParams(ACTIVITY_DATA.workKey).get("q")==="n");
     await search.evaluate(el=>{el.__ac3="search";});
     await page.evaluate(()=>window.scrollTo(0,300));
+    // Scrolling slides the job table under the pointer left on the search box,
+    // and a list holds while the pointer is in it; move it out, as open() does.
+    await page.mouse.move(2,2);
     const workY=await page.evaluate(()=>scrollY);
     assert.ok(workY>=250,"the Work page scrolled");
     const rowsBefore=await page.locator('#activity-root tr[data-open-key^="job:"]').count();
@@ -125,8 +128,7 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     // Starts: open a start, refresh (a new start arrives at the top).
     await tab(page,"starts");
     // Holding a list while the pointer is in it keeps its rows where they are;
-    // it must never hide them. (Starts rows carry no data-row-key, so the held
-    // order is empty: activityListEnter in activity-ui.js, activityStartsRowHtml.)
+    // it must never hide them.
     const startRows=await page.locator('#activity-root tr[data-open-key^="start:"]').count();
     await page.locator(`${row(START)} td:nth-child(2)`).hover();
     await page.evaluate(()=>activityRepaint());
@@ -174,5 +176,47 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     assert.deepEqual(errors,[],"no page errors");
     assert.deepEqual(server.unknown,[],"every API read was answered by the fixture");
     await page.close();
+  }finally{await browser.close();}
+});
+
+// activityMorph keeps a table's element when an optional keyed sibling above it
+// (the "N new" marker, the bulk bar) and its surrounding whitespace come or go,
+// so a held list is never rebuilt under the pointer or focus.
+test("a marker or bulk bar coming or going above a table never replaces the table",async()=>{
+  const browser=await launchChromium();
+  try{
+    const {page,errors}=await setup(browser);
+    const kept=await page.evaluate(()=>{
+      const marker=n=>n?`<button class="activity-new" data-key="new:x">${n} new</button>`:"";
+      const bulk=on=>on?'<div class="act-bulk" data-key="bulk">1 selected</div>':"";
+      const table='<table><tbody><tr data-key="r1"><td><input type="checkbox"></td></tr></tbody></table>';
+      // Work puts the marker flush against the table; Starts puts whitespace around it.
+      const shapes={
+        work:(s)=>`<div class="t">bar</div>${bulk(s.bulk)}${marker(s.fresh)}${table}<div class="f">foot</div>`,
+        starts:(s)=>`<div class="t">bar</div>\n  ${marker(s.fresh)}\n  ${table}<div class="f">foot</div>`,
+      };
+      const steps=[{fresh:0,bulk:false},{fresh:1,bulk:false},{fresh:2,bulk:true},{fresh:0,bulk:true},{fresh:1,bulk:false},{fresh:0,bulk:false}];
+      const out={};
+      for(const [name,shape] of Object.entries(shapes)){
+        const host=document.createElement("div");document.body.appendChild(host);
+        host.innerHTML=shape(steps[0]);
+        const first=host.querySelector("table"),box=host.querySelector("input");
+        out[name]=steps.slice(1).map(s=>{
+          const t=document.createElement("div");t.innerHTML=shape(s);activityMorphChildren(host,t);
+          return {table:host.querySelector("table")===first,box:host.querySelector("input")===box,
+            markers:host.querySelectorAll(".activity-new").length,bulks:host.querySelectorAll(".act-bulk").length,
+            text:host.textContent.replace(/\s+/g," ").trim()};
+        });
+        host.remove();
+      }
+      return out;
+    });
+    for(const [name,results] of Object.entries(kept))results.forEach((r,i)=>{
+      assert.equal(r.table,true,`${name} step ${i+1}: the table element is kept`);
+      assert.equal(r.box,true,`${name} step ${i+1}: the checkbox element is kept`);
+      assert.ok(r.markers<=1&&r.bulks<=1,`${name} step ${i+1}: no duplicated marker or bulk bar`);
+      assert.match(r.text,/^bar.*foot$/,`${name} step ${i+1}: header and footer intact`);
+    });
+    assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });
