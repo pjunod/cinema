@@ -325,16 +325,19 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
     ] {
         assert!(!attached(answer, true).expect("a replay keeps polling durable status"));
     }
-    assert!(!attached(response(StatusCode::CONFLICT, "", false), true).unwrap());
+    assert!(!attached(response(StatusCode::CONFLICT, "", false), true)
+        .expect("a replay conflict keeps polling"));
     assert!(attached(response(StatusCode::CONFLICT, "", false), false).is_err());
 
     let good = format!(
         r#"{{"version":{},"session_id":"original","duration_ms":1200}}"#,
         crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
     );
-    assert!(attached(response(StatusCode::OK, &good, false), false).unwrap());
+    assert!(attached(response(StatusCode::OK, &good, false), false)
+        .expect("a verified receipt attaches"));
     // A validated late success must end the original mutation loop.
-    assert!(attached(response(StatusCode::OK, &good, false), true).unwrap());
+    assert!(attached(response(StatusCode::OK, &good, false), true)
+        .expect("a verified late receipt attaches"));
     for invalid in [
         "{}".to_owned(),
         good.replace("original", "another"),
