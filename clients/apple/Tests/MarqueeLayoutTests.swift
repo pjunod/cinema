@@ -163,11 +163,11 @@ final class MarqueeLayoutTests: XCTestCase {
         }
         _ = try render(view, name: "marquee-tv-detail-dark")
         let selection = try XCTUnwrap(frames.values["selection"])
-        let episodes = try XCTUnwrap(frames.values["episodes"])
+        let episodeRow = try XCTUnwrap(frames.values["episodes"])
         XCTAssertLessThanOrEqual(selection.maxY, Self.safe.maxY, "Selection line on the first screen")
         XCTAssertGreaterThanOrEqual(selection.minX, Self.safe.minX - 0.5, "Selection line inside the side safe inset")
-        XCTAssertGreaterThan(episodes.minY, selection.maxY, "Episodes follow the actions, reached with Down")
-        XCTAssertLessThan(episodes.height, Self.safe.height, "An episode row fits fully on screen once scrolled to")
+        XCTAssertGreaterThan(episodeRow.minY, selection.maxY, "Episodes follow the actions, reached with Down")
+        XCTAssertLessThan(episodeRow.height, Self.safe.height, "An episode row fits fully on screen once scrolled to")
     }
 }
 #endif
