@@ -2359,7 +2359,13 @@ fn selected_audio_delivery(
     route: plurx_core::playback::audio::AudioRoute,
 ) -> plurx_core::playback::audio::AudioDelivery {
     let selected = selected_copy_audio(file, audio_index);
-    plurx_core::playback::audio::resolve_audio(selected, &claim.profile(), route, audio_offset_ms)
+    plurx_core::playback::audio::resolve_program_audio(
+        &file.audio_streams,
+        selected,
+        &claim.profile(),
+        route,
+        audio_offset_ms,
+    )
 }
 
 /// Run after intent fingerprinting and candidate normalization. Copy has its

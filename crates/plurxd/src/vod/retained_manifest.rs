@@ -271,7 +271,8 @@ impl LogicalOutput {
                     .find(|stream| stream.index == index)
             },
         );
-        let resolved = plurx_core::playback::audio::resolve_audio(
+        let resolved = plurx_core::playback::audio::resolve_program_audio(
+            &file.audio_streams,
             selected,
             &claim.profile(),
             plurx_core::playback::audio::AudioRoute::EncodedVod,

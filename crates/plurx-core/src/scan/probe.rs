@@ -729,6 +729,13 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                     language: tag(stream, "language"),
                     title: tag(stream, "title"),
                     default: disposition(stream, "default"),
+                    stream_id: stream
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_source_spelling),
+                    commentary: disposition(stream, "comment"),
+                    descriptions: disposition(stream, "visual_impaired")
+                        || disposition(stream, "descriptions"),
                 });
                 audio_i += 1;
             }
@@ -1572,6 +1579,57 @@ pub(crate) mod tests {
             .expect("serialize legacy audio fact")
             .get("profile")
             .is_none());
+    }
+
+    /// The container stream id and the role dispositions are kept as facts:
+    /// the id is what proves an HDMV TrueHD stream and its embedded AC-3 are
+    /// one program, and the roles only ever exclude a track. Titles are never
+    /// read for either.
+    #[test]
+    fn audio_stream_id_and_roles_are_container_facts() {
+        let result = parse_probe_json(&json!({"streams": [
+            {"codec_type": "audio", "codec_name": "truehd", "id": "0x1100", "channels": 8},
+            {"codec_type": "audio", "codec_name": "ac3", "id": "0x1100", "channels": 6},
+            {"codec_type": "audio", "codec_name": "ac3", "id": " 0x1101 ", "channels": 2,
+                "disposition": {"comment": 1}},
+            {"codec_type": "audio", "codec_name": "aac", "channels": 2,
+                "disposition": {"visual_impaired": 1}},
+            {"codec_type": "audio", "codec_name": "eac3", "channels": 6,
+                "disposition": {"descriptions": 1},
+                "tags": {"title": "Director's Commentary"}},
+        ]}));
+        let audio = &result.audio_streams;
+        assert_eq!(audio[0].stream_id.as_deref(), Some("0x1100"));
+        assert_eq!(audio[0].stream_id, audio[1].stream_id);
+        assert_eq!(audio[2].stream_id.as_deref(), Some("0x1101"));
+        assert_eq!(audio[3].stream_id, None);
+        let roles: Vec<_> = audio
+            .iter()
+            .map(|a| (a.commentary, a.descriptions))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                (false, false),
+                (false, false),
+                (true, false),
+                (false, true),
+                // A commentary title without the disposition is not a fact.
+                (false, true),
+            ]
+        );
+
+        // Rows stored before the facts existed restore as unknown and do not
+        // grow keys when written back.
+        let legacy = json!({"index": 0, "codec": "truehd", "channels": 8,
+            "language": null, "title": null, "default": true});
+        let restored: AudioStream = serde_json::from_value(legacy.clone()).expect("legacy row");
+        assert_eq!(restored.stream_id, None);
+        assert!(!restored.commentary && !restored.descriptions);
+        let written = serde_json::to_value(restored).expect("serialize legacy row");
+        for key in ["stream_id", "commentary", "descriptions"] {
+            assert!(written.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]

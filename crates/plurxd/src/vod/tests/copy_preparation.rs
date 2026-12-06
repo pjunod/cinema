@@ -350,6 +350,7 @@ async fn prepared_copy_consumer(control: u8) {
     let intent = CopyOutputIntent {
         target_node_id: "test-local".into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
         audio_delivery: plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None, downmix: None, reason: "no_audio".into(),
         }, aac: true, preserve_dolby_vision: false, convert_dolby_vision: false,
         hdr10_requested: false, grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: true, profile: None,
@@ -622,6 +623,7 @@ async fn d2_queue_copy_row(store: &Arc<dyn Store>, file: &MediaFile, target: &st
     let intent = CopyOutputIntent {
         target_node_id: target.into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
         audio_delivery: plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None, downmix: None, reason: "no_audio".into(),
         }, aac: true, preserve_dolby_vision: false, convert_dolby_vision: false,
         hdr10_requested: false, grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: true, profile: None,

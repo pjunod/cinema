@@ -1575,6 +1575,9 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 hdr: Some("smpte2084".into()),
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
                     profile: None,
                     index: 2,
                     codec: "eac3".into(),
@@ -2719,6 +2722,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 6,
@@ -2796,6 +2800,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,

@@ -182,6 +182,21 @@ conversion, stereo AAC 160k on full transcode), including the legacy untyped
 key and old snapshot replay. The ranking applies only to callers that opt in
 with the versioned claim in 3.3.
 
+**Built (slice 4, decided 2026-12-06, ask A-D798AAB1).** A delivery may
+name the stream whose bytes it carries (`AudioDelivery.source_index`, absent
+for the selected stream; protocol 21). `resolve_program_audio` takes a
+companion only on deterministic proof, a shared container stream id (an HDMV
+TrueHD stream and its interleaved AC-3), and only to replace a lossy encode
+for a versioned claim. Dispositions (`commentary`, `descriptions`) only
+exclude. The intent keeps the selected index; byte identity includes the
+source. Not yet: rank 2 and rank 5 candidates wait for a recorded
+equivalence fact (measured content correlation with a confirmed lag), since
+language, role and duration do not prove the same program; `dca_core`
+(rank 4a) waits for a packet-parsed core-presence fact and lands as its own
+action variant; the split rendition and encoded VOD seal the selected index,
+so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
+AC-3/E-AC-3 encoders stop at 5.1.
+
 ### 3.3 Object audio and profiles as facts
 
 - **Probe:** `AudioStream.profile` stores ffprobe's bounded, opaque audio
@@ -274,6 +289,19 @@ install. Direct play and progressive remux have no playback pointer; there
 the client loop is the only ordering. Apple reports decode and objects, never
 passthrough (tvOS decodes E-AC-3 JOC itself), so on Apple TV "verified JOC"
 means JOC delivered untouched to AVPlayer with the route reporting Atmos.
+
+*Web:* every browser sink carries `evidence {decode: true, offload: false,
+passthrough: false, objects: false}` under `audio_sink_version = 2`, at the
+`AudioContext` destination's channel count (unknown is stereo, clamped to
+2–8). `navigator.mediaDevices` `devicechange` is coalesced for one quiet
+second; when the canonical claim (`PlaybackPolicy.audioSinkClaimKey`)
+differs from the running session's caps snapshot, a transcode or copy-video
+HLS session is replaced through the ordinary media-change path with
+`previous_session_id` and `reopen_reason = "route"`, keeping position and
+tracks, one at a time, re-compared after each settles, and a refused
+(session, claim) is not retried. An open still waiting for its session asks
+its decision again. Direct play and progressive remux are not renegotiated
+(the same limitation as Apple); Live TV never enters the VOD player.
 
 ### 3.6 Relation to #2267 [F-11]
 

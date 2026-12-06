@@ -1873,7 +1873,7 @@ class DisplayAwareAutoEvidenceTest {
         val causes = tv.plurx.app.data.ReopenReason.entries.map {
             json.encodeToString(tv.plurx.app.data.ReopenReason.serializer(), it)
         }
-        assertEquals(listOf("\"stall\"", "\"link\"", "\"encode\"", "\"decode\"", "\"hold\"", "\"authority\""), causes)
+        assertEquals(listOf("\"stall\"", "\"link\"", "\"encode\"", "\"decode\"", "\"hold\"", "\"authority\"", "\"route\""), causes)
     }
     @Test fun a05ViewerTransportRefusesStaleWrappers() {
         val forwarded = mutableListOf<String>()

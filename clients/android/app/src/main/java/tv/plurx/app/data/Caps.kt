@@ -88,11 +88,7 @@ object Caps {
         } catch (_: Exception) {
             emptyArray()
         }
-        val decoderMimes = buildSet {
-            codecs.forEach { info ->
-                if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
-            }
-        }
+        val decoderMimes = decoderMimes(codecs)
         val videoLimits = videoDecoderLimits(codecs).toMutableList()
         // AVC decoding is mandatory on Android. If a vendor registry is
         // temporarily unreadable, retain that baseline conservatively instead
@@ -171,6 +167,27 @@ object Caps {
                 }
             },
         )
+    }
+
+    /**
+     * The canonical audio claim for the route as it is now: the same
+     * [audioSinkClaims] the decision document carries, so an unchanged route
+     * gives an equal claim and a playing session can be compared with it.
+     */
+    internal suspend fun currentAudioSinkClaims(context: Context): List<AudioSinkClaim> =
+        withContext(Dispatchers.IO) {
+            val codecs = try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            } catch (_: Exception) {
+                emptyArray()
+            }
+            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels)
+        }
+
+    private fun decoderMimes(codecs: Array<MediaCodecInfo>): Set<String> = buildSet {
+        codecs.forEach { info ->
+            if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
+        }
     }
 
     /** The active media route on API 33+, with the available outputs as the older fallback. */

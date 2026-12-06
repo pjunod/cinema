@@ -441,6 +441,26 @@ pub struct AudioStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
+    /// The container's stream identifier as ffprobe reports it (`id`, such
+    /// as a Blu-ray PID `0x1100`). Two audio streams share one only when the
+    /// demuxer split one elementary stream in two, as it does with an HDMV
+    /// TrueHD stream and the AC-3 interleaved with it: then they carry the
+    /// same program with the same timing. Absent on containers without ids
+    /// and on rows probed before the fact was kept.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_spelling",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stream_id: Option<String>,
+    /// The container's `comment` disposition: a commentary track, a different
+    /// program from the film's soundtrack whatever its language.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commentary: bool,
+    /// The container's `visual_impaired` or `descriptions` disposition: an
+    /// audio-description mix, a different program from the soundtrack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descriptions: bool,
 }
 
 /// Object audio carried by a source stream, as its probed profile states it.

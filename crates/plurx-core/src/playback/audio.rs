@@ -468,6 +468,13 @@ pub struct AudioDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downmix: Option<DownmixMatrix>,
     pub reason: String,
+    /// The audio stream (ffmpeg `a:N` index) whose bytes this delivery
+    /// carries when it is not the selected one: a companion proven to be the
+    /// same program (brief 3.2), such as the AC-3 an HDMV TrueHD stream
+    /// interleaves. Absent means the selected stream, which keeps every
+    /// delivery made before the field existed byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_index: Option<i64>,
 }
 
 impl AudioDelivery {
@@ -503,18 +510,35 @@ impl AudioDelivery {
         matches!(self.action, AudioAction::Encode { .. })
     }
 
+    /// Whether this delivery encodes to a lossy codec (the ranks below a
+    /// same-program companion copy).
+    pub fn is_lossy_encode(&self) -> bool {
+        matches!(&self.action, AudioAction::Encode { codec, .. } if !is_lossless_codec(codec))
+    }
+
     /// Canonical byte semantics, excluding the explanatory reason. This is
     /// shared by cache identity, durable snapshots and handoff comparison.
     pub fn byte_identity(&self) -> String {
-        serde_json::to_string(&(&self.action, self.downmix))
-            .expect("audio delivery contains only serializable values")
+        match self.source_index {
+            None => serde_json::to_string(&(&self.action, self.downmix)),
+            Some(index) => serde_json::to_string(&(&self.action, self.downmix, index)),
+        }
+        .expect("audio delivery contains only serializable values")
+    }
+
+    /// The `a:N` index whose bytes are delivered: the proven companion this
+    /// delivery names, else the selected stream.
+    pub fn delivered_index(&self, selected: Option<i64>) -> Option<i64> {
+        self.source_index.or(selected)
     }
 
     /// Whether two deliveries write the same bytes. The reason explains a
     /// decision and may be reworded between releases; it never decides
     /// whether a stored delivery still matches a fresh one.
     pub fn same_bytes(&self, other: &Self) -> bool {
-        self.action == other.action && self.downmix == other.downmix
+        self.action == other.action
+            && self.downmix == other.downmix
+            && self.source_index == other.source_index
     }
 
     /// [`Self::same_bytes`] for optional deliveries: both absent, or both
@@ -621,6 +645,12 @@ impl AudioDelivery {
         };
         valid
             && self.reason.len() <= 256
+            // A companion is delivered only as a copy of its own bytes. A
+            // stored companion is re-proven by comparing it with a fresh
+            // decision over the current probe, never trusted on its own.
+            && self.source_index.is_none_or(|index| {
+                index >= 0 && matches!(&self.action, AudioAction::Copy { .. })
+            })
             && self.downmix.is_none_or(|matrix| {
                 matrix.valid()
                     && match matrix {
@@ -631,6 +661,75 @@ impl AudioDelivery {
                     }
             })
     }
+}
+
+/// The program-level audio decision (brief 3.2): the selected stream as
+/// [`resolve_audio`] decides it, unless that would encode lossily and a
+/// companion proven to carry the same program can be copied instead.
+///
+/// Proof is deterministic only: a companion shares the selected stream's
+/// container stream id, which a demuxer gives two streams only when it split
+/// one elementary stream (an HDMV TrueHD stream and its interleaved AC-3).
+/// Same language, role or duration never proves the same program, so
+/// separate tracks are not candidates until an equivalence fact exists, and
+/// a track marked as commentary or audio description never is. Clients
+/// without the versioned claim keep the selected stream's answer exactly.
+///
+/// `source` is the selected stream as the caller looked it up in `streams`
+/// (the file's audio streams), exactly as it would pass it to
+/// [`resolve_audio`].
+pub fn resolve_program_audio(
+    streams: &[AudioStream],
+    source: Option<&AudioStream>,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    audio_offset_ms: i64,
+) -> AudioDelivery {
+    let delivery = resolve_audio(source, profile, route, audio_offset_ms);
+    let Some(source) = source else {
+        return delivery;
+    };
+    // The split rendition and the encoded VOD lattice seal the selected
+    // index into their layout, so they cannot yet carry a companion's bytes.
+    let carries_companions = !matches!(route, AudioRoute::SplitAudio | AudioRoute::EncodedVod);
+    if !carries_companions || !profile.audio_sink_version_claimed() || !delivery.is_lossy_encode() {
+        return delivery;
+    }
+    same_program_companions(streams, source)
+        .find_map(|companion| {
+            let copied = resolve_audio(Some(companion), profile, route, audio_offset_ms);
+            matches!(copied.action, AudioAction::Copy { .. }).then(|| AudioDelivery {
+                reason: format!(
+                    "{} (the selected {} would encode: {})",
+                    "its same-program companion is copied",
+                    source.codec.trim().to_ascii_lowercase(),
+                    delivery.reason
+                )
+                .chars()
+                .take(256)
+                .collect(),
+                source_index: Some(companion.index),
+                ..copied
+            })
+        })
+        .unwrap_or(delivery)
+}
+
+/// Streams proven to carry the same program as `selected`, in source order.
+fn same_program_companions<'a>(
+    streams: &'a [AudioStream],
+    selected: &'a AudioStream,
+) -> impl Iterator<Item = &'a AudioStream> + 'a {
+    let id = selected.stream_id.as_deref();
+    streams.iter().filter(move |stream| {
+        stream.index != selected.index
+            && id.is_some()
+            && stream.stream_id.as_deref() == id
+            && !stream.commentary
+            && !stream.descriptions
+            && !selected.commentary
+            && !selected.descriptions
+    })
 }
 
 fn channels(stream: &AudioStream) -> u8 {
@@ -666,6 +765,7 @@ fn encoded(
 ) -> AudioDelivery {
     let source_channels = self::channels(source);
     AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: codec.to_owned(),
             channels,
@@ -699,6 +799,7 @@ pub fn resolve_audio(
 ) -> AudioDelivery {
     let Some(source) = source else {
         return AudioDelivery {
+            source_index: None,
             action: AudioAction::None,
             downmix: None,
             reason: "source has no audio stream".to_owned(),
@@ -745,6 +846,7 @@ pub fn resolve_audio(
     let copy_admitted = audio_offset_ms == 0 && (qualified_muxed_copy || normal_copy);
     if copy_admitted {
         return AudioDelivery {
+            source_index: None,
             action: AudioAction::Copy {
                 codec,
                 channels: source_channels,
@@ -920,6 +1022,7 @@ fn lossless_at_layout(
             && carriage(route.packager(), codec) == Carriage::Carried
             && qualified(route.packager(), codec))
         .then(|| AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: (*codec).to_owned(),
                 channels: source_channels,
@@ -1446,6 +1549,105 @@ mod tests {
             });
         }
         profile
+    }
+
+    /// Ranked fallback, rank 4: an HDMV TrueHD stream's interleaved AC-3,
+    /// proven the same program by its shared container stream id, is copied
+    /// instead of encoding the TrueHD lossily, and the delivery names it.
+    /// Nothing else proves a companion, and legacy clients never get one.
+    #[test]
+    fn a_same_program_companion_is_copied_before_a_lossy_encode() {
+        let hdmv = |id: Option<&str>| {
+            let mut truehd = source("truehd", 8);
+            truehd.index = 0;
+            truehd.stream_id = id.map(str::to_owned);
+            let mut ac3 = source("ac3", 6);
+            ac3.index = 1;
+            ac3.stream_id = id.map(str::to_owned);
+            vec![truehd, ac3]
+        };
+        let streams = hdmv(Some("0x1100"));
+        let tv = versioned(&[("aac", 2), ("ac3", 6), ("eac3", 6)]);
+        for route in [AudioRoute::Progressive, AudioRoute::RollingHls] {
+            let delivery = resolve_program_audio(&streams, Some(&streams[0]), &tv, route, 0);
+            assert_eq!(
+                delivery.action,
+                AudioAction::Copy {
+                    codec: "ac3".into(),
+                    channels: 6
+                },
+                "{route:?}"
+            );
+            assert_eq!(delivery.source_index, Some(1));
+            assert_eq!(delivery.delivered_index(Some(0)), Some(1));
+            assert!(delivery.valid_snapshot());
+            assert!(delivery
+                .reason
+                .starts_with("its same-program companion is copied"));
+            let alone = resolve_audio(Some(&streams[0]), &tv, route, 0);
+            assert!(alone.is_lossy_encode());
+            assert!(!delivery.same_bytes(&alone));
+            assert_ne!(delivery.byte_identity(), alone.byte_identity());
+        }
+
+        // The selected stream wins whenever it is not a lossy encode: the
+        // AC-3 selected on its own copies as itself.
+        let copied =
+            resolve_program_audio(&streams, Some(&streams[1]), &tv, AudioRoute::Progressive, 0);
+        assert_eq!(copied.source_index, None);
+        assert_eq!(
+            copied,
+            resolve_audio(Some(&streams[1]), &tv, AudioRoute::Progressive, 0)
+        );
+
+        // No proof, a role that is another program, a sync offset, a route
+        // that seals the selected index, or a legacy client: the selected
+        // stream's own answer, unchanged.
+        let mut commentary = hdmv(Some("0x1100"));
+        commentary[1].commentary = true;
+        let mut described = hdmv(Some("0x1100"));
+        described[1].descriptions = true;
+        for (streams, profile, route, offset) in [
+            (hdmv(None), tv.clone(), AudioRoute::Progressive, 0),
+            (commentary, tv.clone(), AudioRoute::Progressive, 0),
+            (described, tv.clone(), AudioRoute::Progressive, 0),
+            (
+                hdmv(Some("0x1100")),
+                tv.clone(),
+                AudioRoute::Progressive,
+                40,
+            ),
+            (hdmv(Some("0x1100")), tv.clone(), AudioRoute::SplitAudio, 0),
+            (hdmv(Some("0x1100")), tv.clone(), AudioRoute::EncodedVod, 0),
+            (
+                hdmv(Some("0x1100")),
+                claimed(&[("aac", 2), ("ac3", 6)]),
+                AudioRoute::Progressive,
+                0,
+            ),
+        ] {
+            let expected = resolve_audio(Some(&streams[0]), &profile, route, offset);
+            let delivery =
+                resolve_program_audio(&streams, Some(&streams[0]), &profile, route, offset);
+            assert_eq!(delivery, expected, "{route:?} offset {offset}");
+            assert_eq!(delivery.source_index, None);
+        }
+
+        // A stored delivery without the field reads back as the selected
+        // stream and writes back byte-identical; a companion is only ever a
+        // copy.
+        let legacy: AudioDelivery = serde_json::from_str(
+            r#"{"action":{"kind":"copy","codec":"ac3","channels":6},"reason":"r"}"#,
+        )
+        .expect("legacy delivery");
+        assert_eq!(legacy.source_index, None);
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialize legacy delivery")
+            .contains("source_index"));
+        let mut encoded_companion =
+            resolve_audio(Some(&streams[0]), &tv, AudioRoute::Progressive, 0);
+        encoded_companion.source_index = Some(1);
+        assert!(!encoded_companion.valid_snapshot());
     }
 
     /// Ranked fallback, rank 3: a lossless source the route cannot copy keeps

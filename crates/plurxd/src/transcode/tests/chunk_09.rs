@@ -2082,6 +2082,7 @@ async fn transcode_manager_shipped_shape() {
 fn actual_audio_delivery_changes_manifest_codec_and_rung_budget() {
     use plurx_core::playback::audio::{AudioAction, AudioDelivery};
     let mut audio = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "eac3".into(),
             channels: 6,
@@ -2157,6 +2158,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
         r#"["paul",1,"player",0,"t720","0.000",null,null,0,null,null]"#
     );
     request.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::None,
         downmix: None,
         reason: "server source refresh".into(),
@@ -2247,6 +2249,9 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     file.hdr_format = None;
     file.dolby_vision = Default::default();
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 0,
         codec: "truehd".into(),
@@ -2311,11 +2316,13 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     for retained in [
         None,
         Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::None,
             downmix: None,
             reason: "retained no-audio producer answer".into(),
         }),
         Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 6,
@@ -2365,6 +2372,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         );
     }
     request.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "eac3".into(),
             channels: 6,
@@ -2465,6 +2473,9 @@ async fn retained_audio_consumer_case(encoded: bool) {
     file.video_profile = None;
     file.bit_depth = Some(8);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 0,
         codec: "truehd".into(),
@@ -2487,6 +2498,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         }],
     };
     let retained = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 6,
@@ -2650,6 +2662,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             AudioAction::Encode { codec, channels: 6, .. } if codec == if encoded { "aac" } else { "eac3" }));
     if encoded {
         request.audio_delivery = Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "eac3".into(),
                 channels: 6,

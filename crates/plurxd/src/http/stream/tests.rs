@@ -1232,6 +1232,9 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
     use plurx_core::domain::AudioStream;
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index,
         codec: "eac3".into(),
@@ -1289,6 +1292,9 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         // not converted — see `file_can_convert_to_p81`.
         audio_streams: vec![
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 0,
                 codec: "eac3".into(),
@@ -1300,6 +1306,9 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
                 default: true,
             },
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 3,
                 codec: "truehd".into(),

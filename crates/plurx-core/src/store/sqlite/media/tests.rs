@@ -376,6 +376,9 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                 height: Some(720),
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
                     profile: None,
                     index: 0,
                     codec: "aac".into(),
@@ -408,6 +411,9 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                 bitrate: Some(56_000_000),
                 audio_streams: vec![
                     AudioStream {
+                        stream_id: None,
+                        commentary: false,
+                        descriptions: false,
                         profile: None,
                         index: 0,
                         codec: "truehd".into(),
@@ -419,6 +425,9 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                         default: true,
                     },
                     AudioStream {
+                        stream_id: None,
+                        commentary: false,
+                        descriptions: false,
                         profile: None,
                         index: 1,
                         codec: "eac3".into(),
@@ -577,6 +586,9 @@ async fn media_facts_cost_one_statement_whatever_the_page_size() {
                         height: Some(i64::from(height)),
                         bitrate: Some(20_000_000),
                         audio_streams: vec![AudioStream {
+                            stream_id: None,
+                            commentary: false,
+                            descriptions: false,
                             profile: None,
                             index: 0,
                             codec: "truehd".into(),

@@ -31,6 +31,9 @@ pub(crate) const QUALITY_CANDIDATES_PATH: &str = "/internal/v1/media/quality-can
 pub(crate) const QUALITY_CATALOG_DEADLINE: Duration =
     plurx_core::cluster::timing::pool::QUALITY_CATALOG_DEADLINE;
 pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
+/// Protocol 21 lets an audio delivery name the same-program companion stream
+/// whose bytes it carries (`source_index`); an older worker would map the
+/// selected stream instead.
 /// Protocol 20 adds the typed `route` reopen reason (an audio output route
 /// change) to the strict SessionRequest.
 /// Protocol 18 carries a typed muxed fMP4 audio claim and delivery.
@@ -46,7 +49,7 @@ pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub(crate) const PROTOCOL_VERSION: i64 = 20;
+pub(crate) const PROTOCOL_VERSION: i64 = 21;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
