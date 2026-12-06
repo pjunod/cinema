@@ -85,15 +85,32 @@ function activityMorph(from,to){
   if(a instanceof HTMLTextAreaElement)return;
   activityMorphChildren(a,b);
 }
+// Position matching never pairs nodes of different kinds: an optional keyed
+// sibling (the "N new" marker, the bulk bar) and the whitespace around it can
+// come or go, and pairing what follows by bare position would replace the
+// table after it, under the operator's pointer and focus.
+function activityMorphKeyed(n){return n.nodeType===1&&!!n.dataset.key;}
 function activityMorphChildren(a,b){
   const keyed=new Map();
-  for(const child of a.childNodes)if(child.nodeType===1&&child.dataset.key)keyed.set(child.dataset.key,child);
+  for(const child of a.childNodes)if(activityMorphKeyed(child))keyed.set(child.dataset.key,child);
   let cursor=a.firstChild;
   for(const next of [...b.childNodes]){
     const key=next.nodeType===1?next.dataset.key:null;
     let match=null;
     if(key){match=keyed.get(key)||null;if(match)keyed.delete(key);}
-    else if(cursor&&!(cursor.nodeType===1&&cursor.dataset.key))match=cursor;
+    else{
+      // Old keyed nodes are matched by key or dropped at the end, never by position.
+      while(cursor&&activityMorphKeyed(cursor))cursor=cursor.nextSibling;
+      if(next.nodeType===1){
+        // An element passes stray old text to reach the next unkeyed element.
+        let probe=cursor;
+        while(probe&&(probe.nodeType!==1||activityMorphKeyed(probe)))probe=probe.nextSibling;
+        if(probe&&probe.nodeName===next.nodeName){
+          while(cursor!==probe){const skipped=cursor;cursor=cursor.nextSibling;if(!activityMorphKeyed(skipped))skipped.remove();}
+          match=cursor;
+        }
+      }else if(cursor&&cursor.nodeType===next.nodeType)match=cursor;
+    }
     if(match){
       if(match!==cursor)a.insertBefore(match,cursor);
       else cursor=cursor.nextSibling;
