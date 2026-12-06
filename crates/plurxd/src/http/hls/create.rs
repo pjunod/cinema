@@ -1891,7 +1891,7 @@ impl ContinuousQualityBootstrap {
 }
 
 #[derive(Clone)]
-struct ContinuousFamilyStart {
+pub(super) struct ContinuousFamilyStart {
     version: u8,
     controlled: bool,
     family_generation: String,
@@ -4582,9 +4582,12 @@ pub(crate) async fn create_for_library_channel(
     headers: HeaderMap,
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
-    purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
-    start_seconds: f64,
+    channel: LibraryChannelCreate,
 ) -> Result<StartResponse, ApiError> {
+    let LibraryChannelCreate {
+        purpose,
+        start_seconds,
+    } = channel;
     create_with_purpose(
         user,
         state,
@@ -4599,6 +4602,14 @@ pub(crate) async fn create_for_library_channel(
     )
     .await
     .and_then(FundedStartReply::into_ordinary)
+}
+
+/// What a Library channel resolved for one tune, handed to the create service
+/// beside the client's body: the occurrence identity the claim covers, and
+/// the server-chosen source position, which it does not.
+pub(crate) struct LibraryChannelCreate {
+    pub(crate) purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+    pub(crate) start_seconds: f64,
 }
 
 // The service caller chooses policy; the public create body cannot request it.

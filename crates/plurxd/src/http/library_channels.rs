@@ -1143,8 +1143,10 @@ async fn start_session(
         headers,
         remote,
         playback,
-        purpose.clone(),
-        start_seconds,
+        hls::LibraryChannelCreate {
+            purpose: purpose.clone(),
+            start_seconds,
+        },
     )
     .await?;
     let programme = state
