@@ -507,15 +507,16 @@ function currentCapsDocument(incumbent=null){
     rebuildPlayCapsForDisplay();
   }
   const sinks=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
-  const caps=capsDocument(sinks.length?Object.assign({}, PLAY_CAPS, {audioSinks:sinks}):PLAY_CAPS,
-    decodeLimits());
-  // Re-decisions for an admitted playback keep its original peak, including
-  // Unknown. Geometry/decoder refreshes must not change the rendering target.
+  const deliveryCaps=sinks.length?{...PLAY_CAPS,audioSinks:sinks}:{...PLAY_CAPS};
+  // A re-decision keeps the admitted display and its HEVC PQ claim together.
+  // Decoder and geometry refreshes can still describe the current browser.
+  if(typeof retained?.display?.hdr==="boolean"){
+    deliveryCaps.hdrDisplay=retained.display.hdr;
+    deliveryCaps.hdr10t=retained.display.hdr&&retained.video?.some(
+      entry=>entry.codec==="hevc"&&entry.present?.includes("pq"))?1:0;
+  }
+  const caps=capsDocument(deliveryCaps,decodeLimits());
   const peak=retained?(retained.display||{}):hdrDisplayPeakCaps();
-  // The HDR display claim is part of the rendering target too: the browser can
-  // change its answer mid-playback (a window moved to another monitor), and a
-  // seek must not switch the admitted session between tone-mapped and HDR.
-  if(retained&&typeof retained.display?.hdr==="boolean") caps.display.hdr=retained.display.hdr;
   if(peak.max_nits!=null&&peak.peak_source!=null){
     Object.assign(caps.display,{max_nits:peak.max_nits,peak_source:peak.peak_source});
   }
