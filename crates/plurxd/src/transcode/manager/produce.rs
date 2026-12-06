@@ -3603,6 +3603,22 @@ fn output_catalog_identity(catalog: serde_json::Value) -> serde_json::Value {
         .unwrap_or(catalog)
 }
 
+fn output_preparation_has_catalog(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> bool {
+    use plurx_core::store::background_jobs::JobPayload;
+    matches!(
+        payload,
+        JobPayload::CopyOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        } | JobPayload::EncodedOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        }
+    )
+}
+
 #[cfg(test)]
 mod output_preparation_key_tests {
     use super::output_catalog_identity;
@@ -3659,20 +3675,4 @@ mod output_preparation_key_tests {
             output_catalog_identity(catalog(75, 1, Some(2000), "a"))
         );
     }
-}
-
-fn output_preparation_has_catalog(
-    payload: &plurx_core::store::background_jobs::JobPayload,
-) -> bool {
-    use plurx_core::store::background_jobs::JobPayload;
-    matches!(
-        payload,
-        JobPayload::CopyOutputPrepare {
-            candidate_catalog: Some(_),
-            ..
-        } | JobPayload::EncodedOutputPrepare {
-            candidate_catalog: Some(_),
-            ..
-        }
-    )
 }
