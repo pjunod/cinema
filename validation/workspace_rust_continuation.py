@@ -315,6 +315,20 @@ ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = 'e369bf3cc7dbe540a056548d8402d4dd9
 EXPLICIT_CLUSTER_ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = '3ddc873ffd6cc2ed777131088f7010df4bd2e674d8db973b208183d592525a53'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
+    # The fresh cluster daemon job uses the pinned static parser. These
+    # variants cover the separate and combined reviewed ARM and debug jobs.
+    '67878a00bea21085e2996bb6f686477d106d7ee268e490905673c8f7d727fcb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'ad614acc8bd95a38eb5a7f80a430a49434b1233a3ceb5593cfe0a70759703eb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'b91fdd96426805c7ace015519f8b0266c8115490918852607f5a0df5b51e20f9': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'fd5e82b0e0de39d4537d14005a14423d191378534a2b93be0669b76cdb4d5083': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     COVERAGE_WORKFLOW_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
     COVERAGE_WORKFLOW_BADGE_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
     DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256: (
@@ -365,6 +379,19 @@ COVERAGE_WORKFLOW_BASES = {
 }
 
 
+# The standalone default requires explicitly opting back into cluster doctests.
+# Only this exact coverage step may project onto an already pinned workflow.
+CLUSTER_DOCTEST_FEATURE = b' --features plurxd/cluster'
+EXPLICIT_CLUSTER_DOCTEST_STEP = (
+    b'      - name: Run the non-coverage Rust qualification checks\n'
+    b"        if: needs.scope.outputs.measure_coverage == 'true'\n"
+    b'        run: |\n'
+    b'          make fmt-check spike-lock-check lint test-socket-permission-check\n'
+    b'          cargo test --doc --workspace --locked --exclude plurx-cluster-check'
+    + CLUSTER_DOCTEST_FEATURE + b' --no-fail-fast\n'
+)
+
+
 def continuation_preflight_recipe(raw):
     raw = mirror_guard.historical_recipe(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
@@ -372,6 +399,12 @@ def continuation_preflight_recipe(raw):
     import hashlib
     from validation import source_gate_repair as continuation
     workflow_digest = hashlib.sha256(raw).hexdigest()
+    if workflow_digest not in COVERAGE_WORKFLOW_BASES and raw.count(EXPLICIT_CLUSTER_DOCTEST_STEP) == 1:
+        implicit_step = EXPLICIT_CLUSTER_DOCTEST_STEP.replace(CLUSTER_DOCTEST_FEATURE, b'', 1)
+        implicit_workflow = raw.replace(EXPLICIT_CLUSTER_DOCTEST_STEP, implicit_step, 1)
+        implicit_digest = hashlib.sha256(implicit_workflow).hexdigest()
+        if implicit_digest in COVERAGE_WORKFLOW_BASES:
+            workflow_digest = implicit_digest
     if workflow_digest in COVERAGE_WORKFLOW_BASES:
         baseline, baseline_digest = COVERAGE_WORKFLOW_BASES[workflow_digest]
         raw = retention.git_bytes(baseline, '.github/workflows/ci.yml')

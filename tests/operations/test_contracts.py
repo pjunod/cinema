@@ -3609,7 +3609,11 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
-        run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
+        steps = workflow_step_blocks(job)
+        media_tools = workflow_step_literal(steps["Verify the cluster fixture media tools"], "run")
+        self.assertIn('test -x "$PLURX_BOUND_FFPROBE"', media_tools)
+        run = steps["Run real-daemon activation and activity contracts"]
         self.assertEqual(workflow_step_scalar(run, "shell"), "bash")
         commands = workflow_step_literal(run, "run")
         self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
@@ -4446,7 +4450,7 @@ assert.equal(context.ACT_TIMER, null);
             "else", "  make cluster-wal-check", "fi",
         ])
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
-        self.assertIn("name: Verify the cluster fixture generator", daemon)
+        self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)
         self.assertNotIn("spikes/hiqlite-m0/target", workflow)
         self.assertIn("name: cluster-topology-semantic", topology)

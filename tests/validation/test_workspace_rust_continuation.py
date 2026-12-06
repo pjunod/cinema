@@ -1,5 +1,6 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
 from validation import mirror_guard
+from hashlib import sha256
 import json
 from types import SimpleNamespace
 import unittest
@@ -228,6 +229,28 @@ test deliberately_skipped ... ignored
             proof.selected_preflight_projection(
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
             )
+
+    def test_exact_cluster_doctest_step_reuses_only_a_reviewed_workflow(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        explicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP
+        implicit = explicit.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
+        self.assertEqual(raw.count(explicit), 1)
+        known = dict(proof.COVERAGE_WORKFLOW_BASES)
+        known.pop(sha256(mirror_guard.historical_recipe(raw)).hexdigest(), None)
+
+        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known):
+            self.assertEqual(
+                proof.continuation_preflight_recipe(raw),
+                proof.continuation_preflight_recipe(raw.replace(explicit, implicit, 1)),
+            )
+
+            wrong_step = explicit.replace(b'Run the non-coverage Rust qualification checks', b'Run other checks')
+            unrelated_change = raw + b'\n# Extra unreviewed workflow content\n'
+            for variant in (raw.replace(explicit, wrong_step, 1), raw + explicit, unrelated_change):
+                with self.subTest(size=len(variant)), self.assertRaisesRegex(
+                    receipts.ReceiptError, 'Unreviewed ordinary source-gate continuation workflow',
+                ):
+                    proof.continuation_preflight_recipe(variant)
 
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
