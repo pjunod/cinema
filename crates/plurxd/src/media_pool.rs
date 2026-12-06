@@ -3782,8 +3782,11 @@ async fn base_local_offer(
     } else {
         finite_query.is_some()
     };
+    // A peer that cannot quote the whole planner gains nothing from the
+    // origin's bounded-planning flag; a capacity refusal would only remove an
+    // ordinary offer for large planning rows.
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-    let read_bounded = request.bounded_planning || finite_query.is_some();
+    let read_bounded = finite_query.is_some();
     let snapshot = if read_bounded {
         use plurx_core::store::BoundedPlaybackPlanningSnapshot;
 

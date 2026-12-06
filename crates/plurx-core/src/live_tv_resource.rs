@@ -1195,7 +1195,14 @@ impl<T: Backend> LiveTvResourceStore for T {
             {
                 return Ok(outcome);
             }
-            let statements = statements(&snapshot, changes, now_ms, command.admitting_worker())?;
+            let mut statements =
+                statements(&snapshot, changes, now_ms, command.admitting_worker())?;
+            if check_trial {
+                // The snapshot ignored Closed attempts' holds; remove them in
+                // the same transaction before the capture trigger checks.
+                let purge = purge_closed_trial_holds(&statements[0], snapshot.revision)?;
+                statements.insert(1, purge);
+            }
             if self.commit_ledger(statements).await? {
                 return Ok(outcome);
             }
@@ -1280,6 +1287,24 @@ fn detach_start(s: &Snapshot, start: &Start, changes: &mut Changes) {
             changes.upsert.push(Record::Ingest(next));
         }
     }
+}
+
+/// Guarded by the ledger revision this commit claims, like every other
+/// statement after the compare-and-set.
+fn purge_closed_trial_holds(claim: &Statement, revision: i64) -> Result<Statement, StoreError> {
+    let Some(Value::Text(nonce)) = claim.values.first() else {
+        return Err(error("Live TV ledger claim has no nonce"));
+    };
+    let next = revision
+        .checked_add(1)
+        .ok_or_else(|| error("Live TV ledger exhausted"))?;
+    let purge = crate::store::adaptive_resource_attempts::trial_domain::closed_hold_purge();
+    Ok(Statement {
+        sql: format!(
+            "{purge} AND EXISTS (SELECT 1 FROM live_tv_resource_revision WHERE singleton=1 AND revision=$1 AND nonce=$2)"
+        ),
+        values: vec![Value::Integer(next), Value::Text(nonce.clone())],
+    })
 }
 
 fn statements(

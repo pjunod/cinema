@@ -1994,6 +1994,16 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
                 .hold_adaptive_dvr_trial(&contender.claim, 20_005)
                 .await
                 .expect("durable DVR obligations block a fresh trial"));
+            // An older coordinator can settle Close without the sidecar
+            // release. Its orphaned hold must not block capture until some
+            // unrelated trial happens to purge it.
+            client
+                .execute(
+                    "INSERT INTO adaptive_trial_domain_holds(domain_key,attempt_id) VALUES('protected:dvr',$1)",
+                    params!(original.claim.key.attempt_id.to_string()),
+                )
+                .await
+                .expect("an older coordinator's Close leaves the DVR hold");
             let Outcome::Record(Record::Capture(first)) = dvr
                 .live_tv_resource_command(capture.clone(), 20_006)
                 .await
@@ -2004,6 +2014,24 @@ async fn three_voter_dvr_intent_waits_for_exact_trial_close_before_capture() {
             assert_eq!(first.recording_id, row.id);
             assert_eq!(first.epoch, 1);
             assert_eq!(custody(&client, &row.id).await, [exact_custody(&first)]);
+            #[derive(Debug, PartialEq, Eq)]
+            struct Held(i64);
+            impl From<&mut Row<'_>> for Held {
+                fn from(row: &mut Row<'_>) -> Self {
+                    Self(row.get("held"))
+                }
+            }
+            assert_eq!(
+                client
+                    .query_consistent_map::<Held, _>(
+                        "SELECT count(*) AS held FROM adaptive_trial_domain_holds",
+                        params!(),
+                    )
+                    .await
+                    .expect("read trial holds after capture"),
+                [Held(0)],
+                "the capture commit purges a Closed attempt's hold"
+            );
             assert_eq!(
                 trial
                     .get_dvr_recording(&row.id)

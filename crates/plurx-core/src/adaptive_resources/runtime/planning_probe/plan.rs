@@ -102,10 +102,16 @@ fn contained_engine_bound(
     arm_hevc_configuration: bool,
 ) -> Option<ContainedProducerBound> {
     let source_roots = 1 + u32::from(arm_hevc_configuration);
-    let memory = version.memory_bytes()
-        + document.memory_bytes() * u64::from(source_roots)
-        + 2 * ENGINE_LEAF_MEMORY;
-    let tasks = version.tasks() + document.tasks() * source_roots + 2 * ENGINE_LEAF_TASKS;
+    let memory = document
+        .memory_bytes()
+        .checked_mul(u64::from(source_roots))?
+        .checked_add(version.memory_bytes())?
+        .checked_add(ENGINE_LEAF_MEMORY.checked_mul(2)?)?;
+    let tasks = document
+        .tasks()
+        .checked_mul(source_roots)?
+        .checked_add(version.tasks())?
+        .checked_add(ENGINE_LEAF_TASKS.checked_mul(2)?)?;
     runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)
 }
 

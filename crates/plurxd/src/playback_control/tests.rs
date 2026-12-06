@@ -18398,6 +18398,17 @@ fn only_a_copy_that_negotiated_split_audio_delivers_alternates() {
         ),
         PreparationDecision::Prepare { .. }
     ));
+    // A staged rolling successor leaves its layout to the engine, so its
+    // durable recipe has no layout; its Live delivery still carries one
+    // soundtrack.
+    let mut successor = request.clone();
+    successor.presentation = crate::transcode::Presentation::Live;
+    assert!(successor.rolling_hls_layout.is_none());
+    assert!(
+        !EffectiveSelection::from_request(&successor, 1080, None)
+            .started_as("/api/v1/hls/s/master.m3u8")
+            .audio_alternates
+    );
     request.kind = SessionKind::Transcode { height: 1080 };
     assert!(!EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
 }

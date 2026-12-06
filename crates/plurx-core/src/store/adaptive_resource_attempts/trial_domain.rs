@@ -91,14 +91,32 @@ pub(crate) fn dvr_hold_present() -> String {
     )
 }
 
+/// Holds whose attempt is already Closed. An older coordinator can settle a
+/// Close without knowing about this sidecar, so those rows outlive the trial.
+fn closed_hold() -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={TABLE}.attempt_id AND a.phase='closed')"
+    )
+}
+
+/// Removes the holds of Closed attempts. Every writer that the persisted
+/// capture trigger would refuse runs this first, so an orphaned hold does not
+/// wait for the next unrelated trial to be purged.
+pub(crate) fn closed_hold_purge() -> String {
+    format!("DELETE FROM {TABLE} WHERE {}", closed_hold())
+}
+
 /// The live capture snapshot may grant admission only with exact schema and
 /// without an outstanding global trial. The table is installed independently.
+/// A Closed attempt's hold is not a trial: the capture commit purges it
+/// before the persisted trigger runs.
 pub(crate) fn dvr_capture_unheld_guard() -> String {
     format!(
-        "({}) AND ({}) AND NOT ({})",
+        "({}) AND ({}) AND NOT EXISTS(SELECT 1 FROM {TABLE} WHERE domain_key={} AND NOT {})",
         ready_guard(),
         dvr_capture_custody_ready_guard(),
-        dvr_hold_present()
+        quote(DVR_DOMAIN),
+        closed_hold()
     )
 }
 
@@ -225,7 +243,7 @@ async fn hold_domains<B: Backend>(
         schema::assertion(&authority),
         // Exact Closed remains durable even when an older coordinator settled
         // a Close without knowing about the sidecar.
-        format!("DELETE FROM {TABLE} WHERE EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={TABLE}.attempt_id AND a.phase='closed')"),
+        closed_hold_purge(),
     ];
     let census = if protect_dvr {
         let obligations = super::super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL;

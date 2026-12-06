@@ -240,6 +240,14 @@ fn original_remote_adopt_attached(
             Ok(false)
         }
         Err(PeerTransportError::TimedOut | PeerTransportError::Unreachable) => Ok(false),
+        // The worker answers a busy reservation, a failed Adopt and a dropped
+        // receiver with the same unsigned 503, so on a replay it proves
+        // nothing: keep reading durable status until the original deadline,
+        // as the reconcile loop's status poll does.
+        Ok((answer, false)) if replay && answer.status.is_server_error() => Ok(false),
+        Err(
+            PeerTransportError::LocalUnavailable | PeerTransportError::UnauthenticatedStatus(_),
+        ) if replay => Ok(false),
         _ => Err(original_adopt_unproven(
             "the original adaptive worker did not confirm Adopt",
         )),
@@ -280,7 +288,6 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
         assert_eq!(wire.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(wire.headers()[axum::http::header::RETRY_AFTER], "1");
         for answer in [
-            response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
             response(StatusCode::SERVICE_UNAVAILABLE, "", true),
             response(StatusCode::FORBIDDEN, SERVING_FENCED_JSON, true),
             Err(PeerTransportError::InvalidResponse),
@@ -298,6 +305,24 @@ fn original_adopt_only_retries_an_authenticated_authority_loss() {
         ] {
             assert!(!attached(answer, replay).expect("original Adopt still pending"));
         }
+    }
+    // An unsigned refusal on the first Adopt is unproven; on a replay it is
+    // indistinguishable from a busy worker, so the durable poll continues.
+    for answer in [
+        response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
+        Err(PeerTransportError::UnauthenticatedStatus(503)),
+        Err(PeerTransportError::LocalUnavailable),
+    ] {
+        let error = attached(answer, false).expect_err("first unsigned Adopt is unproven");
+        assert_eq!(error.code(), Some("adaptive_adopt_unproven"));
+    }
+    for answer in [
+        response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
+        response(StatusCode::SERVICE_UNAVAILABLE, "", false),
+        Err(PeerTransportError::UnauthenticatedStatus(503)),
+        Err(PeerTransportError::LocalUnavailable),
+    ] {
+        assert!(!attached(answer, true).expect("a replay keeps polling durable status"));
     }
     assert!(!attached(response(StatusCode::CONFLICT, "", false), true).unwrap());
     assert!(attached(response(StatusCode::CONFLICT, "", false), false).is_err());

@@ -1547,7 +1547,7 @@ impl EffectiveSelection {
             audio_track: request.audio_index,
             audio_alternates: request.split_audio
                 && matches!(request.kind, SessionKind::Copy { .. })
-                && request.rolling_hls_layout.is_none(),
+                && request.delivery_presentation() != crate::transcode::Presentation::Live,
             subtitle_burn: request.subtitle_burn,
             audio_offset_ms: request.audio_offset_ms,
             codec: codec.to_owned(),

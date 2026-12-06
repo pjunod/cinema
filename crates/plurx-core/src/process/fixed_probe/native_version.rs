@@ -352,8 +352,13 @@ pub(super) async fn collect(
         .map_err(|_| DecodeFactError::CacheInvariant)?
         .cutoff
         .clone();
+    // The contained root installs PDEATHSIG, so it forks on the persistent
+    // owner thread; a retiring blocking worker would kill it.
     let pending = tokio::task::spawn_blocking(move || {
-        VersionOwners::enter(selected, &executable, &path, &cutoff, deadline)
+        crate::process::on_child_owner(move || {
+            VersionOwners::enter(selected, &executable, &path, &cutoff, deadline)
+        })
+        .unwrap_or_else(|error| (VersionOwners::default(), Err(spawn_error(error))))
     });
     let (original, domain) = join_pending(&slot, pending, deadline).await?;
     let mut original = CapturedProbeOwner::new(original, Some(Arc::clone(&slot)), retain_owners);
@@ -529,8 +534,12 @@ pub(super) async fn collect_document(
         ProbeProjection::HevcConfiguration(_) => FixedProbeRootOutput::HevcConfiguration,
         _ => return Err(DecodeFactError::CacheInvariant),
     };
+    // Forks on the persistent owner thread for the same PDEATHSIG reason.
     let pending = tokio::task::spawn_blocking(move || {
-        VersionOwners::enter_document(factory, limits, prepared, supervisor, &cutoff, deadline)
+        crate::process::on_child_owner(move || {
+            VersionOwners::enter_document(factory, limits, prepared, supervisor, &cutoff, deadline)
+        })
+        .unwrap_or_else(|error| (VersionOwners::default(), Err(spawn_error(error))))
     });
     let (owners, domain) = join_pending(&slot, pending, deadline).await?;
     let mut owners = CapturedProbeOwner::new(owners, Some(Arc::clone(&slot)), retain_owners);
