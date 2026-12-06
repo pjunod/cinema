@@ -188,7 +188,7 @@ impl VodServe {
                 };
                 gates.push(guard);
             }
-            let (needs_reservation, priority) = {
+            let (needs_reservation, priority, demand) = {
                 let _lifecycle = lifecycle.lock().await;
                 let sessions = self.shared.sessions.lock().await;
                 let session = sessions
@@ -217,7 +217,15 @@ impl VodServe {
                     return Err("selected companion control changed".into());
                 }
                 let priority = reader.admission_priority;
-                (child._reservation.is_none(), priority)
+                // The companion serves this session's viewer: its blocked
+                // wait is that viewer's own switch, never pressure against
+                // the viewer's prepared successor. `/control` has no demand
+                // scope, so name the owner from the session itself.
+                let demand = crate::admission::LiveDemand::owned(
+                    crate::admission::DemandOwner::playback(&session.playback_id),
+                    crate::admission::demand_purpose::VOD_CONTROLLED_COMPANION,
+                );
+                (child._reservation.is_none(), priority, demand)
             };
             if media.iter().any(|rendition| {
                 rendition.closed.load(Acquire)
@@ -229,7 +237,7 @@ impl VodServe {
                 return Err("controlled source changed during admission".into());
             }
             let permits = if needs_reservation {
-                Some(Self::reserve_media_group(&media, priority, wait_for_capacity).await?)
+                Some(Self::reserve_media_group(&media, priority, wait_for_capacity, demand).await?)
             } else {
                 None
             };

@@ -195,7 +195,9 @@ pub(super) async fn execute_prepublication_transcode_retry(
                 // checkpoint and yield; without it the pool refuses a live
                 // caller outright while background work runs, and this failure
                 // arrives after the predecessor is already gone.
-                let mut queued = retry.software_pool.queue_for_capacity();
+                let mut queued = retry
+                    .software_pool
+                    .queue_for_capacity(crate::admission::demand_purpose::PREPUBLICATION_RETRY);
                 let deadline = Instant::now() + MIXED_RECOVERY_CAPACITY_WAIT;
                 let permit = loop {
                     if let Some(permit) = retry

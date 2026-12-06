@@ -3463,13 +3463,18 @@ async fn create_with_purpose(
     let client_build = client_build_label(req.caps.as_ref(), &headers);
     let requested_id = req.request_id.clone();
     let note = crate::playstart::CreateNote::shared();
+    // Admission waits under this create serve its playback.
+    let demand_owner = crate::admission::DemandOwner::playback(&req.playback_id);
     let mut create = crate::media_pool::OwnedCreate::spawn(
         &budget,
         crate::playstart::scope_create_note(
             Arc::clone(&note),
             budget.scope(plurx_core::store::scope_http_store_operations(
                 counts.clone(),
-                create_with_purpose_inner(user, state, id, headers, remote, req, purpose),
+                crate::admission::scope_demand_owner(
+                    demand_owner,
+                    create_with_purpose_inner(user, state, id, headers, remote, req, purpose),
+                ),
             )),
         ),
     );

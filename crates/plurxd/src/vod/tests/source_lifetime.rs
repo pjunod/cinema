@@ -650,7 +650,7 @@ async fn source_copy_ahead_hold_yields_to_live_window_only_after_actual_reap_and
     let belief = slot.belief().await;
     assert!(matches!(belief, Producer::Stopped { .. }));
     assert_eq!(admissions.software_in_use(), SOURCE_COPY_CPU_THREADS);
-    let mut waiting = admissions.queue_for_slot();
+    let mut waiting = admissions.queue_for_slot(crate::admission::demand_purpose::TEST);
     waiting.mark_capacity_blocked();
     assert!(matches!(
         EncodePermit::try_source_copy(&admissions, &store).await,

@@ -3326,8 +3326,9 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
             encoding
                 .try_permit_guarded(async {
                     let readers = rendition.readers.lock().await;
+                    let owner = reader_demand_owner(&serve.shared.pool, rendition, &readers);
                     reader_admission_priority(&serve.shared.pool, rendition, &readers)
-                        .map(|priority| (priority, readers))
+                        .map(|priority| (priority, owner, readers))
                 })
                 .await
         }

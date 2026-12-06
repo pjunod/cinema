@@ -127,7 +127,12 @@ fn fits_after_release(
 #[derive(Debug, Default)]
 struct PermitState {
     live_waiting: usize,
-    live_capacity_waiting: usize,
+    /// Every live wait whose resource attempt has failed, in the order it was
+    /// first blocked, with whom it serves and what it is for. This is the
+    /// foreground pressure a prepared successor yields to; an ownerless count
+    /// could not tell a viewer's own work from another viewer's starvation.
+    capacity_blocked: Vec<BlockedWait>,
+    next_live_wait: u64,
     hardware_live: usize,
     hardware_background: usize,
     software_live_permits: usize,
@@ -143,6 +148,12 @@ struct PermitState {
     /// Actual role guards own membership until the final worker is reaped.
     families: HashMap<u64, FamilyUsage>,
     next_family: u64,
+}
+
+#[derive(Debug)]
+struct BlockedWait {
+    wait: u64,
+    demand: LiveDemand,
 }
 
 #[derive(Debug, Default)]
@@ -411,23 +422,15 @@ impl SwPool {
     /// yields. Same guard the hardware queue uses; the pool shares its state.
     #[cfg(test)]
     pub fn wait_for_capacity(&self) -> LiveWait {
-        let mut waiting = self.queue_for_capacity();
+        let mut waiting = self.queue_for_capacity(demand_purpose::TEST);
         waiting.mark_capacity_blocked();
         waiting
     }
 
-    pub(crate) fn queue_for_capacity(&self) -> LiveWait {
-        let mut permits = self
-            .permits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        permits.live_waiting += 1;
-        drop(permits);
-        LiveWait {
-            permits: Arc::clone(&self.permits),
-            started: std::time::Instant::now(),
-            capacity_blocked: false,
-        }
+    /// Register a live CPU wait for `purpose`, owned by the playback the
+    /// current task serves (see [`scope_demand_owner`]), if any.
+    pub(crate) fn queue_for_capacity(&self, purpose: &'static str) -> LiveWait {
+        LiveWait::register(&self.permits, LiveDemand::current(purpose))
     }
 
     /// Take the CPU a recovery needs while it keeps the encoder it already
@@ -598,6 +601,114 @@ impl RetainedTranscodePermit<'_> {
     }
 }
 
+/// Who a live wait serves.
+///
+/// A prepared successor yields its capacity to foreground demand, but only to
+/// demand that is not its own viewer's: the viewer being switched already owns
+/// both the incumbent and the successor, and its incumbent's next generation
+/// (or anything admitted for the successor itself) is not a reason to throw the
+/// switch away. `Anonymous` is every wait whose call site does not know the
+/// playback it serves, and keeps the conservative behaviour: it cancels any
+/// successor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DemandOwner {
+    Anonymous,
+    Playback(Arc<str>),
+}
+
+tokio::task_local! {
+    /// The playback the current task's admission waits serve. Scoped at the
+    /// roots that serve exactly one playback; spawned tasks re-scope it.
+    static DEMAND_OWNER: Arc<str>;
+}
+
+impl DemandOwner {
+    pub(crate) fn playback(playback_id: &str) -> Self {
+        Self::Playback(Arc::from(playback_id))
+    }
+
+    /// The owner the current task was scoped with, or `Anonymous`.
+    pub(crate) fn current() -> Self {
+        DEMAND_OWNER
+            .try_with(|owner| Self::Playback(Arc::clone(owner)))
+            .unwrap_or(Self::Anonymous)
+    }
+
+    pub(crate) fn is_playback(&self, playback_id: &str) -> bool {
+        matches!(self, Self::Playback(owner) if &**owner == playback_id)
+    }
+
+    /// A shortened, log-safe label: never a full identifier.
+    pub(crate) fn log_label(&self) -> String {
+        match self {
+            Self::Anonymous => "anonymous".to_owned(),
+            Self::Playback(owner) => crate::transcode::session_log_id(owner),
+        }
+    }
+}
+
+/// Run `work` with its live admission waits owned by `owner`. Task-locals do
+/// not cross `tokio::spawn`: a task spawned beneath this scope that admits for
+/// the same playback captures [`DemandOwner::current`] and scopes itself.
+pub(crate) async fn scope_demand_owner<F: std::future::Future>(
+    owner: DemandOwner,
+    work: F,
+) -> F::Output {
+    match owner {
+        DemandOwner::Playback(owner) => DEMAND_OWNER.scope(owner, work).await,
+        DemandOwner::Anonymous => work.await,
+    }
+}
+
+/// What each live wait is for, named at its call site. The vocabulary is the
+/// label set of `plurx_playback_preparation_foreground_claims_total`.
+pub(crate) mod demand_purpose {
+    pub(crate) const VOD_PRODUCER_GENERATION: &str = "vod_producer_generation";
+    pub(crate) const VOD_FIRST_START: &str = "vod_first_start";
+    /// A playing session's controlled companion (the target of a manual
+    /// quality switch, or a deferred split child) admitted on `/control`.
+    pub(crate) const VOD_CONTROLLED_COMPANION: &str = "vod_controlled_companion";
+    pub(crate) const VOD_PROCESSED_WINDOW: &str = "vod_processed_window";
+    pub(crate) const SOURCE_COPY: &str = "source_copy";
+    pub(crate) const SUBTITLE: &str = "subtitle";
+    pub(crate) const PROGRESSIVE_SPEECH: &str = "progressive_speech";
+    pub(crate) const LIVE_START: &str = "live_start";
+    pub(crate) const PREPUBLICATION_RETRY: &str = "prepublication_retry";
+    #[cfg(test)]
+    pub(crate) const TEST: &str = "test";
+
+    /// Every production purpose, in metric index order.
+    pub(crate) const ALL: [&str; 9] = [
+        VOD_PRODUCER_GENERATION,
+        VOD_FIRST_START,
+        VOD_CONTROLLED_COMPANION,
+        VOD_PROCESSED_WINDOW,
+        SOURCE_COPY,
+        SUBTITLE,
+        PROGRESSIVE_SPEECH,
+        LIVE_START,
+        PREPUBLICATION_RETRY,
+    ];
+}
+
+/// One live wait's owner and purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveDemand {
+    pub(crate) owner: DemandOwner,
+    pub(crate) purpose: &'static str,
+}
+
+impl LiveDemand {
+    /// `purpose`, owned by the playback the current task is scoped to.
+    pub(crate) fn current(purpose: &'static str) -> Self {
+        Self::owned(DemandOwner::current(), purpose)
+    }
+
+    pub(crate) fn owned(owner: DemandOwner, purpose: &'static str) -> Self {
+        Self { owner, purpose }
+    }
+}
+
 /// A live start queuing for a slot.
 ///
 /// Its existence preserves fair admission. Only a failed resource attempt
@@ -613,10 +724,29 @@ pub struct LiveWait {
     /// queuing and dropped the moment it has a slot or gives up, so its age at
     /// drop is `plurx_admission_wait_seconds{pool="encode_permit"}`.
     started: std::time::Instant,
+    wait: u64,
+    demand: LiveDemand,
     capacity_blocked: bool,
 }
 
 impl LiveWait {
+    fn register(permits: &Arc<Mutex<PermitState>>, demand: LiveDemand) -> Self {
+        let mut state = permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.live_waiting += 1;
+        state.next_live_wait += 1;
+        let wait = state.next_live_wait;
+        drop(state);
+        LiveWait {
+            permits: Arc::clone(permits),
+            started: std::time::Instant::now(),
+            wait,
+            demand,
+            capacity_blocked: false,
+        }
+    }
+
     /// Fair admission registration is not pressure until a resource attempt
     /// fails. Keep that distinction across retries and release it with this guard.
     pub(crate) fn mark_capacity_blocked(&mut self) {
@@ -627,8 +757,34 @@ impl LiveWait {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        permits.live_capacity_waiting += 1;
+        permits.capacity_blocked.push(BlockedWait {
+            wait: self.wait,
+            demand: self.demand.clone(),
+        });
         self.capacity_blocked = true;
+    }
+
+    /// A long-lived wait (an encoding's cached queue entry) whose demand moved
+    /// to another owner keeps its place in the queue and its age, and is
+    /// attributed to whom it now serves.
+    pub(crate) fn set_demand(&mut self, demand: LiveDemand) {
+        if self.demand == demand {
+            return;
+        }
+        if self.capacity_blocked {
+            let mut permits = self
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(blocked) = permits
+                .capacity_blocked
+                .iter_mut()
+                .find(|blocked| blocked.wait == self.wait)
+            {
+                blocked.demand = demand.clone();
+            }
+        }
+        self.demand = demand;
     }
 }
 
@@ -645,8 +801,14 @@ impl Drop for LiveWait {
         debug_assert!(permits.live_waiting > 0);
         permits.live_waiting = permits.live_waiting.saturating_sub(1);
         if self.capacity_blocked {
-            debug_assert!(permits.live_capacity_waiting > 0);
-            permits.live_capacity_waiting = permits.live_capacity_waiting.saturating_sub(1);
+            let position = permits
+                .capacity_blocked
+                .iter()
+                .position(|blocked| blocked.wait == self.wait);
+            debug_assert!(position.is_some());
+            if let Some(position) = position {
+                permits.capacity_blocked.remove(position);
+            }
         }
     }
 }
@@ -1134,24 +1296,21 @@ impl Admissions {
     /// wait lasts; drop it the moment the start has a slot or has given up.
     #[cfg(test)]
     pub fn wait_for_slot(&self) -> LiveWait {
-        let mut waiting = self.queue_for_slot();
+        let mut waiting = self.queue_for_slot(demand_purpose::TEST);
         waiting.mark_capacity_blocked();
         waiting
     }
 
-    /// Register fairness before the first attempt without claiming blocked capacity.
-    pub(crate) fn queue_for_slot(&self) -> LiveWait {
-        let mut permits = self
-            .permits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        permits.live_waiting += 1;
-        drop(permits);
-        LiveWait {
-            permits: Arc::clone(&self.permits),
-            started: std::time::Instant::now(),
-            capacity_blocked: false,
-        }
+    /// Register fairness before the first attempt without claiming blocked
+    /// capacity. The wait is owned by the playback the current task is scoped
+    /// to (see [`scope_demand_owner`]); anonymous otherwise.
+    pub(crate) fn queue_for_slot(&self, purpose: &'static str) -> LiveWait {
+        self.queue_for_slot_as(LiveDemand::current(purpose))
+    }
+
+    /// [`Self::queue_for_slot`] for a call site that knows whom it serves.
+    pub(crate) fn queue_for_slot_as(&self, demand: LiveDemand) -> LiveWait {
+        LiveWait::register(&self.permits, demand)
     }
 
     /// Is a live start queuing right now?
@@ -1167,13 +1326,39 @@ impl Admissions {
             > 0
     }
 
-    /// Only failed resource admission may preempt a prepared successor.
+    /// Is any live wait, whoever it serves, blocked on capacity?
+    #[cfg(test)]
     pub(crate) fn live_capacity_is_waiting(&self) -> bool {
+        !self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity_blocked
+            .is_empty()
+    }
+
+    /// How many live waits have ever registered here.
+    #[cfg(test)]
+    pub(crate) fn live_waits_registered(&self) -> u64 {
         self.permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live_capacity_waiting
-            > 0
+            .next_live_wait
+    }
+
+    /// The first capacity-blocked live wait that is not `playback_id`'s own.
+    ///
+    /// Only failed resource admission may preempt a prepared successor, and
+    /// only another playback's (or an anonymous) failed admission: a viewer's
+    /// own blocked demand is the switch it asked for, not a competitor for it.
+    pub(crate) fn live_capacity_waiting_excluding(&self, playback_id: &str) -> Option<LiveDemand> {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity_blocked
+            .iter()
+            .find(|blocked| !blocked.demand.owner.is_playback(playback_id))
+            .map(|blocked| blocked.demand.clone())
     }
 
     /// Whether an admitted background worker must yield to foreground demand.
@@ -1979,7 +2164,7 @@ mod tests {
     #[test]
     fn a_free_live_admission_preserves_preparation_without_losing_fairness() {
         let admissions = Admissions::new();
-        let queued = admissions.queue_for_slot();
+        let queued = admissions.queue_for_slot(demand_purpose::TEST);
         assert!(admissions.live_is_waiting());
         assert!(!admissions.live_capacity_is_waiting());
         // Background work still cannot jump the registered foreground start.
@@ -2004,13 +2189,13 @@ mod tests {
         let held = admissions
             .try_admit_software(4, 4, Priority::Speculative)
             .expect("prepared capacity");
-        let mut first = admissions.queue_for_slot();
+        let mut first = admissions.queue_for_slot(demand_purpose::TEST);
         assert!(admissions
             .try_admit_software(4, 1, Priority::Live)
             .is_none());
         first.mark_capacity_blocked();
         first.mark_capacity_blocked();
-        let mut second = admissions.queue_for_slot();
+        let mut second = admissions.queue_for_slot(demand_purpose::TEST);
         assert!(admissions
             .try_admit_software(4, 1, Priority::Live)
             .is_none());
@@ -2029,6 +2214,91 @@ mod tests {
         assert!(!admissions.live_capacity_is_waiting());
         assert!(!admissions.live_is_waiting());
         drop(granted);
+    }
+
+    #[test]
+    fn a_blocked_wait_is_invisible_only_to_its_own_playback() {
+        let admissions = Admissions::new();
+        let held = admissions
+            .try_admit_software(4, 4, Priority::Speculative)
+            .expect("prepared capacity");
+        let mut owned = admissions.queue_for_slot_as(LiveDemand::owned(
+            DemandOwner::playback("playback-p"),
+            demand_purpose::VOD_PRODUCER_GENERATION,
+        ));
+        owned.mark_capacity_blocked();
+        assert!(admissions.live_capacity_is_waiting());
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-p"),
+            None,
+            "a playback's own blocked demand never claims its own successor"
+        );
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-q"),
+            Some(LiveDemand::owned(
+                DemandOwner::playback("playback-p"),
+                demand_purpose::VOD_PRODUCER_GENERATION,
+            )),
+            "another playback sees it, attributed"
+        );
+        drop(owned);
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-q"),
+            None
+        );
+        assert!(!admissions.live_capacity_is_waiting());
+        assert!(!admissions.live_is_waiting());
+        drop(held);
+    }
+
+    #[test]
+    fn an_anonymous_blocked_wait_is_visible_to_every_playback() {
+        let admissions = Admissions::new();
+        let mut anonymous = admissions.queue_for_slot(demand_purpose::SUBTITLE);
+        anonymous.mark_capacity_blocked();
+        for playback in ["playback-p", "playback-q"] {
+            assert_eq!(
+                admissions.live_capacity_waiting_excluding(playback),
+                Some(LiveDemand::owned(
+                    DemandOwner::Anonymous,
+                    demand_purpose::SUBTITLE
+                )),
+            );
+        }
+        drop(anonymous);
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-p"),
+            None
+        );
+        assert!(!admissions.live_is_waiting());
+    }
+
+    #[tokio::test]
+    async fn a_scoped_wait_is_owned_and_a_moved_demand_is_reattributed() {
+        let admissions = Admissions::new();
+        let mut waiting = scope_demand_owner(DemandOwner::playback("playback-p"), async {
+            admissions.queue_for_slot(demand_purpose::LIVE_START)
+        })
+        .await;
+        waiting.mark_capacity_blocked();
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-p"),
+            None
+        );
+        // An encoding's cached wait whose demand moved to another viewer.
+        waiting.set_demand(LiveDemand::owned(
+            DemandOwner::playback("playback-q"),
+            demand_purpose::LIVE_START,
+        ));
+        assert!(admissions
+            .live_capacity_waiting_excluding("playback-p")
+            .is_some());
+        assert_eq!(
+            admissions.live_capacity_waiting_excluding("playback-q"),
+            None
+        );
+        drop(waiting);
+        assert!(!admissions.live_capacity_is_waiting());
     }
 
     #[test]
@@ -2957,7 +3227,7 @@ mod tests {
         );
 
         drop(companion);
-        let waiting = admissions.queue_for_slot();
+        let waiting = admissions.queue_for_slot(demand_purpose::TEST);
         assert!(
             admissions
                 .try_admit_bundle(2, 4, &resources, Priority::Companion)

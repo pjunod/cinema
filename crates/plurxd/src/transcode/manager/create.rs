@@ -6316,19 +6316,24 @@ impl TranscodeManager {
         deadline: Instant,
     ) -> crate::media_pool::CancellingTask<bool> {
         let manager = Arc::clone(self);
-        crate::media_pool::CancellingTask::spawn(async move {
-            manager
-                .vod_prepare_first_before(
-                    &recipe_json,
-                    &session_id,
-                    user_id,
-                    owner,
-                    adoption,
-                    expected_predecessor_owner_epoch,
-                    deadline,
-                )
-                .await
-        })
+        // The prime serves its caller's playback; carry that across the spawn.
+        let demand_owner = crate::admission::DemandOwner::current();
+        crate::media_pool::CancellingTask::spawn(crate::admission::scope_demand_owner(
+            demand_owner,
+            async move {
+                manager
+                    .vod_prepare_first_before(
+                        &recipe_json,
+                        &session_id,
+                        user_id,
+                        owner,
+                        adoption,
+                        expected_predecessor_owner_epoch,
+                        deadline,
+                    )
+                    .await
+            },
+        ))
     }
 
     /// Prime a genuinely new unpublished reservation and seal its private output
@@ -6947,6 +6952,13 @@ impl TranscodeManager {
                     if let Some(encoding) = encoding.as_ref() {
                         encoding.mark_speculative();
                     }
+                }
+                // Split soundtracks are part of the same prime. Left live,
+                // their init-head admission registered foreground pressure
+                // that cancelled this very successor. Promotion after commit
+                // promotes every child rendition's encoding with the root.
+                for (_, soundtrack) in &split_soundtracks {
+                    soundtrack.mark_speculative();
                 }
             }
             let user_name = self

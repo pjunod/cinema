@@ -559,13 +559,16 @@ async fn resurrect_vod_before(
     };
     match tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
-        state.transcode.vod_resurrect_before(
-            &route.recipe_json,
-            &route.response_json,
-            session,
-            local_user_id,
-            adoption,
-            deadline,
+        crate::admission::scope_demand_owner(
+            crate::admission::DemandOwner::playback(&route.playback_id),
+            state.transcode.vod_resurrect_before(
+                &route.recipe_json,
+                &route.response_json,
+                session,
+                local_user_id,
+                adoption,
+                deadline,
+            ),
         ),
     )
     .await

@@ -34,9 +34,14 @@ pub(super) async fn prepare_init_head(
             .as_ref()
             .filter(|encoding| encoding.is_source_copy())
         {
-            let permit = crate::vodencode::EncodePermit::try_source_copy(
+            // A split soundtrack of a speculative prime admits its copy at the
+            // prime's priority: a live wait here would be foreground pressure
+            // that cancels the very successor it is preparing.
+            let permit = crate::vodencode::EncodePermit::try_source_copy_as(
                 &encoding.admissions,
                 shared.store.as_ref(),
+                encoding.priority(),
+                crate::admission::DemandOwner::current(),
             )
             .await;
             if !matches!(permit, crate::vodencode::SourceCopyPermitRead::Admitted(_)) {
@@ -96,9 +101,11 @@ async fn probe_init_head(
             .as_ref()
             .is_some_and(|audio| audio.is_source_copy())
         {
-            match crate::vodencode::EncodePermit::try_source_copy(
+            match crate::vodencode::EncodePermit::try_source_copy_as(
                 &encoding.admissions,
                 &*encoding.store,
+                encoding.priority(),
+                crate::admission::DemandOwner::current(),
             )
             .await
             {

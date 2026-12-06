@@ -15379,6 +15379,43 @@ pub(crate) fn record_replacement_reclaimed(reason: &str) {
     }
 }
 
+/// Prepared successors cancelled by blocked foreground demand, by what that
+/// demand was for and whether it was attributed to another playback or to
+/// nobody. A viewer's own demand never cancels its own successor, so it has no
+/// bucket here.
+///
+/// Index order is [`crate::admission::demand_purpose::ALL`] then `other`;
+/// owner index is [`PREPARATION_FOREGROUND_CLAIM_OWNERS`].
+static PREPARATION_FOREGROUND_CLAIMS: [[AtomicU64; 2];
+    crate::admission::demand_purpose::ALL.len() + 1] =
+    [const { [const { AtomicU64::new(0) }; 2] }; crate::admission::demand_purpose::ALL.len() + 1];
+
+pub(crate) const PREPARATION_FOREGROUND_CLAIM_OWNERS: [&str; 2] = ["anonymous", "other_playback"];
+
+fn preparation_foreground_claim_indices(claim: &crate::admission::LiveDemand) -> (usize, usize) {
+    let purposes = &crate::admission::demand_purpose::ALL;
+    let purpose = purposes
+        .iter()
+        .position(|purpose| *purpose == claim.purpose)
+        .unwrap_or(purposes.len());
+    let owner = match claim.owner {
+        crate::admission::DemandOwner::Anonymous => 0,
+        crate::admission::DemandOwner::Playback(_) => 1,
+    };
+    (purpose, owner)
+}
+
+pub(crate) fn record_preparation_foreground_claim(claim: &crate::admission::LiveDemand) {
+    let (purpose, owner) = preparation_foreground_claim_indices(claim);
+    PREPARATION_FOREGROUND_CLAIMS[purpose][owner].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn preparation_foreground_claim_count(claim: &crate::admission::LiveDemand) -> u64 {
+    let (purpose, owner) = preparation_foreground_claim_indices(claim);
+    PREPARATION_FOREGROUND_CLAIMS[purpose][owner].load(Ordering::Relaxed)
+}
+
 pub(crate) fn record_preparation_cancelled(reason: &str) {
     let label = preparation_cancelled_label(reason);
     if let Some(index) = PREPARATION_CANCELLED_REASONS
@@ -15761,6 +15798,22 @@ pub(crate) fn prometheus() -> String {
             "plurx_playback_preparation_cancelled_total{{reason=\"{reason}\"}} {}\n",
             PREPARATIONS_CANCELLED[index].load(Ordering::Relaxed)
         ));
+    }
+    output.push_str(
+        "# HELP plurx_playback_preparation_foreground_claims_total Prepared successors cancelled by another playback's or an anonymous blocked foreground wait, by that wait's purpose and owner.\n\
+         # TYPE plurx_playback_preparation_foreground_claims_total counter\n",
+    );
+    for (index, purpose) in crate::admission::demand_purpose::ALL
+        .iter()
+        .chain(std::iter::once(&"other"))
+        .enumerate()
+    {
+        for (owner_index, owner) in PREPARATION_FOREGROUND_CLAIM_OWNERS.iter().enumerate() {
+            output.push_str(&format!(
+                "plurx_playback_preparation_foreground_claims_total{{purpose=\"{purpose}\",owner=\"{owner}\"}} {}\n",
+                PREPARATION_FOREGROUND_CLAIMS[index][owner_index].load(Ordering::Relaxed)
+            ));
+        }
     }
     output.push_str(
         "# HELP plurx_playback_preparation_processed_upgrades_total Processed Dolby Vision upgrades after a first frame, by outcome.\n\
