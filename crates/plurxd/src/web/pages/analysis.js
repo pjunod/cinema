@@ -88,7 +88,9 @@ function analysisSummaryCard(value){
   const state=group?group.state||(group.paused?"paused":"running"):"";
   const said={running:"running",draining:"draining: queued work continues, new requests are declined",paused:"paused: nothing new starts"}[state];
   const counts=group?[`${group.running||0} running`,`${group.queued||0} queued`,group.blocked?`${group.blocked} blocked`:""].filter(Boolean).join(" · "):"";
-  const line=group?`Analysis work is ${esc(said||state)} · ${esc(counts)}`
+  // The all-work switch also governs analysis; say so when it is not running.
+  const all=value&&value.allState&&value.allState!=="running"?` · all background work is ${value.allState}`:"";
+  const line=group?`Analysis work is ${esc(said||state)} · ${esc(counts)}${esc(all)}`
     :`Analysis work: state unknown${value&&value.groupError?` (${esc(value.groupError)})`:""}`;
   return `<div class="analysis-brief"><div class="analysis-brief-head"><div><p>${line}</p></div><div class="analysis-actions"><a class="ghost sm" href="#/activity/analysis">Run, drain or pause it in Activity › Work › Analysis →</a></div></div></div>`;
 }

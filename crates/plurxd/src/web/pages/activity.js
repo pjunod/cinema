@@ -78,7 +78,17 @@ function activityPlaceWords(text){
 // A group's switch has three states. Before the server sends `state`, its
 // `paused` boolean is the whole answer.
 function activityGroupState(g){return !g?"":g.state||(g.paused?"paused":"running");}
-function activityAllState(o){return !o?"":o.state||(o.paused_all?"paused":o.draining_all?"draining":"running");}
+// All background work has its own switch (state_all); a group's state is only
+// its own switch, so a group runs only when both say running.
+function activityAllState(o){return !o?"":o.state_all||(o.paused_all?"paused":o.draining_all?"draining":"running");}
+// While a group, or all work, drains, the server declines retries (409
+// group_draining), so no Retry is offered.
+function activityDraining(group){
+  const o=ACTIVITY_DATA.overview;if(!o)return false;
+  return activityAllState(o)==="draining"||activityGroupState((o.groups||[]).find(g=>g.id===group))==="draining";
+}
+// Said beside a group's own switch when all background work is not running.
+function activityAllNote(o){const all=activityAllState(o);return all&&all!=="running"?`All background work is ${all}.`:"";}
 
 // ---- polling ----------------------------------------------------------------
 // One timer. Each source has its own busy flag so a slow cluster read never

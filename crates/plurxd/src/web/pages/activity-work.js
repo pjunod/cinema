@@ -151,7 +151,7 @@ function activitySelect(id,on){if(on)ACTIVITY_UI.selected.add(id);else ACTIVITY_
 // rows it does not apply to are skipped and named.
 async function activityBulk(verb){
   const rows=(ACTIVITY_DATA.work&&ACTIVITY_DATA.work.jobs||[]).filter(j=>ACTIVITY_UI.selected.has(j.id));
-  const fits=j=>verb==="cancel"?["queued","running"].includes(j.state):verb==="front"?j.state==="queued"&&!j.blocked:["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j);
+  const fits=j=>verb==="cancel"?["queued","running"].includes(j.state):verb==="front"?j.state==="queued"&&!j.blocked:["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j)&&!activityDraining(j.group);
   const go=rows.filter(fits),skip=rows.filter(j=>!fits(j));
   let done=0;const failed=[];const epoch=ACTIVITY_EPOCH;
   for(const j of go){
@@ -276,8 +276,8 @@ function activityCausesHtml(group,o){
   const causes=(o&&o.causes||[]).filter(c=>c.group===group);
   if(!causes.length)return "";
   const total=causes.reduce((n,c)=>n+c.count,0);
-  return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page`,causes.map(c=>{
-    const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&activityClustered()&&Object.keys(activityNames()).length>1;
+  return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page${activityDraining(group)?" · retries are declined while draining":""}`,causes.map(c=>{
+    const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
     return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show")}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>`;
   }).join(""),"","attn");
 }
@@ -285,10 +285,13 @@ function activityCausesHtml(group,o){
 // with no retry yet. Hidden at zero, so it never offers a click that does nothing.
 function activityCauseRetryCount(c){return Number(c&&c.retry_count)||0;}
 function activityCauseRetryButton(c){
-  const n=activityCauseRetryCount(c);
+  const n=activityDraining(c.group)?0:activityCauseRetryCount(c);
   return n?`<button${activityBusy(`cause:${c.group}:${c.code}`)} onclick='activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Retry all ${actNum(n)}</button>`:"";
 }
+// Show lists the cause's job rows; failed analysis requests that never had a
+// job (request_only) are not rows, so a cause made only of them has no Show.
 function activityCauseShowButton(c,label){
+  if((Number(c.count)||0)-(Number(c.request_only)||0)<=0)return "";
   return `<button onclick='activityShowCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>${esc(label)}</button>`;
 }
 function activityGroupHeaderHtml(group,o){
@@ -296,7 +299,7 @@ function activityGroupHeaderHtml(group,o){
   const line=g?[`${g.running} running`,`${actNum(g.queued)} queued`,activityPaceText(g)].filter(Boolean).join(" · "):"";
   const state=activityGroupState(g),label=activityGroupLabel(group);
   const settings={library:["#/settings/libraries","Library settings"],dv:["#/settings/playback","Dolby Vision settings"],prep:["#/settings/playback","Preparation settings"],subtitles:["#/settings/subtitles","Subtitle settings"],housekeeping:["#/settings/maintenance","Maintenance settings"]}[group];
-  return actLane("lane:group",label,ACTIVITY_GROUP_BLURB[group]||"",`<div class="act-ctl" style="border-top:0">${activityStateSeg(group,`${label} work`,state,!!(g&&g.drainable))}<span class="muted">${esc(line||"Idle")}${state&&state!=="running"?` · ${esc(activityStateText(state).toLowerCase())}`:""}</span><span style="flex:1"></span>${settings?`<a href="${settings[0]}">${esc(settings[1])} →</a>`:""}</div>`)
+  return actLane("lane:group",label,ACTIVITY_GROUP_BLURB[group]||"",`<div class="act-ctl" style="border-top:0">${activityStateSeg(group,`${label} work`,state,!!(g&&g.drainable))}<span class="muted">${esc(line||"Idle")}${state&&state!=="running"?` · ${esc(activityStateText(state).toLowerCase())}`:""}${activityAllNote(o)?` · ${esc(activityAllNote(o))}`:""}</span><span style="flex:1"></span>${settings?`<a href="${settings[0]}">${esc(settings[1])} →</a>`:""}</div>`)
     +(group==="prep"?activityArtifactRepairsHtml():"")+activityCausesHtml(group,o);
 }
 // Artifact repairs (damaged output copied again, then rebuilt if it must be):
@@ -329,7 +332,7 @@ function activityAnalysisHeaderHtml(o){
   const mins=s.vod_index_mins??15,readers=s.source_readers_per_root??2,tries=s.analysis_max_attempts??5;
   // The group's own switch is the only analysis on/off: Run, Drain or Pause.
   const state=activityGroupState(g),drain=!!(g&&g.drainable);
-  const ctl=`<div class="act-ctl">${activityStateSeg("analysis","Analysis work",state,drain)}${state&&state!=="running"?`<span class="muted">${esc(activityStateText(state))}</span>`:""}
+  const ctl=`<div class="act-ctl">${activityStateSeg("analysis","Analysis work",state,drain)}${state&&state!=="running"?`<span class="muted">${esc(activityStateText(state))}</span>`:""}${activityAllNote(o)?`<span class="muted">${esc(activityAllNote(o))}</span>`:""}
     <label>Look for new files ${opt("act-an-every",mins,[["15","Every 15 min"],["60","Hourly"],["360","Every 6 h"],["1440","Daily"],["0","Never"],...(["0","15","60","360","1440"].includes(String(mins))?[]:[[String(mins),`Every ${mins} min`]])],"activitySaveSetting({vod_index_mins:Number(this.value)},'Saved')")}</label>
     <label>Readers per library folder ${opt("act-an-readers",readers,[1,2,3,4,6,8].map(n=>[String(n),String(n)]),"activitySaveSetting({source_readers_per_root:Number(this.value)},'Saved')")}</label>
     <label>Give up after ${opt("act-an-tries",tries,[3,5,10,20].map(n=>[String(n),`${n} tries`]),"activitySaveSetting({analysis_max_attempts:Number(this.value)},'Saved')")}</label>
@@ -462,7 +465,7 @@ function activityJobActions(j,inDetail=false){
   const queued=j.state==="queued";
   if(queued&&!j.blocked&&!j.front&&j.position!==1)acts.push(`<button${busy} onclick='activityJobFront(${esc(id)})'>Move to front</button>`);
   if(queued&&cluster&&!j.targeted&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
-  if(["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j)){
+  if(["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j)&&!activityDraining(j.group)){
     acts.push(`<button${busy} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
     if(inDetail&&cluster)acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);
   }

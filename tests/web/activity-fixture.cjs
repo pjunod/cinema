@@ -395,11 +395,12 @@ function groupRow(server,id,o){
 }
 function allState(server){
   const st=server.state[""]||{};
-  return {state:st.paused?"paused":st.draining?"draining":"running",paused_all:!!st.paused,draining_all:!!st.draining,drainable:true};
+  return {state_all:st.paused?"paused":st.draining?"draining":"running",paused_all:!!st.paused,draining_all:!!st.draining,drainable:true};
 }
+// The server keeps the two exclusive: pausing clears the drain, draining the pause.
 function setGroupState(server,body,flag){
-  const key=body&&body.group||"";
-  server.state[key]={...(server.state[key]||{}),[flag]:!!(body&&body[flag])};
+  const key=body&&body.group||"",on=!!(body&&body[flag]);
+  server.state[key]={...(server.state[key]||{}),[flag]:on,...(on?{[flag==="paused"?"draining":"paused"]:false}:{})};
 }
 
 // ---- routing --------------------------------------------------------------------------

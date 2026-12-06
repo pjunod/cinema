@@ -34,7 +34,7 @@ function group(id, extra = {}) {
     pace_per_min: 0, pace_window_ms: 900000, eta_ms: null, churn: {window_ms: 300000, retries: 0, yields: 0, lost_leases: 0}, ...extra};
 }
 function overview(extra = {}) {
-  return {observed_at_ms: Date.now(), state: "running", drainable: true, running_total: 0,
+  return {observed_at_ms: Date.now(), state_all: "running", drainable: true, running_total: 0,
     groups: ["library", "analysis", "dv", "prep", "subtitles", "housekeeping"].map((id) => group(id)),
     churn: {window_ms: 300000, retries: 0, yields: 0, lost_leases: 0}, causes: [], running: [], blocked: [], finished: [],
     oldest_queued_ms: {}, nodes: {}, ...extra};
@@ -136,11 +136,21 @@ test("Run, Drain and Pause send the server's own switches, and Drain shows only 
 });
 
 test("the All control and the group header show the state the server reports", () => {
-  const h = load({}, {overview: overview({state: "draining", draining_all: true})});
+  const h = load({}, {overview: overview({state_all: "draining", draining_all: true, causes: [
+    {group: "analysis", kind: "fragment_index_build", code: "source_unavailable", count: 3, retry_count: 3, request_only: 0, nodes: [], retryable: true, last_ms: Date.now()},
+    {group: "analysis", kind: "skip_markers", code: "source_unavailable_req", count: 2, retry_count: 2, request_only: 2, nodes: [], retryable: true, last_ms: Date.now()}]})});
   const all = h.run("activityAllControlHtml(ACTIVITY_DATA.overview)");
   assert.match(all, /aria-pressed="true"[^>]*>Drain</);
   assert.match(all, /Draining: queued and running work finishes/);
   assert.doesNotMatch(all, /by node/, "a standalone server has no per-node view to link to");
+  // While all work drains the server declines retries, so none is offered.
+  const lane = h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)");
+  assert.doesNotMatch(lane, /Retry all/);
+  assert.match(lane, /retries are declined while draining/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j({id: "f", group: "analysis", state: "failed", retry_supported: true})}, true)`), />Retry</);
+  assert.match(h.run("activityGroupHeaderHtml('dv', ACTIVITY_DATA.overview)"), /All background work is draining/);
+  // A cause made only of requests that never had a job has no rows to show.
+  assert.equal((lane.match(/>Show</g) || []).length, 1);
 });
 
 // ---- recordings -------------------------------------------------------------------------
@@ -297,6 +307,7 @@ test("Settings › Analysis shows the group's state and links to where it is cha
   const draining = h.run(`analysisSummaryCard(${j({group: group("analysis", {state: "draining", running: 2, queued: 40})})})`);
   assert.match(draining, /Analysis work is draining: queued work continues, new requests are declined · 2 running · 40 queued/);
   assert.match(draining, /href="#\/activity\/analysis"/);
+  assert.match(h.run(`analysisSummaryCard(${j({group: group("analysis"), allState: "paused"})})`), /Analysis work is running · 0 running · 0 queued · all background work is paused/);
   const unknown = h.run(`analysisSummaryCard(${j({group: null, groupError: "timed out"})})`);
   assert.match(unknown, /state unknown \(timed out\)/);
   assert.doesNotMatch(unknown, /running|paused/, "an unread state is not guessed");
