@@ -646,10 +646,12 @@ impl UpgradeRun {
     }
 
     /// Whether `outcome` only lost the playback's preparation slot to another
-    /// preparation: the run itself (its session's release or supersession)
-    /// was not cancelled, so the session may still be upgraded.
+    /// preparation, or found the store not answering: no verdict on this
+    /// session. The run itself (its session's release or supersession) was
+    /// not cancelled, so the session may still be upgraded.
     fn displaced(&self, outcome: &str) -> bool {
-        (outcome == "cancelled" || outcome == SLOT_HELD) && !self.cancelled.is_cancelled()
+        matches!(outcome, "cancelled" | SLOT_HELD | STORE_UNAVAILABLE)
+            && !self.cancelled.is_cancelled()
     }
 
     /// Only displacement is retryable. A real staging refusal remains a
@@ -697,11 +699,14 @@ impl UpgradeRun {
     }
 
     /// Put the upgrade back to wait for the session's next rendering exchange,
-    /// if the entry is still this run's.
+    /// if the entry is still this run's. A run resumed from a completed
+    /// qualification waits again too: its intent already carries the
+    /// qualified request, and dropping it would turn a displacement into the
+    /// terminal skip its report describes.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
         let mut entries = lock();
         if matches!(entries.get(&self.session_id),
-            Some(Entry::Running { claim, report: None, .. }) if *claim == self.claim)
+            Some(Entry::Running { claim, .. }) if *claim == self.claim)
         {
             entries.insert(
                 self.session_id.clone(),
@@ -943,6 +948,21 @@ pub(super) fn finish_upgrade_run(
 /// The run found another preparation holding the playback's slot before it
 /// claimed it; [`start_upgrade_claim`] puts the upgrade back to wait.
 const SLOT_HELD: &str = "slot_held";
+
+/// A store read the run depends on did not answer, or failed: the store's
+/// state, not a verdict on the session, so the upgrade waits for a later
+/// exchange like a held slot does.
+const STORE_UNAVAILABLE: &str = "store_unavailable";
+
+fn store_unavailable(
+    session: &impl std::fmt::Display,
+    read: &str,
+    error: &impl std::fmt::Display,
+) -> &'static str {
+    tracing::info!(target: "plurxd::http::hls", session = %session, read, %error,
+        "processed upgrade waits: the store did not answer");
+    STORE_UNAVAILABLE
+}
 
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
@@ -1241,6 +1261,7 @@ where
         {
             route
         }
+        Err(error) => return store_unavailable(&session, "session route", &error),
         _ => return "not_applicable",
     };
     let Ok(predecessor) = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json) else {
@@ -1263,8 +1284,10 @@ where
     let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
         && intent.request.presentation == crate::transcode::Presentation::Vod
         && state.hls_route_hooks.get().primes_prepared_successor();
-    let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
-        return "not_applicable";
+    let source = match state.store.get_file(intent.request.file_id).await {
+        Ok(Some(source)) => source,
+        Ok(None) => return "not_applicable",
+        Err(error) => return store_unavailable(&session, "source file", &error),
     };
     // Admission before the GPU (review 3 S6): when this node has already
     // described the processed recipe for this query, the recovery and link
@@ -1468,6 +1491,9 @@ where
                 }
                 run.skipped("the current reconstruction recipe no longer matches its completed qualification");
                 return "declined";
+            }
+            if crate::transcode::is_planning_store_unavailable(&reason) {
+                return store_unavailable(&session, "trial planning", &reason);
             }
             #[cfg(target_os = "linux")]
             let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)
