@@ -37,6 +37,26 @@ class WebUnitReceiptTests(unittest.TestCase):
                 self.assertRaises(ReceiptError):
             web.source_inputs('old')
 
+    def test_relocated_web_producer_is_checked_separately_from_source_inputs(self):
+        workflow = '.forgejo/workflows/main-fast-lane.yml'
+        other_workflow = '.forgejo/workflows/rust-units.yml'
+        wrapper = 'validation/web_unit_receipts.py'
+        def tree(producer, helper, other):
+            return (f'100644 blob {producer}\t{workflow}\0'
+                    f'100644 blob {helper}\t{wrapper}\0'
+                    f'100644 blob {other}\t{other_workflow}\0'
+                    '100644 blob same\ttests/web/example.test.js\0')
+
+        with patch.object(web.mirror_guard, 'has_forgejo_layout', return_value=True), \
+                patch.object(web, 'MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest()), \
+                patch.object(web.subprocess, 'check_output', return_value=b'make'):
+            with patch.object(web, 'git', side_effect=[tree('old', 'old', 'same'), tree('new', 'new', 'same')]):
+                result = web.unchanged_inputs('before', 'after')
+                self.assertEqual(result['original_input_digest'], result['current_input_digest'])
+            with patch.object(web, 'git', side_effect=[tree('old', 'old', 'same'), tree('new', 'new', 'changed')]), \
+                    self.assertRaisesRegex(ReceiptError, other_workflow):
+                web.unchanged_inputs('before', 'after')
+
     def test_original_success_job_and_own_execution_are_required(self):
         commit, scope = 'a' * 40, {'repository': 1, 'pr': 3}
         run = {'id': 1, 'repository': {'id': 1}, 'commit_sha': commit}

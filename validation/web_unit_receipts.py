@@ -58,7 +58,7 @@ REPORTS = Path('.main-preflight-receipts/web-unit')
 # all shipped native/server code, JSON fixtures, tests, scripts and tools.
 # The workflow and wrapper producer are independently authenticated below.
 EXEMPT = {
-    WORKFLOW, 'validation/native_receipts.py', 'validation/web_unit_receipts.py',
+    'validation/native_receipts.py', 'validation/web_unit_receipts.py',
     'tests/validation/test_native_receipts.py', 'tests/validation/test_web_unit_receipts.py',
     'tests/operations/test_apple_tv_navigation_gate.py',
     'tests/operations/test_apple_tv_navigation_runner.py',
@@ -116,6 +116,7 @@ def producer(commit, current):
 
 
 def source_inputs(commit):
+    workflow = mirror_guard.git_workflow_path(commit, WORKFLOW)
     files = {}
     for entry in git('ls-tree', '-r', '-z', commit).split('\0'):
         if not entry:
@@ -124,7 +125,7 @@ def source_inputs(commit):
         mode, kind, oid = header.split()
         require(mode in ('100644', '100755') and kind == 'blob',
                 'Web source tree contains a symlink/submodule: ' + path)
-        if path in EXEMPT or path.startswith(('clients/apple/UITests/', 'tests/client-fixes.d/')):
+        if path == workflow or path in EXEMPT or path.startswith(('clients/apple/UITests/', 'tests/client-fixes.d/')):
             continue
         files[path] = (mode, kind, oid)
     return files
