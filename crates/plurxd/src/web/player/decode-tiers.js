@@ -1026,11 +1026,11 @@ function capturePlayInputs(fileId,meta,retryIntent){
         priorKbps:PLAYER.priorKbps})
     : null;
   const continuingPlayback=!!(samePlaybackFile(PLAYER,fileId,meta));
-  // File identity survives Close, but its admitted display peak belongs only
-  // to the open presentation. An explicit retry carries its own snapshot.
+  // File identity survives Close. The admitted display and decoder
+  // presentation claims belong to the open presentation or its retry.
   const peakIncumbent=retryIntent?.peakIncumbent||(continuingPlayback
     &&document.getElementById("modal")?.classList.contains("open")
-    ?{capsSnapshot:{display:{...(PLAYER.capsSnapshot?.display||{})}}}:null);
+    ?{capsSnapshot:PLAYER.capsSnapshot||{display:{}}}:null);
   const carriedSeek=retryIntent?.controlSeek||(continuingPlayback&&PLAYER.controlSeek);
   const replacementControlSeek=carriedSeek
     ? Object.assign({},carriedSeek,{executed:false,frameFloor:0,audioPositionMs:null})
