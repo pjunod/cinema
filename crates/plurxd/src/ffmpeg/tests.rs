@@ -1819,6 +1819,35 @@ async fn alternating_tool_captures_do_not_rehash_each_other() {
     );
 }
 
+/// The encoder every start captures is not evicted by tools that came after
+/// it: with eviction by first capture, the ninth distinct tool threw the
+/// encoder out however often it was used, and the next start re-hashed it.
+#[tokio::test]
+async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
+    let base = crate::test_tempdir().expect("tool capture cache");
+    let encoder = base.path().join("encoder");
+    std::fs::write(&encoder, b"encoder").expect("encoder bytes");
+    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
+        .await
+        .expect("encoder capture");
+    for tool in 0..2 * EXECUTABLE_CAPTURE_SLOTS {
+        let other = base.path().join(format!("tool-{tool}"));
+        std::fs::write(&other, format!("tool-{tool}")).expect("tool bytes");
+        EncodedExecutable::capture_at_with_cache(other, &cache)
+            .await
+            .expect("tool capture");
+        EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
+            .await
+            .expect("encoder capture");
+    }
+    assert_eq!(
+        cache.lock().await.hashes,
+        1 + 2 * EXECUTABLE_CAPTURE_SLOTS as u64,
+        "the encoder is hashed once; each other tool once"
+    );
+}
+
 #[tokio::test]
 async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
     let base = crate::test_tempdir().expect("encoder capture cache");
