@@ -22779,6 +22779,9 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 hdr_format: Some("Dolby Vision · Profile 7 (HDR10-compatible)".into()),
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
                     profile: None,
                     index: 0,
                     codec: "truehd".into(),
@@ -22809,6 +22812,9 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 height: Some(720),
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
                     profile: None,
                     index: 0,
                     codec: "aac".into(),
@@ -23018,6 +23024,9 @@ async fn facts_skip_photos_and_folders() {
                 height: Some(1080),
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
                     profile: None,
                     index: 0,
                     codec: "aac".into(),

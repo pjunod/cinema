@@ -941,6 +941,9 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
         .expect("seeded file");
     file.hdr = Some("dolby_vision".into());
     file.audio_streams = vec![AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 0,
         codec: "eac3".into(),

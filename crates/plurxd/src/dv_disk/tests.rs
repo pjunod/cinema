@@ -293,6 +293,9 @@ fn probe(profile: i64, el: bool, duration_ms: i64, chapters: usize) -> ProbeResu
             ..Default::default()
         },
         audio_streams: vec![AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 0,
             codec: "truehd".to_owned(),

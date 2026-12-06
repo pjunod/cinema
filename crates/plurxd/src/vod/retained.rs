@@ -2742,6 +2742,9 @@ mod tests {
         );
         if encoded_candidate {
             file.audio_streams = vec![plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 0,
                 codec: "aac".into(),

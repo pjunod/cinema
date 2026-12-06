@@ -2917,6 +2917,9 @@ mod snapshot_catalog_regression {
         file.dolby_vision.el_present = Some(true);
         file.dolby_vision.rpu_present = Some(true);
         file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 1,
             codec: "aac".into(),
@@ -3875,6 +3878,9 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 2,
             codec: "eac3".into(),
@@ -4050,6 +4056,9 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 0,
             codec: "ac3".into(),

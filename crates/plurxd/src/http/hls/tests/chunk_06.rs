@@ -6340,6 +6340,9 @@ async fn an_original_copy_without_a_candidate_is_offered_fel_reconstruction() {
     file.dolby_vision.el_present = Some(true);
     file.dolby_vision.rpu_present = Some(true);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 1,
         codec: "eac3".into(),
@@ -6512,6 +6515,9 @@ async fn reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection
     file.dolby_vision.el_present = Some(true);
     file.dolby_vision.rpu_present = Some(true);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 2,
         codec: "eac3".into(),
@@ -6745,6 +6751,9 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
     file.dolby_vision.el_present = Some(true);
     file.audio_streams = vec![
         plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 1,
             codec: "aac".into(),
@@ -6756,6 +6765,9 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
             default: true,
         },
         plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
             profile: None,
             index: 7,
             codec: "eac3".into(),
@@ -7026,6 +7038,9 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
 fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
     use crate::transcode::SessionKind;
     let stream = |index, codec: &str, channels| plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index,
         codec: codec.into(),
@@ -7357,6 +7372,9 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             .as_secs() as i64;
         file.audio_streams = vec![
             plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 0,
                 codec: default_codec.into(),
@@ -7368,6 +7386,9 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
                 default: true,
             },
             plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 7,
                 codec: alternate_codec.into(),
@@ -7961,7 +7982,7 @@ async fn legacy_manual_to_auto_preparation_binds_a_real_non_upgrading_candidate(
         .expect("item");
     let id = state.store.upsert_file(item, "/media/bootstrap.mkv", 4096, 1, &ProbeResult {
         container: Some("mkv".into()), video_codec: Some("h264".into()), width: Some(1920), height: Some(1080), bit_depth: Some(8),
-        audio_streams: vec![plurx_core::domain::AudioStream { profile: None, index: 0, codec: "aac".into(), channels: Some(2), sample_rate: Some(48000), channel_layout: Some("stereo".into()), language: None, title: None, default: true }],
+        audio_streams: vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, commentary: false, descriptions: false, index: 0, codec: "aac".into(), channels: Some(2), sample_rate: Some(48000), channel_layout: Some("stereo".into()), language: None, title: None, default: true }],
         raw_json: Some(serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","r_frame_rate":"24/1","avg_frame_rate":"24/1"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo","sample_rate":"48000"}]}).to_string()), ..Default::default()
     }).await.expect("file");
     let source = state
@@ -8589,7 +8610,7 @@ async fn auto_transcode_selects_an_executable_route_before_normalization() {
         .expect("item");
     let id = state.store.upsert_file(item,source_path.to_str().expect("source path"),4096,source_mtime,&ProbeResult {
         container:Some("mkv".into()),video_codec:Some("h264".into()),width:Some(1920),height:Some(1080),bit_depth:Some(8),
-        audio_streams:vec![plurx_core::domain::AudioStream { profile: None, index:1,codec:"aac".into(),channels:Some(2),sample_rate:Some(48000),channel_layout:Some("stereo".into()),language:None,title:None,default:true }],
+        audio_streams:vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, commentary: false, descriptions: false, index:1,codec:"aac".into(),channels:Some(2),sample_rate:Some(48000),channel_layout:Some("stereo".into()),language:None,title:None,default:true }],
         raw_json:Some(serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","r_frame_rate":"24/1","avg_frame_rate":"24/1"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo","sample_rate":"48000"}]}).to_string()),..Default::default()
     }).await.expect("file");
     let source = state

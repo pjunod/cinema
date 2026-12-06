@@ -2247,6 +2247,9 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     file.hdr_format = None;
     file.dolby_vision = Default::default();
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 0,
         codec: "truehd".into(),
@@ -2465,6 +2468,9 @@ async fn retained_audio_consumer_case(encoded: bool) {
     file.video_profile = None;
     file.bit_depth = Some(8);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
         profile: None,
         index: 0,
         codec: "truehd".into(),

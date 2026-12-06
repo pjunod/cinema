@@ -3791,6 +3791,9 @@ async fn finite_vod_bitrate_ceiling_is_shared_by_native_recipe_and_worker_identi
         "/finite-budget-fixture.mp4",
         plurx_core::domain::ProbeResult {
             audio_streams: vec![plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
                 profile: None,
                 index: 0,
                 codec: "aac".into(),
