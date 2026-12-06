@@ -103,6 +103,18 @@ constraints; it never changes a picture decision to admit audio. When no
 feasible pair preserves the ranked essence it falls back down the ranking
 (3.2) and records the excluding constraint as the reason.
 
+*Built (slice 3a):* `playback/carrier.rs` holds the table, keyed by packager
+(muxed remux, which also writes the muxed VOD copy; the rolling copy pipe;
+the split audio rendition; the encoded VOD lattice) and source codec. Each
+cell is carried, carried only with a named sample-entry claim (`mlpa`,
+`mp4a.A9`), or refused. The four codec lists that lived at call sites
+(`route_admits_copy`, the muxed TrueHD/DTS claim, the split copy predicate
+and the split TrueHD predicate) now read it, with exactly their previous
+answers. `carrier::refusal_reason` names the excluding packager; it is not
+yet written into `AudioDelivery.reason`, because prepared intents compare
+whole deliveries and a changed reason would orphan in-flight ones. It joins
+the diagnostics in 3b. The sample-entry writers are not yet unified.
+
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
 for audio-only renditions: AVPlayer (iOS/tvOS), Media3 1.10.1, hls.js on

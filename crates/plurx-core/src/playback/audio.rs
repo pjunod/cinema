@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::domain::AudioStream;
 
+use super::carrier::{carriage, Carriage, Packager};
 use super::DeviceProfile;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -118,6 +119,30 @@ impl AudioClaim {
         Ok(claim)
     }
 
+    /// Whether a prepared TrueHD rendition may carry `source` to this client
+    /// beside split video: its player names the split carrier's sample entry
+    /// and its receiver takes the 48 kHz bitstream at the source's channel
+    /// count. A sync offset always encodes.
+    pub fn admits_split_truehd(&self, source: &AudioStream, offset_ms: i64) -> bool {
+        let Carriage::WithSampleEntryClaim(entry) =
+            carriage(Packager::SplitAudioRendition, &source.codec)
+        else {
+            return false;
+        };
+        offset_ms == 0
+            && source.codec == "truehd"
+            && source.sample_rate == Some(i64::from(AUDIO_SAMPLE_RATE))
+            && self.hls_truehd_sample_entry.as_deref() == Some(entry)
+            && source.channels.is_some_and(|channels| {
+                self.sinks.iter().any(|sink| {
+                    sink.codec == "truehd"
+                        && sink.passthrough
+                        && sink.sample_rates_hz.contains(&AUDIO_SAMPLE_RATE)
+                        && (1..=i64::from(sink.max_channels)).contains(&channels)
+                })
+            })
+    }
+
     pub fn muxed_copy_route(&self) -> AudioRoute {
         self.muxed_copy
             .map_or(AudioRoute::Progressive, AudioRoute::MuxedFmp4Copy)
@@ -200,10 +225,14 @@ impl MuxedFmp4CopyClaim {
                 .any(|claim| claim == entry)
         };
         let codec = match source.codec.as_str() {
-            "truehd" if has_entry("mlpa") => MuxedFmp4Audio::Truehd,
-            "dts" if has_entry("mp4a.A9") => MuxedFmp4Audio::Dts,
+            "truehd" => MuxedFmp4Audio::Truehd,
+            "dts" => MuxedFmp4Audio::Dts,
             _ => return None,
         };
+        match carriage(Packager::MuxedRemux, codec.codec()) {
+            Carriage::WithSampleEntryClaim(entry) if has_entry(entry) => {}
+            _ => return None,
+        }
         let decodes = caps
             .audio
             .iter()
@@ -321,7 +350,21 @@ pub enum AudioRoute {
     Progressive,
     MuxedFmp4Copy(MuxedFmp4CopyClaim),
     RollingHls,
+    /// One soundtrack's audio-only rendition beside shared split video.
+    SplitAudio,
     EncodedVod,
+}
+
+impl AudioRoute {
+    /// The packager that writes this route's audio bytes.
+    pub fn packager(self) -> Packager {
+        match self {
+            Self::Progressive | Self::MuxedFmp4Copy(_) => Packager::MuxedRemux,
+            Self::RollingHls => Packager::RollingCopyPipe,
+            Self::SplitAudio => Packager::SplitAudioRendition,
+            Self::EncodedVod => Packager::EncodedVod,
+        }
+    }
 }
 
 /// How a multichannel source is folded to fewer channels.
@@ -577,16 +620,11 @@ pub fn copy_pipe_admits_audio(codec: &str) -> bool {
     route_admits_copy(AudioRoute::RollingHls, codec)
 }
 
+/// Whether the route's packager carries `codec` for every client that can
+/// reproduce it. Sample-entry cells need the client's own claim and are
+/// admitted by the muxed and split claims, never here.
 fn route_admits_copy(route: AudioRoute, codec: &str) -> bool {
-    let codec = codec.to_ascii_lowercase();
-    match route {
-        AudioRoute::EncodedVod => false,
-        AudioRoute::RollingHls => matches!(codec.as_str(), "aac" | "ac3" | "eac3" | "mp3"),
-        AudioRoute::Progressive | AudioRoute::MuxedFmp4Copy(_) => matches!(
-            codec.as_str(),
-            "aac" | "ac3" | "eac3" | "mp3" | "flac" | "alac"
-        ),
-    }
+    carriage(route.packager(), codec) == Carriage::Carried
 }
 
 fn encoded(
@@ -702,7 +740,7 @@ pub fn resolve_audio(
                 source,
                 "legacy copy-video audio conversion",
             ),
-            AudioRoute::RollingHls | AudioRoute::EncodedVod => {
+            AudioRoute::RollingHls | AudioRoute::SplitAudio | AudioRoute::EncodedVod => {
                 encoded("aac", 2, 160, source, "legacy transcode audio default")
             }
         };
@@ -1190,6 +1228,87 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Parity (AC-1): for one soundtrack and one claim, every route whose
+    /// packager carries the codec delivers the same copy, and every route that
+    /// refuses it has a carrier-table reason. The routes differ only where the
+    /// table says their packagers differ.
+    #[test]
+    fn routes_deliver_the_same_copy_wherever_their_packagers_carry_the_codec() {
+        use crate::playback::carrier::{carriage, refusal_reason, Carriage};
+        let codecs = [
+            "aac", "ac3", "eac3", "mp3", "flac", "alac", "truehd", "dts", "opus", "pcm_s24le",
+        ];
+        let profile = claimed(&codecs.map(|codec| (codec, 8)));
+        let routes = [
+            AudioRoute::Progressive,
+            AudioRoute::RollingHls,
+            AudioRoute::SplitAudio,
+            AudioRoute::EncodedVod,
+        ];
+        for codec in codecs {
+            let stream = source(codec, 6);
+            let mut copied = None;
+            for route in routes {
+                let delivery = resolve_audio(Some(&stream), &profile, route, 0);
+                let carried = carriage(route.packager(), codec) == Carriage::Carried;
+                assert_eq!(
+                    matches!(delivery.action, AudioAction::Copy { .. }),
+                    carried,
+                    "{codec} on {route:?}: {delivery:?}"
+                );
+                if carried {
+                    assert_eq!(
+                        copied.get_or_insert_with(|| delivery.clone()),
+                        &delivery,
+                        "{codec} copies identically on every carrying route"
+                    );
+                } else {
+                    assert!(refusal_reason(route.packager(), codec).is_some());
+                }
+            }
+        }
+        // Without a claim the split rendition keeps the rolling answer.
+        let legacy = default_profile();
+        for codec in codecs {
+            let stream = source(codec, 6);
+            assert_eq!(
+                resolve_audio(Some(&stream), legacy, AudioRoute::SplitAudio, 0),
+                resolve_audio(Some(&stream), legacy, AudioRoute::RollingHls, 0),
+            );
+        }
+    }
+
+    #[test]
+    fn split_truehd_needs_the_sample_entry_and_a_matching_passthrough_receiver() {
+        let sink = |max_channels, passthrough| AudioSink {
+            evidence: None,
+            codec: "truehd".into(),
+            max_channels,
+            passthrough,
+            sample_rates_hz: vec![AUDIO_SAMPLE_RATE],
+        };
+        let mut claim = AudioClaim {
+            decoders: vec!["aac".into()],
+            sinks: vec![sink(8, true)],
+            muxed_copy: None,
+            hls_truehd_sample_entry: Some("mlpa".into()),
+        };
+        let truehd = source("truehd", 8);
+        assert!(claim.admits_split_truehd(&truehd, 0));
+        assert!(!claim.admits_split_truehd(&truehd, 40), "an offset encodes");
+        assert!(!claim.admits_split_truehd(&source("dts", 8), 0));
+        let mut rate = truehd.clone();
+        rate.sample_rate = Some(96_000);
+        assert!(!claim.admits_split_truehd(&rate, 0));
+        claim.sinks = vec![sink(6, true)];
+        assert!(!claim.admits_split_truehd(&truehd, 0), "8 channels exceed the sink");
+        claim.sinks = vec![sink(8, false)];
+        assert!(!claim.admits_split_truehd(&truehd, 0), "decoding is not passthrough");
+        claim.sinks = vec![sink(8, true)];
+        claim.hls_truehd_sample_entry = None;
+        assert!(!claim.admits_split_truehd(&truehd, 0));
     }
 
     #[test]

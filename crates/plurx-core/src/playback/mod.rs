@@ -16,6 +16,7 @@ use crate::domain::MediaFile;
 pub mod audio;
 pub mod candidate;
 pub mod caps;
+pub mod carrier;
 pub mod continuous_quality;
 pub mod desired;
 pub mod dv_provenance;
