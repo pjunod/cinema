@@ -58,6 +58,16 @@ fn linux_picture_splice_admitted(
         })
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn hdr10_picture_splice_route_admitted(
+    android_vod: bool,
+    linux_vod: bool,
+    capable_web: bool,
+    confirmed_fel: bool,
+) -> bool {
+    android_vod || linux_vod || (capable_web && confirmed_fel)
+}
+
 /// The signed START body for a worker that advertises owner-side upgrades.
 /// The extra context is dispatch-only and never becomes a durable route recipe.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1332,11 +1342,12 @@ where
                 .and_then(|ask| ask.canonical_caps.as_ref()),
         );
     #[cfg(target_os = "linux")]
-    let hdr10_pictures_only = (android_vod || linux_vod || (web_hdr10 && known_fel))
-        && state
-            .transcode
-            .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
-            .await;
+    let hdr10_pictures_only =
+        hdr10_picture_splice_route_admitted(android_vod, linux_vod, web_hdr10, known_fel)
+            && state
+                .transcode
+                .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
+                .await;
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
     #[cfg(target_os = "linux")]

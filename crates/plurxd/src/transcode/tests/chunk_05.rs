@@ -1994,6 +1994,153 @@ async fn d3_copy_session(
     (manager, session, info, file_id, media, work)
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn browser_hdr10_split_recoverable_local_start_failures_offer_vod() {
+    use crate::transcode::manager_create::preferred_copy_can_try_vod;
+    use crate::transcode::manager_start::{
+        BrowserHdr10SplitStart, BrowserSplitTestFailure, BROWSER_HDR10_SPLIT_UNAVAILABLE,
+        BROWSER_SPLIT_TEST_FAILURE,
+    };
+    use plurx_core::{
+        domain::{AudioStream, ProbeResult},
+        store::SqliteStore,
+    };
+
+    let root = crate::test_tempdir().expect("startup fixture");
+    let source = root.path().join("source.mkv");
+    tokio::fs::write(&source, b"source fixture")
+        .await
+        .expect("source file");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id = seed_file_with_probe_at(
+        &store,
+        source.to_str().expect("source path"),
+        ProbeResult {
+            duration_ms: Some(30_000),
+            container: Some("mkv".to_owned()),
+            video_codec: Some("hevc".to_owned()),
+            raw_json: Some(
+                r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"}]}"#.to_owned(),
+            ),
+            width: Some(3840),
+            height: Some(2160),
+            audio_streams: vec![AudioStream {
+                codec: "aac".to_owned(),
+                channels: Some(2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut manager = TranscodeManager::new(
+        store,
+        root.path().join("work"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let original_work_dir = manager.work_dir.clone();
+    // Replace only the logical rolling output path. The original cache and
+    // VOD paths still belong to this fixture under the valid work directory.
+    let blocked_dir = root.path().join("blocked");
+    tokio::fs::write(&blocked_dir, b"not a directory")
+        .await
+        .expect("blocking file");
+    manager.work_dir = blocked_dir;
+    let try_start = async |manager: &TranscodeManager, file_id, expired| {
+        let now = tokio::time::Instant::now();
+        let stage = if expired {
+            now
+        } else {
+            now + Duration::from_secs(5)
+        };
+        let outer = now + Duration::from_secs(10);
+        let outcome = manager
+            .start_copy_with_audio_offset(
+                file_id,
+                0.0,
+                None,
+                0,
+                CopySessionOptions {
+                    hdr10plus_generated: false,
+                    convert_dolby_vision: false,
+                    dual_layer_as_copied: false,
+                    transcode_audio: true,
+                    preserve_dolby_vision: false,
+                },
+                "viewer",
+                "viewer",
+                None,
+                Some(stage),
+                None,
+                "browser-start",
+                true,
+                None,
+                Some(false),
+                false,
+                false,
+                true,
+                None,
+                None,
+                None,
+                Some(BrowserHdr10SplitStart {
+                    cleanup_deadline: outer,
+                }),
+            )
+            .await;
+        let Err(error) = outcome else {
+            panic!("fixture unexpectedly started rolling")
+        };
+        assert!(manager.sessions.lock().await.is_empty());
+        (error, outer)
+    };
+    let assert_declines_to_vod = |(error, deadline): (String, _), detail: &str| {
+        assert_eq!(
+            vod_refusal(&error).map(|(code, _)| code),
+            Some(BROWSER_HDR10_SPLIT_UNAVAILABLE)
+        );
+        assert!(error.contains(detail), "{error}");
+        assert!(preferred_copy_can_try_vod(
+            &error,
+            BROWSER_HDR10_SPLIT_UNAVAILABLE,
+            Some(deadline)
+        ));
+    };
+
+    assert_declines_to_vod(
+        try_start(&manager, file_id, true).await,
+        "admission deadline",
+    );
+    assert_declines_to_vod(
+        try_start(&manager, file_id, false).await,
+        "creating session dir",
+    );
+    let (missing, deadline) = try_start(&manager, i64::MAX, false).await;
+    assert!(!preferred_copy_can_try_vod(
+        &missing,
+        BROWSER_HDR10_SPLIT_UNAVAILABLE,
+        Some(deadline)
+    ));
+
+    manager.work_dir = original_work_dir;
+    for (fault, detail) in [
+        (
+            BrowserSplitTestFailure::ScratchUpload,
+            "binding the scratch upload endpoint",
+        ),
+        (
+            BrowserSplitTestFailure::ProducerSpawn,
+            "spawning copy pipe producer",
+        ),
+    ] {
+        let result = BROWSER_SPLIT_TEST_FAILURE
+            .scope(fault, try_start(&manager, file_id, false))
+            .await;
+        assert_declines_to_vod(result, detail);
+    }
+}
+
 /// Start one copy with the viewer's per-playback opt-out when requested.
 async fn d3_start(
     manager: &Arc<TranscodeManager>,

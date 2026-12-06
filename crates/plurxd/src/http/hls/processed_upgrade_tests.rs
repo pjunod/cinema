@@ -45,6 +45,27 @@ fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
     ));
 }
 
+#[test]
+fn browser_hdr10_split_splice_requires_both_capability_and_confirmed_fel() {
+    for (capable_web, confirmed_fel) in [(false, false), (false, true), (true, false)] {
+        assert!(!hdr10_picture_splice_route_admitted(
+            false,
+            false,
+            capable_web,
+            confirmed_fel
+        ));
+    }
+    assert!(hdr10_picture_splice_route_admitted(
+        false, false, true, true
+    ));
+    assert!(hdr10_picture_splice_route_admitted(
+        true, false, false, false
+    ));
+    assert!(hdr10_picture_splice_route_admitted(
+        false, true, false, false
+    ));
+}
+
 pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
         split_audio: false,

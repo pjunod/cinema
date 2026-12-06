@@ -544,6 +544,86 @@
         watchdog_session_with_publication(dir, child, cached, false)
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn browser_hdr10_split_only_falls_back_after_exact_retirement() {
+        use crate::transcode::manager_create::preferred_copy_can_try_vod;
+        use crate::transcode::manager_start::{
+            BrowserHdr10SplitStart, BROWSER_HDR10_SPLIT_UNAVAILABLE,
+        };
+        use plurx_core::store::SqliteStore;
+
+        let root = crate::test_tempdir().expect("retirement fixture");
+        let manager = TranscodeManager::new(
+            Arc::new(SqliteStore::open_in_memory().expect("store")),
+            root.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        for (registered, reason) in [
+            (false, "copy pipe producer launch failed"),
+            (true, "split could not prove the Resume picture anchor"),
+        ] {
+            let dir = crate::test_tempdir().expect("copy output");
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("original copy child");
+            let session = watchdog_session(dir.path(), Some(child), false);
+            let session_id = "preferred-browser-copy";
+            if registered {
+                manager
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(session_id.to_owned(), Arc::clone(&session));
+            }
+            let mut guard = PrepublicationStartSettlement::new(dir.path().to_owned());
+            guard.attach(&session);
+            let outer = tokio::time::Instant::now() + Duration::from_secs(10);
+            let attempt = BrowserHdr10SplitStart {
+                cleanup_deadline: outer - Duration::from_secs(1),
+            };
+            let pause = session
+                .test_hooks()
+                .retirement_cleanup_handoff
+                .arm("browser split retirement");
+            let retire = attempt.settle_failure(
+                &manager,
+                session_id,
+                &session,
+                Some(guard),
+                registered,
+                reason.to_owned(),
+            );
+            tokio::pin!(retire);
+            let paused = tokio::select! {
+                _ = &mut retire => panic!("fallback was offered before physical retirement"),
+                paused = pause.reached() => paused,
+            };
+            assert!(!session.retirement_cleanup_finished.load(Acquire));
+            paused.release();
+            let classified = retire.await;
+            assert!(session.retirement_cleanup_finished.load(Acquire));
+            assert!(!manager.sessions.lock().await.contains_key(session_id));
+            assert_eq!(
+                vod_refusal(&classified),
+                Some((BROWSER_HDR10_SPLIT_UNAVAILABLE, reason))
+            );
+            assert!(preferred_copy_can_try_vod(
+                &classified,
+                BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                Some(outer)
+            ));
+            assert!(!preferred_copy_can_try_vod(
+                &classified,
+                BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                Some(tokio::time::Instant::now())
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn copy_reader_timeout_retains_the_original_task_until_it_really_joins() {
         let dir = crate::test_tempdir().expect("reader ownership root");

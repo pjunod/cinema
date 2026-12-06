@@ -80,8 +80,20 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
 
 #[cfg(target_os = "linux")]
 fn native_fel_can_try_vod(error: &str, deadline: Option<tokio::time::Instant>) -> bool {
-    vod_refusal(error)
-        .is_some_and(|(code, _)| code == super::manager_start::NATIVE_FEL_START_UNAVAILABLE)
+    preferred_copy_can_try_vod(
+        error,
+        super::manager_start::NATIVE_FEL_START_UNAVAILABLE,
+        deadline,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn preferred_copy_can_try_vod(
+    error: &str,
+    unavailable: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    vod_refusal(error).is_some_and(|(code, _)| code == unavailable)
         && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
 }
 
@@ -1260,9 +1272,18 @@ impl TranscodeManager {
         {
             let maximum = Duration::from_secs(6);
             let deadline = crate::media_pool::create_stage_deadline(maximum);
-            let deadline = replacement_deadline.map_or(deadline, |outer| {
-                deadline.min(crate::media_pool::advisory_share(outer, maximum))
-            });
+            let cleanup_deadline = crate::media_pool::create_stage_deadline(maximum * 2);
+            let (deadline, cleanup_deadline) =
+                replacement_deadline.map_or((deadline, cleanup_deadline), |outer| {
+                    // Leave time for ordinary VOD even when the split uses
+                    // its startup share and the exact producer needs retiring.
+                    let cleanup =
+                        cleanup_deadline.min(crate::media_pool::advisory_share(outer, maximum * 2));
+                    (
+                        deadline.min(crate::media_pool::advisory_share(cleanup, maximum)),
+                        cleanup,
+                    )
+                });
             match self
                 .start_live_recovery_session(
                     req,
@@ -1275,11 +1296,7 @@ impl TranscodeManager {
                     plan,
                     false,
                     None,
-                    Some(super::manager_start::BrowserHdr10SplitStart {
-                        cleanup_deadline: replacement_deadline.unwrap_or_else(|| {
-                            crate::media_pool::create_stage_deadline(maximum * 2)
-                        }),
-                    }),
+                    Some(super::manager_start::BrowserHdr10SplitStart { cleanup_deadline }),
                 )
                 .await
             {
@@ -1288,10 +1305,11 @@ impl TranscodeManager {
                     Some(started)
                 }
                 Err(error)
-                    if vod_refusal(&error).is_some_and(|(code, _)| {
-                        code == super::manager_start::BROWSER_HDR10_SPLIT_UNAVAILABLE
-                    }) && replacement_deadline
-                        .is_none_or(|outer| tokio::time::Instant::now() < outer) =>
+                    if preferred_copy_can_try_vod(
+                        &error,
+                        super::manager_start::BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                        replacement_deadline,
+                    ) =>
                 {
                     tracing::info!(
                         target: "plurxd::transcode",

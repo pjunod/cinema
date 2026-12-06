@@ -2,11 +2,24 @@ pub(super) const NATIVE_FEL_START_UNAVAILABLE: &str = "native_fel_start_unavaila
 #[cfg(target_os = "linux")]
 pub(super) const NATIVE_CRA_RESUME_RETRY_MUXED: &str = "native_cra_resume_retry_muxed";
 
-fn copy_start_local_failure(preferred_native: bool, error: String) -> String {
-    if preferred_native {
-        vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, error)
-    } else {
-        error
+#[derive(Clone, Copy)]
+enum CopyStartPreference {
+    Required,
+    #[cfg(target_os = "linux")]
+    NativeFel,
+    #[cfg(target_os = "linux")]
+    BrowserHdr10Split,
+}
+
+impl CopyStartPreference {
+    fn local_failure(self, error: String) -> String {
+        match self {
+            Self::Required => error,
+            #[cfg(target_os = "linux")]
+            Self::NativeFel => vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, error),
+            #[cfg(target_os = "linux")]
+            Self::BrowserHdr10Split => vod_refusal_error(BROWSER_HDR10_SPLIT_UNAVAILABLE, error),
+        }
     }
 }
 
@@ -19,6 +32,91 @@ pub(super) const BROWSER_HDR10_SPLIT_UNAVAILABLE: &str = "browser_hdr10_split_un
 #[derive(Clone, Copy)]
 pub(super) struct BrowserHdr10SplitStart {
     pub(super) cleanup_deadline: tokio::time::Instant,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrowserSplitTestFailure {
+    ScratchUpload,
+    ProducerSpawn,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(super) static BROWSER_SPLIT_TEST_FAILURE: BrowserSplitTestFailure;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl BrowserSplitTestFailure {
+    fn check(self) -> Result<(), String> {
+        if BROWSER_SPLIT_TEST_FAILURE
+            .try_with(|fault| *fault == self)
+            .unwrap_or(false)
+        {
+            let message = match self {
+                Self::ScratchUpload => "binding the scratch upload endpoint: injected failure",
+                Self::ProducerSpawn => "spawning copy pipe producer: injected failure",
+            };
+            Err(message.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const BROWSER_HDR10_SPLIT_RETIREMENT: &str = "browser_split_start_unqualified";
+
+#[cfg(target_os = "linux")]
+impl BrowserHdr10SplitStart {
+    pub(super) async fn settle_failure(
+        self,
+        manager: &TranscodeManager,
+        session_id: &str,
+        session: &Arc<Session>,
+        mut settlement: Option<PrepublicationStartSettlement>,
+        registered: bool,
+        reason: String,
+    ) -> String {
+        // Bound the request's wait, including when exact retirement has
+        // already committed. The original cleanup must finish independently.
+        let retirement = tokio::time::timeout_at(
+            self.cleanup_deadline,
+            manager.retire_session_until_with_cause(
+                session_id,
+                session,
+                None,
+                BROWSER_HDR10_SPLIT_RETIREMENT,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(replacement_deadline_error()));
+        if retirement.is_ok() {
+            settlement.disarm();
+        }
+        // On an uncertain retirement, leave the cancellation guard armed.
+        // It joins the same cleanup or takes over if no terminal was admitted.
+        browser_split_failure_after_retirement(reason, registered, retirement)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn browser_split_failure_after_retirement(
+    reason: String,
+    registered: bool,
+    retirement: Result<RollingRetirementOutcome, String>,
+) -> String {
+    match retirement {
+        Ok(retired)
+            if retired.removed == registered
+                && retired.participation == RollingRetirementParticipation::Won
+                && retired.cause.as_ref() == BROWSER_HDR10_SPLIT_RETIREMENT =>
+        {
+            CopyStartPreference::BrowserHdr10Split.local_failure(reason)
+        }
+        Ok(_) => reason,
+        Err(error) => error,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2930,6 +3028,16 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")] browser_split: Option<BrowserHdr10SplitStart>,
     ) -> Result<StartInfo, String> {
         #[cfg(target_os = "linux")]
+        let preference = if browser_split.is_some() {
+            CopyStartPreference::BrowserHdr10Split
+        } else if prepared_native_fel.is_some() {
+            CopyStartPreference::NativeFel
+        } else {
+            CopyStartPreference::Required
+        };
+        #[cfg(not(target_os = "linux"))]
+        let preference = CopyStartPreference::Required;
+        #[cfg(target_os = "linux")]
         let playback_lane = self
             .admissions
             .acquire_protected_playback_lane(
@@ -2940,7 +3048,13 @@ impl TranscodeManager {
                     .into_std(),
             )
             .await
-            .map_err(str::to_owned)?;
+            .map_err(|reason| {
+                if browser_split.is_some() {
+                    preference.local_failure(reason.to_owned())
+                } else {
+                    reason.to_owned()
+                }
+            })?;
         // One Store read for the file, its probe and its settings (D4), or
         // the create's plan (D3b).
         let RollingStartInputs {
@@ -2972,10 +3086,6 @@ impl TranscodeManager {
             && options.convert_dolby_vision
             && takeover.is_none();
         let native_fel_eac3_channels = audio_delivery.and_then(copyseg::native_fel_eac3_channels);
-        #[cfg(target_os = "linux")]
-        let preferred_native = prepared_native_fel.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let preferred_native = false;
         #[cfg(target_os = "linux")]
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
@@ -3563,7 +3673,7 @@ impl TranscodeManager {
                 Some(reservation) => reservation,
                 None => self
                     .reserve_rolling_scratch_with(ordinary_sizing, limits)
-                    .map_err(|reason| copy_start_local_failure(preferred_native, reason))?,
+                    .map_err(|reason| preference.local_failure(reason))?,
             })
         };
         let scratch_factor = if native_split { 2 } else { 1 };
@@ -3742,27 +3852,29 @@ impl TranscodeManager {
         #[cfg(windows)]
         let dir = std::path::absolute(dir)
             .map_err(|error| format!("resolving Windows session directory: {error}"))?;
+        let mut start_settlement =
+            (!selected_core_copy).then(|| PrepublicationStartSettlement::new(dir.clone()));
         if !selected_core_copy {
             tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-                copy_start_local_failure(preferred_native, format!("creating session dir: {error}"))
+                preference.local_failure(format!("creating session dir: {error}"))
             })?;
         }
         #[cfg(windows)]
         let output_handle = plurx_core::fs_secure::SecureDirectory::open(&dir)
             .await
             .map_err(|error| format!("holding Windows session directory: {error}"))?;
-        let mut start_settlement =
-            (!selected_core_copy).then(|| PrepublicationStartSettlement::new(dir.clone()));
         // FFmpeg's own HLS muxer -- the legacy writer, a takeover, and the
         // legacy retry a segmenter session keeps in reserve -- uploads
         // through this endpoint, so its objects are granted before they land
         // exactly as the segmenter's are. Lane 0 is the initial attempt and
         // lane 1 the retry.
         let upload = if let Some(reservation) = scratch_reservation.as_ref() {
-            Some(
+            let bind_upload = || {
+                #[cfg(all(test, target_os = "linux"))]
+                BrowserSplitTestFailure::ScratchUpload.check()?;
                 self.bind_scratch_upload(&dir, reservation, scratch_envelope)
-                    .map_err(|reason| copy_start_local_failure(preferred_native, reason))?,
-            )
+            };
+            Some(bind_upload().map_err(|reason| preference.local_failure(reason))?)
         } else {
             None
         };
@@ -4177,47 +4289,51 @@ impl TranscodeManager {
                         .map_or(initial_args, |(_, _, _, _, args)| args);
                     #[cfg(not(target_os = "linux"))]
                     let args = initial_args;
-                    let output = spawn_ffmpeg_pipe_at(
-                        session
-                            .rolling_provenance
-                            .as_ref()
-                            .map(|proof| proof.executable_path())
-                            .unwrap_or(std::path::Path::new(&ffmpeg_bin())),
-                        &crate::source_input::source_args(args, &file.path, &[3], source_url),
-                        crate::process_control::ChildWork::realtime("playback transcode"),
-                        "copy",
-                        &session_id,
-                        FfmpegProgressObserver::rolling(
-                            Arc::clone(&progress),
-                            generation,
-                            session.control.clone(),
-                        ),
-                        &self.runtime_cache,
-                        {
-                            #[cfg(unix)]
-                            let descriptors = FfmpegDescriptors::from_raw_fds(
-                                session
-                                    .rolling_provenance
-                                    .as_ref()
-                                    .map(|proof| proof.source_fd()),
-                                None,
-                                None,
-                                false,
-                            );
-                            #[cfg(target_os = "linux")]
-                            let descriptors = if let Some((_, _, write, _, _)) = &clock_output {
-                                descriptors.with_copy_picture_clock(write)
-                            } else {
+                    let spawn_pipe = || {
+                        #[cfg(all(test, target_os = "linux"))]
+                        BrowserSplitTestFailure::ProducerSpawn.check()?;
+                        spawn_ffmpeg_pipe_at(
+                            session
+                                .rolling_provenance
+                                .as_ref()
+                                .map(|proof| proof.executable_path())
+                                .unwrap_or(std::path::Path::new(&ffmpeg_bin())),
+                            &crate::source_input::source_args(args, &file.path, &[3], source_url),
+                            crate::process_control::ChildWork::realtime("playback transcode"),
+                            "copy",
+                            &session_id,
+                            FfmpegProgressObserver::rolling(
+                                Arc::clone(&progress),
+                                generation,
+                                session.control.clone(),
+                            ),
+                            &self.runtime_cache,
+                            {
+                                #[cfg(unix)]
+                                let descriptors = FfmpegDescriptors::from_raw_fds(
+                                    session
+                                        .rolling_provenance
+                                        .as_ref()
+                                        .map(|proof| proof.source_fd()),
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                #[cfg(target_os = "linux")]
+                                let descriptors = if let Some((_, _, write, _, _)) = &clock_output {
+                                    descriptors.with_copy_picture_clock(write)
+                                } else {
+                                    descriptors
+                                };
+                                #[cfg(windows)]
+                                let descriptors = windows_session_descriptors(&session)?;
                                 descriptors
-                            };
-                            #[cfg(windows)]
-                            let descriptors = windows_session_descriptors(&session)?;
-                            descriptors
-                        },
-                        DiagnosticObservation::copy(&session_id),
-                        &[],
-                    )
-                    .map_err(|reason| copy_start_local_failure(preferred_native, reason))?;
+                            },
+                            DiagnosticObservation::copy(&session_id),
+                            &[],
+                        )
+                    };
+                    let output = spawn_pipe().map_err(|reason| preference.local_failure(reason))?;
                     #[cfg(target_os = "linux")]
                     if let Some((version, video_index, _, read, _)) = clock_output {
                         picture_clock = Some(crate::copyseg::CopyPicturePipe::spawn(
@@ -4233,6 +4349,28 @@ impl TranscodeManager {
             {
                 Ok(stdout) => Some(stdout),
                 Err(reason) => {
+                    // Only the producer launch itself tagged a local refusal.
+                    // Source custody and actor fence failures still propagate.
+                    #[cfg(target_os = "linux")]
+                    if let Some((attempt, detail)) = browser_split.and_then(|attempt| {
+                        vod_refusal(&reason)
+                            .filter(|(code, _)| *code == BROWSER_HDR10_SPLIT_UNAVAILABLE)
+                            .map(|(_, detail)| (attempt, detail.to_owned()))
+                    }) {
+                        session.fail(PlaylistError::SessionFailed(detail.clone()));
+                        // Success for an unpublished Session removes no
+                        // registry entry but still proves physical retirement.
+                        return Err(attempt
+                            .settle_failure(
+                                self,
+                                &session_id,
+                                &session,
+                                start_settlement,
+                                false,
+                                detail,
+                            )
+                            .await);
+                    }
                     fail_prepublication_transaction(
                         &session,
                         format!("initial copy pipe producer could not be installed: {reason}"),
@@ -4389,24 +4527,9 @@ impl TranscodeManager {
             #[cfg(target_os = "linux")]
             Err(reason) if browser_split.is_some() => {
                 let attempt = browser_split.expect("preferred browser split");
-                let cause = "browser_split_start_unqualified";
-                let retired = self
-                    .retire_session_until_with_cause(
-                        &session_id,
-                        &session,
-                        Some(attempt.cleanup_deadline),
-                        cause,
-                    )
-                    .await;
-                start_settlement.disarm();
-                let retired = retired?;
-                if retired.removed
-                    && retired.participation == RollingRetirementParticipation::Won
-                    && retired.cause.as_ref() == cause
-                {
-                    return Err(vod_refusal_error(BROWSER_HDR10_SPLIT_UNAVAILABLE, reason));
-                }
-                return Err(reason);
+                return Err(attempt
+                    .settle_failure(self, &session_id, &session, start_settlement, true, reason)
+                    .await);
             }
             Err(reason) => {
                 let retired = self
@@ -4436,7 +4559,7 @@ impl TranscodeManager {
                     return Err(reason);
                 }
                 let _ = retired;
-                return Err(copy_start_local_failure(preferred_native, reason));
+                return Err(preference.local_failure(reason));
             }
         };
         start_settlement.settle();
