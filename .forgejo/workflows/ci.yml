@@ -1576,6 +1576,8 @@ jobs:
       - name: Run real-daemon activation and activity contracts
         if: needs.scope.outputs.measure_coverage != 'true'
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           # The real custody store needs a durable filesystem. The container's
@@ -1763,6 +1765,8 @@ jobs:
         with:
           version: "1.62.0"
       - name: Check every affected web layout
+        env:
+          RUST_MIN_STACK: "8388608"
         run: make ui-check
       # Cheap (one page, no server, no media) and it covers the one thing the
       # Node web tests structurally cannot: that the shipped reporter actually

@@ -3621,6 +3621,19 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
 
+    def test_debug_fixture_checks_use_the_rust_test_stack(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        full_test = jobs["check"]
+        stack = re.search(r'RUST_MIN_STACK: "[0-9]+"', full_test).group()
+        steps = (
+            ("cluster_daemon", "Run real-daemon activation and activity contracts"),
+            ("web_layout", "Check every affected web layout"),
+        )
+        for job, name in steps:
+            run = workflow_step_blocks(jobs[job])[name]
+            self.assertIn(stack, run)
+        self.assertNotIn("RUST_MIN_STACK", jobs["package_smoke"])
+
     def test_release_package_smoke_binds_the_host_identity_its_unit_binds(self):
         # v0.9.1's Linux packages failed their install smoke because plurxd,
         # started there without systemd, had no host identity to read.
