@@ -813,26 +813,42 @@ async fn custody(
     }
     serde_json::from_slice(&response.body).map_err(|_| unavailable())
 }
+/// The production ACK of the registered driver carrying `incarnation`: it
+/// resolves once that driver actually closed and its connection monitor
+/// removed the obligation, which `acknowledge` does only after an accepted
+/// custody reply. Tests observe this one ACK; sending another for the same
+/// receipt would race two settlements at the owner.
 #[cfg(test)]
-pub(super) fn test_ack_after_driver_join(
+pub(super) fn test_monitored_ack(
     state: &AppState,
     incarnation: Uuid,
-    deadline: Instant,
-) -> impl std::future::Future<Output = Result<CustodyReply, ApiError>> + '_ {
-    let held = state
-        .transcode
-        .source_http_starts
-        .forwarding
+) -> impl std::future::Future<Output = ForwardIngress> + '_ {
+    let registry = &state.transcode.source_http_starts.forwarding;
+    let held = registry
         .held
         .lock()
         .expect("actual outer registration")
         .iter()
-        .find(|held| held.authority.incarnation_id == incarnation)
+        // A later Status or End on another connection holds its own
+        // obligation for the same incarnation; only the Start driver
+        // registered before the owner restarted.
+        .find(|held| {
+            held.authority.incarnation_id == incarnation && held.registered.load(Ordering::Acquire)
+        })
         .cloned()
-        .expect("live accepted-driver obligation");
+        .expect("live registered driver obligation");
     async move {
-        let receipt = held.obligation.joined().await;
-        custody(state, &held, CustodyAction::Ack { receipt }, deadline).await
+        held.obligation.joined().await;
+        while registry
+            .held
+            .lock()
+            .expect("actual outer registration")
+            .iter()
+            .any(|entry| Arc::ptr_eq(entry, &held))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        held.ingress.clone()
     }
 }
 
