@@ -8,8 +8,10 @@ pinned image, sized from its own container.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -123,6 +125,64 @@ class RustGateTests(unittest.TestCase):
             (root / "cpu.max").write_text("max 100000\n")
             (root / "memory.max").write_text("max\n")
             self.assertEqual(jobs.jobs(root)[0], len(os.sched_getaffinity(0)))
+        # The archive profile knows two measured points and does not interpolate: every CPU up to
+        # 16 in the measured 56 GiB or more, and one job in anything smaller. The default rule's
+        # two jobs in 24 GiB are not for this build: two were OOM-killed in 20 GiB.
+        archive_cases = [
+            ("1600000 100000", str(56 * gib), 16, 4),  # the archive VM's container
+            ("1600000 100000", str(56 * gib - 1), 1, 4),
+            ("1600000 100000", str(40 * gib), 1, 3),
+            ("3200000 100000", str(120 * gib), 16, 10),  # no more jobs than were measured
+            ("800000 100000", str(56 * gib), 8, 4),
+            ("400000 100000", str(20 * gib), 1, 1),    # the compile pool route
+            ("400000 100000", str(24 * gib), 1, 2),
+            ("1600000 100000", "max", 16, 16),
+        ]
+        for cpu, memory, expected, default in archive_cases:
+            with self.subTest(profile="archive", cpu=cpu, memory=memory), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "cpu.max").write_text(cpu + "\n")
+                (root / "memory.max").write_text(memory + "\n")
+                self.assertEqual(jobs.archive_jobs(root)[0], expected)
+                # The profile is the command line's, and every other caller's rule is untouched.
+                for argv, said in ((["--profile", "archive"], expected), ([], default)):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(jobs.main(["--cgroup", str(root), *argv]), 0)
+                    self.assertEqual(out.getvalue(), f"CARGO_BUILD_JOBS={said}\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "cpu.max").write_text("1600000 100000\n")
+            (root / "memory.max").write_text(str(56 * gib) + "\n")
+            with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "16"}):
+                self.assertEqual(jobs.report(root, 640),
+                                 "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                 "container memory peak unknown of 56.0 GiB")
+                (root / "memory.peak").write_text(str(38 * gib + gib // 2) + "\n")
+                self.assertEqual(jobs.report(root, 640),
+                                 "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                 "container memory peak 38.5 GiB of 56.0 GiB")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(jobs.main(["--cgroup", str(root), "--report", "640"]), 0)
+                self.assertEqual(out.getvalue(), jobs.report(root, 640) + "\n")
+                # It is the last command of a finished build: what it cannot read is "unknown",
+                # never a failure.
+                (root / "memory.max").unlink()
+                (root / "memory.peak").write_text("not a number\n")
+                for missing in (root, root / "absent", None):
+                    self.assertEqual(jobs.report(missing, 640),
+                                     "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                     "container memory peak unknown of unknown")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(jobs.main(["--cgroup", str(root / "absent"), "--report", "640"]), 0)
+                self.assertIn("peak unknown of unknown", out.getvalue())
+        archive = steps(ROOT / ".forgejo/workflows/rust-units.yml", "rust_units_archive")
+        self.assertEqual(run_text(archive["Size Cargo parallelism from the container's limits"]),
+                         'python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"')
+        self.assertIn('python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"',
+                      archive["Build the due crates' tests into one nextest archive"])
         for path in (LANE, EFFORT):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("CARGO_BUILD_JOBS", header(path, "rust_compile").split("    runs-on:", 1)[1])
