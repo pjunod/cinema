@@ -510,6 +510,23 @@ impl AudioDelivery {
             .expect("audio delivery contains only serializable values")
     }
 
+    /// Whether two deliveries write the same bytes. The reason explains a
+    /// decision and may be reworded between releases; it never decides
+    /// whether a stored delivery still matches a fresh one.
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        self.action == other.action && self.downmix == other.downmix
+    }
+
+    /// [`Self::same_bytes`] for optional deliveries: both absent, or both
+    /// present and byte-identical.
+    pub fn same_bytes_opt(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_bytes(b),
+            _ => false,
+        }
+    }
+
     /// Codec whose muxed copy has an explicit fMP4 sample-entry contract.
     pub fn muxed_fmp4_copy_codec(&self) -> Option<&str> {
         match &self.action {
@@ -723,7 +740,31 @@ pub fn resolve_audio(
             reason: "selected audio is compatible with the current sink and route".to_owned(),
         };
     }
+    // The client could take the source as it is, but this delivery cannot
+    // carry it: say which constraint excluded the copy.
+    let reproducible = sink_admits || (legacy_codec && codec_allowed);
+    let excluded_by = if !reproducible || qualified_muxed_copy {
+        None
+    } else if audio_offset_ms != 0 {
+        Some("the sync offset is applied by encoding".to_owned())
+    } else {
+        super::carrier::refusal_reason(route.packager(), &codec)
+    };
+    let mut delivery = encoded_fallback(source, profile, route, source_channels, legacy_claim);
+    if let Some(excluded_by) = excluded_by {
+        delivery.reason = format!("{excluded_by}; {}", delivery.reason);
+    }
+    delivery
+}
 
+/// The encode chosen once the source cannot be copied.
+fn encoded_fallback(
+    source: &AudioStream,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    source_channels: u8,
+    legacy_claim: bool,
+) -> AudioDelivery {
     // Until a client supplies a sink claim, reproduce the two existing encode
     // paths exactly: full video transcodes use stereo AAC 160 kbit/s; a
     // copy-video remux converts six channels to AAC 5.1 at 320 kbit/s and
@@ -1238,7 +1279,16 @@ mod tests {
     fn routes_deliver_the_same_copy_wherever_their_packagers_carry_the_codec() {
         use crate::playback::carrier::{carriage, refusal_reason, Carriage};
         let codecs = [
-            "aac", "ac3", "eac3", "mp3", "flac", "alac", "truehd", "dts", "opus", "pcm_s24le",
+            "aac",
+            "ac3",
+            "eac3",
+            "mp3",
+            "flac",
+            "alac",
+            "truehd",
+            "dts",
+            "opus",
+            "pcm_s24le",
         ];
         let profile = claimed(&codecs.map(|codec| (codec, 8)));
         let routes = [
@@ -1265,7 +1315,14 @@ mod tests {
                         "{codec} copies identically on every carrying route"
                     );
                 } else {
-                    assert!(refusal_reason(route.packager(), codec).is_some());
+                    let excluded = refusal_reason(route.packager(), codec)
+                        .expect("a refused carrier has a reason");
+                    assert!(
+                        delivery.reason.starts_with(&excluded),
+                        "{codec} on {route:?} names what excluded the copy: {}",
+                        delivery.reason
+                    );
+                    assert!(delivery.valid_snapshot());
                 }
             }
         }
@@ -1273,11 +1330,33 @@ mod tests {
         let legacy = default_profile();
         for codec in codecs {
             let stream = source(codec, 6);
-            assert_eq!(
-                resolve_audio(Some(&stream), legacy, AudioRoute::SplitAudio, 0),
-                resolve_audio(Some(&stream), legacy, AudioRoute::RollingHls, 0),
+            assert!(
+                resolve_audio(Some(&stream), legacy, AudioRoute::SplitAudio, 0).same_bytes(
+                    &resolve_audio(Some(&stream), legacy, AudioRoute::RollingHls, 0)
+                )
             );
         }
+    }
+
+    /// A reworded reason must not orphan a prepared intent or a retained
+    /// output: stored and fresh deliveries match on their bytes alone.
+    #[test]
+    fn deliveries_match_on_bytes_whatever_their_reason_says() {
+        let profile = claimed(&[("aac", 2)]);
+        let fresh = resolve_audio(
+            Some(&source("flac", 6)),
+            &profile,
+            AudioRoute::RollingHls,
+            0,
+        );
+        let mut stored = fresh.clone();
+        stored.reason = "an older release's wording".into();
+        assert!(fresh.same_bytes(&stored));
+        assert!(AudioDelivery::same_bytes_opt(Some(&fresh), Some(&stored)));
+        assert!(AudioDelivery::same_bytes_opt(None, None));
+        assert!(!AudioDelivery::same_bytes_opt(Some(&fresh), None));
+        let copy = resolve_audio(Some(&source("aac", 2)), &profile, AudioRoute::RollingHls, 0);
+        assert!(!fresh.same_bytes(&copy));
     }
 
     #[test]
@@ -1303,9 +1382,15 @@ mod tests {
         rate.sample_rate = Some(96_000);
         assert!(!claim.admits_split_truehd(&rate, 0));
         claim.sinks = vec![sink(6, true)];
-        assert!(!claim.admits_split_truehd(&truehd, 0), "8 channels exceed the sink");
+        assert!(
+            !claim.admits_split_truehd(&truehd, 0),
+            "8 channels exceed the sink"
+        );
         claim.sinks = vec![sink(8, false)];
-        assert!(!claim.admits_split_truehd(&truehd, 0), "decoding is not passthrough");
+        assert!(
+            !claim.admits_split_truehd(&truehd, 0),
+            "decoding is not passthrough"
+        );
         claim.sinks = vec![sink(8, true)];
         claim.hls_truehd_sample_entry = None;
         assert!(!claim.admits_split_truehd(&truehd, 0));

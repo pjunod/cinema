@@ -135,7 +135,10 @@ impl PartialEq for LogicalOutput {
             && *hdr10 == other.hdr10
             && *copy_video_args == other.copy_video_args
             && *audio_claim == other.audio_claim
-            && *audio_delivery == other.audio_delivery
+            && plurx_core::playback::audio::AudioDelivery::same_bytes_opt(
+                audio_delivery.as_ref(),
+                other.audio_delivery.as_ref(),
+            )
             && *candidate == other.candidate
             && *production == other.production
     }
