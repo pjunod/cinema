@@ -3523,7 +3523,6 @@ extension DetailView {
                         ratingsRow
                         tagsSection(item)
                     }
-                    .padding(.horizontal, MarqueeTVMetrics.safeHorizontal)
                 }
             }
         )

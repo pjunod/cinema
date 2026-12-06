@@ -21,8 +21,6 @@ enum MarqueeTVMetrics {
     static let cardSpacing: CGFloat = 40
     static let rowSpacing: CGFloat = 48
     static let focusScale: CGFloat = 1.06
-    /// The tvOS horizontal safe inset that full-bleed screens pad to.
-    static let safeHorizontal: CGFloat = 80
     static let ringWidth: CGFloat = 4
 }
 
@@ -303,6 +301,9 @@ struct MarqueeTVTopBar: View {
             .overlay { Capsule().stroke(Palette.outline, lineWidth: 1) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Rows scroll to the screen edge beneath the bar; it keeps its own
+        // background so they never run under the wordmark or the pill.
+        .background(Palette.bg.ignoresSafeArea(edges: [.top, .horizontal]))
         .focusSection()
         .accessibilityIdentifier("marquee-top-bar")
     }
@@ -395,8 +396,9 @@ struct MarqueeCardFocus: Hashable {
     let item: Int
 }
 
-/// One Marquee shelf. The scroll content runs to the screen edge while the
-/// title and the first card align with the safe area (design reference §3).
+/// One Marquee shelf. SwiftUI already applies the tvOS safe area, so the
+/// title and first card sit on it with no extra inset; the row draws past it
+/// to the screen edge (design reference §3).
 struct MarqueeTVShelf: View {
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     let title: String
@@ -551,7 +553,6 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, R
                     }
                 }
                 .frame(maxWidth: 1320, alignment: .leading)
-                .padding(.horizontal, MarqueeTVMetrics.safeHorizontal)
             }
             rows
             info

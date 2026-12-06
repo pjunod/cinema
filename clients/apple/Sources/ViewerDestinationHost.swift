@@ -565,7 +565,10 @@ struct SwiftUIViewerDestinationHost: View {
 
     @ViewBuilder private var nativeTabs: some View {
         #if os(iOS)
+        // Marquee's selected tab reads in accent-text (contract §4); every
+        // other layout keeps the system tint it has always had.
         tabs.tabViewStyle(.sidebarAdaptable)
+            .tint(layout == .marquee ? Palette.accent : nil)
         #else
         tabs
         #endif

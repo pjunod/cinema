@@ -390,6 +390,10 @@ private struct HomeDashboard: View {
             }
             .padding(.bottom, 36)
         }
+        #if os(tvOS)
+        // Marquee rows run past the safe area to the screen edge.
+        .scrollClipDisabled(model.layout == .marquee)
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: featurePresentation.requestedItemID) {
             guard let request = featurePresentation.request else { return }
