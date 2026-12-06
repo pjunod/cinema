@@ -1470,6 +1470,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "1"
+      # The pinned CI image has the static parser required for held-source planning.
+      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1566,10 +1568,11 @@ jobs:
         with:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
-      - name: Verify the cluster fixture generator
+      - name: Verify the cluster fixture media tools
         run: |
           command -v ffmpeg
           ffmpeg -version
+          test -x "$PLURX_BOUND_FFPROBE"
       - name: Run real-daemon activation and activity contracts
         if: needs.scope.outputs.measure_coverage != 'true'
         shell: bash
