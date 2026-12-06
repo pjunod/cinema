@@ -829,6 +829,7 @@ pub(crate) struct NativeCraResume {
     pub(crate) media_origin_us: i64,
     pub(crate) init_digest: [u8; 32],
     pub(crate) fragment_digest: [u8; 32],
+    pub(crate) normalize_decode_prefix: bool,
     pub(crate) pictures: Vec<plurx_core::segplan::packet_clock::SourcePictureObservation>,
 }
 
@@ -1567,6 +1568,7 @@ async fn required_cra_resume_does_not_publish_muxed_media_on_opening_refusal() {
                 media_origin_us: 1_685_625,
                 init_digest: sha2::Sha256::digest(&init.bytes).into(),
                 fragment_digest: sha2::Sha256::digest(&opening.segment.bytes).into(),
+                normalize_decode_prefix: false,
                 pictures: Vec::new(),
             })),
     );

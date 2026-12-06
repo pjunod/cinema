@@ -6,7 +6,7 @@ use std::{
 
 use plurx_core::fmp4::{self, track_projection::CopyTrackProjection, FragmentReader, Init, Unit};
 use plurx_core::process::{bounded, source_lifetime, ChildWork};
-use plurx_core::segplan::packet_clock::PictureClockParser;
+use plurx_core::segplan::packet_clock::{PictureClockParser, SourcePictureObservation};
 use plurx_core::store::background_jobs_resources::ForegroundSourcePolicy;
 use plurx_core::transcode::{dv_processing::DvSourceOrigin, VodFrameGrid, COPY_SEGMENT_MAX_BYTES};
 use sha2::{Digest, Sha256};
@@ -99,7 +99,7 @@ impl TranscodeManager {
             .ok_or("native CRA Resume has no foreground source owner")?;
         let owned_file = file.clone();
         let cleanup_permit = Arc::clone(&permit);
-        let (source, capture) = wait_for_preview(deadline, Arc::clone(&permit), async move {
+        let (source, captured) = wait_for_preview(deadline, Arc::clone(&permit), async move {
             let source =
                 open_source_playback_fence_with_queue_deadline(&owned_file, None, Some(deadline))
                     .await
@@ -114,7 +114,9 @@ impl TranscodeManager {
                 permit: cleanup_permit,
             };
             let captured = match check_preview_deadline(deadline) {
-                Ok(()) => capture_opening(input.source(), &owned_file.path, &args, deadline).await,
+                Ok(()) => {
+                    capture_cra_opening(input.source(), &owned_file.path, args, deadline).await
+                }
                 Err(error) => Err(error),
             };
             let source_read_failed = input.source().source_read_failed();
@@ -131,49 +133,13 @@ impl TranscodeManager {
         })
         .await?;
         let version = source.object_version().to_owned();
+        let (capture, opening, normalize_decode_prefix) = captured;
 
-        let mut reader = FragmentReader::new();
-        reader.push(&capture.output.stdout);
-        let Some(Unit::Init(init)) = reader.next_unit().map_err(|error| error.to_string())? else {
-            return Err("native CRA Resume opening has no init".into());
-        };
-        let Some(Unit::Fragment(fragment)) =
-            reader.next_unit().map_err(|error| error.to_string())?
-        else {
-            return Err("native CRA Resume opening has no fragment".into());
-        };
-        if fmp4::classify(&fragment, &init) != fmp4::CutClass::Dirty {
-            return Err("native CRA Resume opening does not need an open-GOP proof".into());
-        }
-        if !matches!(
-            reader.next_unit().map_err(|error| error.to_string())?,
-            Some(Unit::Fragment(_))
-        ) {
-            return Err("native CRA Resume opening did not reach the next natural fragment".into());
-        }
-        let count = init
-            .video()
-            .and_then(|video| fragment.track(video.id))
-            .map(|track| track.sample_count())
-            .filter(|count| (2..PROBE_FRAMES).contains(count))
-            .ok_or("native CRA Resume first GOP exceeded the observation bound")?;
-        let mut parser = PictureClockParser::default();
-        let mut pictures = Vec::with_capacity(count);
-        for line in std::str::from_utf8(&capture.picture_clock)
-            .map_err(|error| error.to_string())?
-            .lines()
-        {
-            if let Some(record) = parser
-                .push_line(line)
-                .map_err(|error| format!("native CRA Resume video clock is invalid: {error:?}"))?
-            {
-                pictures.push(record);
-                if pictures.len() == count {
-                    break;
-                }
-            }
-        }
-
+        let CraOpening {
+            init,
+            fragment,
+            pictures,
+        } = opening;
         check_preview_deadline(deadline)?;
         let handle = source
             .handle
@@ -225,6 +191,7 @@ impl TranscodeManager {
             media_origin_us: resume.binding.media_origin_us,
             init_digest: Sha256::digest(&init.bytes).into(),
             fragment_digest: Sha256::digest(&fragment.bytes).into(),
+            normalize_decode_prefix,
             pictures,
         };
         check_preview_deadline(deadline)?;
@@ -303,6 +270,30 @@ async fn wait_for_preview<T: Send + 'static>(
     result
 }
 
+/// Keep the independent PTS of the CRA and its two RASLs. Give only those
+/// packets an earlier decode schedule, then rejoin the original clock at
+/// the first trailing picture. The published producer must use exactly the
+/// same recipe on both outputs as the successful private proof.
+pub(super) fn normalize_cra_decode_prefix(args: &mut [String]) -> Result<(), &'static str> {
+    let mut filters = args
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| (pair[0] == "-bsf:v").then_some(index + 1));
+    let (Some(media), Some(witness), None) = (filters.next(), filters.next(), filters.next())
+    else {
+        return Err("native CRA Resume video output filters differ");
+    };
+    if args[media] != "filter_units=remove_types=63"
+        || args[witness] != "filter_units=pass_types=0-31"
+    {
+        return Err("native CRA Resume video output filters differ");
+    }
+    for index in [media, witness] {
+        args[index].push_str(r",setts=pts=PTS:dts=if(lt(N\,3)\,DTS-(3-N)*DURATION\,DTS)");
+    }
+    Ok(())
+}
+
 fn preflight_args(args: &[String]) -> Result<(Vec<String>, EncodedAudioClock), String> {
     let mut args = args.to_vec();
     let mux_end = args
@@ -352,13 +343,101 @@ fn preflight_args(args: &[String]) -> Result<(Vec<String>, EncodedAudioClock), S
     Ok((args, recipe))
 }
 
+struct CraOpening {
+    init: Init,
+    fragment: fmp4::Fragment,
+    pictures: Vec<SourcePictureObservation>,
+}
+
+async fn capture_cra_opening(
+    input: &SourceInput,
+    path: &Path,
+    mut args: Vec<String>,
+    deadline: Instant,
+) -> Result<(OpeningCapture, CraOpening, bool), String> {
+    input.seal_read_ceiling(MAX_SOURCE_BYTES)?;
+    let capture = capture_opening(input, path, &args, deadline).await?;
+    let opening = read_cra_opening(&capture)?;
+    if !leading_presentation_collapsed(&opening) {
+        return Ok((capture, opening, false));
+    }
+
+    // Retry only the observed leading timestamp collapse. The second
+    // capture must prove the picture identities and the full A/V clock.
+    // Both children share one held source, byte ceiling, slot and deadline.
+    drop(capture);
+    drop(opening);
+    normalize_cra_decode_prefix(&mut args)?;
+    let capture = capture_opening(input, path, &args, deadline).await?;
+    let opening = read_cra_opening(&capture)?;
+    Ok((capture, opening, true))
+}
+
+fn leading_presentation_collapsed(opening: &CraOpening) -> bool {
+    matches!(
+        opening.pictures.get(..4),
+        Some([opening, first_leading, last_leading, trailing])
+            if first_leading.pts == last_leading.pts
+                && last_leading.pts < opening.pts
+                && opening.pts < trailing.pts
+    )
+}
+
+fn read_cra_opening(capture: &OpeningCapture) -> Result<CraOpening, String> {
+    let mut reader = FragmentReader::new();
+    reader.push(&capture.output.stdout);
+    let Some(Unit::Init(init)) = reader.next_unit().map_err(|error| error.to_string())? else {
+        return Err("native CRA Resume opening has no init".into());
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().map_err(|error| error.to_string())?
+    else {
+        return Err("native CRA Resume opening has no fragment".into());
+    };
+    if fmp4::classify(&fragment, &init) != fmp4::CutClass::Dirty {
+        return Err("native CRA Resume opening does not need an open-GOP proof".into());
+    }
+    if !matches!(
+        reader.next_unit().map_err(|error| error.to_string())?,
+        Some(Unit::Fragment(_))
+    ) {
+        return Err("native CRA Resume opening did not reach the next natural fragment".into());
+    }
+    let count = init
+        .video()
+        .and_then(|video| fragment.track(video.id))
+        .map(|track| track.sample_count())
+        .filter(|count| (2..PROBE_FRAMES).contains(count))
+        .ok_or("native CRA Resume first GOP exceeded the observation bound")?;
+    let mut parser = PictureClockParser::default();
+    let mut pictures = Vec::with_capacity(count);
+    for line in std::str::from_utf8(&capture.picture_clock)
+        .map_err(|error| error.to_string())?
+        .lines()
+    {
+        if let Some(record) = parser
+            .push_line(line)
+            .map_err(|error| format!("native CRA Resume video clock is invalid: {error:?}"))?
+        {
+            pictures.push(record);
+            if pictures.len() == count {
+                break;
+            }
+        }
+    }
+
+    Ok(CraOpening {
+        init,
+        fragment,
+        pictures,
+    })
+}
+
 async fn capture_opening(
     input: &SourceInput,
     path: &Path,
     args: &[String],
     deadline: Instant,
 ) -> Result<OpeningCapture, String> {
-    input.seal_read_ceiling(MAX_SOURCE_BYTES)?;
     let (write, read) = crate::copyrange::pipes::output_pair()?;
     let (audio_write, audio_read) = crate::copyrange::pipes::output_pair()?;
     let (audio_input_write, audio_input_read) = crate::copyrange::pipes::output_pair()?;
@@ -698,6 +777,33 @@ mod tests {
             .await
             .expect("both completed operations release their slots")
             .expect("the preview semaphore remains open");
+    }
+
+    #[test]
+    fn normalize_cra_prefix_uses_the_same_recipe_on_both_video_outputs() {
+        let mut args = [
+            "-bsf:v",
+            "filter_units=remove_types=63",
+            "-c:a",
+            "eac3",
+            "pipe:1",
+            "-bsf:v",
+            "filter_units=pass_types=0-31",
+            "pipe:7",
+        ]
+        .map(str::to_owned);
+        let before = args.clone();
+        normalize_cra_decode_prefix(&mut args).expect("the copy media and picture witness filters");
+        let correction = args[1]
+            .strip_prefix(&before[1])
+            .expect("intact media filter");
+        assert!(correction.starts_with(",setts=pts=PTS:"));
+        assert_eq!(args[6].strip_prefix(&before[6]), Some(correction));
+        assert_eq!(&args[2..6], &before[2..6]);
+        assert_eq!(args[7], before[7]);
+        let normalized = args.clone();
+        assert!(normalize_cra_decode_prefix(&mut args).is_err());
+        assert_eq!(args, normalized);
     }
 
     #[test]
