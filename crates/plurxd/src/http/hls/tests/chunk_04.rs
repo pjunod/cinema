@@ -3297,6 +3297,94 @@ async fn continuous_family_quality_does_not_stage_a_legacy_successor() {
     ));
 }
 
+/// A v2 controlled family publishes its primary alone (revision 1). Its
+/// bootstrap companion is not yet a family row, but the VOD owner directs
+/// it from the accepted selection: `/control` must not also dispatch a
+/// legacy prepared successor, which would be a second VOD session.
+#[tokio::test]
+async fn pending_v2_companion_quality_does_not_stage_a_legacy_successor() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("continuous-pending-companion");
+    let (fixture, _, mut route) = staging_fixture_for_playback(dir.path(), &playback_id).await;
+    fixture.set_delivered_bps_for_test(10_000_000);
+    let mut recipe: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("fixture recipe");
+    let mut companion =
+        crate::transcode::continuous_test_candidate_context(
+            plurx_core::playback::candidate::CandidateId([0; 16]),
+            [10; 32],
+            720,
+        )
+        .selected_candidate;
+    companion.id =
+        plurx_core::playback::candidate::CandidateId::for_recipe_digest(companion.recipe_digest);
+    let companion_id = companion.id;
+    let primary = serde_json::json!({"candidate_id":"2".repeat(32),"rendition_id":"b".repeat(64),
+        "init_id":"c".repeat(64),"width":1920,"height":1080,"codec":"avc1.640032",
+        "timescale":24,"frame_ticks":1,"segment_ticks":48,"peak_bps":1000000,
+        "playlist":format!("video/{}/index.m3u8","b".repeat(64))});
+    let mut media: crate::transcode::ContinuousMediaRequest =
+        serde_json::from_value(serde_json::json!({
+            "version":2,"controlled":true,"family_generation":route.incarnation_id,
+            "role":"video","family_descriptor":{"version":2,"family_revision":1,
+                "family_id":"d".repeat(64),"mode":"controlled","master":"master.m3u8",
+                "video":[primary],"audio":null}
+        }))
+        .expect("continuous fixture media");
+    media.autonomous_companion = Some(companion_id);
+    media.companion_catalog = Some(Box::new(companion));
+    recipe.request.continuous_media = Some(Box::new(media));
+    route.recipe_json = serde_json::to_string(&recipe).expect("fixture recipe serialization");
+    let mut request = preparing_control_request(&route);
+    request.selection.audio_track = recipe.request.audio_index;
+    request.selection.audio_offset_ms = recipe.request.audio_offset_ms;
+    let opening = accepted_exchange(&fixture, &route, &request).await;
+    assert_eq!(preparation_state(&opening), "none");
+    pace_control_exchanges().await;
+    request.sequence = 2;
+    request.capabilities = None;
+    request.selection.quality = crate::playback_control::QualitySelection::Manual { height: 720 };
+    assert!(
+        super::continuous_family_owns_quality(&recipe, &request.selection),
+        "the bootstrap companion is owned before its family row exists"
+    );
+    let selected = accepted_exchange(&fixture, &route, &request).await;
+    assert_eq!(
+        preparation_state(&selected),
+        "none",
+        "the VOD owner's pending companion owns this switch"
+    );
+    assert!(pending_candidate_for_playback(&playback_id).is_none());
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &playback_id)
+        .await
+        .expect("prepared ledger")
+        .is_none());
+    let by_candidate = crate::playback_control::QualitySelection::Auto {
+        height: None,
+        candidate_id: Some(companion_id),
+    };
+    let mut selection = request.selection.clone();
+    selection.quality = by_candidate;
+    assert!(super::continuous_family_owns_quality(&recipe, &selection));
+    selection.quality = crate::playback_control::QualitySelection::Manual { height: 480 };
+    assert!(
+        !super::continuous_family_owns_quality(&recipe, &selection),
+        "a height outside the family remains legacy control's"
+    );
+    selection.quality = crate::playback_control::QualitySelection::Manual { height: 720 };
+    let mut legacy = recipe.clone();
+    let media = legacy.request.continuous_media.as_mut().expect("media");
+    media.autonomous_companion = None;
+    media.companion_catalog = None;
+    assert!(
+        !super::continuous_family_owns_quality(&legacy, &selection),
+        "without a bound companion the family owns only its published rows"
+    );
+}
+
 /// A planned successor of a split copy keeps the negotiated soundtrack
 /// alternates, so a language change never re-plans into a muxed recipe that
 /// would cross the audio axis and stage a replacement session.

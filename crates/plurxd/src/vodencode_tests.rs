@@ -4628,9 +4628,10 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
     let optional = Arc::get_mut(&mut companion).expect("new companion recipe");
     optional.options.target_height = 72;
     refresh_encoded_plan(&file, optional);
-    let budget = video.resources().cpu_threads
-        + soundtrack.resources().cpu_threads
-        + companion.resources().cpu_threads;
+    // The pool fits the started primary and AAC but not the whole family,
+    // as on a small host: the deferred companion is admitted later only
+    // because it reserved the family's ceiling at create.
+    let budget = video.resources().cpu_threads + soundtrack.resources().cpu_threads;
     video
         .store
         .put_setting(
@@ -4797,10 +4798,36 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
         observed_at_ms: crate::media_sessions::unix_ms(),
     };
     request.transition = Some(transition);
+    // A media request may own the companion's build gate while it queues.
+    // The optional first-frame admission is one attempt: the acknowledgement
+    // neither waits for that gate nor fails, and the companion stays deferred.
+    let gate = serve
+        .shared
+        .rendition_build_gate(&optional_rendition.key)
+        .lock_owned()
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        serve.quality_schedule_before(&parent, &owner, &request, deadline()),
+    )
+    .await
+    .expect("the acknowledgement does not wait for optional admission")
+    .expect("first-frame acknowledgement");
+    {
+        let sessions = serve.shared.sessions.lock().await;
+        let child = sessions[&parent]
+            .children
+            .iter()
+            .find(|child| child.candidate_id == Some(companion_id))
+            .expect("companion");
+        assert!(child._reservation.is_none(), "a busy attempt stays deferred");
+    }
+    drop(gate);
+    request.transition = None;
     serve
         .quality_schedule_before(&parent, &owner, &request, deadline())
         .await
-        .expect("first-frame acknowledgement");
+        .expect("next schedule retries the optional admission");
     {
         let sessions = serve.shared.sessions.lock().await;
         let child = sessions[&parent]

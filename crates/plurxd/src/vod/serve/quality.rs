@@ -112,6 +112,18 @@ impl QualityScheduleResponse {
     }
 }
 
+/// How a controlled-video admission may spend its deadline, and for whom.
+#[derive(Clone, Copy)]
+enum ControlledAdmission {
+    /// An explicit media request: queue for its build gates and capacity.
+    Wait,
+    /// Optional work beside another response: one atomic attempt only.
+    Once,
+    /// `/control`'s accepted companion sequence: one attempt, and only while
+    /// that sequence is still current.
+    Control(u64),
+}
+
 impl VodServe {
     /// Reacquire only the selected controlled video plus its existing AAC
     /// credit. Every await remains inside the intent's original deadline.
@@ -122,12 +134,33 @@ impl VodServe {
         frontier_ms: i64,
         deadline: Instant,
     ) -> Result<(), String> {
-        self.admit_controlled_video_for_control_before(
+        self.admit_controlled_video_with(
             session_id,
             rendition_id,
             frontier_ms,
             deadline,
-            None,
+            ControlledAdmission::Wait,
+        )
+        .await
+    }
+
+    /// Optional controlled-video work beside another response (the
+    /// first-frame companion release in a quality-schedule acknowledgement):
+    /// one atomic attempt that never queues for a build gate or capacity, so
+    /// it cannot hold the acknowledgement that carries it.
+    pub(super) async fn try_admit_controlled_video_before(
+        &self,
+        session_id: &str,
+        rendition_id: &str,
+        frontier_ms: i64,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        self.admit_controlled_video_with(
+            session_id,
+            rendition_id,
+            frontier_ms,
+            deadline,
+            ControlledAdmission::Once,
         )
         .await
     }
@@ -140,9 +173,31 @@ impl VodServe {
         rendition_id: &str,
         frontier_ms: i64,
         deadline: Instant,
-        expected_sequence: Option<u64>,
+        expected_sequence: u64,
     ) -> Result<(), String> {
-        let wait_for_capacity = expected_sequence.is_none();
+        self.admit_controlled_video_with(
+            session_id,
+            rendition_id,
+            frontier_ms,
+            deadline,
+            ControlledAdmission::Control(expected_sequence),
+        )
+        .await
+    }
+
+    async fn admit_controlled_video_with(
+        &self,
+        session_id: &str,
+        rendition_id: &str,
+        frontier_ms: i64,
+        deadline: Instant,
+        mode: ControlledAdmission,
+    ) -> Result<(), String> {
+        let wait_for_capacity = matches!(mode, ControlledAdmission::Wait);
+        let expected_sequence = match mode {
+            ControlledAdmission::Control(sequence) => Some(sequence),
+            ControlledAdmission::Wait | ControlledAdmission::Once => None,
+        };
         let work = async {
             let (lifecycle, incarnation, mut media) = {
                 let sessions = self.shared.sessions.lock().await;
@@ -886,7 +941,9 @@ impl VodServe {
         .await
         .map_err(|_| "controlled settlement exceeded its response deadline".to_owned())??;
         // First-frame proof releases optional startup work. Its own speculative
-        // admission cannot fail an already accepted presentation acknowledgement.
+        // admission cannot fail, nor wait inside, an already accepted
+        // presentation acknowledgement: a refused attempt stays deferred for
+        // the next schedule or the viewer's own selection.
         if snapshot
             .ledger
             .transactions
@@ -918,7 +975,12 @@ impl VodServe {
                     .max()
                     .unwrap_or(0);
                 if let Err(error) = self
-                    .admit_controlled_video_before(session_id, &companion, frontier_ms, deadline)
+                    .try_admit_controlled_video_before(
+                        session_id,
+                        &companion,
+                        frontier_ms,
+                        deadline,
+                    )
                     .await
                 {
                     tracing::debug!(target: "plurxd::vodserve", session_id, %error, "optional continuous companion remains deferred");

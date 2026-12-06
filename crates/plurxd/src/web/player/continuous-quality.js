@@ -724,78 +724,89 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
       }
       frontier=through;if(changed)seekRevision++;return true;
     },
-    choose(candidateId,live=()=>true,discovery={}){return serial(async()=>{
+    // Discovery waits outside the media work queue: every fragment's
+    // authorization is serialized behind it, so a pending companion's
+    // discovery there would freeze the incumbent stream for its whole bound.
+    // Only the flush/Prepare/level swap needs exclusive use of the queue.
+    // A published row needs no discovery: the choice joins the queue at once,
+    // ahead of fragments delivered after it, exactly as before.
+    async choose(candidateId,live=()=>true,discovery={}){
       if(!current())return 'superseded';
-      let next;
-      try{
-        next=await continuousQualityDiscoverCandidate(candidateId,bootstrap,
-          ()=>family.video.find(row=>row.candidate_id===candidateId),readFamily,
-          {...discovery,live:()=>current()&&live()});
-      }catch(error){
-        note(error);
-        return !current()||!live()?'superseded':'retained_current';
-      }
-      if(!next)return 'outside_family';
-      if(next.rendition_id===wanted.rendition_id)return 'continuous';
-      const previous=wanted,old=transaction,choiceSeek=seekRevision;
-      try{
-        await flushAppends();await flushDisposals(true);
-        const level=hls.levels.findIndex(level=>level.url.some(url=>new URL(url,location.href).pathname===parentPath+next.playlist));
-        if(level<0)throw new Error('Continuous target level missing');
-        for(;;){
-          const observedSeek=seekRevision;
-          try{await prepare(next,frontier);}
-          catch(error){
-            if(!current()||!live()||observedSeek===seekRevision)throw error;
-            // The old destination may have lost preparation demand while
-            // this exchange was pending. Only a newer seek permits retry.
-            continue;
-          }
-          if(!current()||!live()||observedSeek===seekRevision)break;
-          await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
+      const lookup=()=>family.video.find(row=>row.candidate_id===candidateId);
+      let next=lookup();
+      if(!next){
+        try{
+          next=await continuousQualityDiscoverCandidate(candidateId,bootstrap,lookup,readFamily,
+            {...discovery,live:()=>current()&&live()});
+        }catch(error){
+          note(error);
+          return !current()||!live()?'superseded':'retained_current';
         }
+        if(!next)return 'outside_family';
+      }
+      return serial(async()=>{
         if(!current())return 'superseded';
-        if(!live()){
-          await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
-          await prepare(previous,frontier);return 'superseded';
-        }
-        // Readiness succeeds before retiring optional old loaders. Payloads
-        // already delivered keep their own append and disposal ownership.
-        // Network-only resume and pending-quality seek call startLoad again.
-        // They retain this choice rather than the original startup seed.
-        wanted=next;hls.startLevel=level;hls.loadLevel=level;
-        for(const loader of loaders){let found;try{found=resource(loader.context?.url||'');}catch(e){}
-          if(found?.type==='video'&&found.row.rendition_id===previous.rendition_id)loader.abort();}
-        if(old)try{
-          await protocol.transition(old,{kind:'cancel_unappended',completed:Array.from(records.values())
-            .filter(row=>row.appended&&row.transactions.has(old)).map(row=>row.interval)});
-          // Exact loader abort plus no onSuccess exposure is an absence
-          // barrier for these video objects. Shared audio never follows it.
-          const unexposed=(tx(old)?.reserved||[]).filter(pin=>!records.get(`${pin.rendition_id}:${pin.artifact_id}`)?.exposed);
-          if(unexposed.length){
-            await protocol.transition(old,{kind:'disposed',artifacts:unexposed.map(pin=>pin.artifact_id)});
-            for(const pin of unexposed)records.delete(`${pin.rendition_id}:${pin.artifact_id}`);
+        if(next.rendition_id===wanted.rendition_id)return 'continuous';
+        const previous=wanted,old=transaction,choiceSeek=seekRevision;
+        try{
+          await flushAppends();await flushDisposals(true);
+          const level=hls.levels.findIndex(level=>level.url.some(url=>new URL(url,location.href).pathname===parentPath+next.playlist));
+          if(level<0)throw new Error('Continuous target level missing');
+          for(;;){
+            const observedSeek=seekRevision;
+            try{await prepare(next,frontier);}
+            catch(error){
+              if(!current()||!live()||observedSeek===seekRevision)throw error;
+              // The old destination may have lost preparation demand while
+              // this exchange was pending. Only a newer seek permits retry.
+              continue;
+            }
+            if(!current()||!live()||observedSeek===seekRevision)break;
+            await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
           }
-        }catch(error){note(error);}
-        if(video.seeking||choiceSeek!==seekRevision){
-          // A completed old-rung XHR can still own FRAG_LOADING while its
-          // authorization was queued behind this choice. Reset network
-          // controllers through the public API; keep the attachment and
-          // SourceBuffers, and do not seek the element a second time.
-          hls.stopLoad();hls.startLoad(Math.max(0,Number(video.currentTime)||0),true);
+          if(!current())return 'superseded';
+          if(!live()){
+            await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
+            await prepare(previous,frontier);return 'superseded';
+          }
+          // Readiness succeeds before retiring optional old loaders. Payloads
+          // already delivered keep their own append and disposal ownership.
+          // Network-only resume and pending-quality seek call startLoad again.
+          // They retain this choice rather than the original startup seed.
+          wanted=next;hls.startLevel=level;hls.loadLevel=level;
+          for(const loader of loaders){let found;try{found=resource(loader.context?.url||'');}catch(e){}
+            if(found?.type==='video'&&found.row.rendition_id===previous.rendition_id)loader.abort();}
+          if(old)try{
+            await protocol.transition(old,{kind:'cancel_unappended',completed:Array.from(records.values())
+              .filter(row=>row.appended&&row.transactions.has(old)).map(row=>row.interval)});
+            // Exact loader abort plus no onSuccess exposure is an absence
+            // barrier for these video objects. Shared audio never follows it.
+            const unexposed=(tx(old)?.reserved||[]).filter(pin=>!records.get(`${pin.rendition_id}:${pin.artifact_id}`)?.exposed);
+            if(unexposed.length){
+              await protocol.transition(old,{kind:'disposed',artifacts:unexposed.map(pin=>pin.artifact_id)});
+              for(const pin of unexposed)records.delete(`${pin.rendition_id}:${pin.artifact_id}`);
+            }
+          }catch(error){note(error);}
+          if(video.seeking||choiceSeek!==seekRevision){
+            // A completed old-rung XHR can still own FRAG_LOADING while its
+            // authorization was queued behind this choice. Reset network
+            // controllers through the public API; keep the attachment and
+            // SourceBuffers, and do not seek the element a second time.
+            hls.stopLoad();hls.startLoad(Math.max(0,Number(video.currentTime)||0),true);
+          }
+          return 'continuous';
+        }catch(error){
+          note(error);wanted=previous;
+          // A failed Prepare may already supersede the old optional transaction.
+          // Restore future incumbent scheduling under a new revision, retaining
+          // the old reservations/facts rather than trying to revive its intent.
+          // A refused restore keeps whichever owner the ledger last accepted;
+          // reserveWindow re-prepares the incumbent when that owner is not it.
+          if(current()&&transaction!==old)try{await prepare(previous,frontier);}catch(restore){note(restore);}
+          return 'retained_current';
         }
-        return 'continuous';
-      }catch(error){
-        note(error);wanted=previous;
-        // A failed Prepare may already supersede the old optional transaction.
-        // Restore future incumbent scheduling under a new revision, retaining
-        // the old reservations/facts rather than trying to revive its intent.
-        // A refused restore keeps whichever owner the ledger last accepted;
-        // reserveWindow re-prepares the incumbent when that owner is not it.
-        if(current()&&transaction!==old)try{await prepare(previous,frontier);}catch(restore){note(restore);}
-        return 'retained_current';
-      }
-    });},
+      });
+    },
     detached(){
       if(!mediaDetached)return Promise.reject(new Error('Continuous media disposal needs detach receipt'));
       if(closed)return;closed=true;familyAbort.abort();verifier.close();

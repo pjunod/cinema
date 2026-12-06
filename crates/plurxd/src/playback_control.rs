@@ -547,6 +547,47 @@ impl<'de> serde::Deserialize<'de> for QualitySelection {
     }
 }
 
+impl QualitySelection {
+    /// The one candidate-bound video role of a controlled family that this
+    /// selection names, among `roles` given as (candidate id, target height).
+    /// A candidate id names its own role and must agree with any named
+    /// height; a bare height names a role only when exactly one role has it.
+    /// Original and plain Auto name none. The VOD owner and HLS control use
+    /// this one rule, so both agree which pending companion a selection owns.
+    pub(crate) fn named_video_role(
+        self,
+        roles: impl IntoIterator<Item = (plurx_core::playback::candidate::CandidateId, Option<i64>)>,
+    ) -> Option<plurx_core::playback::candidate::CandidateId> {
+        match self {
+            Self::Auto {
+                candidate_id: Some(id),
+                height: named,
+            } => roles
+                .into_iter()
+                .find(|(candidate, height)| {
+                    *candidate == id && named.is_none_or(|named| Some(named) == *height)
+                })
+                .map(|(candidate, _)| candidate),
+            Self::Manual { height: named }
+            | Self::Auto {
+                height: Some(named),
+                candidate_id: None,
+            } => {
+                let mut matching = roles
+                    .into_iter()
+                    .filter(|(_, height)| *height == Some(named));
+                let (candidate, _) = matching.next()?;
+                matching.next().is_none().then_some(candidate)
+            }
+            Self::Auto {
+                height: None,
+                candidate_id: None,
+            }
+            | Self::Original => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SubtitleSelection {
