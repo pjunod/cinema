@@ -878,7 +878,10 @@ impl TranscodeManager {
         // size. One larger than the whole retained-output budget can never be
         // published; queuing it (its claim clamped to the budget) only left an
         // unclaimable job behind for every playback of every such title.
-        if !u64::try_from(file.size).is_ok_and(|size| size <= settings.output_budget_bytes) {
+        if !crate::vodserve::retained::copy_fits_output_budget(
+            file.size,
+            settings.output_budget_bytes,
+        ) {
             return Ok(None);
         }
         let intent = CopyOutputIntent {

@@ -618,6 +618,14 @@ async fn prepared_copy_consumer(control: u8) {
 /// A queued copy preparation row for `target`, enqueued directly: the drain
 /// and the claim filter never look past the row.
 async fn d2_queue_copy_row(store: &Arc<dyn Store>, file: &MediaFile, target: &str, tag: &str) -> String {
+    d2_queue_copy_row_sized(store, file, target, tag, file.size, 64 << 20).await
+}
+
+/// A queued copy row as a VOD start wrote it for a source of `source_size`
+/// bytes, asking for `scratch_bytes`.
+async fn d2_queue_copy_row_sized(
+    store: &Arc<dyn Store>, file: &MediaFile, target: &str, tag: &str, source_size: i64, scratch_bytes: i64,
+) -> String {
     use plurx_core::store::background_jobs::*;
     let intent = CopyOutputIntent {
         target_node_id: target.into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
@@ -633,8 +641,8 @@ async fn d2_queue_copy_row(store: &Arc<dyn Store>, file: &MediaFile, target: &st
     assert!(matches!(store.enqueue_job(EnqueueJob {
         id: id.clone(), payload: JobPayload::CopyOutputPrepare {
             copy_output_version: 1, file_id: file.id, source_generation: "g".repeat(16),
-            source_size: file.size, source_mtime: file.mtime, source_object_version: "g".repeat(16),
-            policy_generation: "copy:1".into(), intent, scratch_bytes: 64 << 20,
+            source_size, source_mtime: file.mtime, source_object_version: "g".repeat(16),
+            policy_generation: "copy:1".into(), intent, scratch_bytes,
             candidate_catalog: None, reason: "recent_demand".into(),
         }, dedupe_key: dedupe.clone(), priority: 1, not_before_ms: now, now_ms: now,
         request: JobRequest {
@@ -717,6 +725,50 @@ async fn the_output_drain_acts_on_the_store_switch_not_the_view() {
     view.put_setting(key, OutputPreparation::OFF).await.expect("view off");
     store.put_setting(key, OutputPreparation::COPY).await.expect("store on");
     let kept = d2_queue_copy_row(&store, &file, "absent-node", "store-on").await;
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
+    assert_eq!(d2_job_state(&store, &kept).await, JobState::Queued);
+}
+
+/// Regression: copy rows queued before enqueue refused a source larger than
+/// the retained-output budget stayed queued for a week. Each asks for the
+/// whole budget, so no claim pass ever admits it, and nothing retired it: a
+/// node held 17 such rows (56-74 GiB sources, 50 GiB budget) and completed
+/// no copy preparation. The Store-driven drain cancels them and keeps a
+/// copy the budget can hold.
+#[tokio::test]
+async fn the_output_drain_cancels_copies_the_budget_can_never_hold() {
+    use plurx_core::store::background_jobs::{JobKind, JobState};
+    use crate::vodserve::OutputPreparation;
+    let (store, file, base) = d2_store_with_file().await;
+    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
+        .await.expect("output preparation on");
+    store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "50").await.expect("budget");
+    let budget: i64 = 50 << 30;
+    // As a VOD start queued it: the cap is clamped to the whole budget.
+    let oversized = d2_queue_copy_row_sized(&store, &file, "test-local", "oversized", 56 << 30, budget).await;
+
+    // Unclaimable: once the retained registry holds anything, the row never fits.
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store), base.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
+    ).with_cache(base.path().join("cache"), "oversize-test".into(), "test-local".into());
+    let mut capabilities = manager.pretranscode_capabilities();
+    capabilities.scratch_bytes = i64::MAX;
+    assert!(crate::background_jobs::claim_pretranscode(
+        Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
+        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, budget - 1, &[],
+    ).await.expect("claim pass").is_none(), "no claim pass admits a copy larger than the budget");
+
+    let fits = d2_queue_copy_row(&store, &file, "test-local", "fits").await;
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 1);
+    assert_eq!(d2_job_state(&store, &oversized).await, JobState::Cancelled);
+    assert_eq!(d2_job_state(&store, &fits).await, JobState::Queued,
+        "a copy the budget can hold stays queued");
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 0, "the drain settles once");
+
+    // A budget the source fits keeps the row; the enqueue guard's predicate.
+    let kept = d2_queue_copy_row_sized(&store, &file, "test-local", "kept", 49 << 30, budget).await;
     assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
     assert_eq!(d2_job_state(&store, &kept).await, JobState::Queued);
 }
