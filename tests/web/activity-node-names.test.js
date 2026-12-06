@@ -761,3 +761,11 @@ test("an idle server says when it next checks libraries and looks for new files"
   cluster.run("LIBS_CACHE = []");
   assert.doesNotMatch(idleText(cluster), /new files to analyze/, "one node's pass is not the cluster's");
 });
+
+test("the new-rows marker carries a key, so it never replaces the held list it sits above", () => {
+  const h = load(baseDetail({}), {});
+  const marker = h.run(`activityNewMarker("work", 2)`);
+  assert.match(marker, /data-key="new:work"/);
+  assert.match(marker, />2 new</);
+  assert.equal(h.run(`activityNewMarker("work", 0)`), "");
+});

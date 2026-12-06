@@ -135,8 +135,11 @@ function activityListLeave(el){
 function activityHoldAttrs(list){
   return `data-hold="${esc(list)}" onpointerenter="activityListEnter(this)" onpointerleave="activityListLeave(this)" onfocusin="activityListEnter(this)" onfocusout="setTimeout(()=>activityListLeave(this))"`;
 }
+// The marker carries a key: activityMorph matches unkeyed children by position,
+// so an unkeyed marker appearing above a held table would be matched against
+// the table and replace it, pulling the rows out from under the pointer.
 function activityNewMarker(list,fresh){
-  return fresh?`<button class="activity-new" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
+  return fresh?`<button class="activity-new" data-key="${esc("new:"+list)}" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
 }
 
 // ---- the shared row vocabulary ---------------------------------------------

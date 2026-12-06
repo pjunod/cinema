@@ -109,6 +109,9 @@ test("AC-3: what the operator opened, selected, typed and scrolled survives refr
     await waitFor(page,"search applied",()=>ACTIVITY_UI.work.q==="n"&&ACTIVITY_DATA.work&&new URLSearchParams(ACTIVITY_DATA.workKey).get("q")==="n");
     await search.evaluate(el=>{el.__ac3="search";});
     await page.evaluate(()=>window.scrollTo(0,300));
+    // Scrolling slides the job table under the pointer left on the search box,
+    // and a list holds while the pointer is in it; move it out, as open() does.
+    await page.mouse.move(2,2);
     const workY=await page.evaluate(()=>scrollY);
     assert.ok(workY>=250,"the Work page scrolled");
     const rowsBefore=await page.locator('#activity-root tr[data-open-key^="job:"]').count();
