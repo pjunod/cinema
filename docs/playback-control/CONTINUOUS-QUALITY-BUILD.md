@@ -417,7 +417,11 @@ For controlled switches, the client reports its **append frontier**, the end
 of video already committed to the playback buffer, separately from playhead
 and buffered runway. The server primes the target from the next valid
 boundary at or beyond that frontier, through at least two complete segments.
-The client rechecks coverage if loading advanced while priming. If the
+The reported Prepare frontier is the incumbent's reserved frontier: before
+sending Prepare the client reserves the incumbent through the later of its
+append frontier and the playhead plus one preparation budget (the 12,000 ms
+request bound), so the incumbent keeps loading while the Prepare is pending
+and the splice lands at that frontier. The client rechecks coverage if loading advanced while priming. If the
 boundary is now stale, move preparation forward within the original budget;
 do not seek backward, erase healthy buffer or keep chasing without a bound.
 

@@ -3,9 +3,9 @@ const word=n=>{const b=Buffer.alloc(4);b.writeUInt32BE(n);return b;};
 const join=(...parts)=>Buffer.concat(parts);
 const box=(type,...parts)=>{const body=join(...parts);return join(word(body.length+8),Buffer.from(type),body);};
 const full=(version,flags)=>word((version*0x1000000+flags)>>>0);
-function init(id=1,{width=1280,height=720,type="vide"}={}){
+function init(id=1,{width=1280,height=720,type="vide",timescale=24000}={}){
   const tkhd=Buffer.alloc(84);tkhd.writeUInt32BE(id,12);tkhd.writeUInt32BE(width*65536,76);tkhd.writeUInt32BE(height*65536,80);
-  const mdhd=Buffer.alloc(24);mdhd.writeUInt32BE(type==='soun'?48000:24000,12);
+  const mdhd=Buffer.alloc(24);mdhd.writeUInt32BE(type==='soun'?48000:timescale,12);
   const hdlr=Buffer.alloc(12);hdlr.write(type,8);
   const avc=Buffer.alloc(78);avc.writeUInt16BE(width,24);avc.writeUInt16BE(height,26);
   const audio=Buffer.alloc(28);audio.writeUInt16BE(2,16);audio.writeUInt32BE(48000*65536,24);

@@ -1,0 +1,10 @@
+# A quality switch held the media lane across the successor's Prepare, so the
+# incumbent could not append and a low-runway switch starved. The incumbent is
+# now reserved through the preparation budget and keeps loading to the splice.
+[[fixes]]
+id = "android.continuous-prepare-off-media-lane"
+commits = ["389a201f664943229516a0305e32746c1fa22050"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousReservations.kt"
+source_anchor = "val aheadMs = Math.addExact(sample.positionMs, Math.ceil(PREPARATION_MS * rate).toLong())"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousSpliceTest.kt"
+test_anchor = "fun theIncumbentPlaysToTheBoundaryWhileTheTargetPrepares()"

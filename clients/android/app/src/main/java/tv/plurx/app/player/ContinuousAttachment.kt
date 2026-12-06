@@ -45,7 +45,8 @@ internal class ContinuousAttachment(
     }, exchange::exchange)
     private val selection = ContinuousVideoSelection(start.family, protocol)
     private val exposure = ContinuousExposure()
-    private val reservations = ContinuousReservations(start.family, protocol, selection, start.primaryRendition) { id, tx ->
+    private val reservations = ContinuousReservations(start.family, protocol, selection, start.primaryRendition,
+        playhead = { playbackClock.get()?.let { ContinuousReservations.Playhead(it.positionUs / 1000, it.rate) } }) { id, tx ->
         val absent = {
             queues.queuedArtifacts().none { load -> load.resource.role == "video" &&
                 (load.resource.rendition == tx.text("target_rendition_id") ||
@@ -116,6 +117,8 @@ internal class ContinuousAttachment(
                     if (!live.containsAll(authorization.transactionIds)) throw ContinuousStaleVideoLoad()
                     exposure.publish(authorization.transactionIds)
                     queues.opened(load)
+                    // The incumbent reached a ready splice: the pump swaps it.
+                    if (reservations.exposed(load.resource, authorization.interval)) wake.trySend(Unit)
                 }, { resource ->
                     val result = reservations.retainUnexposed(resource)
                     if (result != null) retained(result.failedRow, result.request, result.cancelProven)
@@ -237,6 +240,7 @@ internal class ContinuousAttachment(
         // deadlines ran, so nothing disposed again and pins climbed to the bound.
         val stages = ContinuousFlushStages()
         stages.stage { reservations.recoverFailedChange()?.let { retained(it.failedRow, it.request, it.cancelProven) } }
+        stages.stage { reservations.spliceReached() }
         stages.stage { loads.whenQuiescent { exposure.retain(transactions().mapNotNull { it.text("transaction_id") }.toSet()) } }
         stages.stage { finishDisposals() }
         stages.stage { queues.observeResets() }
@@ -408,6 +412,7 @@ internal class ContinuousAttachment(
             // sink to retire; without this they stay reserved until End.
             val pins = ContinuousUnexposedPins.disposable(transactions(), protocol.ledger?.number("latest_intent_revision"),
                 exposure::isCancelled, queues.queuedArtifacts().map { it.authorized.interval })
+                .filterNot { reservations.protects(it.interval) }
             for ((id, pin) in pins) {
                 val row = rows.singleOrNull { it.text("rendition_id") == pin.text("rendition_id") } ?: continue
                 val entry = requireNotNull(pin.number("from_tick")) / requireNotNull(row.number("segment_ticks"))

@@ -1,5 +1,11 @@
 "use strict";
 const CONTINUOUS_QUALITY_MAX_INTERVALS=128;
+// The longest an outstanding Prepare owns the attachment's serialized command
+// order: the server answers every quality-schedule request, ready or refused,
+// within its 12,000 ms request deadline (readiness waits until 3 s before it),
+// the optional-preparation bound of CONTINUOUS-QUALITY-BUILD.md §5.4. The
+// 14,000 ms exchange timeout below is transport slack above that answer.
+const CONTINUOUS_QUALITY_PREPARATION_MS=12000;
 function continuousQualityIdentity(value){
   return typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
@@ -358,7 +364,8 @@ async function openContinuousQualitySession(fileId,body,player,signal,restartSes
 }
 // Attachment-owned hls.js adapter. Optional choices affect future loads only;
 // already exposed or appended bytes retain their fact/disposal owner.
-function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=continuousQualityFetch){
+function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=continuousQualityFetch,
+  preparationMs=CONTINUOUS_QUALITY_PREPARATION_MS){
   let family=bootstrap.family;
   if(!continuousQualityFamily(family))throw new Error('Continuous quality family metadata');
   const holder=player.abr||player;
@@ -373,6 +380,11 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
   const pendingAppends=new Map(),pendingDisposals=new Set();
   let disposalTimer=null,seekRevision=0,seekBoundary=null;
   let work=Promise.resolve(),queued=0;
+  // One switch owns the splice from its Prepare until the incumbent's reserved
+  // media reaches the boundary. While the Prepare is outstanding it owns the
+  // serialized command order: media facts wait in `deferred`/pending sets, and
+  // a load that needs a reservation waits for `held.released` outside the lane.
+  let held=null,splice=null,choices=Promise.resolve(),choosing=0;const deferred=[];
   const current=()=>!closed&&attachment.current()&&player.continuousQuality===adapter;
   let wanted=family.video.find(row=>row.candidate_id===bootstrap.primary_candidate_id);
   if(!wanted)throw new Error('Continuous quality initial candidate');
@@ -458,6 +470,57 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
     const missing=ready.ready.filter(row=>!ready.reserved.some(pin=>continuousQualitySameInterval(pin,row)));
     if(missing.length)await protocol.transition(transaction,{kind:'scheduled',intervals:missing});
   }
+  // A switch splices where the incumbent's reservations end: its frontier, or
+  // the segment after the playhead plus one preparation answer, whichever is
+  // later, so the incumbent never runs dry while the Prepare is outstanding.
+  function boundary(){
+    const seconds=Math.max(0,Number(video.currentTime)||0),rate=Math.max(1,Number(video.playbackRate)||1);
+    const ahead=Math.ceil((seconds+preparationMs*rate/1000)*wanted.timescale/wanted.segment_ticks)*wanted.segment_ticks;
+    return Math.max(frontier,ahead);
+  }
+  function unreserved(through){
+    for(let at=frontier;at<through;){
+      const pin=pins().find(row=>row.rendition_id===wanted.rendition_id&&row.from_tick<=at&&at<row.through_tick);
+      if(!pin)return at;at=pin.through_tick;
+    }
+    return null;
+  }
+  function hold(through){
+    let release;const owner={through,outstanding:true,released:new Promise(resolve=>release=resolve)};
+    owner.release=()=>{if(held===owner)held=null;release();};return held=owner;
+  }
+  // Readiness succeeded and the incumbent covers the boundary (or a seek left
+  // it): future loads follow the target. Payloads already delivered keep their
+  // own append and disposal ownership. Network-only resume and pending-quality
+  // seek call startLoad again; they retain this choice, not the startup seed.
+  function commit(keep=null){
+    const s=splice;splice=null;
+    wanted=s.next;hls.startLevel=s.level;hls.loadLevel=s.level;
+    for(const loader of loaders){if(loader===keep)continue;let found;try{found=resource(loader.context?.url||'');}catch(e){}
+      if(found?.type==='video'&&found.row.rendition_id===s.previous.rendition_id)loader.abort();}
+    return async()=>{
+      try{
+        if(s.old)try{
+          await protocol.transition(s.old,{kind:'cancel_unappended',completed:Array.from(records.values())
+            .filter(row=>row.appended&&row.transactions.has(s.old)).map(row=>row.interval)});
+          // Exact loader abort plus no onSuccess exposure is an absence
+          // barrier for these video objects. Shared audio never follows it.
+          const unexposed=(tx(s.old)?.reserved||[]).filter(pin=>!records.get(`${pin.rendition_id}:${pin.artifact_id}`)?.exposed);
+          if(unexposed.length){
+            await protocol.transition(s.old,{kind:'disposed',artifacts:unexposed.map(pin=>pin.artifact_id)});
+            for(const pin of unexposed)records.delete(`${pin.rendition_id}:${pin.artifact_id}`);
+          }
+        }catch(error){note(error);}
+        if(video.seeking||s.seek!==seekRevision){
+          // A completed old-rung XHR can still own FRAG_LOADING while its
+          // authorization waited for this splice. Reset network controllers
+          // through the public API; keep the attachment and SourceBuffers,
+          // and do not seek the element a second time.
+          hls.stopLoad();hls.startLoad(Math.max(0,Number(video.currentTime)||0),true);
+        }
+      }finally{s.held.release();}
+    };
+  }
   async function authorize(found,data,loadTransaction){
     if(!current())throw new Error('Continuous media attachment ended');
     if(!(data instanceof ArrayBuffer)&&!ArrayBuffer.isView(data))throw new Error('Continuous media payload type');
@@ -478,9 +541,12 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
       ?facts.type!=='vide'||facts.width!==found.row.width||facts.height!==found.row.height
       :facts.type!=='soun'||facts.channels!==found.row.channels))throw new Error('Continuous fragment format');
     const previousRecord=records.get(`${found.row.rendition_id}:${artifact}`);
-    if(previousRecord?.removed)await flushDisposals(true);
+    // A pinned load needs no command. Any other waits, off the media lane, for
+    // the switch that owns the command order or the splice to settle.
+    if(previousRecord?.removed){if(held)return {wait:held.released};await flushDisposals(true);}
     let pin=pins().find(row=>row.artifact_id===artifact&&row.rendition_id===found.row.rendition_id);
     if(!pin){
+      if(held)return {wait:held.released};
       if(found.type==='video'){
         if(found.row.rendition_id!==wanted.rendition_id)throw new Error(
           `Unreserved superseded video load: ${found.row.height}p instead of retained ${wanted.height}p`
@@ -497,6 +563,10 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
       }
       pin=pins().find(row=>row.artifact_id===artifact&&row.rendition_id===found.row.rendition_id);
     }
+    // Incumbent media at or past the splice belongs after it: it waits, and
+    // the splice retires its load. Earlier pinned media exposes at once.
+    if(held&&pin&&found.type==='video'&&found.row.rendition_id===wanted.rendition_id&&pin.from_tick>=held.through)
+      return {wait:held.released};
     if(!pin||pin.byte_length!==inspection.bytes.length||pin.timescale!==facts.timescale
       ||pin.from_tick!==facts.from_tick||pin.through_tick!==facts.through_tick)throw new Error(
         `Continuous ${found.type} fragment unreserved ${facts.from_tick}-${facts.through_tick}/${facts.timescale}`
@@ -547,7 +617,7 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
             let pending=pendingAppends.get(owner);
             if(!pending){pending=new Set();pendingAppends.set(owner,pending);}
             pending.add(record);
-            if(!tx(owner)?.ever_appended||pending.size>=2)await flushAppends(owner);
+            if(!held?.outstanding&&(!tx(owner)?.ever_appended||pending.size>=2))await flushAppends(owner);
           }
         }
       }).catch(note);
@@ -588,7 +658,7 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
     }
   }
   async function flushDisposals(force){
-    if(!pendingDisposals.size)return;
+    if(!pendingDisposals.size||held?.outstanding)return;
     if(!force&&pendingDisposals.size<4){
       if(disposalTimer==null)disposalTimer=setTimeout(()=>{
         disposalTimer=null;if(!closed)serial(()=>flushDisposals(true)).catch(note);
@@ -625,7 +695,7 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
         const record=matches[0],tick=Math.round(metadata.mediaTime*record.interval.timescale),observedAt=Date.now();
         if(tick>=record.interval.from_tick&&tick<record.interval.through_tick){
           record.presented=true;
-          serial(async()=>{
+          const report=async()=>{
             if(record.removed||record.disposed)return;
             for(const owner of record.transactions)if(tx(owner)?.first_presented_tick==null){
               await flushAppends(owner);
@@ -640,11 +710,89 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
               player.continuousQualityPresented={candidate_id:row.candidate_id,width,height,film_tick:tick,timescale:row.timescale};
               if(player.directedChange?.outcome==='continuous')settleContinuousDirectedChange(player);
             }
-          }).catch(note);
+          };
+          serial(()=>held?.outstanding?void deferred.push(report):report()).catch(note);
         }
       }
       frames();
     });
+  }
+  // Reserve the incumbent through the splice boundary one window per turn of
+  // the media lane, so pinned loads interleave, then open the Prepare at that
+  // boundary in the same turn as its hold. A boundary the incumbent cannot
+  // reserve (no ready samples there) keeps the current rung.
+  function open(next,live,started){
+    return serial(async()=>{
+      if(!current())return {result:'superseded',outcome:null};
+      if(splice){
+        if(splice.next.rendition_id===next.rendition_id)return {result:'continuous',outcome:null};
+        // A newer choice abandons a ready splice; an incumbent load that needs
+        // a reservation re-Prepares the incumbent, which supersedes it.
+        const s=splice;splice=null;s.held.release();
+      }
+      if(next.rendition_id===wanted.rendition_id)return {result:'continuous',outcome:null};
+      const through=boundary(),at=unreserved(through);
+      if(at!=null){
+        if(performance.now()-started>preparationMs)throw new Error('Continuous incumbent reservation exceeded its preparation budget');
+        await reserveWindow(at);
+        if(unreserved(through)===at)throw new Error('Continuous incumbent has no ready samples before its splice');
+        return null;
+      }
+      const level=hls.levels.findIndex(level=>level.url.some(url=>new URL(url,location.href).pathname===parentPath+next.playlist));
+      if(level<0)throw new Error('Continuous target level missing');
+      await flushAppends();await flushDisposals(true);
+      // The incumbent's own owner retires at the splice; a refused successor
+      // left by a retry is no incumbent owner.
+      const old=tx()?.target_rendition_id===wanted.rendition_id?transaction:null;
+      const opened={result:null,next,level,through,previous:wanted,old,seek:seekRevision,held:hold(through),
+        // Enqueued now: the command order is the Prepare's until it answers.
+        outcome:prepare(next,through).then(()=>null,error=>error)};
+      return opened;
+    });
+  }
+  async function settle(opened,failure,live){
+    const owner=opened.held;owner.outstanding=false;let splicing=false;
+    try{
+      // Facts recorded while the Prepare owned the command order, in order.
+      await flushAppends();
+      for(const report of deferred.splice(0))await report().catch(note);
+      await flushDisposals(false);
+      if(!current())return 'superseded';
+      if(live()&&opened.seek!==seekRevision){
+        // The old destination may have lost preparation demand while this
+        // exchange was pending. Only a newer seek permits retry.
+        if(!failure)await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
+        return null;
+      }
+      if(failure)throw failure;
+      if(!live()){
+        await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
+        await prepare(opened.previous,frontier);return 'superseded';
+      }
+      splice={...opened,held:owner};splicing=true;
+      if(frontier>=opened.through)await commit()();
+      return 'continuous';
+    }catch(error){
+      note(error);
+      // A failed Prepare may already supersede the old optional transaction.
+      // Restore future incumbent scheduling under a new revision, retaining
+      // the old reservations/facts rather than trying to revive its intent.
+      // A refused restore keeps whichever owner the ledger last accepted;
+      // reserveWindow re-prepares the incumbent when that owner is not it.
+      if(current()&&transaction!==opened.old)try{await prepare(opened.previous,frontier);}catch(restore){note(restore);}
+      return 'retained_current';
+    }finally{if(!splicing)owner.release();}
+  }
+  async function switchTo(next,live){
+    for(;;){
+      const started=performance.now();let opened=null;
+      try{while(!opened)opened=await open(next,live,started);}
+      catch(error){note(error);return current()?'retained_current':'superseded';}
+      if(opened.result)return opened.result;
+      const failure=await opened.outcome;
+      const result=await serial(()=>settle(opened,failure,live));
+      if(result)return result;
+    }
   }
   const adapter={
     protocol,get family(){return family;},get wanted(){return wanted;},get frontier(){return frontier;},get closed(){return closed;},
@@ -660,9 +808,15 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
           if(!found){if(!this.aborted)callbacks.onSuccess(response,stats,ctx,network);return;}
           if(player.continuousQualityPresented&&family.version===2&&family.family_revision<2)
             refreshFamily().catch(note);
-          serial(()=>this.aborted||this.destroyed||!current()?null:authorize(found,response.data,captured)).then(record=>{
+          const admit=()=>serial(()=>this.aborted||this.destroyed||!current()?null:authorize(found,response.data,captured))
+            .then(record=>record?.wait?record.wait.then(admit):record);
+          admit().then(record=>{
             if(this.aborted||!current())return;
-            if(record){record.exposed=true;if(found.type==='video')frontier=Math.max(frontier,record.interval.through_tick);}
+            if(record){record.exposed=true;if(found.type==='video'){
+              frontier=Math.max(frontier,record.interval.through_tick);
+              // The incumbent now covers the splice: the next load is the target's.
+              if(splice&&frontier>=splice.through)serial(commit(this)).catch(note);
+            }}
             callbacks.onSuccess(response,stats,ctx,network);
           }).catch(error=>{
             if(this.aborted||this.destroyed||!current())return;
@@ -722,12 +876,16 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
           &&row.interval.from_tick<=through&&through<row.interval.through_tick);
         if(!next)break;through=next.interval.through_tick;
       }
-      frontier=through;if(changed)seekRevision++;return true;
+      frontier=through;if(changed)seekRevision++;
+      // A seek away from a ready splice loads the chosen target from here.
+      if(splice)serial(commit()).catch(note);
+      return true;
     },
     // Discovery waits outside the media work queue: every fragment's
     // authorization is serialized behind it, so a pending companion's
     // discovery there would freeze the incumbent stream for its whole bound.
-    // Only the flush/Prepare/level swap needs exclusive use of the queue.
+    // The Prepare's readiness wait is outside it too: the queue is held only to
+    // reserve the incumbent through the splice, open the Prepare, then settle.
     // A published row needs no discovery: the choice joins the queue at once,
     // ahead of fragments delivered after it, exactly as before.
     async choose(candidateId,live=()=>true,discovery={}){
@@ -744,72 +902,15 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
         }
         if(!next)return 'outside_family';
       }
-      return serial(async()=>{
-        if(!current())return 'superseded';
-        if(next.rendition_id===wanted.rendition_id)return 'continuous';
-        const previous=wanted,old=transaction,choiceSeek=seekRevision;
-        try{
-          await flushAppends();await flushDisposals(true);
-          const level=hls.levels.findIndex(level=>level.url.some(url=>new URL(url,location.href).pathname===parentPath+next.playlist));
-          if(level<0)throw new Error('Continuous target level missing');
-          for(;;){
-            const observedSeek=seekRevision;
-            try{await prepare(next,frontier);}
-            catch(error){
-              if(!current()||!live()||observedSeek===seekRevision)throw error;
-              // The old destination may have lost preparation demand while
-              // this exchange was pending. Only a newer seek permits retry.
-              continue;
-            }
-            if(!current()||!live()||observedSeek===seekRevision)break;
-            await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
-          }
-          if(!current())return 'superseded';
-          if(!live()){
-            await protocol.transition(transaction,{kind:'cancel_unappended',completed:[]});
-            await prepare(previous,frontier);return 'superseded';
-          }
-          // Readiness succeeds before retiring optional old loaders. Payloads
-          // already delivered keep their own append and disposal ownership.
-          // Network-only resume and pending-quality seek call startLoad again.
-          // They retain this choice rather than the original startup seed.
-          wanted=next;hls.startLevel=level;hls.loadLevel=level;
-          for(const loader of loaders){let found;try{found=resource(loader.context?.url||'');}catch(e){}
-            if(found?.type==='video'&&found.row.rendition_id===previous.rendition_id)loader.abort();}
-          if(old)try{
-            await protocol.transition(old,{kind:'cancel_unappended',completed:Array.from(records.values())
-              .filter(row=>row.appended&&row.transactions.has(old)).map(row=>row.interval)});
-            // Exact loader abort plus no onSuccess exposure is an absence
-            // barrier for these video objects. Shared audio never follows it.
-            const unexposed=(tx(old)?.reserved||[]).filter(pin=>!records.get(`${pin.rendition_id}:${pin.artifact_id}`)?.exposed);
-            if(unexposed.length){
-              await protocol.transition(old,{kind:'disposed',artifacts:unexposed.map(pin=>pin.artifact_id)});
-              for(const pin of unexposed)records.delete(`${pin.rendition_id}:${pin.artifact_id}`);
-            }
-          }catch(error){note(error);}
-          if(video.seeking||choiceSeek!==seekRevision){
-            // A completed old-rung XHR can still own FRAG_LOADING while its
-            // authorization was queued behind this choice. Reset network
-            // controllers through the public API; keep the attachment and
-            // SourceBuffers, and do not seek the element a second time.
-            hls.stopLoad();hls.startLoad(Math.max(0,Number(video.currentTime)||0),true);
-          }
-          return 'continuous';
-        }catch(error){
-          note(error);wanted=previous;
-          // A failed Prepare may already supersede the old optional transaction.
-          // Restore future incumbent scheduling under a new revision, retaining
-          // the old reservations/facts rather than trying to revive its intent.
-          // A refused restore keeps whichever owner the ledger last accepted;
-          // reserveWindow re-prepares the incumbent when that owner is not it.
-          if(current()&&transaction!==old)try{await prepare(previous,frontier);}catch(restore){note(restore);}
-          return 'retained_current';
-        }
-      });
+      // One choice owns the splice at a time, from its first reservation to
+      // its settlement, as when the whole choice held the media lane.
+      const result=choosing++?choices.then(()=>switchTo(next,live)):switchTo(next,live);
+      choices=result.catch(()=>{}).finally(()=>choosing--);return result;
     },
     detached(){
       if(!mediaDetached)return Promise.reject(new Error('Continuous media disposal needs detach receipt'));
       if(closed)return;closed=true;familyAbort.abort();verifier.close();
+      if(splice){const s=splice;splice=null;s.held.release();}
       if(disposalTimer!=null){clearTimeout(disposalTimer);disposalTimer=null;}
       if(frameToken!=null)try{cancelPlaybackVideoFrame(video,frameToken);}catch(e){}
       for(const loader of loaders)loader.abort();loaders.clear();
