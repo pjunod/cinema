@@ -3516,9 +3516,7 @@ impl TranscodeManager {
             .as_ref()
             .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
         #[cfg(target_os = "linux")]
-        let normalize_cra_prefix = native_cra_resume
-            .as_ref()
-            .is_some_and(|proof| proof.normalize_decode_prefix);
+        let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]
         let proved_cra_origin: Option<f64> = None;
         // Freeze the achieved media origin before actor admission. The actor,
