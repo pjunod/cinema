@@ -77,6 +77,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.Caps
+import tv.plurx.app.data.withAudioClaim
 import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.DeviceCaps
@@ -141,7 +142,9 @@ class Controller internal constructor(
     builtPlayer: BuiltPlayer,
     private val plan: PlanLike,
     private val caps: Map<String, String>,
-    private val decisionCaps: DeviceCaps,
+    // Mutable for one reason: a route reopen replaces the audio claim, and
+    // every later open (a seek, a track change) must describe that route too.
+    private var decisionCaps: DeviceCaps,
     private val playbackIntent: PlaybackIntent,
     private val vm: AppViewModel,
     private val scope: CoroutineScope,
@@ -838,6 +841,13 @@ class Controller internal constructor(
 
     /** The HLS session this player owns, if the plan opened one. */
     private var sessionId: String? = null
+
+    // Audio route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5, AudioRouteReopen.kt).
+    /** The canonical audio claim the attached server session was created with. */
+    private var sessionAudioClaim: List<tv.plurx.app.data.AudioSinkClaim>? = null
+    private val audioRouteReopen = AudioRouteReopenState()
+    private var routeQuietJob: Job? = null
+    private val audioRouteListener = AudioRouteListener(context) { noteAudioRouteChange() }
 
     /** Transport interception happens before Media3 mutates the delegate, so
      * MediaSession Play/Pause reaches the same viewer writer as the UI. Other
@@ -1792,6 +1802,7 @@ class Controller internal constructor(
         }
         player.addListener(listener)
         player.addAnalyticsListener(preparedSwitchAnalytics(player))
+        audioRouteListener.register()
         pgsOverlay.select(selectedSubtitle.takeIf { subtitleDelivery == SubtitleDelivery.BitmapOverlay })
         if (progressiveCaptions.selected != null) progressiveCaptions.loadOptions()
         attachSurfaceGeneration()
@@ -2465,6 +2476,8 @@ class Controller internal constructor(
         hdr10plus = null
         deliveredAudio = null
         if (!playbackControlBootstrapFence.isActive()) return
+        audioRouteListener.unregister()
+        resetAudioRouteReopen()
         playbackTelemetry.cancelPending()
         playbackControlBootstrapFence.release()
         displayModeOwner?.let { owner -> displayModeMatcher?.reset(owner) }
@@ -2803,6 +2816,7 @@ class Controller internal constructor(
         ms: Long,
         attempt: PlaybackAttempt,
         executionSequence: Long? = playbackIntent.pendingSeek?.sequence,
+        routeTicket: RouteReopenTicket? = null,
     ) {
         // The successor was staged against the session this call is replacing.
         // A reopen is a different stream, so the preparation is abandoned
@@ -2813,8 +2827,15 @@ class Controller internal constructor(
         autoPreparing = false
         val requestVersion = stallGuard.beginRequest()
         val recipe = currentRecipe()
-        val createBody = sessionBody(ms, recipe = recipe.recipe)
+        val createBody = sessionBody(ms, recipe = recipe.recipe).let { body ->
+            routeTicket?.let { applyRouteReopen(body, it, sessionId) } ?: body
+        }
         val endingSession = sessionId
+        // A refused route reopen leaves the incumbent playing; these are what
+        // it needs back (the predecessor is kept through a typed create).
+        val incumbentEncoder = encoder
+        val incumbentIsVod = sessionIsVod
+        var routeAttached = false
         // A typed Auto recovery keeps its predecessor alive through the create:
         // the server validates previous_session_id against a live session and
         // supersedes it atomically. Every other reopen releases it here, through
@@ -2865,6 +2886,17 @@ class Controller internal constructor(
                     // nobody is waiting for any more.
                     throw cancelled
                 } catch (error: Exception) {
+                    if (routeTicket != null && stallGuard.isCurrent(requestVersion) &&
+                        restoreIncumbentAfterRouteRefusal(endingSession, incumbentEncoder, incumbentIsVod)
+                    ) {
+                        // Not a failure the viewer has to see: the incumbent
+                        // keeps playing on the claim it was created with, and
+                        // the settle below compares the claims again.
+                        Log.w("PlurxPlayback",
+                            "audio route reopen refused ${redactedFailureDetail("session_route_reopen", error)}")
+                        playbackTelemetry.cancel(attempt)
+                        return@launch
+                    }
                     if (stallGuard.isCurrent(requestVersion)) {
                         playbackTelemetry.report(
                             event = "playback_error",
@@ -2896,6 +2928,8 @@ class Controller internal constructor(
                 if (hls.session_id !in continuousPending) retireContinuousForReplacement()
                 sessionCreateCoordinator.attachIfCurrent(hls, { stallGuard.isCurrent(requestVersion) }) { hls ->
                     sessionId = hls.session_id
+                    sessionAudioClaim = createBody.caps?.audio_sinks
+                    routeAttached = true
                     rebindMediaSessionTransport()
                     beginPlaybackControl(hls)
                     startStatusPolling(hls.session_id)
@@ -2932,6 +2966,7 @@ class Controller internal constructor(
                 }
             } finally {
                 stallGuard.finishRequest(requestVersion)
+                if (routeTicket != null) settleAudioRouteReopen(routeAttached)
             }
         }
     }
@@ -3217,6 +3252,7 @@ class Controller internal constructor(
                     stallReopenBudget.record(hls.height)
                     surfaceOwner.ownerSuccess(mediaMutationEpoch)
                     sessionId = hls.session_id
+                    sessionAudioClaim = body.caps?.audio_sinks
                     rebindMediaSessionTransport()
                     beginPlaybackControl(hls)
                     startStatusPolling(hls.session_id)
@@ -3244,6 +3280,113 @@ class Controller internal constructor(
                 stallGuard.finishRequest(requestVersion)
             }
         }
+    }
+
+    // MARK: Audio route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5)
+
+    /**
+     * A route notification: restart the quiet period. Only the newest
+     * generation is read once the route has been quiet, so a burst of HDMI or
+     * Bluetooth notifications is one decision.
+     */
+    private fun noteAudioRouteChange() {
+        if (!playbackControlBootstrapFence.isActive()) return
+        armAudioRouteQuietTimer(audioRouteReopen.noteRouteChange())
+    }
+
+    private fun armAudioRouteQuietTimer(generation: Long) {
+        routeQuietJob?.cancel()
+        routeQuietJob = scope.launch {
+            delay(AudioRouteReopenState.QUIET_MS)
+            if (!audioRouteReopen.isCurrent(generation)) return@launch
+            routeQuietJob = null
+            evaluateAudioRoute(generation)
+        }
+    }
+
+    /**
+     * A stream change already running installs a session of its own (with
+     * whatever claim [decisionCaps] holds), so the comparison waits for it.
+     */
+    private fun audioRouteMustWait(): Boolean =
+        playbackIntent.pendingSeek != null || preparedPlayer != null ||
+            directedChangeOutstanding(directedChange) ||
+            stallGuard.defersPredecessorRecovery(recipeReplacementPending = false)
+
+    /**
+     * Compare the route's canonical claim with the installed session's and
+     * start a route reopen when they differ. Without a server session (direct
+     * play, progressive remux) there is nothing to reopen.
+     */
+    private fun evaluateAudioRoute(generation: Long) {
+        if (!playbackControlBootstrapFence.isActive() || sessionId == null) return
+        if (audioRouteMustWait()) {
+            armAudioRouteQuietTimer(generation)
+            return
+        }
+        scope.launch {
+            val claim = Caps.currentAudioSinkClaims(context)
+            if (!playbackControlBootstrapFence.isActive() || !audioRouteReopen.isCurrent(generation)) return@launch
+            audioRouteReopen.decide(sessionId, sessionAudioClaim, claim)?.let(::startRouteReopen)
+        }
+    }
+
+    /**
+     * One route reopen on the ordinary typed-reopen path: same position, same
+     * tracks and recipe, the new claim in `caps`, and the predecessor kept
+     * playing until the successor attaches (make-before-break). When it
+     * settles, attached or refused, the claims are compared again.
+     */
+    private fun startRouteReopen(attempt: AudioRouteReopenState.Attempt) {
+        if (audioRouteMustWait() || sessionId != attempt.session) {
+            // Something else is replacing the stream first: give the attempt
+            // back and read the route again once that change is over.
+            audioRouteReopen.withdraw()
+            noteAudioRouteChange()
+            return
+        }
+        // Every later open (a seek, a track change) describes this route too.
+        decisionCaps = decisionCaps.withAudioClaim(attempt.claim)
+        val ticket = RouteReopenTicket(attempt.session, UUID.randomUUID().toString(), attempt.claim)
+        Log.i("PlurxPlayback", "audio_route_reopen claim_changed")
+        surfaceOwner.logOnly(mediaMutationEpoch, "audio_route_reopen")
+        val position = positionForPlaybackIntent()
+        openSession(position, beginPlaybackAttempt("route"), executionSequence = null, routeTicket = ticket)
+    }
+
+    private fun settleAudioRouteReopen(attached: Boolean) {
+        if (audioRouteReopen.inFlight == null) return
+        scope.launch {
+            val claim = Caps.currentAudioSinkClaims(context)
+            if (!playbackControlBootstrapFence.isActive()) return@launch
+            audioRouteReopen.settle(attached, sessionId, sessionAudioClaim, claim)?.let(::startRouteReopen)
+        }
+    }
+
+    /**
+     * A refused route reopen (a lost predecessor CAS answers 409) keeps the
+     * incumbent: put back what [openSession] cleared before its create.
+     * False when the incumbent is no longer what is playing, so the caller's
+     * ordinary failure handling decides instead.
+     */
+    private fun restoreIncumbentAfterRouteRefusal(
+        incumbentSession: String?,
+        incumbentEncoder: String?,
+        incumbentIsVod: Boolean,
+    ): Boolean {
+        if (incumbentSession == null || sessionId != incumbentSession || !predecessorAttached()) return false
+        encoder = incumbentEncoder
+        sessionIsVod = incumbentIsVod
+        startStatusPolling(incumbentSession)
+        return true
+    }
+
+    /** Playback ended: no route decision survives it. */
+    private fun resetAudioRouteReopen() {
+        routeQuietJob?.cancel()
+        routeQuietJob = null
+        audioRouteReopen.reset()
+        sessionAudioClaim = null
     }
 
     internal fun sessionBody(

@@ -1269,6 +1269,8 @@ enum class ReopenReason {
     @kotlinx.serialization.SerialName("decode") Decode,
     @kotlinx.serialization.SerialName("hold") Hold,
     @kotlinx.serialization.SerialName("authority") Authority,
+    /** The audio output route changed and its canonical claim no longer matches the session's. Not a failure. */
+    @kotlinx.serialization.SerialName("route") Route,
 }
 
 /**

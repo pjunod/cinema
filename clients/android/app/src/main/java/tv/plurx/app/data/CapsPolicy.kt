@@ -45,15 +45,48 @@ data class DeviceCaps(
     // The current route's reach per codec (AUDIO-RESOLVED-INDEPENDENTLY.md
     // §3.1). Omitted when empty, which is the legacy audio contract.
     val audio_sinks: List<AudioSinkClaim> = emptyList(),
+    // [AUDIO_SINK_EVIDENCE_VERSION] whenever [audio_sinks] is sent: every sink
+    // then carries its evidence. The server refuses evidence without it and
+    // a version without evidence, so the two travel together.
+    val audio_sink_version: Int? = null,
 )
+
+/** The only `audio_sink_version` the server reads. */
+internal const val AUDIO_SINK_EVIDENCE_VERSION = 2
 
 @Serializable
 data class AudioSinkClaim(
     val codec: String,
     val max_channels: Int,
+    /** The legacy summary of [evidence]'s passthrough; the server refuses a mismatch. */
     val passthrough: Boolean = false,
     val sample_rates_hz: List<Int> = emptyList(),
+    val evidence: AudioSinkEvidence? = null,
 )
+
+/**
+ * How this device reproduces one codec on the current route
+ * (`AudioSinkEvidence` in plurx-core). No defaults on purpose: kotlinx omits
+ * a property equal to its default, and every field is a statement.
+ */
+@Serializable
+data class AudioSinkEvidence(
+    /** A MediaCodec decoder turns the codec into PCM on this device. */
+    val decode: Boolean,
+    /** A qualified hardware offload path. Android claims none today. */
+    val offload: Boolean,
+    /** The route's sink takes the bitstream and decodes it itself. */
+    val passthrough: Boolean,
+    /** The sink renders the object audio the codec carries (E-AC-3 JOC). */
+    val objects: Boolean,
+)
+
+/**
+ * This document with its audio claim replaced by [claim], spelled as the
+ * versioned claim. Video, display and everything else stay as decided.
+ */
+internal fun DeviceCaps.withAudioClaim(claim: List<AudioSinkClaim>): DeviceCaps =
+    copy(audio_sinks = claim, audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() })
 
 @Serializable
 data class ClientInfo(
@@ -309,6 +342,7 @@ internal fun capsDocument(
             hdr10plus = HdrType.HDR10_PLUS in hdrTypes,
         ),
         audio_sinks = audioSinks,
+        audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { audioSinks.isNotEmpty() },
     )
 }
 
@@ -456,23 +490,43 @@ internal fun audioSinkClaims(
     val channels = pcmChannels.coerceIn(LiveSinkFacts.MIN_AAC_CHANNELS, 8)
     val decodedRates = listOf(44_100, 48_000, 88_200, 96_000)
     val dolbyRates = listOf(32_000, 44_100, 48_000)
+    // AAC, MP3 and FLAC decoders are mandatory on every Android device
+    // (CDD §5.1.2), and an unreadable codec registry must not turn them into
+    // a claim with no evidence, which the server refuses outright.
+    val decoded = AudioSinkEvidence(decode = true, offload = false, passthrough = false, objects = false)
     val claims = mutableListOf(
-        AudioSinkClaim("aac", channels, false, decodedRates),
-        AudioSinkClaim("mp3", minOf(2, channels), false, listOf(32_000, 44_100, 48_000)),
-        AudioSinkClaim("flac", channels, false, decodedRates),
+        AudioSinkClaim("aac", channels, false, decodedRates, decoded),
+        AudioSinkClaim("mp3", minOf(2, channels), false, listOf(32_000, 44_100, 48_000), decoded),
+        AudioSinkClaim("flac", channels, false, decodedRates, decoded),
     )
-    fun dolby(codec: String, decoderMime: String, formatChannels: Int, vararg encodings: Int) {
-        val bitstream = encodings.any { it in sinkEncodings }
+    fun dolby(codec: String, decoderMime: String, formatChannels: Int, encoding: Int, objectsEncoding: Int? = null) {
+        val bitstream = encoding in sinkEncodings
+        val decoder = decoderMime in decoders
+        // Offload stays false: nothing here proves a qualified offload path.
         when {
-            bitstream -> claims += AudioSinkClaim(codec, formatChannels, true, dolbyRates)
-            decoderMime in decoders -> claims += AudioSinkClaim(codec, minOf(formatChannels, channels), false, dolbyRates)
+            bitstream -> claims += AudioSinkClaim(
+                codec, formatChannels, true, dolbyRates,
+                AudioSinkEvidence(
+                    decode = decoder,
+                    offload = false,
+                    passthrough = true,
+                    // Objects only reach a renderer through the bitstream: a
+                    // local decode produces channel PCM.
+                    objects = objectsEncoding != null && objectsEncoding in sinkEncodings,
+                ),
+            )
+            decoder -> claims += AudioSinkClaim(
+                codec, minOf(formatChannels, channels), false, dolbyRates,
+                AudioSinkEvidence(decode = true, offload = false, passthrough = false, objects = false),
+            )
         }
     }
     dolby("ac3", "audio/ac3", 6, AudioSinkEncoding.AC3)
     // Plain E-AC-3 is what the server sends; Media3 checks ENCODING_E_AC3
     // for it, so a sink that only advertises the JOC (Atmos) variant earns
-    // no plain E-AC-3 passthrough claim.
-    dolby("eac3", "audio/eac3", 8, AudioSinkEncoding.E_AC3)
+    // no plain E-AC-3 passthrough claim. When it advertises both, the JOC
+    // encoding is the evidence that it renders the objects.
+    dolby("eac3", "audio/eac3", 8, AudioSinkEncoding.E_AC3, objectsEncoding = AudioSinkEncoding.E_AC3_JOC)
     return claims
 }
 
