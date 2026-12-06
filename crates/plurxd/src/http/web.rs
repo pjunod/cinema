@@ -142,6 +142,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("layouts/register-classic.js",            WebAsset::BodyScript,  include_str!("../web/layouts/register-classic.js")),
     ("layouts/theater.js",                     WebAsset::BodyScript,  include_str!("../web/layouts/theater.js")),
     ("layouts/meridian.js",                    WebAsset::BodyScript,  include_str!("../web/layouts/meridian.js")),
+    ("layouts/marquee.js",                     WebAsset::BodyScript,  include_str!("../web/layouts/marquee.js")),
     ("pages/reader.js",                        WebAsset::BodyScript,  include_str!("../web/pages/reader.js")),
     ("pages/library-channels-page.js",         WebAsset::BodyScript,  include_str!("../web/pages/library-channels-page.js")),
     ("pages/shared-artwork.js",                WebAsset::BodyScript,  include_str!("../web/pages/shared-artwork.js")),
