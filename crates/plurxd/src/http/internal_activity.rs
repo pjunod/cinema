@@ -71,6 +71,11 @@ pub struct ActivitySnapshot {
     /// The worker reports the stream; the page joins these onto its row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<StreamPlacement>,
+    /// Live TV starts this node relayed to a tuner owner, with the viewer's
+    /// device. The owner reports the viewer; the reader joins these onto its
+    /// row by stop id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_clients: Vec<LiveClientNote>,
     /// This node's own work beside its streams: child processes, retained
     /// output, the pre-transcode pass, offline packages and library scans.
     /// Absent from a peer that predates it; the page then shows those lists
@@ -170,6 +175,15 @@ pub struct StreamPlacement {
     pub session_id: String,
     pub worker_node_id: String,
     pub attempts: Vec<PlacementAttempt>,
+    /// The viewer's device, from the request this node took: the worker never
+    /// sees it. Display-only and process-local like every client label; a
+    /// peer's value outside the closed vocabulary is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_client_label"
+    )]
+    pub client: Option<String>,
 }
 
 impl StreamPlacement {
@@ -178,6 +192,10 @@ impl StreamPlacement {
             && self.worker_node_id.len() <= MAX_NODE_ID_BYTES
             && self.attempts.len() <= MAX_PLACEMENT_ATTEMPTS
             && self.attempts.iter().all(PlacementAttempt::bounded)
+            && self
+                .client
+                .as_deref()
+                .is_none_or(|label| crate::delivery::known_client_label(label).is_some())
     }
 }
 
@@ -192,7 +210,8 @@ const PLACEMENT_RESPONSE_RESERVE_BYTES: usize = 48 * 1024;
 
 /// The coordinator's recent placements, newest last. Bounded by count, not
 /// by stream lifetime: a stream that outlives 32 newer placements loses its
-/// attempts, never its row, and the page then shows the path without them.
+/// attempts and its client label, never its row, and the page then shows the
+/// path and the account without them.
 static STREAM_PLACEMENTS: std::sync::Mutex<std::collections::VecDeque<StreamPlacement>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
@@ -204,6 +223,7 @@ pub(crate) fn record_stream_placement(
     session_id: &str,
     worker_node_id: &str,
     mut attempts: Vec<PlacementAttempt>,
+    client: Option<&str>,
 ) {
     let skip = attempts.len().saturating_sub(MAX_PLACEMENT_ATTEMPTS);
     attempts.drain(..skip);
@@ -222,6 +242,9 @@ pub(crate) fn record_stream_placement(
         session_id: crate::transcode::session_log_id(session_id),
         worker_node_id: bounded_text(worker_node_id.to_owned(), MAX_NODE_ID_BYTES),
         attempts,
+        client: client
+            .and_then(crate::delivery::known_client_label)
+            .map(str::to_owned),
     };
     let mut placements = STREAM_PLACEMENTS.lock().expect("stream placements");
     placements.retain(|known| known.session_id != placement.session_id);
@@ -248,8 +271,14 @@ impl PlacementLog {
         self.notes.clone()
     }
 
-    /// `worker` took the stream as `session_id`.
-    pub(crate) fn placed(self, session_id: &str, worker: &str, local_node_id: &str) {
+    /// `worker` took the stream as `session_id` for a viewer on `client`.
+    pub(crate) fn placed(
+        self,
+        session_id: &str,
+        worker: &str,
+        local_node_id: &str,
+        client: Option<&str>,
+    ) {
         use crate::cluster_features::Reason;
         let notes = std::mem::take(
             &mut *self
@@ -278,7 +307,7 @@ impl PlacementLog {
             outcome: Reason::Placed.label().to_owned(),
             detail: None,
         });
-        record_stream_placement(session_id, worker, attempts);
+        record_stream_placement(session_id, worker, attempts, client);
     }
 }
 
@@ -311,6 +340,118 @@ pub(crate) fn join_stream_placements<'a>(
     }) {
         route.placement_attempts = found.attempts.clone();
     }
+}
+
+/// One relayed Live TV start's device, keyed by the row's one-way stop id.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveClientNote {
+    pub stop_id: String,
+    /// Dropped, not refused, when outside this node's vocabulary, so a newer
+    /// peer's label never costs the rest of its snapshot.
+    #[serde(default, deserialize_with = "known_client_label")]
+    pub client: Option<String>,
+}
+
+impl LiveClientNote {
+    fn bounded(&self) -> bool {
+        crate::delivery::valid_stop_id(crate::live_tv::LIVE_STOP_PREFIX, &self.stop_id)
+            && self
+                .client
+                .as_deref()
+                .is_none_or(|label| crate::delivery::known_client_label(label).is_some())
+    }
+}
+
+const MAX_LIVE_CLIENTS: usize = 32;
+
+/// The Live TV starts this node relayed, newest last. Bounded by count; a
+/// stop through this node removes its note, and the owner reaps an unheld
+/// session on its own, so an older note can outlive its viewer until 32
+/// newer starts push it out. It names nothing once its row is gone.
+static LIVE_CLIENTS: std::sync::Mutex<std::collections::VecDeque<LiveClientNote>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Note the device of a Live TV start this node relayed. The first note for a
+/// stop id stands, so a replay of the same start cannot rename it.
+pub(crate) fn record_live_client(stop_id: &str, client: &str) {
+    let Some(client) = crate::delivery::known_client_label(client) else {
+        return;
+    };
+    let note = LiveClientNote {
+        stop_id: stop_id.to_owned(),
+        client: Some(client.to_owned()),
+    };
+    if !note.bounded() {
+        return;
+    }
+    let mut notes = LIVE_CLIENTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if notes.iter().any(|known| known.stop_id == note.stop_id) {
+        return;
+    }
+    if notes.len() >= MAX_LIVE_CLIENTS {
+        notes.pop_front();
+    }
+    notes.push_back(note);
+}
+
+/// The viewer stopped through this node: its note goes with the session.
+pub(crate) fn forget_live_client(stop_id: &str) {
+    LIVE_CLIENTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .retain(|note| note.stop_id != stop_id);
+}
+
+pub(crate) fn recent_live_clients() -> Vec<LiveClientNote> {
+    LIVE_CLIENTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Name each Live TV row its owner could not, from the ingress notes.
+pub(crate) fn join_live_clients(
+    rows: &mut [crate::live_tv::LiveTvActivity],
+    notes: &[LiveClientNote],
+) {
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.client.is_none() && !row.stop_id.is_empty())
+    {
+        row.client = notes
+            .iter()
+            .find(|note| note.stop_id == row.stop_id)
+            .and_then(|note| note.client.clone());
+    }
+}
+
+/// Name the viewer's device on a worker's row from the placement the ingress
+/// recorded, when the worker could not. Kept apart from the attempts join,
+/// which stops early once attempts are known; a takeover successor reuses
+/// nothing of the original placement, so it is not named from it either.
+pub(crate) fn join_stream_client<'a>(
+    viewer: &mut DeliveryViewer,
+    route: &ActivityRoute,
+    session_id: Option<&str>,
+    reporting_node_id: &str,
+    placements: impl IntoIterator<Item = &'a StreamPlacement>,
+) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if viewer.client.is_some() || route.via == Some(ActivityVia::Takeover) {
+        return;
+    }
+    viewer.client = placements
+        .into_iter()
+        .find(|placement| {
+            placement.session_id == session_id && placement.worker_node_id == reporting_node_id
+        })
+        .and_then(|placement| placement.client.clone());
 }
 
 /// Source-owned hardware work, including the trial before a VOD session exists.
@@ -583,7 +724,7 @@ pub struct DeliveryViewer {
     pub position_age_ms: Option<i64>,
 }
 
-fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+pub(crate) fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1385,6 +1526,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                 && live.owner_node_id == snapshot.node_id
                 && live.channel_number.len() <= 32
                 && live.channel_name.len() <= 256
+                && live
+                    .client
+                    .as_deref()
+                    .is_none_or(|label| crate::delivery::known_client_label(label).is_some())
                 && live.user.len() <= MAX_USER_BYTES
                 && live.encoder.len() <= 32
                 && live.state.len() <= 32
@@ -1424,6 +1569,8 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
         })
         && snapshot.placements.len() <= MAX_STREAM_PLACEMENTS
         && snapshot.placements.iter().all(StreamPlacement::bounded)
+        && snapshot.live_clients.len() <= MAX_LIVE_CLIENTS
+        && snapshot.live_clients.iter().all(LiveClientNote::bounded)
         && snapshot.source_processed.iter().all(|row| {
             row.node_id == snapshot.node_id
                 && valid_source_stop_id(&row.stop_id)
@@ -1644,6 +1791,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     fill_snapshot(&mut snapshot, deliveries, analysis);
     // Attempts decorate rows; they take only what the rows left.
     attach_placements(&mut snapshot, recent_stream_placements());
+    attach_live_clients(&mut snapshot, recent_live_clients());
     snapshot
 }
 
@@ -1758,7 +1906,24 @@ fn empty_snapshot(node_id: String) -> ActivitySnapshot {
         live_tv: Vec::new(),
         dvr: None,
         placements: Vec::new(),
+        live_clients: Vec::new(),
         node_work: None,
+    }
+}
+
+/// Newest first, within what is left of the response.
+fn attach_live_clients(snapshot: &mut ActivitySnapshot, notes: Vec<LiveClientNote>) {
+    let mut bytes = serde_json::to_vec(snapshot).map_or(MAX_RESPONSE_BYTES, |wire| wire.len());
+    for note in notes.into_iter().rev().take(MAX_LIVE_CLIENTS) {
+        let Ok(wire) = serde_json::to_vec(&note) else {
+            continue;
+        };
+        let added = wire.len() + usize::from(!snapshot.live_clients.is_empty()) + 20;
+        if bytes.saturating_add(added) > MAX_RESPONSE_BYTES {
+            break;
+        }
+        bytes += added;
+        snapshot.live_clients.push(note);
     }
 }
 
@@ -2272,6 +2437,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            live_clients: Vec::new(),
             node_work: None,
         };
         assert!(snapshot_is_bounded(&snapshot, "node-b"));
@@ -2291,6 +2457,7 @@ mod tests {
             live_tv: vec![],
             dvr: None,
             placements: Vec::new(),
+            live_clients: Vec::new(),
             node_work: None,
         };
         assert!(
@@ -2347,6 +2514,7 @@ mod tests {
                 storage_free_bytes: Some(1_000_000_000),
             }),
             placements: Vec::new(),
+            live_clients: Vec::new(),
             node_work: None,
         };
         let body = serde_json::to_vec(&snapshot).expect("snapshot JSON");
@@ -2497,6 +2665,7 @@ mod tests {
     fn live_tv_activity_reservation_handles_escaped_rows_and_checks_owner_identity() {
         let node_id = "\0".repeat(MAX_NODE_ID_BYTES);
         let row = crate::live_tv::LiveTvActivity {
+            client: None,
             stop_id: String::new(),
             channel_number: "\0".repeat(32),
             channel_name: "\0".repeat(256),
@@ -2660,6 +2829,7 @@ mod tests {
             &mut snapshot,
             vec![
                 crate::live_tv::LiveTvActivity {
+                    client: None,
                     stop_id: String::new(),
                     channel_number: "\0".repeat(32),
                     channel_name: "\0".repeat(256),
@@ -2929,6 +3099,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            live_clients: Vec::new(),
             node_work: None,
         })
         .expect("snapshot JSON");
@@ -3406,7 +3577,7 @@ mod tests {
                 .find(|placement| placement.session_id == id)
         };
 
-        PlacementLog::default().placed("placement-log-local", "node-a", "node-a");
+        PlacementLog::default().placed("placement-log-local", "node-a", "node-a", None);
         assert!(
             recorded("placement-log-local").is_none(),
             "nothing to explain"
@@ -3425,7 +3596,7 @@ mod tests {
         });
         // Outside the scope nothing is collected.
         record_remote_placement(RemotePlacementOutcome::GrantRefused, "node-f", "");
-        log.placed("placement-log-remote", "node-b", "node-a");
+        log.placed("placement-log-remote", "node-b", "node-a", Some("Apple TV"));
         let placement = recorded("placement-log-remote").expect("recorded");
         assert_eq!(placement.worker_node_id, "node-b");
         let steps: Vec<_> = placement
@@ -3466,6 +3637,136 @@ mod tests {
     }
 
     #[test]
+    fn a_relayed_live_tv_row_is_named_from_the_ingress_note() {
+        let stop_id = crate::live_tv::live_stop_id("relayed-live-capability");
+        let other = crate::live_tv::live_stop_id("another-live-capability");
+        record_live_client(&stop_id, "Android TV");
+        record_live_client(&stop_id, "Web");
+        record_live_client(&other, "not a device");
+        let notes = recent_live_clients();
+        let mine: Vec<_> = notes
+            .iter()
+            .filter(|note| note.stop_id == stop_id)
+            .collect();
+        assert_eq!(mine.len(), 1, "one note per start");
+        assert_eq!(
+            mine[0].client.as_deref(),
+            Some("Android TV"),
+            "a replay cannot rename the first note"
+        );
+        assert!(
+            notes.iter().all(|note| note.stop_id != other),
+            "a label outside the vocabulary is not kept"
+        );
+
+        let row = |stop: &str, client: Option<&str>| crate::live_tv::LiveTvActivity {
+            client: client.map(str::to_owned),
+            stop_id: stop.to_owned(),
+            channel_number: "7.1".into(),
+            channel_name: "KXTV".into(),
+            user: "ravi".into(),
+            owner_node_id: "node-owner".into(),
+            encoder: "copy".into(),
+            age_seconds: 1,
+            output_height: 1080,
+            state: "playing".into(),
+            delivery: None,
+            programme_title: None,
+            output_service: None,
+        };
+        let mut rows = vec![
+            row(&stop_id, None),
+            row(&other, None),
+            row(&stop_id, Some("Web")),
+        ];
+        join_live_clients(&mut rows, &notes);
+        assert_eq!(rows[0].client.as_deref(), Some("Android TV"));
+        assert_eq!(rows[1].client, None, "no note, no name");
+        assert_eq!(
+            rows[2].client.as_deref(),
+            Some("Web"),
+            "the owner's own label stands"
+        );
+
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_live_clients(&mut snapshot, notes);
+        assert!(snapshot
+            .live_clients
+            .iter()
+            .any(|note| note.stop_id == stop_id));
+        assert!(snapshot_is_bounded(&snapshot, "node-a"));
+        let wire = serde_json::to_value(&snapshot).expect("snapshot");
+        let back: ActivitySnapshot = serde_json::from_value(wire).expect("round trip");
+        assert_eq!(back.live_clients, snapshot.live_clients);
+        let forged = serde_json::json!({"stop_id": stop_id, "client": "<b>evil</b>"});
+        let parsed: LiveClientNote = serde_json::from_value(forged).expect("still parses");
+        assert_eq!(
+            parsed.client, None,
+            "a peer's label outside the vocabulary is dropped"
+        );
+
+        forget_live_client(&stop_id);
+        assert!(recent_live_clients()
+            .iter()
+            .all(|note| note.stop_id != stop_id));
+    }
+
+    #[test]
+    fn a_peer_placed_row_is_named_from_the_ingress_placement() {
+        let id = crate::transcode::session_log_id("client-join-test");
+        record_stream_placement("client-join-test", "node-w", Vec::new(), Some("Apple TV"));
+        let recorded = recent_stream_placements()
+            .into_iter()
+            .find(|placement| placement.session_id == id)
+            .expect("recorded");
+        assert_eq!(recorded.client.as_deref(), Some("Apple TV"));
+        let remote = ActivityRoute {
+            via: Some(ActivityVia::RemotePlacement),
+            ..ActivityRoute::default()
+        };
+
+        let mut viewer = DeliveryViewer::default();
+        join_stream_client(&mut viewer, &remote, Some(&id), "node-other", [&recorded]);
+        assert_eq!(viewer.client, None, "another worker's row is not named");
+        join_stream_client(&mut viewer, &remote, Some(&id), "node-w", [&recorded]);
+        assert_eq!(viewer.client.as_deref(), Some("Apple TV"));
+
+        let mut own = DeliveryViewer {
+            client: Some("Web".into()),
+            ..DeliveryViewer::default()
+        };
+        join_stream_client(&mut own, &remote, Some(&id), "node-w", [&recorded]);
+        assert_eq!(
+            own.client.as_deref(),
+            Some("Web"),
+            "a worker's own label stands"
+        );
+
+        let takeover = ActivityRoute {
+            via: Some(ActivityVia::Takeover),
+            ..ActivityRoute::default()
+        };
+        let mut successor = DeliveryViewer::default();
+        join_stream_client(&mut successor, &takeover, Some(&id), "node-w", [&recorded]);
+        assert_eq!(
+            successor.client, None,
+            "a takeover is not named from the old placement"
+        );
+
+        let wire = serde_json::json!({"session_id": id, "worker_node_id": "node-w",
+            "attempts": [], "client": "<b>evil</b>"});
+        let peer: StreamPlacement = serde_json::from_value(wire).expect("peer placement");
+        assert_eq!(
+            peer.client, None,
+            "a label outside the vocabulary is dropped"
+        );
+        let old: StreamPlacement = serde_json::from_value(serde_json::json!({
+            "session_id": id, "worker_node_id": "node-w", "attempts": []}))
+        .expect("a peer that predates the field");
+        assert_eq!(old.client, None);
+    }
+
+    #[test]
     fn stream_placements_are_bounded_and_join_only_their_worker() {
         let id = crate::transcode::session_log_id("capability-route-test");
         let long = "x".repeat(400);
@@ -3474,7 +3775,7 @@ mod tests {
                 placement_attempt(&format!("node-{index}"), "admission_refused", Some(&long))
             })
             .collect();
-        record_stream_placement("capability-route-test", "node-11", attempts);
+        record_stream_placement("capability-route-test", "node-11", attempts, Some("Web"));
         let recorded = recent_stream_placements()
             .into_iter()
             .find(|placement| placement.session_id == id)

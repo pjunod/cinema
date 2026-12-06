@@ -7053,7 +7053,12 @@ async fn create_with_purpose_attempt(
         return Err(last_error
             .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
     };
-    placement_log.placed(&info.session_id, &owner_node_id, &state.node_id);
+    placement_log.placed(
+        &info.session_id,
+        &owner_node_id,
+        &state.node_id,
+        crate::delivery::client_label(&headers),
+    );
     #[cfg(target_os = "linux")]
     let adaptive_selected = adaptive_selection.is_some();
     #[cfg(not(target_os = "linux"))]

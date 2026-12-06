@@ -99,7 +99,18 @@ pub(crate) async fn activity_summary(state: &AppState) -> Result<serde_json::Val
         std::iter::once(state.node_id.clone()).chain(members),
         &roots,
     );
+    // When this node next looks for new files to analyze, by the scheduler's
+    // own rule; `next_ms` is null while the pass is paused.
+    let (every_mins, last) = state.jobs.analysis_discovery().await;
+    let now_secs = now_ms.div_euclid(1000);
+    let discovery = serde_json::json!({
+        "every_mins": every_mins,
+        "last_ms": last.map(|secs| secs.saturating_mul(1000)),
+        "next_ms": crate::schedule::next_due(now_secs, last, every_mins)
+            .map(|secs| secs.saturating_mul(1000)),
+    });
     if let Some(object) = value.as_object_mut() {
+        object.insert("discovery".to_owned(), discovery);
         object.insert("source_capacity".to_owned(), source_capacity);
         object.insert(
             "source_io_holders".to_owned(),
