@@ -749,6 +749,9 @@ class Controller internal constructor(
     /** This session's HDR10+ metadata row; null for any other title, and between sessions. */
     var hdr10plus: tv.plurx.app.data.Hdr10PlusTexts? by mutableStateOf(null)
         private set
+    /** The server-reported delivered audio of this session; null when it sent none. */
+    var deliveredAudio: tv.plurx.app.data.DeliveredAudio? by mutableStateOf(null)
+        private set
 
     var deliveredRange: String? by mutableStateOf(plan.deliveredDynamicRange)
         private set
@@ -2460,6 +2463,7 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         enhancement = null
         hdr10plus = null
+        deliveredAudio = null
         if (!playbackControlBootstrapFence.isActive()) return
         playbackTelemetry.cancelPending()
         playbackControlBootstrapFence.release()
@@ -3471,6 +3475,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         hdr10plus = null
+        deliveredAudio = null
         enhancement = if (restoreDirectEnhancement) {
             directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement)
         } else null
@@ -3678,6 +3683,7 @@ class Controller internal constructor(
         // there anyway because no effective-processing report can arrive.
         enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(hls.enhancement)
         hdr10plus = tv.plurx.app.data.Hdr10PlusTexts.fromJson(hls.hdr10plus)
+        deliveredAudio = tv.plurx.app.data.DeliveredAudio.fromJson(hls.delivered_audio)
         val bootstrap = hls.control
         if (bootstrap == null || !bootstrap.isValid) {
             return
@@ -3764,6 +3770,7 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         enhancement = null
         hdr10plus = null
+        deliveredAudio = null
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
@@ -5018,6 +5025,7 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         enhancement = null
         hdr10plus = null
+        deliveredAudio = null
         playbackTelemetry.cancelPending()
         val attached = mediaMutationEpoch
         if (refusal != null && refusal.source == SurfaceSources.MEDIA_OWNER_LOST_410) {
@@ -5425,6 +5433,7 @@ class Controller internal constructor(
         val deliveredDolbyVisionProfile: Int?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
         val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
+        val deliveredAudio: tv.plurx.app.data.DeliveredAudio?,
         val encoder: String?,
         val sessionStatus: PlaybackSessionStatus?,
         val sessionStatusObservedAtMs: Long?,
@@ -6068,6 +6077,7 @@ class Controller internal constructor(
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
             enhancement = enhancement,
             hdr10plus = hdr10plus,
+            deliveredAudio = deliveredAudio,
             encoder = encoder,
             sessionStatus = sessionStatus,
             sessionStatusObservedAtMs = sessionStatusObservedAtMs,
@@ -6148,6 +6158,7 @@ class Controller internal constructor(
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(action.enhancement)
             // A prepare action carries no HDR10+ row; the predecessor's is not this one's.
             hdr10plus = null
+            deliveredAudio = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
         }
@@ -6312,6 +6323,7 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         enhancement = predecessor.enhancement
         hdr10plus = predecessor.hdr10plus
+        deliveredAudio = predecessor.deliveredAudio
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
         encoder = predecessor.encoder
