@@ -591,6 +591,36 @@ class LandCase(LandFixture):
                 self.assertIn(expected, err.getvalue())
                 self.assertNotIn("sekrit-token", err.getvalue())
 
+    # -- a moved main (AGENTS.md "Landing on main": test once, land the tested head) --
+
+    def test_a_green_head_lands_unchanged_over_a_moved_main_and_says_no_re_merge_is_needed(self):
+        self.repo.write("other.txt", "someone else landed\n")
+        self.repo.commit("chore: main moved")
+        self.repo.write("more.txt", "and again\n")
+        main = self.repo.commit("chore: main moved again")
+        forge = self.forge()
+        sha = self.land(forge)
+        self.assertEqual(forge.merges[0][1], self.head, "the reviewed head itself lands, not a re-merge")
+        self.assertEqual(self.repo.git("rev-parse", f"{sha}^1"), main)
+        note = self.said[0]
+        self.assertIn(f"main {main[:9]} is 2 commits past #7's base", note)
+        self.assertIn("no re-merge and no new lane", note)
+
+    def test_a_head_that_already_contains_main_gets_no_note(self):
+        self.assertIsNone(landing.main_moved_note(self.repo.root, 7, self.repo.git("rev-parse", "main"),
+                                                  self.head))
+        self.land(self.forge())
+        self.assertFalse(any("past #7's base" in line for line in self.said))
+
+    def test_a_conflict_says_to_merge_main_once_and_request_the_lane_once(self):
+        head = self.repo.branch("claude/conflict", "fix(thing): edit the readme", {"README.md": "theirs\n"})
+        self.repo.write("README.md", "ours\n")
+        self.repo.commit("chore: main moved")
+        forge = self.forge("fix(thing): edit the readme", head, change={"mergeable": False})
+        why = self.refused(forge, head, kind=landing.LandConflict)
+        self.assertIn("merge main into the branch once", why)
+        self.assertIn("request the lane once on the new head", why)
+
 
 class BatchForge(FakeForge):
     """A forge whose member head carries ci-fleet's batch status (docs/ci/REQUESTED-LANE.md, "Batches").

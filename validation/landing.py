@@ -15,6 +15,10 @@ Two entry points share one definition of a landing message:
   not passed the lane's promotion gate, or whose merge tree it cannot build;
   resolves every line in the tree the merge will produce; merges with the
   message the retired merge train used; then reads the landed commit back.
+  It never asks the head to contain current `main`: the gate qualifies the head,
+  a clean merge of it lands, and a moved `main` is only reported, never a reason
+  to re-merge or rerun (AGENTS.md "Landing on main"). Only the exact-tree
+  `--source-gate-run` binds the current `main`.
 * `python3 -m validation.landing check` runs on every push to `main`
   (`.forgejo/workflows/landing-check.yml`) and fails, naming the pull request,
   when a landing lacks the lines its description carries. It is the same
@@ -304,6 +308,26 @@ def merge_tree(root: Path, main: str, head: str) -> tuple[str | None, bool]:
     return classic_merge_tree(root, main, head), False
 
 
+def main_moved_note(root: Path, number: int, main: str, head: str) -> str | None:
+    """What to tell a session landing a head that `main` has moved past; None when it has not.
+
+    The gate qualifies the head, and a clean merge of a green head lands as it is: a
+    moved `main` is no reason to merge it in or to run the lane again (AGENTS.md,
+    "Landing on main"). Saying so here, where every landing passes, is what stops the
+    habit of re-merging green pull requests.
+    """
+
+    try:
+        behind = int(_git(root, "rev-list", "--count", f"{head}..{main}").strip() or 0)
+    except (HistoryError, ValueError):
+        return None
+    if behind == 0:
+        return None
+    return (f"{TARGET} {main[:9]} is {behind} commit{'s' if behind != 1 else ''} past #{number}'s base "
+            f"and merges cleanly with {head[:9]}: the head's gate stands, so no re-merge and no new lane "
+            f"(AGENTS.md \"Landing on main\")")
+
+
 # -- the message ---------------------------------------------------------------------
 
 
@@ -533,7 +557,8 @@ def prepare(forge, pull: dict, number: int, head: str, root: Path,
     if fetched_head != head:
         raise LandRefused(f"#{number} fetched as {fetched_head}, not the --head {head}; it was pushed to "
                           f"while landing")
-    remedy = f"merge {TARGET} into the branch, push, and run again with the new head"
+    remedy = (f"merge {TARGET} into the branch once, push, request the lane once on the new head, "
+              f"and run again with it")
     tree, proven = merge_tree(root, main_sha, head)
     if tree is None and (proven or pull.get("mergeable") is False):
         raise LandConflict(f"#{number} conflicts with {TARGET} {main_sha[:9]} (no clean merge of "
@@ -605,6 +630,9 @@ def land(forge, number: int, head: str, root: Path = REPO_ROOT, *,
     fetch_commit = fetch_commit or (lambda sha: forge.fetch_commit(root, sha))
     pull = forge.pull(number)
     subject, message, trailers, main_sha = prepare(forge, pull, number, head, root, fetch, untested, say, source_gate_run=source_gate_run)
+    moved = main_moved_note(root, number, main_sha, head)
+    if moved:
+        say(moved)
     say(subject)
     for line in trailers:
         say(line)
