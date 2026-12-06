@@ -124,8 +124,9 @@ and its integration. It replaces the member's solo run and is never a second
 run after a green solo gate, which would be the rerun the test-once rule
 forbids. Batching is conditional. ci-fleet runs a request solo when the
 controller is off or tripped, when no batch of two forms before its queue
-limit, when the request changes the lane's own workflow or `validation/`, or
-when it is the last member of a red batch that split. A solo pass has no
+limit, when the request touches one of ci-fleet's `solo_paths` (the lane's
+own code), or when it is the last member of a red batch that split
+(`cifleet/lane_batch.py` lists every case). A solo pass has no
 merge-result coverage, and sessions never merge `main` just to get it.
 
 ## Known costs

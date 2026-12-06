@@ -112,8 +112,8 @@ once in the 79 landings of 2026-12-01..06 (#2194). The review above and the
 red-main rule keep it small. Testing the merge result itself belongs to the
 landing path, not to sessions. That is ci-fleet's batch lane: when it batches
 a request, the one run builds the head merged with the `main` the batch
-started from (REQUESTED-LANE.md, "Batches"). Batching is conditional and
-currently runs requests solo.
+started from (REQUESTED-LANE.md, "Batches"). Batching is conditional, and a
+solo pass has no merge-result coverage.
 
 A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
