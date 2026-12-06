@@ -126,6 +126,35 @@ function libraryChannelDropOrphanStage(){
   const stage=document.getElementById("lc-stage");
   if(stage&&!(typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage===stage))stage.remove();
 }
+// A row's More menu closes when the viewer clicks elsewhere or presses Esc.
+document.addEventListener("click",event=>{
+  for(const open of document.querySelectorAll(".lc-more[open]"))if(!(event.target instanceof Node&&open.contains(event.target)))open.removeAttribute("open");
+});
+document.addEventListener("keydown",event=>{
+  if(event.key!=="Escape")return;
+  const open=document.querySelector(".lc-more[open]");if(!open)return;
+  open.removeAttribute("open");open.querySelector("summary")?.focus();
+});
+// One flat row per channel: its name, what is on and until when, what is
+// next, and the two ways to watch. Owner tools sit behind More so the row
+// reads as a schedule, not a toolbar.
+function lcChannelRowHtml(channel,picked){
+  const id=esc(channel.id),now=lcNowFor(channel),next=channel.next;
+  const watchable=now&&channel.enabled;
+  const select=channel.can_edit?`<input type="checkbox" class="lc-select" ${picked?'checked':''} onchange="toggleLibraryChannelSelected('${id}',this.checked)" aria-label="Select ${esc(channel.name)}">`:'<span class="lc-select-gap"></span>';
+  const nowLine=now?`<span class="lc-on-now">On now</span>${esc(now.title)}<span class="lc-row-time">until ${lcTime(now.ends_at_ms)}</span>`
+    :`<span class="muted">${channel.enabled?"No schedule yet":"Off"}</span>`;
+  const nextLine=next?`Next ${lcTime(next.starts_at_ms)} · ${esc(next.title)}`:"";
+  const more=channel.can_edit?`<details class="lc-more"><summary aria-label="More for ${esc(channel.name)}">More</summary><div class="lc-more-menu">`
+    +`<button onclick="openLibraryChannelEditor('${id}')">Edit</button>`
+    +(now?`<button onclick="rebuildLibraryChannel('${id}',${channel.revision},'next_programme',false)">Apply edits after this programme</button><button onclick="rebuildLibraryChannel('${id}',${channel.revision},'next_rotation',true)">Reshuffle next rotation</button>`:"")
+    +`<button class="lc-delete" onclick="deleteLibraryChannelFromList('${id}')">Delete</button></div></details>`:"";
+  return `<li class="lc-row${picked?' lc-picked':''}">${select}`
+    +`<div class="lc-row-main"><div class="lc-row-name"><h2>${esc(channel.name)}</h2>`
+    +`<button class="lc-fav${channel.favourite?' on':''}" onclick="toggleLibraryChannelFavourite('${id}',${!channel.favourite})" aria-pressed="${channel.favourite?'true':'false'}" aria-label="${channel.favourite?'Unfavourite':'Favourite'} ${esc(channel.name)}" title="${channel.favourite?'Unfavourite':'Favourite'}">${channel.favourite?'★':'☆'}</button></div>`
+    +`<div class="lc-row-now">${nowLine}</div>${nextLine?`<div class="lc-row-next">${nextLine}</div>`:""}</div>`
+    +`<div class="lc-row-actions">${watchable?`<button class="primary" onclick="libraryChannelTune('${id}')">Tune in</button><button class="ghost" onclick="libraryChannelWatchProgramme('${id}',${now.file_id},${now.item_id})">From start</button>`:""}${more}</div></li>`;
+}
 // One flat line per programme: when it runs, what it is, which channel and
 // how long. The programme airing now is marked from the server's own answer
 // (each channel's `now`), not this device's clock; the rest read as the schedule.
@@ -156,18 +185,10 @@ function libraryChannelsPaintMain(main){
   const deletable=channels.filter(channel=>channel.can_edit);
   if(LIBRARY_CHANNELS.selected)for(const id of [...LIBRARY_CHANNELS.selected])if(!deletable.some(channel=>channel.id===id))LIBRARY_CHANNELS.selected.delete(id);
   const pickedCount=LIBRARY_CHANNELS.selected?LIBRARY_CHANNELS.selected.size:0;
-  const bulk=deletable.length?`<div class="lc-bulk"><label><input type="checkbox" ${pickedCount&&pickedCount===deletable.length?'checked':''} onchange="selectAllLibraryChannels(this.checked)"> Select all${deletable.length<channels.length?' you can edit':''}</label>${LIBRARY_CHANNELS.deleting?'<span class="muted">Deleting…</span>':pickedCount?`<span class="muted">${pickedCount} selected</span><button class="danger sm" onclick="deleteSelectedLibraryChannels()">Delete selected</button><button class="ghost sm" onclick="selectAllLibraryChannels(false)">Clear</button>`:''}</div>`:"";
-  const cards=channels.map(channel=>{
-    const now=lcNowFor(channel),next=channel.next;
-    const picked=!!(LIBRARY_CHANNELS.selected&&LIBRARY_CHANNELS.selected.has(channel.id));
-    return `<article class="card lc-card${picked?' lc-picked':''}"><div class="row">${channel.can_edit?`<input type="checkbox" class="lc-select" ${picked?'checked':''} onchange="toggleLibraryChannelSelected('${esc(channel.id)}',this.checked)" aria-label="Select ${esc(channel.name)}">`:''}<span class="pill">LIBRARY</span>${channel.favourite?'<span title="Favourite">★</span>':''}<span class="spacer"></span><button class="ghost sm" onclick="toggleLibraryChannelFavourite('${esc(channel.id)}',${!channel.favourite})">${channel.favourite?'Unfavourite':'Favourite'}</button></div>
-      <h2>${esc(channel.name)}</h2><div class="lc-now">${esc(now?now.title:"No schedule yet")}</div>
-      <div class="lc-time">${now?`${lcTime(now.starts_at_ms)}–${lcTime(now.ends_at_ms)}`:"Preview or edit the selection"}</div>
-      <div class="lc-next">${next?`Next: ${esc(next.title)} · ${lcTime(next.starts_at_ms)}`:""}</div>
-      <div class="lc-actions">${now&&channel.enabled?`<button class="primary" onclick="libraryChannelTune('${esc(channel.id)}')">Tune in</button><button class="ghost" onclick="libraryChannelWatchProgramme('${esc(channel.id)}',${now.file_id},${now.item_id})">Watch from start</button>`:""}${channel.can_edit?`<button class="ghost" onclick="openLibraryChannelEditor('${esc(channel.id)}')">Edit</button>${now?`<button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_programme',false)">Apply after this programme</button><button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_rotation',true)">Reshuffle next rotation</button>`:""}<button class="ghost lc-delete" onclick="deleteLibraryChannelFromList('${esc(channel.id)}')">Delete</button>`:""}</div></article>`;
-  }).join("");
+  const bulk=deletable.length?`<div class="lc-bulk"><label class="lc-check"><input type="checkbox" ${pickedCount&&pickedCount===deletable.length?'checked':''} onchange="selectAllLibraryChannels(this.checked)"><span>Select all${deletable.length<channels.length?' you can edit':''}</span></label>${LIBRARY_CHANNELS.deleting?'<span class="muted">Deleting…</span>':pickedCount?`<span class="muted">${pickedCount} selected</span><button class="danger sm" onclick="deleteSelectedLibraryChannels()">Delete selected</button><button class="ghost sm" onclick="selectAllLibraryChannels(false)">Clear</button>`:''}</div>`:"";
+  const cards=channels.map(channel=>lcChannelRowHtml(channel,!!(LIBRARY_CHANNELS.selected&&LIBRARY_CHANNELS.selected.has(channel.id)))).join("");
   const guide=lcGuideHtml(channels,LIBRARY_CHANNELS.guide||[]);
-  main.innerHTML=`${setHead("Library channels","What is on now and what follows. Channel viewing does not change watch history.",tools)}${bulk}<div class="lc-grid">${cards}</div><h2 class="section">Guide</h2><ol class="lc-guide">${guide||'<li class="empty">No scheduled programmes.</li>'}</ol>`;
+  main.innerHTML=`${setHead("Library channels","What is on now and what follows. Channel viewing does not change watch history.",tools)}${bulk}<ul class="lc-list">${cards}</ul><h2 class="section">Guide</h2><ol class="lc-guide">${guide||'<li class="empty">No scheduled programmes.</li>'}</ol>`;
 }
 async function toggleLibraryChannelManagement(){LIBRARY_CHANNELS.management=!LIBRARY_CHANNELS.management;await viewLibraryChannels(PAGE_RENDER_GENERATION);}
 

@@ -55,7 +55,7 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
   });
   try{
     await page.goto("http://watch.test/#/library-channels");
-    await page.waitForFunction(()=>document.querySelector(".lc-card"));
+    await page.waitForFunction(()=>document.querySelector(".lc-row"));
     await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
     await page.waitForFunction(()=>WATCH?.channel&&document.getElementById("modal").classList.contains("open"));
     let s=await state();
