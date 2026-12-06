@@ -5655,8 +5655,10 @@ assert.equal(context.ACT_TIMER, null);
             value = values[0]
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
+            declaration = "    runs-on: " + value
             if (value == "${{ fromJSON(matrix.runs_on) }}"
-                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch(declaration)
+                    or runner_fleet_module.REQUESTED_WEB_RUNS_ON.fullmatch(declaration)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
@@ -5684,9 +5686,12 @@ assert.equal(context.ACT_TIMER, null);
                     continue
                 header = block.split("    steps:\n", 1)[0]
                 with self.subTest(job=where):
-                    # A matrix or reordered selector would hide the job from
-                    # the rest of this test's reader.
-                    self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
+                    if (relative, name) == (".forgejo/workflows/main-fast-lane.yml", "web_compile"):
+                        self.assertEqual([(*general, "high-cpu"), general], selected)
+                    else:
+                        # A matrix or reordered selector would hide the job
+                        # from the rest of this test's reader.
+                        self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
                     if (relative, name) in outside:
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")

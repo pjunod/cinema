@@ -42,6 +42,11 @@ RUST_PARTITION_RUNS_ON = re.compile(
     r" \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
 
+REQUESTED_WEB_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.lane_requested"
+    r" == 'true' && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
+
 
 def load_roster(source: str | Path) -> dict:
     """Parse runner-fleet.toml from a path or from its text."""
@@ -74,7 +79,7 @@ def rostered_runners(roster: dict) -> tuple[tuple[str, frozenset[str]], ...]:
 
 
 def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
-    """Read literal labels, matrix label arrays and the bounded Rust selector."""
+    """Read literal labels, matrix label arrays and the reviewed conditional selectors."""
     direct = [
         tuple(part.strip().strip("\"'") for part in literal.split(","))
         for literal in re.findall(r"(?m)^ +runs-on: \[([^]]+)\]$", block)
@@ -83,9 +88,13 @@ def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
         tuple(json.loads(literal))
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
-    rust = [tuple(json.loads(literal))
-            for branches in RUST_PARTITION_RUNS_ON.findall(block) for literal in branches]
-    return direct + matrix + rust
+    conditional = [
+        tuple(json.loads(literal))
+        for selector in (RUST_PARTITION_RUNS_ON, REQUESTED_WEB_RUNS_ON)
+        for branches in selector.findall(block)
+        for literal in branches
+    ]
+    return direct + matrix + conditional
 
 
 def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:

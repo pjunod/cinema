@@ -34,7 +34,7 @@ LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a707
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
 # Exact reviewed producers before and after the requested-web placement change.
 GENERAL_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-REQUEST_JOB_SHA256 = '143efa1715a0918635307e0f77bf259528bb9d97c2948bf06293eb72d4a9fae2'
+REQUEST_JOB_SHA256 = '999db290ee3c1d13979859e9f1217294fc90dacbae670ed567f2a4268fb13347'
 CURRENT_JOB_SHA256 = REQUEST_JOB_SHA256
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
