@@ -70,9 +70,50 @@ requested heads together as one `lane-batch/` pull request; a member's verdict
 then arrives as a `Main promotion gate (batch)` status that `scripts/land`
 verifies (REQUESTED-LANE.md, "Batches"). Nothing changes for a session.
 
-When `main` moves, review the merge result. Keep the reviewed green PR head
-and reuse passing tests when the code and test inputs they cover are unchanged.
-Rerun only the checks affected by integration changes.
+**Test once, then land the tested head.** The `Main promotion gate`
+qualifies the reviewed PR head. That head lands as it is: `scripts/land`
+merges it into whatever `main` is at landing time and checks the merge for
+conflicts. A moved `main` is never, on its own, a reason to merge `main` into
+the PR or to request the lane again. Merge `main` into a PR only in these
+cases:
+
+- `scripts/land` reports a conflict. Merge `main` once, resolve the conflict,
+  push, and request the lane once on the new head. Receipts adopt the unit
+  passes (Rust, Python, Node) whose inputs the resolution left unchanged; the
+  cheap jobs run again (docs/ci/CI-THROUGHPUT.md).
+- Reading what `main` changed shows that it interacts with this PR. Examples:
+  `main` renamed or removed something the PR uses, or changed what the PR's
+  tests assert. `scripts/land` prints how far `main` is past the head's base.
+  Look at those commits against the PR's scope. That look is the review of
+  the merge result. It costs no run, and only a real interaction calls for a
+  merge and one lane.
+- The head is red because of a defect already fixed on `main`, or it needs a
+  CI change that has landed there. The lane runs the workflow and
+  `validation/` from the PR's own tree, so a CI change reaches a PR only
+  through a merge.
+- You are using an exact-tree proof. Three paths bind the `main` they ran
+  against and require it in the head: `scripts/land --source-gate-run`, an
+  effort's `ci.yml` qualification and `publish-qualified-main`. A moved `main`
+  voids those, and only those
+  ([DEVELOPMENT_PIPELINE.md §5](docs/DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
+
+Integrate when you land, not while the PR waits on something else (a
+review, a benchmark, a host). Each early merge costs another lane. Merging
+`main` into a green PR also copies any breakage on `main` into it: #2194
+reached #2192 and #2195 that way. If your landing turns `main` red, fix or
+revert it before anything else. Other sessions merge the fix only when their
+own head is red from it.
+
+A solo gate builds the PR head alone, and `scripts/land` checks the merge
+only for conflicts and its `Regression-Test:` lines. A semantic break with no
+textual conflict can therefore land: one PR renames a function while another
+adds a call to it. That is the accepted cost of testing once. It happened
+once in the 79 landings of 2026-12-01..06 (#2194). The review above and the
+red-main rule keep it small. Testing the merge result itself belongs to the
+landing path, not to sessions. That is ci-fleet's batch lane: when it batches
+a request, the one run builds the head merged with the `main` the batch
+started from (REQUESTED-LANE.md, "Batches"). Batching is conditional, and a
+solo pass has no merge-result coverage.
 
 A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
@@ -283,8 +324,11 @@ the merge base's. The plan and the slice order are in
 - When the effort is complete, freeze task merges, merge current `main` into
   the effort, and open `effort/<project>` into `main`.
 - Merge only after `Main promotion gate` passes on the reviewed PR head and
-  the qualification receipt exists. If `main` or the effort moves, review the
-  merge result and qualify only the code affected by the change.
+  the qualification receipt exists. The receipt is an exact-tree proof: it
+  binds the `main` it ran against, so a moved `main` voids it
+  (DEVELOPMENT_PIPELINE.md §5). The test-once rule in "Landing on main"
+  governs everything else. A moved effort head is a new head and needs its own
+  gate.
 
 **The one bounded exception.** A multi-task project may branch each task from
 `main` and merge it there instead, when its implementation plan says so *and*

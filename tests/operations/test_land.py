@@ -591,6 +591,64 @@ class LandCase(LandFixture):
                 self.assertIn(expected, err.getvalue())
                 self.assertNotIn("sekrit-token", err.getvalue())
 
+    # -- a moved main (AGENTS.md "Landing on main": test once, land the tested head) --
+
+    def notes(self) -> list[str]:
+        return [line for line in self.said if "past #7's base" in line]
+
+    def test_a_green_head_lands_over_a_moved_main_and_is_told_no_re_merge_is_needed(self):
+        self.repo.write("other.txt", "someone else landed\n")
+        self.repo.commit("chore: main moved")
+        self.repo.write("more.txt", "and again\n")
+        main = self.repo.commit("chore: main moved again")
+        sha = self.land(self.forge())
+        self.assertEqual(self.repo.git("rev-parse", f"{sha}^1", f"{sha}^2").split(), [main, self.head],
+                         "the landing merges the reviewed head itself onto the moved main")
+        [note] = self.notes()
+        self.assertIn(f"main {main[:9]} is 2 commits past #7's base", note)
+        self.assertIn("needs no re-merge and no new lane", note)
+        self.assertIn(f"git log {self.head[:9]}..{main[:9]}", note)
+
+    def test_only_the_commits_main_gained_since_the_head_last_merged_it_are_counted(self):
+        self.repo.write("other.txt", "first\n")
+        self.repo.commit("chore: main moved")
+        self.repo.git("checkout", "-q", "claude/the-fix")
+        self.repo.git("merge", "-q", "--no-ff", "main", "-m", "Merge main into the fix")
+        head = self.repo.git("rev-parse", "HEAD")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("later.txt", "later\n")
+        main = self.repo.commit("chore: main moved after the merge")
+        self.land(self.forge(head=head), head)
+        [note] = self.notes()
+        self.assertIn(f"main {main[:9]} is 1 commit past #7's base", note)
+
+    def test_a_head_that_already_contains_main_gets_no_note(self):
+        self.assertIsNone(landing.main_moved_note(self.repo.root, 7, self.repo.git("rev-parse", "main"),
+                                                  self.head))
+        self.land(self.forge())
+        self.assertEqual(self.notes(), [])
+
+    def test_the_note_never_claims_the_gate_passed_and_an_untested_landing_still_warns(self):
+        self.repo.write("other.txt", "someone else landed\n")
+        self.repo.commit("chore: main moved")
+        self.land(self.forge(gate="failure"), untested="Paul ordered it: outage")
+        [note] = self.notes()
+        self.assertNotIn("stands", note)
+        self.assertTrue(any(line.startswith("WARNING: LANDING AN UNTESTED HEAD") for line in self.said))
+
+    def test_a_git_failure_reading_main_leaves_the_landing_alone(self):
+        with mock.patch.object(landing, "_git", side_effect=landing.HistoryError("bad object")):
+            self.assertIsNone(landing.main_moved_note(self.repo.root, 7, "a" * 40, self.head))
+
+    def test_a_conflict_says_to_merge_main_once_and_request_the_lane_once(self):
+        head = self.repo.branch("claude/conflict", "fix(thing): edit the readme", {"README.md": "theirs\n"})
+        self.repo.write("README.md", "ours\n")
+        self.repo.commit("chore: main moved")
+        forge = self.forge("fix(thing): edit the readme", head, change={"mergeable": False})
+        why = self.refused(forge, head, kind=landing.LandConflict)
+        self.assertIn("merge main into the branch once", why)
+        self.assertIn("request the lane once on the new head", why)
+
 
 class BatchForge(FakeForge):
     """A forge whose member head carries ci-fleet's batch status (docs/ci/REQUESTED-LANE.md, "Batches").
