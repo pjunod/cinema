@@ -363,7 +363,16 @@ async fn a_legacy_remote_start_plans_from_authority() {
 // ---- D3d: the catalog reads the create's plan, a peer's reads its view ----
 
 /// A node on a store with one probed source; its applied view is that store's.
+///
+/// A daemon measures its FFmpeg once at startup (`has_dovi_rpu`, the captured
+/// executable and engine) before it answers any create, and every catalog
+/// reads those process-wide captures. The node here is measured the same way
+/// before a test opens a create's budget, so the budget bounds the catalog's
+/// own work and not whichever test in the process happens to pay for the
+/// cold FFmpeg probes and binary hash (lane run 12421: 8.1 s on a loaded
+/// runner, the plan's catalog past its deadline).
 async fn catalog_node() -> (crate::state::AppState, i64) {
+    crate::http::hls::tests::prepare_catalog_test_encoder().await;
     let (store, file) = planned_source().await;
     let root = crate::test_temp_path(format!("plurx-d3d-{}", uuid::Uuid::new_v4()));
     let state = crate::state::AppState::new(
@@ -416,7 +425,6 @@ fn soon() -> tokio::time::Instant {
 /// at the plan's binding (what it did before D3d) is refuted as stale.
 #[tokio::test]
 async fn the_create_catalog_answers_from_the_create_plan_and_reads_nothing() {
-    crate::http::hls::tests::prepare_catalog_test_encoder().await;
     let (state, file) = catalog_node().await;
     let plan = ingress_plan(&state.applied, file)
         .await
