@@ -2359,6 +2359,7 @@ jobs:
           - arch: amd64
             concurrency_group: plurx-package-{0}-amd64
             timeout_minutes: 90
+            compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
             kernel_machine: x86_64
@@ -2367,6 +2368,8 @@ jobs:
           - arch: arm64
             concurrency_group: plurx-apple-silicon-heavy
             timeout_minutes: 150
+            # The native 8-GiB guest needs a serial Cargo job budget for ThinLTO.
+            compile_build_arg: CARGO_BUILD_JOBS=1
             # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
             ready_timeout_seconds: 120
             target: aarch64-unknown-linux-gnu
@@ -2453,6 +2456,13 @@ jobs:
           # Bound its sibling container independently of the runner service.
           docker update --memory 20g --memory-swap 20g --pids-limit 4096 --cpuset-cpus 0-3 --cpu-period 100000 --cpu-quota 400000 "$container"
           test "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.CpusetCpus}} {{.HostConfig.PidsLimit}}' "$container")" = '21474836480 21474836480 400000 100000 0-3 4096'
+      - name: Report ARM package builder memory
+        if: matrix.arch == 'arm64'
+        env:
+          BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: |
+          grep -E '^(MemTotal|SwapTotal):' /proc/meminfo
+          docker inspect --format 'BuildKit memory={{.HostConfig.Memory}} memory-swap={{.HostConfig.MemorySwap}}' "buildx_buildkit_${BUILDER}0"
       - name: Derive the binary-only Bookworm build
         id: binary-build
         run: |
@@ -2471,6 +2481,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=binary-export
           build-args: |
+            ${{ matrix.compile_build_arg }}
             PLURX_BUILD_REF=${{ github.sha }}
             PLURX_BUILD_SHA=${{ github.sha }}
             SOURCE_DATE_EPOCH=${{ steps.binary-build.outputs.source_date_epoch }}
