@@ -24,6 +24,7 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
 RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
+REQUEST_RUNS_ON = [*RUNS_ON, 'high-cpu']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
@@ -31,9 +32,10 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
-# and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+# Exact reviewed producers before and after the requested-web placement change.
+GENERAL_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+REQUEST_JOB_SHA256 = '143efa1715a0918635307e0f77bf259528bb9d97c2948bf06293eb72d4a9fae2'
+CURRENT_JOB_SHA256 = REQUEST_JOB_SHA256
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
@@ -47,6 +49,8 @@ MAKEFILE_SHA256 = '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad2
 # arbitrary older wrapper or a pass under the former Makefile inventory.
 PREDECESSOR_WRAPPER_BLOB = '639abdf4787d1a505743862752d9e1a1f744a466'
 PREDECESSOR_WRAPPER_SHA256 = 'cd9107838332418a6e2e8530a253bda30a2e9f81e4584e537c6c7a30faf5bb76'
+GENERAL_WRAPPER_BLOB = '3f9f8db7d1e9226166a05c298ead2a269264a15f'
+GENERAL_WRAPPER_SHA256 = 'b722d7bebcf19dcec407b9c76f9d10fb954d36b5a14a4c0c73c3805d5bcec24e'
 MAX_CANDIDATES = 16
 MAX_ARTIFACT_PAGES = 4
 REPORTS = Path('.main-preflight-receipts/web-unit')
@@ -83,7 +87,8 @@ def producer(commit, current):
     now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
-    require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
+    require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, GENERAL_JOB_SHA256, CURRENT_JOB_SHA256),
+            'Unknown web command producer')
     require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == CURRENT_JOB_SHA256,
             'Current web command environment/control flow changed')
     # Global env, defaults, permissions and the other producer jobs cannot
@@ -95,13 +100,18 @@ def producer(commit, current):
     if digest != LEGACY_JOB_SHA256:
         old_wrapper = git('rev-parse', commit + ':validation/web_unit_receipts.py')
         current_wrapper = git('rev-parse', current + ':validation/web_unit_receipts.py')
-        predecessor = (digest == CURRENT_JOB_SHA256
-                       and old_wrapper == PREDECESSOR_WRAPPER_BLOB
-                       and hashlib.sha256(subprocess.check_output(
-                           ['git', 'show', commit + ':validation/web_unit_receipts.py'],
-                           timeout=10)).hexdigest() == PREDECESSOR_WRAPPER_SHA256)
-        require(old_wrapper == current_wrapper or predecessor,
-                'Unknown historical web wrapper implementation')
+        if old_wrapper != current_wrapper:
+            known = {
+                PREDECESSOR_WRAPPER_BLOB: PREDECESSOR_WRAPPER_SHA256,
+                GENERAL_WRAPPER_BLOB: GENERAL_WRAPPER_SHA256,
+            }.get(old_wrapper)
+            require(digest == GENERAL_JOB_SHA256 and known is not None
+                    and hashlib.sha256(subprocess.check_output(
+                        ['git', 'show', commit + ':validation/web_unit_receipts.py'],
+                        timeout=10)).hexdigest() == known,
+                    'Unknown historical web wrapper implementation')
+    if digest == REQUEST_JOB_SHA256:
+        return 'wrapped-high-cpu'
     return 'legacy' if digest == LEGACY_JOB_SHA256 else 'wrapped'
 
 
@@ -226,9 +236,10 @@ def authenticate(api, scope, current, current_run, rid, command, node):
     jobs = [job for job in api.pages(f'/actions/runs/{rid}/jobs') if job['name'] == JOB]
     require(len(jobs) == 1, 'Ambiguous web origin job')
     job = jobs[0]
+    runs_on = REQUEST_RUNS_ON if kind == 'wrapped-high-cpu' else RUNS_ON
     require(job['run_id'] == rid and job['repo_id'] == scope['repository']
             and job['attempt'] == 1 and terminal_status(job) == 'success'
-            and job['runs_on'] == RUNS_ON, 'Web origin job did not pass its environment contract')
+            and job['runs_on'] == runs_on, 'Web origin job did not pass its environment contract')
     raw = api.bytes(f"/actions/jobs/{positive(job['id'])}/logs")
     lines = [re.sub(r'^\d{4}-\d\d-\d\dT[^ ]+ ', '', line) for line in raw.decode().splitlines()]
     log = '\n'.join(lines)
@@ -243,7 +254,7 @@ def authenticate(api, scope, current, current_run, rid, command, node):
     # A newer wrapper may have adopted a command; only its own post-execution
     # marker can authenticate that command as a new original pass.
     artifact_proof = {}
-    if kind == 'wrapped':
+    if kind != 'legacy':
         marker = f'WEB-UNIT-ORIGINAL-PASS {command} {commit}'
         require(lines.count(marker) == 1, 'Adopted web wrapper is not original execution evidence')
         artifact_proof = original_report(api, scope, rid, commit, command, node, lines)

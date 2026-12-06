@@ -74,6 +74,11 @@ class WebUnitReceiptTests(unittest.TestCase):
             log = log.replace('🏁  Job succeeded', f'WEB-UNIT-ORIGINAL-PASS suite {commit}\n🏁  Job succeeded')
             with patch.object(web, 'original_report', return_value={}):
                 self.assertEqual(web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')['node'], 'v22.23.4')
+                producer.return_value = 'wrapped-high-cpu'
+                with self.assertRaises(ReceiptError):
+                    web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')
+                job['runs_on'] = web.REQUEST_RUNS_ON
+                self.assertEqual(web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')['node'], 'v22.23.4')
         with patch.object(web, 'git', return_value='  web_compile:\n    run: true\n'), self.assertRaises(ReceiptError):
             web.producer('old', 'current')
 
@@ -91,7 +96,7 @@ class WebUnitReceiptTests(unittest.TestCase):
 
     def test_committed_current_web_producer_and_inventory_are_self_compatible(self):
         current = web.git('rev-parse', 'HEAD')
-        self.assertEqual(web.producer(current, current), 'wrapped')
+        self.assertEqual(web.producer(current, current), 'wrapped-high-cpu')
         inputs = web.unchanged_inputs(current, current)
         self.assertEqual(inputs['original_input_digest'], inputs['current_input_digest'])
         self.assertEqual(inputs['reviewed_transitions'], [])
@@ -105,6 +110,7 @@ class WebUnitReceiptTests(unittest.TestCase):
         pins = patch.multiple(
             web,
             CURRENT_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
+            GENERAL_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
             MAKEFILE_SHA256='a7b767c0bc813c46c2fedd64fe465cc44748fb660f088c78a13e30d9a528440b',
         )
         self.addCleanup(pins.stop)
