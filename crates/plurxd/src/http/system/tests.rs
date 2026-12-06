@@ -329,6 +329,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         receiver_processed: Vec::new(),
                         analysis: Vec::new(),
                         live_tv: vec![crate::live_tv::LiveTvActivity {
+                            client: None,
                             stop_id: String::new(),
                             channel_number: "7.1".into(),
                             channel_name: "Remote TV".into(),
@@ -349,6 +350,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         }],
                         dvr: None,
                         placements: Vec::new(),
+                        live_clients: Vec::new(),
                         node_work: None,
                     },
                 )),

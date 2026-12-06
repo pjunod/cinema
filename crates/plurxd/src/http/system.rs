@@ -5403,6 +5403,13 @@ fn clustered_deliveries(
             &delivery.node_id,
             &placements,
         );
+        super::internal_activity::join_stream_client(
+            &mut delivery.viewer,
+            &delivery.route,
+            delivery.session_id.as_deref(),
+            &delivery.node_id,
+            &placements,
+        );
     }
     out.sort_by(|left, right| {
         right
@@ -5529,13 +5536,18 @@ fn clustered_live_tv(
     mut local: Vec<crate::live_tv::LiveTvActivity>,
     peers: &PeerActivityRead,
 ) -> Vec<crate::live_tv::LiveTvActivity> {
+    // The owner reports a relayed viewer; the node that relayed the start
+    // holds the device. Join them here, where both are in hand.
+    let mut notes = super::internal_activity::recent_live_clients();
     if let PeerActivityRead::Peers(outcomes) = peers {
         for (_, outcome) in outcomes.iter() {
             if let PeerActivityOutcome::Answered(snapshot) = outcome {
                 local.extend(snapshot.live_tv.iter().cloned());
+                notes.extend(snapshot.live_clients.iter().cloned());
             }
         }
     }
+    super::internal_activity::join_live_clients(&mut local, &notes);
     local.sort_by(|left, right| {
         left.owner_node_id
             .cmp(&right.owner_node_id)

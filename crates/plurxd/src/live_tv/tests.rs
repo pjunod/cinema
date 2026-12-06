@@ -423,6 +423,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
             source_serving_generation: 0,
             playback: None,
             split_ingress: true,
+            client: None,
         },
         channel: LiveTvChannel {
             id: "7.1".into(),
@@ -8118,6 +8119,7 @@ fn start_request_with_id(request_id: &str) -> LiveTvStartRequest {
         source_serving_generation: 0,
         playback: None,
         split_ingress: true,
+        client: None,
     }
 }
 
