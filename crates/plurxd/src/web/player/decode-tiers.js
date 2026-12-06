@@ -244,19 +244,26 @@ function browserOutputChannelsCached(){
 }
 try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
-    navigator.mediaDevices.addEventListener("devicechange",()=>{ BROWSER_OUTPUT_CHANNELS=null; });
+    navigator.mediaDevices.addEventListener("devicechange",()=>{
+      BROWSER_OUTPUT_CHANNELS=null;
+      scheduleAudioRouteCheck();
+    });
   }
 }catch(e){}
 // The route claim the server negotiates audio from (AUDIO-RESOLVED-
 // INDEPENDENTLY.md §3.1). A browser decodes every codec it lists itself and
 // never passes a bitstream through, so each decoded codec reaches exactly the
 // output's channel count, and the browser resamples anything it decodes. Only
-// codecs the server's negotiation understands are claimed.
+// codecs the server's negotiation understands are claimed. The evidence is the
+// versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
+// §3.3): decode only, no offload, no passthrough, and no object audio, because
+// MSE renders every codec to PCM.
 function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
   return String(acodec||"").split(",").filter(codec=>["aac","mp3","flac","ac3","eac3"].includes(codec))
-    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000]}));
+    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
+      evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
 }
 function buildPlayCaps(hevc){
   let v=null; try{ v=document.createElement("video"); }catch(e){}
@@ -434,7 +441,10 @@ function capsDocument(c, limits){
     ...(c.dv?{dv_transport:"progressive"}:{}),
     display:{hdr:!!c.hdrDisplay, dolby_vision:dvProfiles.length>0},
     // Absent is the legacy audio contract, so an empty claim is not sent.
-    ...(Array.isArray(c.audioSinks)&&c.audioSinks.length?{audio_sinks:c.audioSinks.slice(0,16)}:{}),
+    // Every sink carries evidence (browserAudioSinks), so the claim is the
+    // versioned one; the server refuses evidence without the version.
+    ...(Array.isArray(c.audioSinks)&&c.audioSinks.length
+      ?{audio_sinks:c.audioSinks.slice(0,16),audio_sink_version:2}:{}),
     ...(c.maxheight?{max_height:c.maxheight}:{}),
     // The identity is the MAP KEY in localStorage, so the entries have to be
     // rebuilt with it inlined — the obvious `Object.values()` would send a
@@ -1541,6 +1551,58 @@ function restartPendingPlaybackOpen(p,reason,reopenPositionSec=null){
   play(p.fileId,p.title||"",Math.round(position*1000),p.knownDur||0,p.meta);
   return true;
 }
+// An output-route change (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5). The browser
+// reports `devicechange` in bursts (a Bluetooth or HDMI sink announces itself
+// several times), so the claim is read once the devices have been quiet for a
+// second, and a reopen happens only when the canonical claim differs from the
+// one the running session was opened with (its caps snapshot). The decision is
+// PlaybackPolicy.audioRouteReopenAction; this is only its state and timer.
+const AUDIO_ROUTE_QUIET_MS=1000;
+let AUDIO_ROUTE_TIMER=null;
+function scheduleAudioRouteCheck(){
+  if(AUDIO_ROUTE_TIMER!==null) clearTimeout(AUDIO_ROUTE_TIMER);
+  AUDIO_ROUTE_TIMER=setTimeout(()=>{
+    AUDIO_ROUTE_TIMER=null;
+    if(typeof PLAYER!=="undefined"&&PLAYER) checkAudioRoute(PLAYER);
+  },AUDIO_ROUTE_QUIET_MS);
+}
+// At most one route reopen is in flight per player; when it settles the claims
+// are compared again. A refused reopen is not retried for the same session and
+// claim. The successor carries the new claim, keeps position and the selected
+// tracks, and the incumbent retires only once it has started.
+async function checkAudioRoute(p){
+  if(!p||PLAYER!==p) return false;
+  const state=p.audioRoute||(p.audioRoute={inFlight:false,refused:null});
+  const current=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
+  const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
+  const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
+  const decision=PlaybackPolicy.audioRouteReopenAction({pendingOpen,sessionId,method:p.method,
+    copyHls:!!p.copyHls,installedSinks:incumbent&&incumbent.audio_sinks,currentSinks:current,
+    inFlight:state.inFlight,refused:state.refused});
+  if(decision.action==="restart_open") return restartPendingPlaybackOpen(p,"audio-route");
+  if(decision.action!=="reopen") return false;
+  state.inFlight=true;
+  // Every create sends the player's caps snapshot, so the successor's claim is
+  // the snapshot with only its audio claim replaced; video and display stay as
+  // the session was admitted with.
+  const claimed=incumbent?{...incumbent,audio_sinks:current,audio_sink_version:2}:null;
+  if(claimed) p.capsSnapshot=claimed;
+  let attached=false;
+  try{
+    attached=!!await requestPlaybackMediaChange(p,{method:p.method,copyHls:!!p.copyHls,
+      routeReopen:true,previousSessionId:sessionId,reason:"audio-route"});
+  }catch(e){ attached=false; }
+  finally{ state.inFlight=false; }
+  if(PLAYER!==p) return attached;
+  if(attached){ state.refused=null; }
+  else{
+    state.refused=decision.key;
+    // The incumbent still plays under the claim it was opened with. A session
+    // that replaced it meanwhile was created with `claimed` and keeps it.
+    if(p.sessionId===sessionId&&p.capsSnapshot===claimed) p.capsSnapshot=incumbent;
+  }
+  return checkAudioRoute(p).then(()=>attached);
+}
 // Desired media is not the media currently attached. Keep the entire pending
 // route until it attaches; a newer seek/track command inherits it even on VOD.
 // Each execution snapshots options before its await and owns its own response.
@@ -1565,10 +1627,16 @@ async function executePlaybackMediaChange(p,change){
   const live=()=>streamIsCurrent()&&p.pendingMediaChange===change;
   const preparation=beginPlaybackPreparation(live);
   const method=p.burnedSub!=null?'transcode':change.method;
-  const opts=method==='transcode'?PlaybackPolicy.stallReopenSessionOptions({
+  const stallOpts=method==='transcode'?PlaybackPolicy.stallReopenSessionOptions({
     options:transcodeOpts(pos,audio,change.height),forceReopen:!!change.forceReopen,
     method,sessionId:change.previousSessionId||p.sessionId,
     cause:change.recoveryCause||"unknown"}):null;
+  // A route reopen names the session it replaces on either server-session
+  // route (transcode, copy-video HLS); checkAudioRoute is its only caller.
+  const routeOpts=change.routeReopen?PlaybackPolicy.routeReopenSessionOptions({
+    options:{},sessionId:change.previousSessionId||p.sessionId,method,
+    copyHls:!!change.copyHls}):null;
+  const opts=stallOpts&&routeOpts?Object.assign(stallOpts,routeOpts):stallOpts;
   if(opts&&change.candidateId) Object.assign(opts,{candidate_id:change.candidateId});
   if(opts&&change.splitAudio===false) opts.split_audio=false;
   newAttempt(change.reason||"stream-change");
@@ -1615,7 +1683,7 @@ async function executePlaybackMediaChange(p,change){
     }else if(change.copyHls||playbackFileContextForPlayer(p).source_ref.kind!=="local"){
       // A Shared file has no progressive remux: every other route change of a
       // Shared direct play (an audio switch, a quality move) is Copy HLS.
-      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p),change.splitAudio)) return false;
+      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p),change.splitAudio,routeOpts)) return false;
     }else{
       retirePlaybackPredecessor(p);
       teardownHls(); resetMediaSource(v); clearSubs(v);
@@ -1687,7 +1755,7 @@ async function executePlaybackMediaChange(p,change){
 // `live` (optional) is re-checked after the await: a seek or audio switch that
 // has since been superseded must not attach, or two hls.js instances end up
 // pulling two server sessions at once. Returns false when it bailed.
-async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio){
+async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio, reopenOptions=null){
   const aidx=selectedAudioIndex(PLAYER);
   const src=PLAYER.source||{}, track=PLAYER.audio&&PLAYER.audio[PLAYER.curAudio];
   const codec=track&&track.codec;
@@ -1709,7 +1777,9 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
       preserve_dolby_vision:!!PLAYER.preserveDolbyVision,start:startSec||0,audio:aidx,
       audio_offset_ms:PLAYER.aoffset||0,
       ...(splitAudio===false?{split_audio:false}:
-        !native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{})};
+        !native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{}),
+      // A typed reopen (route) names the session this one replaces.
+      ...(reopenOptions||{})};
     // `vod_index_pending` has a better answer than waiting on this path — the
     // progressive remux below — so it is answered locally instead of retried.
     const retry={context:playbackCreateRetryContext(),preparation,

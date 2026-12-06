@@ -290,6 +290,19 @@ the client loop is the only ordering. Apple reports decode and objects, never
 passthrough (tvOS decodes E-AC-3 JOC itself), so on Apple TV "verified JOC"
 means JOC delivered untouched to AVPlayer with the route reporting Atmos.
 
+*Web:* every browser sink carries `evidence {decode: true, offload: false,
+passthrough: false, objects: false}` under `audio_sink_version = 2`, at the
+`AudioContext` destination's channel count (unknown is stereo, clamped to
+2–8). `navigator.mediaDevices` `devicechange` is coalesced for one quiet
+second; when the canonical claim (`PlaybackPolicy.audioSinkClaimKey`)
+differs from the running session's caps snapshot, a transcode or copy-video
+HLS session is replaced through the ordinary media-change path with
+`previous_session_id` and `reopen_reason = "route"`, keeping position and
+tracks, one at a time, re-compared after each settles, and a refused
+(session, claim) is not retried. An open still waiting for its session asks
+its decision again. Direct play and progressive remux are not renegotiated
+(the same limitation as Apple); Live TV never enters the VOD player.
+
 ### 3.6 Relation to #2267 [F-11]
 
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
