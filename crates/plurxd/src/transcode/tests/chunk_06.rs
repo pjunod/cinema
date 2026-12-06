@@ -565,12 +565,9 @@
             (true, "split could not prove the Resume picture anchor"),
         ] {
             let dir = crate::test_tempdir().expect("copy output");
-            let child = tokio::process::Command::new("sleep")
-                .arg("30")
-                .kill_on_drop(true)
-                .spawn()
-                .expect("original copy child");
-            let session = watchdog_session(dir.path(), Some(child), false);
+            // Rolling copy producers are launched in their own process
+            // group. Use the same custody contract for the fixture child.
+            let session = watchdog_session(dir.path(), Some(long_running_child()), false);
             let session_id = "preferred-browser-copy";
             if registered {
                 manager
@@ -605,7 +602,11 @@
             assert!(!session.retirement_cleanup_finished.load(Acquire));
             paused.release();
             let classified = retire.await;
-            assert!(session.retirement_cleanup_finished.load(Acquire));
+            assert!(
+                session.retirement_cleanup_finished.load(Acquire),
+                "{reason}: retirement returned {classified}"
+            );
+            assert!(session.child.lock().await.is_none());
             assert!(!manager.sessions.lock().await.contains_key(session_id));
             assert_eq!(
                 vod_refusal(&classified),
