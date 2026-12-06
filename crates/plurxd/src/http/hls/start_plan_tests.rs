@@ -364,11 +364,11 @@ async fn a_legacy_remote_start_plans_from_authority() {
 
 /// A node on a store with one probed source; its applied view is that store's.
 ///
-/// A daemon measures its FFmpeg once at startup (`has_dovi_rpu`, the captured
-/// executable and engine) before it answers any create, and every catalog
-/// reads those process-wide captures. The node here is measured the same way
-/// before a test opens a create's budget, so the budget bounds the catalog's
-/// own work and not whichever test in the process happens to pay for the
+/// Every catalog reads process-wide FFmpeg captures: `has_dovi_rpu`, which a
+/// daemon measures at startup, and the executable and engine captures, which
+/// stay retained once the first start has made them. The node here has made
+/// them before a test opens a create's budget, so the budget bounds the
+/// catalog's own work, not whichever test in the process first pays for the
 /// cold FFmpeg probes and binary hash (lane run 12421: 8.1 s on a loaded
 /// runner, the plan's catalog past its deadline).
 async fn catalog_node() -> (crate::state::AppState, i64) {
@@ -542,7 +542,11 @@ async fn a_captured_plan_does_not_outlive_its_attempt() {
             (during, in_worker, after)
         })
         .await;
-    assert!(during.complete, "inside the attempt: the plan's catalog");
+    assert!(
+        during.complete && during.causes.is_empty(),
+        "inside the attempt: the plan's catalog: {:?}",
+        during.causes
+    );
     assert_eq!(
         in_worker.causes,
         vec![crate::media_pool::CatalogCause::StaleSource],
