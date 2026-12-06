@@ -736,7 +736,10 @@ test("direct play stops by its own stop id, and a row with no stop handle has no
 // and belongs to this node, so a cluster leaves it out.
 test("an idle server says when it next checks libraries and looks for new files", () => {
   const idleDetail = (over) => baseDetail(Object.assign({deliveries: [],
-    analysis: {discovery: {every_mins: 15, last_ms: Date.now() - 3 * 60000, next_ms: Date.now() + 12 * 60000 + 5000}}}, over));
+    // The server's clock is 5 min behind the browser's; the time left is
+    // counted from the server's, so the sentence still says 12 min.
+    analysis: {now_ms: Date.now() - 5 * 60000, discovery: {every_mins: 15, last_ms: Date.now() - 8 * 60000,
+      next_ms: Date.now() - 5 * 60000 + 12 * 60000 + 5000}}}, over));
   const overview = {groups: [], blocked: [], running: []};
   const idleText = (h) => h.run("activityBackgroundHtml(ACTIVITY_DATA.detail)").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
   const h = load(idleDetail({}), {overview});
@@ -747,6 +750,12 @@ test("an idle server says when it next checks libraries and looks for new files"
   paused.run("LIBS_CACHE = []");
   assert.match(idleText(paused), /Nothing running or queued\.\s*$/, "nothing scheduled: no promise of a next time");
   assert.doesNotMatch(idleText(paused), /next look|library check/);
+
+  // The pass is stamped only when it examined a file: a time already past
+  // (nothing to index yet) promises nothing.
+  const stale = load(idleDetail({analysis: {now_ms: Date.now(), discovery: {every_mins: 15, last_ms: null, next_ms: Date.now()}}}), {overview});
+  stale.run("LIBS_CACHE = []");
+  assert.doesNotMatch(idleText(stale), /new files to analyze/, "no standing 'due now'");
 
   const cluster = load(idleDetail({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "lab1"}}), {overview});
   cluster.run("LIBS_CACHE = []");

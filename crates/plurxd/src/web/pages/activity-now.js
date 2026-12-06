@@ -226,13 +226,18 @@ function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,sta
 let ACTIVITY_LIBS_ASKED=false;
 // What idle background work does next, as the renderings word it: "Next
 // library check in 38 min · next look for new files to analyze in 12 min."
-// The second part is this node's own pass, so a cluster leaves it out.
+// The look for new files is this node's own pass, so a cluster leaves it out.
+// Its time is the server's, counted from the server's clock (analysis.now_ms)
+// so a browser clock that is off does not move it. The pass is stamped only
+// when it examined a file, so a time already past promises nothing and is not
+// shown.
 function activityIdleNext(d){
-  const now=Date.now(),when=at=>at<=now+60000?"now":`in ${actSpan(at-now)}`,parts=[];
+  const now=Date.now(),parts=[];
   const lib=activityNextLibraryScanMs();
-  if(lib!=null)parts.push(lib<=now+60000?"a library check is due now":`next library check ${when(lib)}`);
-  const look=!activityClustered(d)&&d&&d.analysis&&d.analysis.discovery?d.analysis.discovery.next_ms:null;
-  if(look!=null)parts.push(look<=now+60000?"a look for new files to analyze is due now":`next look for new files to analyze ${when(look)}`);
+  if(lib!=null)parts.push(lib<=now+60000?"a library check is due now":`next library check in ${actSpan(lib-now)}`);
+  const a=!activityClustered(d)&&d&&d.analysis,look=a&&a.discovery?a.discovery.next_ms:null;
+  const left=look!=null?look-(a.now_ms??now):null;
+  if(left!=null&&left>60000)parts.push(`next look for new files to analyze in ${actSpan(left)}`);
   if(!parts.length)return "";
   const text=parts.join(" · ");
   return ` ${esc(text.charAt(0).toUpperCase()+text.slice(1))}.`;
