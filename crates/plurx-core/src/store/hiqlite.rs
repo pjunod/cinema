@@ -6095,7 +6095,9 @@ impl HiqliteAuthStore {
                 return Ok(());
             }
             let generation = match source_leases::version(&installed)? {
-                Some(generation @ (2 | 3)) if source_leases::ai_authority_installed(&installed)? => {
+                Some(generation @ (2 | 3))
+                    if source_leases::ai_authority_installed(&installed)? =>
+                {
                     generation
                 }
                 _ => {

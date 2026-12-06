@@ -1060,11 +1060,21 @@ fn per_job_resources_match_their_predecessor() {
         ("file-rooted", "media_probe", r#"{"file_id":1}"#, None),
         ("file-bare", "media_probe", r#"{"file_id":2}"#, None),
         ("file-outside", "media_probe", r#"{"file_id":3}"#, None),
-        ("file-missing", "media_probe", r#"{"file_id":99,"item_id":1}"#, None),
+        (
+            "file-missing",
+            "media_probe",
+            r#"{"file_id":99,"item_id":1}"#,
+            None,
+        ),
         ("item", "metadata_refresh", r#"{"item_id":3}"#, None),
         ("scan", "library_scan", r#"{"library_id":1}"#, None),
         ("scan-bare", "library_scan", r#"{"library_id":2}"#, None),
-        ("scan-targeted", "library_scan", r#"{"library_id":1,"generation":"library-targeted-v1"}"#, None),
+        (
+            "scan-targeted",
+            "library_scan",
+            r#"{"library_id":1,"generation":"library-targeted-v1"}"#,
+            None,
+        ),
         ("embedding", "semantic_embedding", r#"{"file_id":1}"#, None),
         ("model", "subtitle_model_operation", "{}", Some("node-a")),
         ("model-untargeted", "subtitle_model_operation", "{}", None),
@@ -1081,27 +1091,33 @@ fn per_job_resources_match_their_predecessor() {
             .prepare("SELECT job_id,resource_key FROM background_job_required_resources ORDER BY job_id,resource_key")
             .expect("required resources");
         statement
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .expect("rows")
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("required resource rows")
     };
     let before = rows(&conn);
     assert!(
-        before.iter().any(|(job, key)| job == "model-untargeted" && key.is_none())
-            && before.iter().any(|(_, key)| key.as_deref() == Some("source_io:nas"))
-            && before.iter().any(|(job, key)| job == "scan-bare" && key.as_deref() == Some("source_io")),
+        before
+            .iter()
+            .any(|(job, key)| job == "model-untargeted" && key.is_none())
+            && before
+                .iter()
+                .any(|(_, key)| key.as_deref() == Some("source_io:nas"))
+            && before
+                .iter()
+                .any(|(job, key)| job == "scan-bare" && key.as_deref() == Some("source_io")),
         "the fixture reaches the NULL, domain and unrooted arms: {before:#?}"
     );
     conn.execute_batch(super::super::source_leases::JOB_RESOURCES_MIGRATION)
         .expect("per-job resources");
     assert_eq!(rows(&conn), before);
-    assert!(
-        super::super::source_leases::job_resources_installed(
-            &super::super::sqlite::catalogue(&conn).expect("catalogue")
-        )
-        .expect("classified per-job layout")
-    );
+    assert!(super::super::source_leases::job_resources_installed(
+        &super::super::sqlite::catalogue(&conn).expect("catalogue")
+    )
+    .expect("classified per-job layout"));
 }
 
 fn dispatch_contenders_view(sql: &str) -> &str {
