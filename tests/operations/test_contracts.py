@@ -5678,6 +5678,9 @@ assert.equal(context.ACT_TIMER, null);
             for name, block in workflow_job_blocks(relative).items():
                 where = f"{relative}:{name}"
                 selected = label_sets(where, block)
+                requested_web = (relative, name) == (".forgejo/workflows/main-fast-lane.yml", "web_compile")
+                if requested_web:
+                    self.assertEqual([(*general, "high-cpu"), general], selected)
                 expected_labels = (
                     (*general, "high-cpu")
                     if (relative, name) in bounded_preflights else general
@@ -5686,9 +5689,7 @@ assert.equal(context.ACT_TIMER, null);
                     continue
                 header = block.split("    steps:\n", 1)[0]
                 with self.subTest(job=where):
-                    if (relative, name) == (".forgejo/workflows/main-fast-lane.yml", "web_compile"):
-                        self.assertEqual([(*general, "high-cpu"), general], selected)
-                    else:
+                    if not requested_web:
                         # A matrix or reordered selector would hide the job
                         # from the rest of this test's reader.
                         self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
