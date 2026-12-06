@@ -427,4 +427,88 @@ mod tests {
         .is_err());
         std::fs::remove_dir_all(root).expect("remove scratch");
     }
+
+    /// Parks a copy of this test binary when the stand-in tests launch it
+    /// with `PLURX_PARKED_STAND_IN`: an executable that genuinely runs from
+    /// the runtime tree on every platform (a copied system binary is refused
+    /// by macOS code signing).
+    #[test]
+    #[ignore = "launched only as a stand-in media tool"]
+    fn parked_stand_in() {
+        if std::env::var_os("PLURX_PARKED_STAND_IN").is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    fn macos_native(scratch: &Path) -> InstallationV1 {
+        let uid = native_uid();
+        let runtime = scratch.join("runtime");
+        let i: InstallationV1 = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "installation_id": uuid::Uuid::new_v4().to_string(),
+            "method": "macos-native", "owner_uid": uid, "service_uid": uid,
+            "architecture": crate::installation::native_architecture().expect("native architecture"),
+            "desktop_installed": true, "repository": crate::installation::REPOSITORY,
+            "current_version": "0.7.0", "current_tag": "v0.7.0",
+            "current_commit": "a".repeat(40), "controller_protocol": 1,
+            "trust_key_ids": [], "last_transaction_id": null,
+            "paths": {"state": runtime.join("control"), "runtime": runtime,
+                "socket": scratch.join("socket"), "config": scratch.join("config"),
+                "data": scratch.join("data"), "log": scratch.join("log")},
+            "service": {"kind": "launchd", "name": crate::installation::LAUNCH_LABEL,
+                "domain": format!("gui/{uid}")},
+            "browser_origin": "http://127.0.0.1:32400"
+        }))
+        .expect("installation fixture");
+        std::fs::create_dir_all(&i.paths.state).expect("state");
+        std::fs::set_permissions(&i.paths.state, std::fs::Permissions::from_mode(0o700))
+            .expect("private state");
+        i
+    }
+    #[test]
+    fn installation_refuses_and_names_a_process_still_running_from_the_runtime() {
+        let (root, _, _, _) = fixture();
+        let i = macos_native(&root);
+        initialize(&i).expect("fixture launch lock");
+        let tools = i.paths.runtime.join("versions/0.7.0/runtime");
+        std::fs::create_dir_all(&tools).expect("runtime closure");
+        let tool = tools.join("ffmpeg");
+        std::fs::copy(std::env::current_exe().expect("test binary"), &tool)
+            .expect("stand-in media tool");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "fixture media tool that outlived its daemon; killed and reaped below"
+        )]
+        let mut survivor = std::process::Command::new(&tool)
+            .args([
+                "--exact",
+                "launch_lock::tests::parked_stand_in",
+                "--ignored",
+            ])
+            .env("PLURX_PARKED_STAND_IN", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("stand-in survivor");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::descendants::runtime_processes(&i.paths.runtime)
+            .expect("scan")
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "the stand-in never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let refused = acquire_exclusive_within(&i, Duration::from_millis(300))
+            .expect_err("a process still runs from the runtime");
+        assert_eq!(refused.code, ErrorCode::UnsafeShutdown);
+        assert!(
+            refused
+                .message
+                .contains(&format!("(pid {})", survivor.id())),
+            "{}",
+            refused.message
+        );
+        survivor.kill().expect("end the stand-in");
+        survivor.wait().expect("reap the stand-in");
+        drop(acquire_exclusive_within(&i, Duration::from_secs(1)).expect("nothing left"));
+        std::fs::remove_dir_all(root).expect("remove scratch");
+    }
 }
