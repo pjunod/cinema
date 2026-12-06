@@ -341,7 +341,7 @@ function activityAnalysisHeaderHtml(o){
   // The Settings switch (the shared index cache) is a separate input from the
   // group's Run/Drain/Pause; while it is off no new indexes are built.
   const an=ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis;
-  const off=an&&an.enabled===false?`<div class="act-pad warn" data-key="an-off">Analysis is switched off in Settings; new indexes are not built. <a href="#/settings/analysis">Analysis settings →</a></div>`:"";
+  const off=an&&an.enabled===false?`<div class="act-pad warn" data-key="an-off">The shared index cache is off in Settings, so each node indexes for itself and this queue builds nothing. <a href="#/settings/analysis">Index settings →</a></div>`:"";
   return actLane("lane:analysis","Analysis",ACTIVITY_GROUP_BLURB.analysis,`<div class="act-pad">${head}</div>${off}${ctl}`)
     +activityCausesHtml("analysis",o)
     +(repairs?actLane("lane:analysis-repairs","Repairs","Shown only when there is something to repair. Each says what it will change before it runs.",repairs):"");

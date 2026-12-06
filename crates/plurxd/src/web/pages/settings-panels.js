@@ -1597,7 +1597,7 @@ function presetOpts(pairs, cur, label){
 }
 function analysisSettingsPanel(settings,snapshot,readiness){
   const card=setCard(`${cardHead("Index analysis","Foreground playback always wins: analysis only runs while the media worker is idle.")}
-      ${togRow("an-enabled","Durable analysis queue and shared index cache","Manual Analyze and Retry actions use the queue; background analysis discovers eligible files on the cadence below. Pausing either keeps completed indexes; titles without one use Live HLS when live recovery is on in Playback.",settings.vod_index_cluster_cache)}
+      ${togRow("an-enabled","Shared index cache","On: nodes build each index once through the analysis queue and play from each other\u2019s copies. Off: each node indexes for itself and the queue builds nothing. Completed indexes are kept either way; titles without one use Live HLS when live recovery is on in Playback. To pause or drain analysis, use Activity \u203a Work \u203a Analysis.",settings.vod_index_cluster_cache)}
       <div class="setfields">
         <div><label for="an-every">Background analysis</label><select id="an-every" style="min-width:220px">${presetOpts([["0","Paused"],["15","Every 15 minutes"],["60","Hourly"],["360","Every 6 hours"],["1440","Daily"]],settings.vod_index_mins)}</select></div>
       </div>
