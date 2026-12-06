@@ -814,15 +814,16 @@ async fn custody(
     serde_json::from_slice(&response.body).map_err(|_| unavailable())
 }
 /// The production ACK of the registered driver carrying `incarnation`: it
-/// resolves once that driver actually closed and its connection monitor
-/// removed the obligation, which `acknowledge` does only after an accepted
-/// custody reply. Tests observe this one ACK; sending another for the same
-/// receipt would race two settlements at the owner.
+/// resolves once that driver actually closed and `acknowledge` (from its
+/// connection monitor, or `reconcile_closed`) removed the obligation, which
+/// it does only after the owner answered Acknowledged or ReconciledClosed.
+/// Tests observe this ACK rather than send another for the same receipt,
+/// which would race a second settlement at the owner.
 #[cfg(test)]
 pub(super) fn test_monitored_ack(
     state: &AppState,
     incarnation: Uuid,
-) -> impl std::future::Future<Output = ForwardIngress> + '_ {
+) -> impl std::future::Future<Output = (DriverClosureReceipt, ForwardIngress)> + '_ {
     let registry = &state.transcode.source_http_starts.forwarding;
     let held = registry
         .held
@@ -838,7 +839,7 @@ pub(super) fn test_monitored_ack(
         .cloned()
         .expect("live registered driver obligation");
     async move {
-        held.obligation.joined().await;
+        let receipt = held.obligation.joined().await;
         while registry
             .held
             .lock()
@@ -848,7 +849,7 @@ pub(super) fn test_monitored_ack(
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        held.ingress.clone()
+        (receipt, held.ingress.clone())
     }
 }
 
