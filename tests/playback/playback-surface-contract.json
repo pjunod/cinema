@@ -379,6 +379,7 @@
   "create_codes_outside_the_table": {
     "note": "Codes the session create route answers with that no source row classifies. Each is handled by the caller that asked (a fallback, a re-plan, a handoff it waits on) or ends the start as the owner's own `stopped`; none is retried as a create. tests/validation/test_control_wire_conformance.py fails when the server emits a create code that is neither in a row nor here.",
     "codes": [
+      "adaptive_adopt_unproven",
       "hdr_subtitle_burn_refused",
       "hevc_configuration_unsupported",
       "hevc_configuration_unverified",

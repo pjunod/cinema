@@ -67,7 +67,7 @@ impl TranscodeManager {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             finite_planner_decode_policy: DecodePolicySnapshot::new(
                 DecodePlanPolicy::Legacy,
-                std::env::var("PLURX_HWDECODE").ok().as_deref(),
+                super::manager_plan::hardware_decode_compatibility().as_deref(),
             ),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             finite_planner_software_threads: crate::admission::software_budget(),

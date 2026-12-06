@@ -4869,6 +4869,10 @@ impl NativeFixedProbe {
         ))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "A refused source spawn returns the original inline native leaf; failure must not allocate another custody box."
+    )]
     fn launch_original(
         self,
         domain: crate::process::containment::OwnedNativeDomain,

@@ -26,6 +26,13 @@ pub(super) struct MoviePlanPolicy<'a> {
     artifacts: MovieArtifactPolicy,
 }
 
+/// The daemon's one read of the operator's hardware-decode compatibility
+/// override. The per-request movie plan and the finite planner's frozen
+/// decode snapshot both take it from here, so they resolve one contract.
+pub(super) fn hardware_decode_compatibility() -> Option<String> {
+    std::env::var("PLURX_HWDECODE").ok()
+}
+
 impl TranscodeManager {
     /// The representative comparison uses the same resolved movie plan as
     /// production, including the currently qualified native processing context.
@@ -313,7 +320,7 @@ impl TranscodeManager {
         &self,
         macos_context: Option<&plurx_core::transcode::MacosProcessingContext>,
     ) -> MoviePlanPolicy<'_> {
-        let compatibility = std::env::var("PLURX_HWDECODE").ok();
+        let compatibility = hardware_decode_compatibility();
         let mut decode =
             DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, compatibility.as_deref());
         #[cfg(target_os = "linux")]
