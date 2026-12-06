@@ -646,7 +646,7 @@ pub async fn overview(
     let join_tokens = if operations.clustered() {
         Some(
             operations
-                .outstanding_join_tokens()
+                .list_issued_join_tokens()
                 .await
                 .map_err(super::cluster::api_error)?,
         )
@@ -759,7 +759,7 @@ pub async fn list_join_tokens(
     }
     Ok(Json(
         operations
-            .outstanding_join_tokens()
+            .list_issued_join_tokens()
             .await
             .map_err(super::cluster::api_error)?,
     ))
@@ -775,7 +775,7 @@ pub async fn revoke_join_token(
     let operations = state.cluster.operations();
     if !operations.clustered()
         || !operations
-            .revoke_join_token(&fingerprint)
+            .withdraw_issued_join_token(&fingerprint)
             .await
             .map_err(super::cluster::api_error)?
     {
