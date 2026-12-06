@@ -859,6 +859,8 @@ struct PlayerView: View {
                             HStack(alignment: .top) {
                                 #if os(iOS)
                                 closeButton
+                                #else
+                                if marqueeChrome { marqueePlaybackHeader }
                                 #endif
                                 Spacer()
                             }
@@ -874,6 +876,17 @@ struct PlayerView: View {
                         }
                         .padding(20)
                         #if os(tvOS)
+                        // Marquee puts the title, pills and playback method
+                        // top-leading, on their own dark scrim.
+                        .background(alignment: .top) {
+                            if marqueeChrome {
+                                LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: 340)
+                                    .ignoresSafeArea()
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
@@ -1904,7 +1917,7 @@ struct PlayerView: View {
 
     private var playbackControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            playbackInfoHeader
+            if !marqueeChrome { playbackInfoHeader }
 
             // `offeredMarker`, not `activeMarker`: a marker the Skip preference
             // is about to take gets no button, so nothing flashes before the
@@ -1989,7 +2002,40 @@ struct PlayerView: View {
             #endif
     }
 
+    /// Marquee places the header top-leading (tv-player.html). Placement only:
+    /// the same title, pills and the method label the controller already holds.
+    private var marqueeChrome: Bool {
+        #if os(tvOS)
+        model.layout == .marquee
+        #else
+        false
+        #endif
+    }
+
     #if os(tvOS)
+    private var marqueePlaybackHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                playbackFacts
+                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
+            }
+            .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+
     /// Ten-foot header: the title, the show / episode line, and the quality
     /// pills. The synopsis and date line live in the Info panel, not over the
     /// picture.

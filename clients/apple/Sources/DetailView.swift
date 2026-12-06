@@ -772,10 +772,12 @@ struct DetailView: View {
     @State private var remoteChoiceTitle: String?
     @State private var remoteChoices: [RemoteChoice] = []
     @State private var remoteChoiceSource: RemoteOwnedChoiceSource?
+    /// The control the open pre-play panel returns to.
+    @State private var remoteChoiceOpener: String?
     @State private var aboutPresented = false
     /// A panel the More panel asked for, opened once More has gone.
     @State private var pendingDetailPanel: PendingDetailPanel?
-    private enum PendingDetailPanel { case about, version }
+    private enum PendingDetailPanel { case about, version, audio(fileId: Int), subtitles(fileId: Int) }
     #if os(iOS)
     @State private var downloadBusy = false
     @State private var reader: ReaderContext?
@@ -1069,8 +1071,13 @@ struct DetailView: View {
         if let file, detail.item.isPlayable, !detail.item.isBook {
             if position > 3000 { keys.append("detail:start-over") }
             #if os(tvOS)
-            if TrackFacts.audioRows(file).count > 1 { keys.append("detail:audio") }
-            if !TrackFacts.subtitleRows(file).isEmpty { keys.append("detail:subtitles") }
+            if model.layout == .marquee {
+                // Marquee folds audio, subtitles and version into one line.
+                if Self.marqueeHasSelection(file, files: detail.files ?? []) { keys.append("detail:selection") }
+            } else {
+                if TrackFacts.audioRows(file).count > 1 { keys.append("detail:audio") }
+                if !TrackFacts.subtitleRows(file).isEmpty { keys.append("detail:subtitles") }
+            }
             #endif
         }
         #if os(tvOS)
@@ -1108,6 +1115,7 @@ struct DetailView: View {
             }
         }
         remoteChoiceTitle = title
+        remoteChoiceOpener = opener
         remoteNavigation.openModal(scope: "item:\(itemId):preplay", opener: opener) {
             remoteChoiceTitle = nil; remoteChoices = []; remoteChoiceSource = nil
         }
@@ -1121,11 +1129,19 @@ struct DetailView: View {
         #if os(tvOS)
         switch pending {
         case .about: openAbout(opener: "detail:more")
-        case .version: if let detail { openPreplayVersions(detail, opener: "detail:more") }
+        case .version:
+            if let detail {
+                openPreplayVersions(detail, opener: model.layout == .marquee && remoteChoiceOpener == "detail:selection" ? "detail:selection" : "detail:more")
+            }
+        case .audio(let fileId), .subtitles(let fileId):
+            if let file = detail?.files?.first(where: { $0.id == fileId }) {
+                if case .audio = pending { openPreplayTracks(file, subtitles: false, opener: "detail:selection") }
+                else { openPreplayTracks(file, subtitles: true, opener: "detail:selection") }
+            }
         }
         #endif
     }
-    private func openPreplayTracks(_ file: MediaFile, subtitles: Bool) {
+    private func openPreplayTracks(_ file: MediaFile, subtitles: Bool, opener: String? = nil) {
         let binding = trackSelectionBinding(for: file)
         let selected = subtitles ? trackSelection(for: file).subtitleIndex : trackSelection(for: file).audioIndex
         let rows = subtitles ? TrackFacts.subtitleRows(file) : TrackFacts.audioRows(file)
@@ -1138,7 +1154,7 @@ struct DetailView: View {
         choices += rows.map { row in RemoteChoice(id: String(row.index), label: row.summary, selected: selected == row.index) {
             if subtitles { binding.wrappedValue.subtitleIndex = row.index } else { binding.wrappedValue.audioIndex = row.index }
         } }
-        showPreplayChoices(title: subtitles ? "Subtitles" : "Audio", opener: subtitles ? "detail:subtitles" : "detail:audio", choices: choices)
+        showPreplayChoices(title: subtitles ? "Subtitles" : "Audio", opener: opener ?? (subtitles ? "detail:subtitles" : "detail:audio"), choices: choices)
     }
     private func openPreplayVersions(_ detail: ItemDetail, opener: String = "detail:version") {
         showPreplayChoices(title: "Version", opener: opener, choices: (detail.files ?? []).map { file in
@@ -1350,7 +1366,9 @@ struct DetailView: View {
     @ViewBuilder
     private func detailBody(_ detail: ItemDetail) -> some View {
         #if os(tvOS)
-        if Self.presentation(kind: detail.item.kind, compact: false) == .tvSeries {
+        if model.layout == .marquee {
+            marqueeTVContent(detail)
+        } else if Self.presentation(kind: detail.item.kind, compact: false) == .tvSeries {
             tvSeriesContent(detail)
         } else {
             tvPlayableContent(detail)
@@ -1360,6 +1378,8 @@ struct DetailView: View {
             kind: detail.item.kind,
             compact: horizontalSizeClass == .compact
         ) {
+        case .calm where model.layout == .marquee && horizontalSizeClass == .compact && !detail.item.isBook:
+            marqueePhoneContent(detail)
         case .calm:
             calmContent(detail)
         case .mobile:
@@ -3356,3 +3376,271 @@ struct EpisodePlayAttempt {
         token = nil; itemID = nil
     }
 }
+
+#if os(tvOS)
+// MARK: - Marquee (tv-detail.html; focus map on MarqueeTVDetailLayout)
+
+extension DetailView {
+    static func marqueeHasSelection(_ file: MediaFile, files: [MediaFile]) -> Bool {
+        TrackFacts.audioRows(file).count > 1 || !TrackFacts.subtitleRows(file).isEmpty || files.count > 1
+    }
+
+    static func marqueeVersionLabel(_ file: MediaFile, files: [MediaFile]) -> String {
+        let resolution = resolutionLabel(width: file.width, height: file.height) ?? "Version"
+        guard files.count > 1, let index = files.firstIndex(where: { $0.id == file.id }) else { return resolution }
+        return "\(resolution) · \(index + 1) of \(files.count)"
+    }
+
+    private func marqueeSelectionParts(_ file: MediaFile, files: [MediaFile]) -> [MarqueeSelectionPart] {
+        let chosen = trackSelection(for: file)
+        var parts = [
+            MarqueeSelectionPart(label: "Audio", value: TrackFacts.audioButtonValue(file, chosen: chosen.audioIndex)),
+            MarqueeSelectionPart(label: "Subtitles", value: TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex))
+        ]
+        if files.count > 1 {
+            parts.append(MarqueeSelectionPart(label: "Version", value: Self.marqueeVersionLabel(file, files: files)))
+        }
+        return parts
+    }
+
+    /// One control, the existing pickers: a single applicable choice opens
+    /// directly; otherwise a short panel names each and opens the one chosen.
+    private func openMarqueeSelection(_ detail: ItemDetail, file: MediaFile) {
+        let files = detail.files ?? []
+        let audio = TrackFacts.audioRows(file).count > 1
+        let subtitles = !TrackFacts.subtitleRows(file).isEmpty
+        let versions = files.count > 1
+        switch (audio, subtitles, versions) {
+        case (true, false, false): openPreplayTracks(file, subtitles: false, opener: "detail:selection")
+        case (false, true, false): openPreplayTracks(file, subtitles: true, opener: "detail:selection")
+        case (false, false, true): openPreplayVersions(detail, opener: "detail:selection")
+        default:
+            let chosen = trackSelection(for: file)
+            var choices: [RemoteChoice] = []
+            if audio {
+                choices.append(RemoteChoice(id: "audio", label: "Audio", selected: false,
+                    detail: TrackFacts.audioButtonValue(file, chosen: chosen.audioIndex)) {
+                    pendingDetailPanel = .audio(fileId: file.id)
+                })
+            }
+            if subtitles {
+                choices.append(RemoteChoice(id: "subtitles", label: "Subtitles", selected: false,
+                    detail: TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex)) {
+                    pendingDetailPanel = .subtitles(fileId: file.id)
+                })
+            }
+            if versions {
+                choices.append(RemoteChoice(id: "version", label: "Version", selected: false,
+                    detail: Self.marqueeVersionLabel(file, files: files)) {
+                    pendingDetailPanel = .version
+                })
+            }
+            showPreplayChoices(title: "Playback choices", opener: "detail:selection", choices: choices)
+        }
+    }
+
+    @ViewBuilder
+    func marqueeTVContent(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        let series = Self.presentation(kind: item.kind, compact: false) == .tvSeries
+        let files = detail.files ?? []
+        let resumeMs = item.watch?.positionMs ?? 0
+        let resumeFile = Self.playbackFile(in: detail, positionMs: resumeMs)
+        let durationMs = item.isAudiobook ? (item.runtimeMs ?? resumeFile?.durationMs) : (resumeFile?.durationMs ?? item.runtimeMs)
+        let nearlyDone = (durationMs ?? 0) > 0 && Double(resumeMs) > Double(durationMs ?? 0) * 0.95
+        let canResume = !series && resumeMs > 3000 && !nearlyDone
+        let file: MediaFile? = series ? nil
+            : (files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: canResume ? resumeMs : 0))
+        let badges = Self.tvPlayableBadges(item, file: file, durationMs: series ? nil : durationMs)
+        let preparation = series ? nil : tvStartupPreparation(
+            item: item, file: file, durationMs: durationMs ?? 0, resumeMs: resumeMs, canResume: canResume)
+        let progress: MarqueeProgress? = canResume && (durationMs ?? 0) > 0
+            ? MarqueeProgress(fraction: min(1, max(0, Double(resumeMs) / Double(durationMs ?? 1))),
+                              label: Self.tvTimeLeftLabel(positionMs: resumeMs, durationMs: durationMs ?? 0))
+            : nil
+
+        MarqueeTVDetailLayout(
+            eyebrow: series ? tvSeriesEyebrow(detail) : (item.kind == "episode" ? tvPlayableEyebrow(detail) : nil),
+            title: item.title,
+            metadata: series ? tvSeriesMeta(item, childCount: (detail.children ?? []).count)
+                : MarqueeQualityPills.metadataLine(from: badges),
+            pills: MarqueeQualityPills.pills(from: badges),
+            synopsis: item.overview,
+            progress: progress,
+            notice: actionError,
+            background: { MarqueeTVDetailBackdrop(path: item.backdrop ?? item.poster) },
+            actions: {
+                if series {
+                    if let seriesPlayback {
+                        seriesPlaybackButton(seriesPlayback).fixedSize()
+                    } else if resolvingSeries {
+                        ProgressView().tint(Palette.accent)
+                    }
+                } else if let file, item.isPlayable {
+                    resumeButton(item: item, file: file, durationMs: durationMs ?? 0,
+                                 resumeMs: resumeMs, canResume: canResume)
+                        .fixedSize()
+                    if canResume {
+                        startOverButton(item: item, file: file, durationMs: durationMs ?? 0).fixedSize()
+                    }
+                }
+                watchlistButton(item)
+                moreButton(detail)
+            },
+            selection: {
+                if let file, item.isPlayable, !item.isBook, Self.marqueeHasSelection(file, files: files) {
+                    MarqueeTVSelectionLine(parts: marqueeSelectionParts(file, files: files)) {
+                        openMarqueeSelection(detail, file: file)
+                    }
+                    .remoteControl("detail:selection", label: "Choose audio, subtitles and version") {
+                        openMarqueeSelection(detail, file: file)
+                    }
+                }
+            },
+            rows: {
+                audiobookContents(detail)
+                if let editions = detail.editions, !editions.isEmpty {
+                    MediaRow(title: "Other editions", items: editions)
+                }
+                if let children = detail.children, !children.isEmpty {
+                    MediaRow(
+                        title: childrenHeading(item.kind),
+                        remoteShelf: "detail:children",
+                        items: children,
+                        style: Self.seriesChildStyle(for: item.kind),
+                        startingEpisodeID: startingEpisodeID,
+                        onPlayEpisode: playEpisodeFromSeason
+                    )
+                }
+            },
+            info: {
+                if let file, item.isPlayable, !item.isBook {
+                    MarqueeTVInfoSection {
+                        tvCostNotice(file)
+                        TVVersionFacts(file: file, picture: pictureOutlook(for: file),
+                                       preparing: pictureBusy, prepare: { preparePicture(file) },
+                                       openJob: { workJob = EnhancementJobRef(id: $0) })
+                        ratingsRow
+                        tagsSection(item)
+                    }
+                }
+            }
+        )
+        .padding(.top, 30)
+        .padding(.bottom, 60)
+        .background {
+            if !series, model.displayAwareAuto, tvScenePhase == .active {
+                TVFullscreenTargetProbe { target in
+                    if tvFullscreenTarget != target { tvFullscreenTarget = target }
+                }
+            }
+        }
+        .task(id: preparation) {
+            await preparation?.run(using: model)
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+// MARK: - Marquee iPhone item page (phone-detail.html)
+
+extension DetailView {
+    /// The TV hierarchy in one column: artwork, title, one metadata line,
+    /// pills, a full-width accent Resume, the other actions, the track
+    /// choices, the synopsis, then media facts. Every control is the one the
+    /// calm page uses; only their order and the primary button differ.
+    func marqueePhoneContent(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        let files = detail.files ?? []
+        let file = files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: item.watch?.positionMs ?? 0)
+        let resume = item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
+        let duration = file?.durationMs ?? item.runtimeMs ?? 0
+        let canResume = resume > 3000
+        let badges = Self.itemMetadataBadges(item, file: file, durationMs: duration, includeSeries: true)
+        return VStack(alignment: .leading, spacing: 0) {
+            AuthImage(path: item.backdrop ?? item.poster, contentMode: .fill)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipped()
+                .overlay {
+                    LinearGradient(colors: [Palette.bg.opacity(0), Palette.bg], startPoint: .center, endPoint: .bottom)
+                }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 16) {
+                if let ancestors = detail.ancestors, !ancestors.isEmpty { DetailBreadcrumb(ancestors: ancestors) }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.title)
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(Palette.onBg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let metadata = MarqueeQualityPills.metadataLine(from: badges)
+                    if !metadata.isEmpty {
+                        Text(metadata).font(.subheadline).foregroundStyle(Palette.muted)
+                    }
+                    let pills = MarqueeQualityPills.pills(from: badges)
+                    if !pills.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            MarqueePillRow(pills: pills, fontSize: 13)
+                        }
+                    }
+                }
+                if let file, file.available != false, item.isPlayable {
+                    let action = {
+                        play = primaryPlayContext(item: item, file: file, durationMs: duration,
+                                                  resumeMs: resume, canResume: canResume)
+                    }
+                    Button(action: action) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                            Text(canResume ? "Resume" : "Play")
+                            if canResume {
+                                Text("· " + Self.compactRuntimeLabel(max(0, duration - resume)) + " left")
+                                    .fontWeight(.medium)
+                            }
+                        }
+                        .font(.headline)
+                        .foregroundStyle(Palette.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(canResume ? "Resume from \(formatTime(resume))" : "Play")
+                    .accessibilityIdentifier("marquee-primary-play")
+                    .remoteControl("detail:play", label: canResume ? "Resume" : "Play", activate: action)
+                }
+                mobileSecondaryActions(detail, file: file, durationMs: duration, canResume: canResume)
+                listButtons(item)
+                trackChoiceRow(item: item, file: file)
+                if let actionError { Text(actionError).font(.callout).foregroundStyle(Palette.accent) }
+                if let overview = item.overview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.body)
+                        .foregroundStyle(Palette.onBg.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ratingsRow
+                tagsSection(item)
+                if let file {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HairlineDivider()
+                        Text("Info").font(.headline).foregroundStyle(Palette.onBg)
+                        if files.count > 1 {
+                            VersionChoiceList(files: files, selectedID: file.id) { selectedMediaFileID = $0 }
+                        }
+                        TrackChoiceCostNotice(file: file, selection: trackSelection(for: file))
+                        FactRowsView(rows: Self.episodeMediaInfoRows(file))
+                        if let outlook = pictureOutlook(for: file) {
+                            PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
+                                           openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, screenHPad)
+            .padding(.bottom, 32)
+        }
+    }
+}
+#endif
