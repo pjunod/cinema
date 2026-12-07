@@ -2146,6 +2146,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", vod_web)
         self.assertIn("--case suspend-resume", vod_web)
+        self.assertIn("cargo build --locked -p plurxd --features cluster", vod_web)
+        self.assertIn('--server "${CARGO_TARGET_DIR:-target}/debug/plurxd"', vod_web)
         self.assertIn("docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md", vod_web)
         self.assertIn(
             "if: needs.scope.outputs.release_build == 'true' || "

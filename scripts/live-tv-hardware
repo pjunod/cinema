@@ -670,7 +670,7 @@ def preflight(mine, args):
     elif args.self_host and not args.server_bin and shutil.which("cargo") is None \
             and not HARNESS["default_server_bin"]().exists():
         problems.append("no %s and no cargo to build one\n"
-                        "      cargo build -p plurxd | --server-bin /path/to/plurxd"
+                        "      cargo build -p plurxd --features cluster | --server-bin /path/to/plurxd"
                         % HARNESS["default_server_bin"]())
     if problems:
         raise SystemExit("preflight failed, nothing was run:\n  - " + "\n  - ".join(problems))

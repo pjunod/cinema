@@ -736,8 +736,10 @@ class SelfHost:
         # A binary merely existing says nothing about whether it contains this
         # tree's embedded HTML. Cargo's incremental no-op is cheap; serving a
         # stale binary can bless the exact pre-change UI as the new golden.
-        print("BUILD   cargo build -p plurxd", flush=True)
-        subprocess.run(["cargo", "build", "-p", "plurxd"], cwd=ROOT, check=True)
+        # The fixture explicitly configures Raft and uses the activation failpoint.
+        command = ["cargo", "build", "-p", "plurxd", "--features", "cluster"]
+        print("BUILD   " + " ".join(command), flush=True)
+        subprocess.run(command, cwd=ROOT, check=True)
         return path
 
     def spawn(self):
@@ -2651,7 +2653,7 @@ def parse_args(argv):
     p.add_argument("--browser", help="path to a Chromium binary (default: find one, else Playwright's)")
     p.add_argument(
         "--server-bin",
-        help="plurxd binary for --self-host (default: $CARGO_TARGET_DIR/debug/plurxd "
+        help="cluster-enabled plurxd binary for --self-host (default: $CARGO_TARGET_DIR/debug/plurxd "
              "when set, otherwise target/debug/plurxd)",
     )
     p.add_argument("--ffmpeg", default=os.environ.get("PLURX_FFMPEG", "ffmpeg"),
@@ -2754,7 +2756,7 @@ def preflight(args):
                 and not default_server_bin().exists():
             problems.append(
                 f"no {default_server_bin()} and no cargo to build one\n"
-                "      cargo build -p plurxd   |   --server-bin /path/to/plurxd"
+                "      cargo build -p plurxd --features cluster   |   --server-bin /path/to/plurxd"
             )
     else:
         if not args.base_url:

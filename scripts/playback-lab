@@ -645,7 +645,7 @@ function doctor(options) {
   const filterText = `${filters.stdout || ""}\n${filters.stderr || ""}`;
   add("ffmpeg zscale", /\bzscale\b/.test(filterText), /\bzscale\b/.test(filterText) ? "available" : "missing (HDR tone-map cases will fail)");
   const server = path.resolve(options.server || defaultServerBin());
-  add("plurxd debug binary", fs.existsSync(server), fs.existsSync(server) ? server : `${server} (run cargo build -p plurxd)`);
+  add("plurxd debug binary", fs.existsSync(server), fs.existsSync(server) ? server : `${server} (run cargo build -p plurxd --features cluster)`);
   if (browser === "chrome") {
     const chrome = findChrome(options.chrome);
     add("Chrome", Boolean(chrome && fs.existsSync(chrome)), chrome || "not found");
@@ -2012,10 +2012,11 @@ async function startServer(options, fixtureDirectory) {
     "utf8",
   );
   const serverBin = path.resolve(options.server || defaultServerBin());
-  if (!fs.existsSync(serverBin)) {
-    if (options.server) throw new Error(`server binary does not exist: ${serverBin}`);
-    process.stdout.write("BUILD   plurxd debug binary\n");
-    await runProcess("cargo", ["build", "-p", "plurxd"], { quiet: false });
+  if (options.server) {
+    if (!fs.existsSync(serverBin)) throw new Error(`server binary does not exist: ${serverBin}`);
+  } else {
+    process.stdout.write("BUILD   cluster-enabled plurxd debug binary\n");
+    await runProcess("cargo", ["build", "-p", "plurxd", "--features", "cluster"], { quiet: false });
   }
   log = fs.createWriteStream(logFile, { flags: "a" });
   child = spawn(serverBin, ["--config", config, "run"], {

@@ -1947,13 +1947,14 @@ jobs:
         with:
           version: "1.62.0"
       - name: Build the exact server under test
-        run: cargo build --locked -p plurxd
+        run: cargo build --locked -p plurxd --features cluster
       - name: Run VOD browser acceptance
         run: |
           mkdir -p target/playback-lab/acceptance
           chrome="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
           scripts/playback-lab run --suite vod --case suspend-resume --browser chrome \
-            --chrome "$chrome" --json target/playback-lab/acceptance/vod.json
+            --chrome "$chrome" --server "${CARGO_TARGET_DIR:-target}/debug/plurxd" \
+            --json target/playback-lab/acceptance/vod.json
           # Steady, seek-storm, and stall-recovery are intentionally out of CI.
           # See docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md,
           # docs/streaming/VOD-SEEK-STORM-ACCEPTANCE-HANDOFF.md, and
