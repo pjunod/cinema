@@ -2241,120 +2241,83 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
     .await;
 }
 
-/// A pre-v4 verdict row (no encoder class) is listed only under its exact
-/// v3 backend identity and only for the title's current source; carrying it
-/// over stores a v4 row that answers the same request and retires exactly the
-/// row it came from, so the next listing is empty while another node's
-/// pre-v4 row stays for that node to carry over.
+/// Retiring pre-v4 FEL state removes, a bounded page of titles at a time,
+/// every verdict row with no encoder class and the v1 verdict, and keeps v4
+/// rows answering their requests. A title that held a verdict keeps an
+/// (emptied) variants object, its once-qualified mark. Repeating it is a
+/// no-op.
 #[tokio::test]
-async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
+async fn pre_v4_fel_verdicts_are_retired_in_bounded_pages() {
     use plurx_core::transcode::dv_fel_qualification as q;
     for_each_backend(|store, backend| async move {
         let scanner = "a".repeat(64);
         let file = seed_playback(&store, "title-fel-legacy").await;
         let demand = demand(&store, file.id, &scanner).await;
-        let legacy_backend = "c".repeat(64);
-        let mut request = playback_recipe(&demand);
-        request = q::FelRecipeRequest::new(
-            legacy_backend.clone(),
+        let request = playback_recipe(&demand);
+        let pre_v4_request = q::FelRecipeRequest::new(
+            "c".repeat(64),
             request.source_size,
             request.source_mtime,
             request.envelope,
             request.output,
         );
-        let legacy = q::FelRecipeVerdict {
+        let pre_v4 = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                pre_v4_request.identity.clone(),
+                file.size,
+                file.mtime,
+                900,
+            ),
+            request: pre_v4_request,
+            encoder: None,
+        };
+        let current = q::FelRecipeVerdict {
             verdict: q::FelVerdict::unmeasurable(
                 request.identity.clone(),
                 file.size,
                 file.mtime,
                 1_000,
             ),
-            request,
-            encoder: None,
+            request: request.clone(),
+            encoder: Some(encoder_class()),
         };
+        for row in [&pre_v4, &current] {
+            assert!(store
+                .put_dv_fel_verdict(
+                    file.id,
+                    file.size,
+                    file.mtime,
+                    &serde_json::to_value(row).expect("row")
+                )
+                .await
+                .expect("store row"));
+        }
+        // A second title holds only a v1 verdict.
+        let v1_file = seed_playback(&store, "title-fel-v1").await;
+        let v1 = q::FelVerdict::unmeasurable("d".repeat(64), v1_file.size, v1_file.mtime, 800);
         assert!(store
             .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&legacy).expect("legacy")
+                v1_file.id,
+                v1_file.size,
+                v1_file.mtime,
+                &serde_json::to_value(&v1).expect("v1")
             )
             .await
-            .expect("pre-v4 row"));
-        // Another node's pre-v4 row, under its own v3 identity.
-        let other_backend = "e".repeat(64);
-        let other_request = q::FelRecipeRequest::new(
-            other_backend.clone(),
-            legacy.request.source_size,
-            legacy.request.source_mtime,
-            legacy.request.envelope,
-            legacy.request.output,
-        );
-        let other = q::FelRecipeVerdict {
-            verdict: q::FelVerdict::unmeasurable(
-                other_request.identity.clone(),
-                file.size,
-                file.mtime,
-                900,
-            ),
-            request: other_request,
-            encoder: None,
-        };
-        assert!(store
-            .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&other).expect("other legacy")
-            )
-            .await
-            .expect("other node's pre-v4 row"));
+            .expect("store v1"));
+        assert!(store.retire_pre_v4_dv_fel(0).await.is_err(), "{backend}");
         assert_eq!(
-            store
-                .dv_fel_legacy_verdicts(&legacy_backend, 8)
-                .await
-                .expect("legacy"),
-            vec![(file.id, legacy.clone())],
+            store.retire_pre_v4_dv_fel(1).await.expect("page"),
+            1,
             "{backend}"
         );
-        assert!(
-            store
-                .dv_fel_legacy_verdicts(&"d".repeat(64), 8)
-                .await
-                .expect("another configuration")
-                .is_empty(),
-            "{backend}"
-        );
-        assert!(store
-            .dv_fel_legacy_verdicts(&legacy_backend, 0)
-            .await
-            .is_err());
-        let carried =
-            q::carried_from_v3(&legacy, "b".repeat(64), encoder_class()).expect("exact pre-v4 row");
-        assert!(store
-            .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&carried).expect("carried")
-            )
-            .await
-            .expect("carry over"));
-        assert!(
-            store
-                .dv_fel_legacy_verdicts(&legacy_backend, 8)
-                .await
-                .expect("retired")
-                .is_empty(),
-            "{backend}"
-        );
-        // Only the carried row is retired: the other node can still carry its own.
         assert_eq!(
-            store
-                .dv_fel_legacy_verdicts(&other_backend, 8)
-                .await
-                .expect("kept"),
-            vec![(file.id, other.clone())],
+            store.retire_pre_v4_dv_fel(8).await.expect("page"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.retire_pre_v4_dv_fel(8).await.expect("drained"),
+            0,
             "{backend}"
         );
         let stored = store
@@ -2362,9 +2325,30 @@ async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
             .await
             .expect("probe")
             .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        let variants = document["plurx_dv_fel_variants_v3"]
+            .as_object()
+            .expect("variants");
         assert_eq!(
-            q::verdict_for(Some(&stored), &carried.request),
-            q::VerdictState::Current(carried.verdict.clone()),
+            variants.keys().collect::<Vec<_>>(),
+            vec![&current.request.identity],
+            "{backend}"
+        );
+        assert_eq!(
+            q::verdict_for(Some(&stored), &current.request),
+            q::VerdictState::Current(current.verdict.clone()),
+            "{backend}"
+        );
+        let stored = store
+            .get_file_probe_json(v1_file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        assert!(document.get(q::PROBE_KEY).is_none(), "{backend}");
+        assert_eq!(
+            document["plurx_dv_fel_variants_v3"],
+            serde_json::json!({}),
             "{backend}"
         );
     })
