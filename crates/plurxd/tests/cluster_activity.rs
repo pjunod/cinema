@@ -91,9 +91,20 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
+        Self::spawn_with(config, log, hostname, |_| {})
+    }
+
+    fn spawn_with(
+        config: &Path,
+        log: PathBuf,
+        hostname: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
+        configure(&mut command);
+        let child = command
             .args(["--config", config.to_str().expect("config path"), "run"])
             // The index-completion wait reads structured fields from this
             // file. ANSI styling splits `built=1` into control-coded pieces.
@@ -3124,14 +3135,33 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     //   `register_foreground_source`; the separate
     //   `activate_foreground_source_custody` write is gone from the three
     //   shapes that read source (8/9/8 -> 7/8/7 writes).
+    // Bounded Auto planning on Linux x86-64 GNU adds 11 Authority reads.
+    // On Linux the core finite encode and selected rolling copy own source
+    // custody. Each loses the direct foreground registration, and rolling
+    // copy reads its planning snapshot from Authority.
+    let bounded_auto = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ));
+    let linux = cfg!(target_os = "linux");
+    let auto_planning_reads = if bounded_auto { 11 } else { 0 };
+    let auto_writes = if linux { 6 } else { 7 };
+    let rolling_counts = if linux { (19, 1, 7) } else { (18, 1, 8) };
     let expected: [(&str, (u64, u64, u64)); 5] = [
         ("first play, VOD index", (21, 1, 6)),
         // Reopen runs maintenance, which reads the committed adaptive
         // request schema and its session layout before checking for work.
         ("reopen, new position", (32, 1, 8)),
-        ("Auto encode, VOD", (17, 1, 7)),
-        ("caps-v2 Auto, intent", (19, 1, 7)),
-        ("index miss, rolling copy", (18, 1, 8)),
+        (
+            "Auto encode, VOD",
+            (17 + auto_planning_reads, 1, auto_writes),
+        ),
+        (
+            "caps-v2 Auto, intent",
+            (19 + auto_planning_reads, 1, auto_writes),
+        ),
+        ("index miss, rolling copy", rolling_counts),
     ];
     let observed = measured
         .iter()
@@ -3149,14 +3179,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // (measured: 33 or 36 at B-M1, on otherwise identical runs). Any other
     // difference fails.
     const AHEAD_LIMITS_REFRESH_READS: u64 = 3;
-    // The caps-v2 create asks the cached peer directory for media workers.
-    // That cache reloads, by one Local `read_roster`, whenever an applied
-    // roster-table revision moved since the last ask (a heartbeat, say), so
-    // whether this create pays it is timing too. Exactly that read, on that
-    // shape, is tolerated; it is removed from the method split below as well.
+    // Caps-v2 and bounded Auto encoding ask the cached peer directory for
+    // media workers. A roster revision change can cost one Local read.
+    // Only that exact read is removed from the totals and method split.
     const ROSTER_RELOAD: (&str, (u64, u64, u64)) = ("read_roster", (0, 1, 0));
     let roster_reloaded = |shape: &str, line: &CreateBudgetLine| {
-        shape.contains("caps-v2")
+        (shape == "caps-v2 Auto, intent" || (bounded_auto && shape == "Auto encode, VOD"))
             && line
                 .methods
                 .iter()
@@ -3247,11 +3275,8 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
@@ -3265,11 +3290,8 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 // The claim's one transaction carries the ask (D3c); its
                 // second authority read is the recorded row.
                 ("claim_media_session_request", (2, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (8, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
@@ -3287,7 +3309,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
+                #[cfg(target_os = "linux")]
+                ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
@@ -3295,6 +3320,22 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             ],
         ),
     ];
+    let auto_planning_methods: &[(&str, (u64, u64, u64))] = if bounded_auto {
+        &[
+            ("cache_hit", (1, 0, 0)),
+            ("get_file", (1, 0, 0)),
+            ("get_file_probe_json", (2, 0, 0)),
+            ("get_setting", (6, 0, 0)),
+            ("get_settings", (1, 0, 0)),
+            ("local_bounded_playback_planning_snapshot", (0, 1, 0)),
+            ("queue_sql", (1, 0, 0)),
+        ]
+    } else {
+        &[
+            ("get_file_probe_json", (1, 0, 0)),
+            ("local_playback_planning_snapshot", (0, 1, 0)),
+        ]
+    };
     // The same counts by the Store method that makes them. `methods_table`
     // prints the observed split in the shape below so a deliberate change is
     // a paste, and the assertion keeps each method's count, not just the
@@ -3339,12 +3380,20 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             // Since D3b the rolling shape makes no other `get_setting` read.
             observed.retain(|(_, counts)| *counts != (0, 0, 0));
         }
-        let pinned = pinned
+        let mut pinned = pinned.to_vec();
+        if matches!(*shape, "Auto encode, VOD" | "caps-v2 Auto, intent") {
+            pinned.extend_from_slice(auto_planning_methods);
+            if !linux {
+                pinned.push(("register_foreground_source", (0, 0, 1)));
+            }
+            pinned.sort_unstable_by_key(|(method, _)| *method);
+        }
+        let observed_methods: Vec<_> = observed
             .iter()
-            .map(|(method, counts)| ((*method).to_owned(), *counts))
-            .collect::<Vec<_>>();
+            .map(|(method, counts)| (method.as_str(), *counts))
+            .collect();
         assert_eq!(
-            observed, pinned,
+            observed_methods, pinned,
             "{shape}: operations by Store method changed:\n{methods_table}"
         );
         // The split is the total, not a sample of it.
@@ -3367,13 +3416,11 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     drop(node_a);
 }
 
-/// One voter with cross-node placement enabled takes the adaptive attempt
-/// protocol for its own create. The original local worker Adopts, attaches
-/// and publishes its route, so the ingress serves it: a 200 and a listed
-/// segment. Before the worker published its Adopt this create was refused
-/// with "media-session response publication lost its exact activation".
+/// A voter with cross-node placement enabled publishes a route that serves a
+/// real segment. Linux x86-64 GNU requires delegated whole-planner authority
+/// for adaptive Adopt, so this undelegated fixture exercises local fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
+async fn single_voter_create_publishes_its_local_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
         eprintln!("SKIP: PLURX_FFMPEG is unset; the adaptive worker needs a real encoder");
         return;
@@ -3453,7 +3500,25 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     http.release();
     raft.release();
     api.release();
-    let mut node = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    let needs_whole_planner = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ));
+    let mut node = Daemon::spawn_with(
+        &config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        |command| {
+            if needs_whole_planner {
+                // Use a private path outside cgroupfs so startup cannot
+                // discover delegation from the runner's own cgroup.
+                command
+                    .env("PLURX_NATIVE_CGROUP_ROOT", root.path())
+                    .env_remove("PLURX_NATIVE_CGROUP_LEAF_LIMITS");
+            }
+        },
+    );
     wait_ready(&client, &mut node, port).await;
     let base = format!("http://127.0.0.1:{port}");
     let setup = client
@@ -3511,11 +3576,9 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // The create takes the adaptive protocol exactly when this node offers
-    // itself as an eligible software worker for the rendition height. With
-    // no media peer nothing probes the library roots, so the source is
-    // verified the way a client verifies it before a create: the playback
-    // decision's presence check, which holds for a minute.
+    // Verify ordinary software eligibility for the rendition height. With no
+    // media peer to probe the library roots, the playback decision supplies
+    // the source presence check needed by the offer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3590,9 +3653,11 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         .into_iter()
         .nth(budgets)
         .expect("the create logged its budget line");
-    assert!(
-        !line.phases.contains("worker:"),
-        "the create took the legacy local worker path, not the adaptive protocol: {line:?}"
+    let uses_local_worker = needs_whole_planner || !cfg!(target_os = "linux");
+    assert_eq!(
+        line.phases.contains("worker:"),
+        uses_local_worker,
+        "unexpected create protocol for the available planner authority: {line:?}"
     );
     let started: Value = serde_json::from_str(&body).expect("start JSON");
     let playlist = started["playlist_url"].as_str().expect("playlist URL");
