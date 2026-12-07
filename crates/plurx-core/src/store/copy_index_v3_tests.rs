@@ -1490,7 +1490,11 @@ async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
             .expect("drain");
         assert!(
             matches!(
-                fixture.store.enqueue_job(request()).await.expect("new work"),
+                fixture
+                    .store
+                    .enqueue_job(request())
+                    .await
+                    .expect("new work"),
                 EnqueueOutcome::GroupDraining
             ),
             "{scope:?}: as new work the publisher is declined"

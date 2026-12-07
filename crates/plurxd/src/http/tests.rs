@@ -9314,9 +9314,10 @@ async fn retry_cause_cursor_goes_past_failures_that_cannot_be_retried() {
         cursor = reply["cursor"].clone();
     }
     assert_eq!((calls, retried, skipped), (3, 1, 2));
-    let body: super::background_jobs::RetryCauseBody =
-        serde_json::from_value(json!({"group": "analysis", "code": "worker_failed", "cursor": "x"}))
-            .expect("body");
+    let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
+        json!({"group": "analysis", "code": "worker_failed", "cursor": "x"}),
+    )
+    .expect("body");
     assert!(matches!(
         super::background_jobs::retry_cause_up_to(&state, 1, &body, 1).await,
         Err(super::error::ApiError::BadRequest(_))
@@ -9360,7 +9361,11 @@ async fn pause_and_drain_of_one_scope_stay_exclusive() {
             .expect("settings");
         let on = keys
             .iter()
-            .filter(|key| settings.get(key.as_str()).is_some_and(|value| value == "true"))
+            .filter(|key| {
+                settings
+                    .get(key.as_str())
+                    .is_some_and(|value| value == "true")
+            })
             .count();
         assert_eq!(on, 1, "exactly one of pause and drain: {settings:?}");
     }

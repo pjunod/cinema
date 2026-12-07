@@ -1583,7 +1583,10 @@ async fn a_failure_whose_retry_failed_again_is_counted_once() {
     }
     let listed = failed_with(&store, "boom", true).await;
     assert_eq!(
-        listed.iter().map(|row| row.job.id.clone()).collect::<Vec<_>>(),
+        listed
+            .iter()
+            .map(|row| row.job.id.clone())
+            .collect::<Vec<_>>(),
         vec![newest.clone()]
     );
     let retryable = store
