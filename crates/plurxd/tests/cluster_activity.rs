@@ -3297,11 +3297,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     drop(node_a);
 }
 
-/// One voter with cross-node placement enabled takes the adaptive attempt
-/// protocol for its own create. The original local worker Adopts, attaches
-/// and publishes its route, so the ingress serves it: a 200 and a listed
-/// segment. Before the worker published its Adopt this create was refused
-/// with "media-session response publication lost its exact activation".
+/// A single voter with media placement enabled publishes its local route and
+/// serves a listed segment. Qualified native workers must adopt the original
+/// attempt. Other platforms and the root-owned x86 GNU Linux runner must
+/// publish the ordinary route because that native planner cannot start there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
@@ -3441,11 +3440,9 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // The create takes the adaptive protocol exactly when this node offers
-    // itself as an eligible software worker for the rendition height. With
-    // no media peer nothing probes the library roots, so the source is
-    // verified the way a client verifies it before a create: the playback
-    // decision's presence check, which holds for a minute.
+    // Wait for a usable local software offer for the rendition height.
+    // With no media peer probing the library roots, the playback decision
+    // supplies the source presence check before each offer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3461,7 +3458,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let height = 240;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        node.assert_running("waiting for the local adaptive quote");
+        node.assert_running("waiting for the local software offer");
         let decision = client
             .get(format!("{base}/api/v1/files/{file_id}/decision"))
             .bearer_auth(&token)
@@ -3495,16 +3492,24 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         }
         assert!(
             Instant::now() < deadline,
-            "the voter never offered itself as an adaptive software worker: {offers}"
+            "the voter never offered itself as a software worker: {offers}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    let budgets = create_budget_lines(&node.diagnostics()).len();
+    // Adaptive preparation is Linux-only. The daemon inherits this test's
+    // effective UID, and the x86 GNU planner also refuses UID 0 at startup.
+    let ordinary = !cfg!(target_os = "linux")
+        || (cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) && unsafe { libc::geteuid() == 0 });
+    let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
         .bearer_auth(&token)
-        .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
+        .json(&json!({"playback_id": playback_id, "height": height}))
         .send()
         .await
         .unwrap_or_else(|error| node.create_request_failed("adaptive create", error));
@@ -3516,15 +3521,41 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         "adaptive create refused: {body}\nlog:\n{}",
         node.diagnostics()
     );
-    let line = create_budget_lines(&node.diagnostics())
-        .into_iter()
-        .nth(budgets)
-        .expect("the create logged its budget line");
-    assert!(
-        !line.phases.contains("worker:"),
-        "the create took the legacy local worker path, not the adaptive protocol: {line:?}"
-    );
     let started: Value = serde_json::from_str(&body).expect("start JSON");
+    let session_id = started["session_id"].as_str().expect("session ID");
+    let (has_attempt, adopted): (bool, bool) = {
+        let store = rusqlite::Connection::open_with_flags(
+            data.join("hiqlite/state_machine/db/plurx.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open isolated voter Store for route readback");
+        store
+            .busy_timeout(Duration::from_secs(1))
+            .expect("bound route readback");
+        store
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 WHERE a.route_incarnation_id = s.incarnation_id OR a.session_id = s.session_id
+             ), EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 JOIN media_resource_requests r USING(owner_key, request_id, request_incarnation_id)
+                 WHERE a.route_incarnation_id = s.incarnation_id AND a.session_id = s.session_id
+                   AND a.worker_node_id = s.owner_node_id AND a.phase = 'winner'
+                   AND r.disposition = 'adopted' AND r.winner_attempt_id = a.attempt_id
+             ) FROM media_sessions s
+             WHERE s.session_id = ?1 AND s.playback_id = ?2 AND s.owner_node_id = ?3
+               AND s.state = 'active' AND s.publication_ready_at_ms = 0",
+                [session_id, playback_id, node_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the response must name the active, published local route")
+    };
+    assert_eq!(
+        (has_attempt, adopted),
+        (!ordinary, !ordinary),
+        "incorrect route for the worker's native startup prerequisites"
+    );
     let playlist = started["playlist_url"].as_str().expect("playlist URL");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
