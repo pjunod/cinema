@@ -338,13 +338,17 @@ impl IndexPassCustody {
             .then_some(value)
     }
     /// The custody is this exact claim's: the same job, node, claim and
-    /// fence. A renewed lease or revision does not change the owner.
+    /// fence, under the lease the store keys by that owner. A renewed lease or
+    /// revision does not change the owner.
     fn valid(&self) -> bool {
-        use plurx_core::store::background_jobs_resources::BackgroundSourceOwner;
+        use plurx_core::store::background_jobs_resources::{
+            background_owner_key, BackgroundSourceOwner,
+        };
         self.token.validate().is_ok()
             && self.file_id > 0
             && !self.object_version.is_empty()
-            && uuid::Uuid::parse_str(&self.custody.custody_id).is_ok()
+            && background_owner_key(&self.custody.owner)
+                .is_ok_and(|key| key == self.custody.custody_id)
             && matches!(
                 &self.custody.owner,
                 BackgroundSourceOwner::Job { token }
@@ -366,7 +370,7 @@ impl IndexPassCustody {
         &self.token.job_id
     }
     /// A well-formed custody of `node_id`, for this file and object, that no
-    /// store issued.
+    /// store issued. Its lease id is the one a store keys that owner by.
     #[cfg(test)]
     pub(crate) fn for_test(node_id: &str, file_id: i64, object_version: &str) -> Self {
         let token = plurx_core::store::background_jobs::JobToken {
@@ -378,12 +382,16 @@ impl IndexPassCustody {
             revision: 1,
             lease_expires_ms: i64::MAX,
         };
+        let owner = plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job {
+            token: token.clone(),
+        };
         Self {
             custody: plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken {
-                custody_id: uuid::Uuid::new_v4().to_string(),
-                owner: plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job {
-                    token: token.clone(),
-                },
+                custody_id: plurx_core::store::background_jobs_resources::background_owner_key(
+                    &owner,
+                )
+                .expect("job owner key"),
+                owner,
             },
             token,
             file_id,
