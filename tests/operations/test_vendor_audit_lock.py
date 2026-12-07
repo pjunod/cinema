@@ -53,7 +53,7 @@ class VendorAuditLockCase(unittest.TestCase):
     def test_every_vendored_dependency_retains_exact_registry_checksum(self):
         script = load_script()
         evidence = script.merge_package_inventories(
-            (ROOT / "vendor/dolby_vision/registry-provenance.lock").read_text(),
+            (ROOT / "validation/dolby-vision-registry-provenance.lock").read_text(),
             [
                 (ROOT / "spikes/hiqlite-m0/Cargo.lock").read_text(),
                 *((ROOT / f"vendor/{name}/registry-provenance.lock").read_text()
