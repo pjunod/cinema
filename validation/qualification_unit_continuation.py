@@ -374,6 +374,8 @@ PINNED_IMAGE_SCOPE_HEADERS = frozenset({
     '166d47a63bfaf0286c0d7b0375b65efba360e8a457bda07fcef9f0161a7ca6a2',
     # Same image and shell with the Store timeout and Rust matrix outputs.
     '3edb8a5356a638c2f2a9d53c2ec62b58a43a6ed5497e0b35c5aa20fdf0d3484c',
+    # The scoped promotion also exposes the coverage-mode output.
+    '01f5c54cfcf84a9e90f596ce9856ad1fa2ac3ced730390233c5b0135e07b1ed5',
 })
 
 

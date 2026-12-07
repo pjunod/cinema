@@ -878,27 +878,32 @@ class HistoricalRetentionExecutorCase(unittest.TestCase):
         return raw.decode()
 
     def test_historical_promotion_scope_accepts_pinned_image_bash_default(self):
-        source = '2d743ba9314a1838143fe15834e51a192c603e3d'
-        raw = q.retention.git_bytes(source, '.github/workflows/ci.yml')
-        self.assertIsNotNone(raw, 'historical pinned-image workflow must be available')
-        workflow = raw.decode()
+        sources = (
+            '2d743ba9314a1838143fe15834e51a192c603e3d',
+            '0436a4c5deab82cbabec5f3a1d39d7c5354646fd',
+        )
         base = 'a' * 40
         api = Mock()
         api.pages.return_value = [
             {'name': 'validation scope', 'status': 'success', 'attempt': 1, 'run_id': 42, 'repo_id': 1},
         ]
-        run = {'event_payload': json.dumps({'inputs': {
-            'promotion_pr': '1660', 'promotion_head_sha': source, 'promotion_base_sha': base,
-        }})}
-        with patch.object(q.subprocess, 'run', return_value=Mock(returncode=0)), \
-                patch.object(q.retention, 'git_bytes', return_value=b'qualification implementation'):
-            self.assertEqual(q.authenticate_scope(api, 42, run, workflow, {}, source, 1), base)
-            for altered in (
-                workflow.replace('        shell: bash', '        shell: sh', 1),
-                workflow.replace('        shell: bash', '        shell: bash\n        working-directory: elsewhere', 1),
-            ):
-                with self.subTest(altered=altered[:400]), self.assertRaises(receipts.ReceiptError):
-                    q.authenticate_scope(api, 42, run, altered, {}, source, 1)
+        for source in sources:
+            with self.subTest(source=source):
+                raw = q.retention.git_bytes(source, '.github/workflows/ci.yml')
+                self.assertIsNotNone(raw, 'historical pinned-image workflow must be available')
+                workflow = raw.decode()
+                run = {'event_payload': json.dumps({'inputs': {
+                    'promotion_pr': '1660', 'promotion_head_sha': source, 'promotion_base_sha': base,
+                }})}
+                with patch.object(q.subprocess, 'run', return_value=Mock(returncode=0)), \
+                        patch.object(q.retention, 'git_bytes', return_value=b'qualification implementation'):
+                    self.assertEqual(q.authenticate_scope(api, 42, run, workflow, {}, source, 1), base)
+                    for altered in (
+                        workflow.replace('        shell: bash', '        shell: sh', 1),
+                        workflow.replace('        shell: bash', '        shell: bash\n        working-directory: elsewhere', 1),
+                    ):
+                        with self.assertRaises(receipts.ReceiptError):
+                            q.authenticate_scope(api, 42, run, altered, {}, source, 1)
 
     def test_historical_promotion_scope_accepts_an_unused_predecessor_input(self):
         source = '5843e64033d2d1eb1b490341fe442ccc8a59c866'
