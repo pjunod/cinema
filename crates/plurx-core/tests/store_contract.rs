@@ -445,6 +445,7 @@ const USER_METHODS: &[&str] = &[
     "count_users",
     "create_user",
     "get_user",
+    "user_exists",
     "get_user_by_username",
     "list_users",
     "list_users_page",
@@ -621,6 +622,7 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
+    "bounded_playback_planning_snapshot",
     "get_file_probe_chapters_json",
     "merge_file_probe_chapters",
     "merge_file_probe_chapters_if_missing",
@@ -23177,7 +23179,14 @@ fn contract_inventory_matches_every_store_method() {
     // helper-bundle build), so the sweep retires pre-v4 rows instead;
     // exercised on both backends by
     // pre_v4_fel_verdicts_are_retired_in_bounded_pages.
-    assert_eq!(declared.len(), 682, "review the Store method count");
+    // 682 -> 684: the adaptive-resources batch adds `UserStore::user_exists`,
+    // the attempt owner's existence check without loading the principal
+    // (USER_METHODS, user_contract_runs_through_dyn_store), and
+    // `MediaStore::bounded_playback_planning_snapshot`, the capped planning
+    // read (MEDIA_METHODS, both backends in
+    // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 684, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33577,6 +33586,11 @@ async fn user_contract_runs_through_dyn_store() {
             .expect("create viewer");
         assert_eq!(store.count_users().await.expect("count"), 2);
         assert_eq!(store.count_admins().await.expect("admins"), 1);
+        assert!(store.user_exists(viewer.id).await.expect("viewer exists"));
+        assert!(!store
+            .user_exists(viewer.id.max(admin.id) + 1)
+            .await
+            .expect("absent user"));
         assert_eq!(
             store
                 .get_user(admin.id)

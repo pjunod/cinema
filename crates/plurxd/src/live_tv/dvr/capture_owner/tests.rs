@@ -1189,6 +1189,29 @@ async fn sql_held(fence: &ServingFence, root: &CaptureOwners) {
     assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 1);
 }
 
+async fn claimed_ingest(
+    manager: &super::super::super::LiveTvManager,
+    row: &plurx_core::dvr::DvrRecording,
+) -> plurx_core::live_tv_resource::Ingest {
+    let capture = manager
+        .resource_capture(&row.id)
+        .await
+        .expect("read original capture authority")
+        .expect("capture claim committed");
+    let record = manager
+        .store
+        .live_tv_resource_lookup(
+            &format!("ingest:{}", capture.ingest_id),
+            row.capture_start * 1000 + 1,
+        )
+        .await
+        .expect("read exact ingest authority");
+    let Some(plurx_core::live_tv_resource::Record::Ingest(ingest)) = record else {
+        panic!("capture did not have an ingest: {record:?}");
+    };
+    ingest
+}
+
 #[tokio::test]
 async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_release() {
     let SqlFixture {
@@ -1203,6 +1226,7 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
     } = sql_fixture().await;
     let hooks = sql_hooks(&lease);
     hooks.before_claim.enabled.store(true, Ordering::Release);
+    hooks.after_claim.enabled.store(true, Ordering::Release);
     hooks.before_detach.enabled.store(true, Ordering::Release);
     {
         let observer = lease.claim(authority, command);
@@ -1218,15 +1242,33 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
         .expect("pre-claim read")
         .is_none());
     hooks.before_claim.release.notify_one();
+    hooks.after_claim.entered().await;
+    let ingest = claimed_ingest(&manager, &row).await;
+    assert_eq!(ingest.epoch, 1);
+    hooks.after_claim.release.notify_one();
     hooks.before_detach.entered().await;
     sql_held(&fence, &root).await;
-    let claimed = manager
-        .resource_capture(&row.id)
-        .await
-        .expect("late actual claim")
-        .expect("claim committed");
-    assert_eq!(claimed.epoch, 1);
     assert!(!root.permits_finalization(&row.id, 1));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let never_opened = {
+                let entries = root.entries.lock().expect("original capture entry");
+                let sql = entries[0].sql.lock().expect("original SQL work");
+                let custody = sql.transport.lock().expect("exact transport custody");
+                *custody == CaptureTransportCustody::NeverOpened
+            };
+            if never_opened {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("before-detach capture proved that its tuner never opened");
+    assert!(
+        !root.take_transport_custody(&ingest),
+        "a tuner opener with a stale read cannot race the original never-open settlement"
+    );
     hooks.before_detach.release.notify_one();
     drained(&root).await;
     assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 0);
@@ -1235,23 +1277,342 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
         .await
         .expect("actual detach")
         .expect("history remains");
-    assert!(capture.expires_at_ms < claimed.expires_at_ms);
-    let ingest = manager
+    assert!(capture.expires_at_ms < ingest.expires_at_ms);
+    assert!(manager
         .store
         .live_tv_resource_lookup(
-            &format!("ingest:{}", claimed.ingest_id),
-            super::super::super::resource::now_ms(),
+            &format!("ingest:{}", ingest.id),
+            row.capture_start * 1000 + 1
         )
         .await
-        .expect("remaining shared ingest authority")
-        .expect("draining ingest is not fabricated absent");
-    assert!(
-        matches!(ingest, plurx_core::live_tv_resource::Record::Ingest(ref i)
-        if i.draining && !i.consumers.contains_key(&format!("capture:{}", row.id)))
-    );
+        .expect("read after exact original tuner release")
+        .is_none());
     root.shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
         .await
         .expect("original SQL drained");
+}
+
+fn viewer_reserve(
+    row: &plurx_core::dvr::DvrRecording,
+    worker: plurx_core::live_tv_resource::Worker,
+    now: i64,
+) -> plurx_core::live_tv_resource::Reserve {
+    use plurx_core::live_tv_resource::{Reserve, Start, StartPhase};
+    Reserve {
+        start: Start {
+            user_id: 1,
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
+            digest: "viewer".into(),
+            generation: 7,
+            device_id: "original-device".into(),
+            channel_id: row.channel_id.clone(),
+            issued_at_ms: now,
+            admission_until_ms: now + 60_000,
+            epoch: 0,
+            worker: None,
+            ingest_id: None,
+            phase: StartPhase::Issued,
+            response: None,
+        },
+        worker,
+        ingest_id: uuid::Uuid::new_v4().simple().to_string(),
+        limit: 4,
+    }
+}
+
+async fn wait_for_unopened_settlement(admission: &TransportAdmission) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // The local worker still holds a shared admission. A queued exclusive
+        // settlement keeps the next admission from starting its Store claim.
+        while admission.gate.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original never-open settlement waits for pending same-channel admission");
+}
+
+#[tokio::test]
+async fn capture_cancel_during_claim_keeps_tuner_ingest_taken_by_shared_worker() {
+    use plurx_core::live_tv_resource::{Command, Outcome, Record};
+
+    let SqlFixture {
+        manager,
+        root,
+        lease,
+        authority,
+        command,
+        row,
+        ..
+    } = sql_fixture().await;
+    let capture_admission = root.transport_admission(&row.channel_id).await;
+    let hooks = sql_hooks(&lease);
+    hooks.after_claim.enabled.store(true, Ordering::Release);
+    {
+        let observer = lease.claim_with_admission(authority.clone(), command, &capture_admission);
+        tokio::pin!(observer);
+        assert!(observer.as_mut().now_or_never().is_none());
+    }
+    hooks.after_claim.entered().await;
+    let viewer_admission = root.transport_admission(&row.channel_id).await;
+    let (result, viewer_demand) = root
+        .reserve_viewer_opening(
+            authority,
+            viewer_reserve(
+                &row,
+                manager.resource_worker(),
+                row.capture_start * 1000 + 1,
+            ),
+            &viewer_admission,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .expect("viewer admission became resident before Reserve");
+    let ingest = claimed_ingest(&manager, &row).await;
+    let Outcome::Record(Record::Start(viewer)) = result
+        .await
+        .expect("viewer received original Reserve result")
+        .expect("original viewer Reserve")
+    else {
+        panic!("viewer reservation failed");
+    };
+    assert_eq!(viewer.ingest_id.as_deref(), Some(ingest.id.as_str()));
+
+    drop((lease, capture_admission));
+    hooks.after_claim.release.notify_one();
+    wait_for_unopened_settlement(&viewer_admission).await;
+    let now = row.capture_start * 1000 + 1;
+    let key = format!("ingest:{}", ingest.id);
+    let shared = manager
+        .store
+        .live_tv_resource_lookup(&key, now)
+        .await
+        .expect("read ingest during pending local viewer admission");
+    let Some(Record::Ingest(shared)) = shared else {
+        panic!("the pending viewer must retain the shared ingest");
+    };
+    assert!(shared
+        .consumers
+        .contains_key(&plurx_core::live_tv_resource::start_key(
+            viewer.user_id,
+            &viewer.request_id
+        )));
+    assert!(root.take_transport_custody(&shared));
+    assert!(!root.take_transport_custody(&shared));
+    drop((viewer_admission, viewer_demand));
+    drained(&root).await;
+    let record = manager
+        .store
+        .live_tv_resource_lookup(&key, now)
+        .await
+        .expect("read shared tuner after the recording detached");
+    let Some(Record::Ingest(remaining)) = record else {
+        panic!("the shared worker must retain its original ingest");
+    };
+    assert!(!remaining.draining);
+    assert_eq!(remaining.consumers.len(), 1);
+    let outcome = manager
+        .store
+        .live_tv_resource_command(
+            Command::Renew {
+                ingest_id: remaining.id,
+                epoch: remaining.epoch,
+                revision: remaining.revision,
+                worker: remaining.worker,
+            },
+            now,
+        )
+        .await
+        .expect("shared worker renews its original tuner authority");
+    assert!(matches!(outcome, Outcome::Record(Record::Ingest(_))));
+    manager
+        .transport_authority()
+        .resource_transport_release(&ingest)
+        .await;
+    assert!(manager
+        .store
+        .live_tv_resource_lookup(&key, now)
+        .await
+        .expect("read shared tuner after its worker closed")
+        .is_none());
+    root.shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("original SQL drained");
+}
+
+async fn abandoned_viewer_with_pending_capture(worker_takes_custody: bool) {
+    use plurx_core::live_tv_resource::{Outcome, Record};
+    let SqlFixture {
+        manager,
+        root,
+        lease,
+        authority,
+        command,
+        row,
+        ..
+    } = sql_fixture().await;
+    let viewer_admission = root.transport_admission(&row.channel_id).await;
+    let reserve = viewer_reserve(
+        &row,
+        manager.resource_worker(),
+        row.capture_start * 1000 + 1,
+    );
+    let expected_id = reserve.ingest_id.clone();
+    let (result, viewer_demand) = root
+        .reserve_viewer_opening(
+            authority.clone(),
+            reserve,
+            &viewer_admission,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .expect("own original viewer reservation");
+    let Outcome::Record(Record::Start(viewer)) = result
+        .await
+        .expect("viewer observed original result")
+        .expect("viewer reserve committed")
+    else {
+        panic!("original viewer reservation failed");
+    };
+    assert_eq!(viewer.ingest_id.as_deref(), Some(expected_id.as_str()));
+    let capture_admission = root.transport_admission(&row.channel_id).await;
+    let claim = lease
+        .claim_with_admission(authority, command, &capture_admission)
+        .await
+        .expect("capture shares the viewer's original ingest");
+    assert_eq!(claim.ingest_id, expected_id);
+    drop((viewer_admission, viewer_demand));
+    wait_for_unopened_settlement(&capture_admission).await;
+
+    let ingest = claimed_ingest(&manager, &row).await;
+    assert_eq!(ingest.id, expected_id);
+    assert_eq!(ingest.epoch, viewer.epoch);
+    if worker_takes_custody {
+        assert!(root.take_transport_custody(&ingest));
+    }
+    drop((lease, capture_admission));
+    root.shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("original viewer and capture attempts settled");
+    let key = format!("ingest:{}", ingest.id);
+    let held = manager
+        .store
+        .live_tv_resource_lookup(&key, row.capture_start * 1000 + 1)
+        .await
+        .expect("read exact original ingest after admission settlement");
+    assert_eq!(held.is_some(), worker_takes_custody);
+    if worker_takes_custody {
+        manager
+            .transport_authority()
+            .resource_transport_release(&ingest)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn abandoned_viewer_with_abandoned_shared_capture_releases_original_ingest() {
+    abandoned_viewer_with_pending_capture(false).await;
+}
+
+#[tokio::test]
+async fn abandoned_viewer_preserves_ingest_taken_by_shared_capture_worker() {
+    abandoned_viewer_with_pending_capture(true).await;
+}
+
+#[tokio::test]
+async fn viewer_reserve_store_outage_reconciles_and_reuses_the_original_capacity() {
+    use plurx_core::live_tv_resource::{start_key, Outcome, Record, StartPhase};
+
+    let SqlFixture {
+        manager,
+        root,
+        mut authority,
+        row,
+        ..
+    } = sql_fixture().await;
+    // Reconciliation closes the viewer using wall time. Its terminal
+    // history must be read on the same clock as that closure.
+    let now = super::super::super::resource::now_ms();
+    authority.at_ms = Some(now);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    for fault in [
+        ViewerReserveFault::BeforeStore,
+        ViewerReserveFault::AfterCommit,
+        ViewerReserveFault::PanicAfterCommit,
+    ] {
+        let was_committed = !matches!(fault, ViewerReserveFault::BeforeStore);
+        *root
+            .viewer_reserve_fault
+            .lock()
+            .expect("inject one transient Reserve outage") = Some(fault);
+        let admission = root.transport_admission(&row.channel_id).await;
+        let reserve = viewer_reserve(&row, manager.resource_worker(), now);
+        let request = start_key(reserve.start.user_id, &reserve.start.request_id);
+        let ingest = format!("ingest:{}", reserve.ingest_id);
+        let (result, demand) = root
+            .reserve_viewer_opening(authority.clone(), reserve, &admission, deadline())
+            .expect("reserve an original viewer opening slot");
+        assert!(result
+            .await
+            .expect("observe the transient Store failure")
+            .is_err());
+        drop((admission, demand));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                root.drive();
+                if root
+                    .viewer_openings
+                    .lock()
+                    .expect("tracked viewer openings")
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the original viewer slot returned after exact Store reconciliation");
+        assert!(manager
+            .store
+            .live_tv_resource_lookup(&ingest, now)
+            .await
+            .expect("read the original proposed ingest")
+            .is_none());
+        let start = manager
+            .store
+            .live_tv_resource_lookup(&request, now)
+            .await
+            .expect("read the original request after Store recovery");
+        if was_committed {
+            assert!(
+                matches!(&start, Some(Record::Start(start)) if start.phase == StartPhase::Closed),
+                "committed viewer reservation after reconciliation: {start:?}",
+            );
+        } else {
+            assert!(
+                start.is_none(),
+                "reconciliation must never replay an aborted Reserve"
+            );
+        }
+    }
+
+    let admission = root.transport_admission(&row.channel_id).await;
+    let mut reserve = viewer_reserve(&row, manager.resource_worker(), now);
+    reserve.limit = 1;
+    let (result, demand) = root
+        .reserve_viewer_opening(authority, reserve, &admission, deadline())
+        .expect("reuse original viewer opening capacity");
+    assert!(matches!(
+        result
+            .await
+            .expect("observe new viewer admission")
+            .expect("Store recovered"),
+        Outcome::Record(Record::Start(_))
+    ));
+    drop((admission, demand));
+    root.shutdown(deadline())
+        .await
+        .expect("viewer Reserve errors do not prevent clean drain");
 }
 
 #[tokio::test]

@@ -36,6 +36,80 @@ fn planning_source_fixture() -> (Fixture, v2::Envelope) {
 }
 
 #[test]
+fn journal_pairs_metadata_with_bounded_planning_only_with_a_sealed_loader() {
+    use crate::adaptive_resources::MemoryClaim;
+
+    let (mut fixture, _) = planning_source_fixture();
+    let (metadata, _reservation) = new_obligation(fixture.owner, vector(10));
+    let Command::PrepareTyped { batch, handles, .. } = &mut fixture.command.command else {
+        unreachable!()
+    };
+    batch.obligations[0].memory_claim = MemoryClaim::KnownBounded {
+        active_producer: true,
+    };
+    let graph_id = v2::Id::new(Uuid::new_v4()).unwrap();
+    let member_id = v2::Id::new(Uuid::new_v4()).unwrap();
+    let mut handle = handles[0].clone();
+    handle.obligation_id = Uuid::new_v4();
+    handle.graph_id = graph_id.uuid();
+    handle.runtime_binding = metadata.runtime_binding;
+    handles.push(handle);
+    batch.obligations.push(TypedNewObligation {
+        runtime_binding: metadata.runtime_binding,
+        allocation_epoch: metadata.allocation_epoch,
+        resources: ResourceVector {
+            peak_memory_bytes: 10,
+            ..ResourceVector::default()
+        },
+        memory_claim: MemoryClaim::PlanningMetadata,
+        manifest: v2::Manifest {
+            version: 2,
+            owner_id: v2::Id::new(fixture.owner).unwrap(),
+            graph_id,
+            attempt_id: None,
+            members: vec![v2::MemberPlan::FixedProbeMetadataV1 {
+                slot: v2::MemberSlot {
+                    member_id,
+                    owned_by: None,
+                    depends_on: vec![],
+                    protected_paths: vec![],
+                },
+                metadata: v2::FixedProbeMetadataV1 {
+                    version: 1,
+                    member_id,
+                    metadata_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+                    retained_memory_bytes: 10,
+                },
+            }],
+        },
+    });
+    batch.families[0]
+        .roles
+        .push((Role::Companion, RoleTarget::New(1)));
+    assert!(execute(&mut fixture.storage, &fixture.command, fixture.owner).is_err());
+
+    let Command::PrepareTyped { batch, .. } = &mut fixture.command.command else {
+        unreachable!()
+    };
+    let task = batch.obligations[0]
+        .manifest
+        .members
+        .iter_mut()
+        .find_map(|member| match member {
+            v2::MemberPlan::FixedPlanningEngineTaskV1 { task, .. } => Some(task),
+            _ => None,
+        })
+        .unwrap();
+    task.dependency_tool_locator = "/usr/lib/ld-linux-x86-64.so.2".into();
+    assert_eq!(prepare(&mut fixture).obligations.len(), 2);
+    let durable = snapshot(&fixture.storage.connection, &fixture.storage.witness).unwrap();
+    assert!(durable
+        .obligations
+        .iter()
+        .any(|role| role.memory_claim == MemoryClaim::PlanningMetadata));
+}
+
+#[test]
 fn discovered_source_growth_commits_original_parent_and_child_but_refuses_copy_removal() {
     let (mut f, full) = planning_source_fixture();
     let prepared = prepare(&mut f);

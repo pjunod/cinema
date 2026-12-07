@@ -390,12 +390,8 @@ impl LogicalOutput {
                 build: e.ffmpeg_build.clone(),
                 subtitle: e.subtitle_digest.clone(),
                 args: {
-                    let grid = e.grid.plan(file.duration_ms.unwrap_or(0), 0);
-                    let end = grid
-                        .entries
-                        .last()
-                        .map_or(0, |entry| entry.start_ticks + entry.duration_ticks);
-                    e.args(file, 0.0, end as f64 / f64::from(grid.timescale))
+                    let end = e.grid.duration_ticks(file.duration_ms.unwrap_or(0));
+                    e.args(file, 0.0, end as f64 / f64::from(e.grid.numerator))
                 },
             }),
         }

@@ -283,7 +283,15 @@ impl TranscodeManager {
                 return Err("selected fixture original source changed".to_owned());
             }
             let encoding = self
-                .resolve_adaptive_encoding_from_probe(request, file, &planning, report, None)
+                .resolve_adaptive_encoding_from_probe(
+                    request,
+                    file,
+                    &planning,
+                    report,
+                    None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    None,
+                )
                 .await?;
             let requested = encoding
                 .requested_heap_bytes()

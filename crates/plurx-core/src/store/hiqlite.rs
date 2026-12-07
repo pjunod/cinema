@@ -1609,6 +1609,15 @@ impl TimedClient {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
+        match &self.inner {
+            TimedClientInner::Connected(client) => client.local_db_raft_metrics().ok(),
+            #[cfg(test)]
+            TimedClientInner::Disconnected | TimedClientInner::InjectedConsistentRead(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_watch(&self) -> Option<hiqlite::AppliedWatch> {
         let applied = self.inner().local_db_applied_mark().ok()?;
         let [recordings, rules] = super::applied_view::DVR_TRIAL_WATCH_TABLES;
@@ -2536,6 +2545,8 @@ impl HiqliteAuthStore {
         store.install_offloaded_schema(None).await?;
         store.install_storage_domain_pending_schema(None).await?;
         store.install_adaptive_source_scope(None).await?;
+        store.install_adaptive_trial_domain(None).await?;
+        store.install_dvr_capture_custody(None).await?;
         store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
@@ -2772,6 +2783,8 @@ impl HiqliteAuthStore {
                     self.install_storage_domain_pending_schema(admission)
                         .await?;
                     self.install_adaptive_source_scope(admission).await?;
+                    self.install_adaptive_trial_domain(admission).await?;
+                    self.install_dvr_capture_custody(admission).await?;
                     self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
                     self.install_analysis_source_scope_schema(admission).await?;
@@ -6329,7 +6342,9 @@ impl HiqliteAuthStore {
         // The source catalogue depends on the attempt schema, which becomes
         // installable only after the owning membership initializer.
         self.install_adaptive_attempt_schema(admission).await?;
-        self.install_adaptive_source_scope(admission).await
+        self.install_adaptive_source_scope(admission).await?;
+        self.install_adaptive_trial_domain(admission).await?;
+        self.install_dvr_capture_custody(admission).await
     }
 
     pub(crate) async fn install_adaptive_attempt_schema(
@@ -6563,6 +6578,92 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "enhancement admin priority installation did not settle".into(),
+        ))
+    }
+
+    async fn install_adaptive_trial_domain(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::trial_domain;
+        // Capture admission also reads the sidecar when adaptive attempts are
+        // unavailable. The sidecar's DDL is independent of the attempt schema.
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle trial-domain installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_adaptive_trial_domain",
+                    trial_domain::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if trial_domain::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "adaptive trial domain catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = trial_domain::objects().map(|(_, sql)| (sql.to_owned(), params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if trial_domain::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive trial domain installation did not settle".into(),
+        ))
+    }
+
+    async fn install_dvr_capture_custody(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::dvr_capture_custody;
+        // The canonical Live TV ledger and the adaptive trial sidecar are
+        // installed first. Journal seeding and grant triggers commit together.
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle DVR custody installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_dvr_capture_custody",
+                    dvr_capture_custody::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if dvr_capture_custody::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "DVR capture custody catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = dvr_capture_custody::install_statements().map(|sql| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if dvr_capture_custody::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "DVR capture custody installation did not settle".into(),
         ))
     }
 
@@ -8028,18 +8129,21 @@ impl HiqliteAuthStore {
         self.client().execute_idempotent(method, sql, params).await
     }
 
-    async fn user_optional(
+    async fn user_optional<T>(
         &self,
         method: &'static str,
         sql: &'static str,
         params: hiqlite::Params,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut Row<'r>> + Send + 'static,
+    {
         validate_sql(sql)?;
         let mut rows = self
             .client()
-            .query_consistent_map::<UserRow, _>(method, sql, params)
+            .query_consistent_map::<T, _>(method, sql, params)
             .await?;
-        Ok(rows.pop().map(Into::into))
+        Ok(rows.pop())
     }
 
     async fn key_optional(
@@ -8900,23 +9004,35 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE id = $1",
             params!(id),
         )
         .await
+        .map(|row| row.map(Into::into))
+    }
+
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError> {
+        self.user_optional::<IdRow>(
+            "user_exists",
+            "SELECT id FROM users WHERE id = $1",
+            params!(id),
+        )
+        .await
+        .map(|row| row.is_some())
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user_by_username",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE username = $1",
             params!(username),
         )
         .await
+        .map(|row| row.map(Into::into))
     }
 
     async fn list_users(&self) -> Result<Vec<User>, StoreError> {
