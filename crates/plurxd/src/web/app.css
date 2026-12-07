@@ -3658,6 +3658,8 @@
 .modal.watch-host:not(.watch-full) .watch-inline video{border-radius:12px 12px 0 0}
 .modal.watch-host:not(.watch-full) .pbar{border-radius:12px 12px 0 0}
 .modal.watch-host:not(.watch-full) .ptransport{border-radius:0 0 12px 12px}
+/* Keep windowed controls on the native video path when their chrome fades. */
+.modal.watch-host:not(.watch-full) :is(.pbtn,.pskip button){backdrop-filter:none}
 /* An open menu or readout is the thing being used; it paints over the bar
    the menu may now reach up into, and over the Larger / fullscreen buttons
    the readout hangs past (both raised to 7 below so Close and the
