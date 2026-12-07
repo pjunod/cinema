@@ -8935,8 +8935,10 @@ fn a_library_channel_binds_its_sealed_recipe_before_activation() {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    let bind = "record_channel_session_recipe(&state,user.id,&request_claim_id,&incarnation_id,&recipe_json).await?;";
-    let early = body.find(bind).expect("the purpose is recorded before placement");
+    let bind = |stage: &str| {
+        format!("record_channel_session_recipe(&state,user.id,&request_claim_id,&incarnation_id,&recipe_json,RecipeStage::{stage}).await?;")
+    };
+    let early = body.find(&bind("Purpose")).expect("the purpose is recorded before placement");
     let placement = body
         .find("letplacement_deadline=crate::media_pool::create_stage_deadline(START_DEADLINE);")
         .expect("placement");
@@ -8944,7 +8946,7 @@ fn a_library_channel_binds_its_sealed_recipe_before_activation() {
     let sealed = body
         .rfind("recipe_json=selected.selected_recipe_json.clone();")
         .expect("the last recipe rewrite");
-    let rebind = body[sealed..].find(bind).map(|at| sealed + at).expect(
+    let rebind = body[sealed..].find(&bind("Sealed")).map(|at| sealed + at).expect(
         "the sealed recipe is bound to the claim after its last rewrite",
     );
     let activation = body

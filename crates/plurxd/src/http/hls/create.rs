@@ -5282,6 +5282,15 @@ async fn initial_hardware_peer_discovery_waits_for_busy_and_current_ingress() {
     assert_eq!(calls.get(), 2);
 }
 
+/// Which of a Library-channel start's two recipe bindings is being written,
+/// so a refusal says which one: the purpose before placement, or the recipe
+/// the worker sealed, before activation.
+#[derive(Clone, Copy)]
+enum RecipeStage {
+    Purpose,
+    Sealed,
+}
+
 /// Bind a Library-channel start's recipe to the claim it holds. `false`
 /// means the claim no longer names this attempt (it expired, or a newer
 /// attempt reacquired it), which is the cluster moving under this start.
@@ -5291,6 +5300,7 @@ async fn record_channel_session_recipe(
     request_claim_id: &str,
     incarnation_id: &str,
     recipe_json: &str,
+    stage: RecipeStage,
 ) -> Result<(), ApiError> {
     let recorded = state
         .store
@@ -5302,14 +5312,20 @@ async fn record_channel_session_recipe(
             unix_ms(),
         )
         .await
-        .map_err(|error| session_store_error("recording the channel session purpose", error))?;
+        .map_err(|error| match stage {
+            RecipeStage::Purpose => session_store_error("recording the channel session purpose", error),
+            RecipeStage::Sealed => session_store_error("binding the sealed channel session recipe", error),
+        })?;
     if recorded {
-        Ok(())
-    } else {
-        Err(ApiError::ServiceUnavailable(
-            "the channel session purpose could not be recorded; retry shortly".to_owned(),
-        ))
+        return Ok(());
     }
+    Err(ApiError::ServiceUnavailable(
+        match stage {
+            RecipeStage::Purpose => "the channel session purpose could not be recorded; retry shortly",
+            RecipeStage::Sealed => "the sealed channel session recipe could not be bound; retry shortly",
+        }
+        .to_owned(),
+    ))
 }
 
 /// A create's 503 always names its code: a bare one is a refusal no client
@@ -6346,7 +6362,7 @@ async fn create_with_purpose_attempt(
     };
     let mut recipe_json = serde_json::to_string(&remote_request)?;
     if library_channel.is_some() {
-        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json)
+        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json, RecipeStage::Purpose)
             .await?;
     }
     let placement_deadline = crate::media_pool::create_stage_deadline(START_DEADLINE);
@@ -7479,7 +7495,7 @@ async fn create_with_purpose_attempt(
     // the purpose was first recorded, and activation admits a channel session
     // only against the exact recipe bound to its claim, so bind the sealed one.
     if library_channel.is_some() {
-        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json)
+        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json, RecipeStage::Sealed)
             .await?;
     }
     let activation_now_ms = unix_ms();

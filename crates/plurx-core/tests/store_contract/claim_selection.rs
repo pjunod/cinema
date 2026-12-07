@@ -782,3 +782,88 @@ async fn concurrent_reopen_claims_choosing_their_path_acquire_once() {
     })
     .await;
 }
+
+/// A Library channel start records its recipe before placement and the
+/// worker then seals its layout into it. Activation admits a channel session
+/// only against the exact recipe bound to its claim, so the pre-seal recipe
+/// refuses it and the sealed recipe, rebound by the same attempt, admits it.
+#[tokio::test]
+async fn a_channel_session_activates_only_against_its_rebound_sealed_recipe() {
+    for_each_backend(|store, backend| async move {
+        let user = store
+            .create_user("channel-sealed-recipe", "hash", false)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: create user: {error}"));
+        let principal = PlaybackPrincipal::LocalUser { user_id: user.id };
+        let attempt = incarnation(600);
+        let (outcome, _) = claim(
+            store.as_ref(),
+            user.id,
+            "tune",
+            FP,
+            "pb-channel",
+            &attempt,
+            1_000,
+            61_000,
+            None,
+            backend,
+        )
+        .await;
+        assert!(matches!(outcome, MediaSessionRequestClaim::Acquired { .. }));
+        let pre_seal = r#"{"library_channel":{"channel_id":"c"},"layout":null}"#;
+        let sealed = r#"{"library_channel":{"channel_id":"c"},"layout":"rolling"}"#;
+        let record = |recipe: &'static str, now_ms| {
+            let store = Arc::clone(&store);
+            let principal = principal.clone();
+            let attempt = attempt.clone();
+            async move {
+                store
+                    .record_library_channel_session_recipe(&principal, "tune", &attempt, recipe, now_ms)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: record recipe: {error}"))
+            }
+        };
+        assert!(record(pre_seal, 1_000).await, "{backend}: the purpose before placement");
+        assert!(store
+            .assign_media_session_request_owner(&principal, "tune", &attempt, "node-a", 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: own the claim: {error}")));
+        let activation = |now_ms| MediaSessionActivation {
+            recovery_epoch: String::new(),
+            expected_desired_revision: None,
+            incarnation_id: attempt.clone(),
+            session_id: incarnation(601),
+            principal: principal.clone(),
+            playback_id: "pb-channel".to_owned(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: false,
+            request_id: Some("tune".to_owned()),
+            request_fingerprint: FP.to_owned(),
+            owner_node_id: "node-a".to_owned(),
+            recipe_json: sealed.to_owned(),
+            response_json: r#"{"session":"tune"}"#.to_owned(),
+            publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+            media_origin_ms: 0,
+            now_ms,
+            lease_expires_at_ms: 900_000,
+        };
+        assert!(
+            store
+                .activate_media_session(&activation(1_100))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: activate against pre-seal: {error}"))
+                .is_none(),
+            "{backend}: the pre-seal recipe is not authority for the sealed session"
+        );
+        assert!(record(sealed, 1_200).await, "{backend}: the same attempt rebinds its sealed recipe");
+        assert!(
+            store
+                .activate_media_session(&activation(1_300))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: activate against sealed: {error}"))
+                .is_some(),
+            "{backend}: the sealed recipe admits the channel session"
+        );
+    })
+    .await;
+}
