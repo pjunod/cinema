@@ -919,7 +919,7 @@ WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
 "#;
 
-/// The indexes the later-run lookups seek on: SQLite migration v153, and on
+/// The indexes the later-run lookups seek on: SQLite migration v154, and on
 /// the replicated store an extension install (`IF NOT EXISTS`, indexes
 /// only) checked by [`LATER_RUN_INDEXES_SQL`].
 pub(crate) const LATER_RUN_INDEXES_SCHEMA: &str =

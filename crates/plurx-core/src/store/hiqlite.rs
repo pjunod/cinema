@@ -5711,7 +5711,7 @@ impl HiqliteAuthStore {
     }
 
     /// Indexes only, all `IF NOT EXISTS`, for the Activity view's later-run
-    /// lookups (SQLite v153): one small Raft entry each voter applies by
+    /// lookups (SQLite v154): one small Raft entry each voter applies by
     /// building the indexes from its own tables.
     async fn install_later_run_indexes(
         &self,
