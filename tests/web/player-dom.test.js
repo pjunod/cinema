@@ -106,6 +106,14 @@ assert.match(source, /<div class="amsec">Audio sync<\/div>/);
 
 process.stdout.write("PASS player DOM follows the shared row and dialog contract\n");
 
+test("embedded watch controls preserve the native video backing", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../../crates/plurxd/src/web/app.css"), "utf8");
+  const host = css.match(/\.modal\.watch-host\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(host, /(?:^|;)\s*background:\s*#[\da-f]{6}\s*(?:;|$)/i);
+  assert.match(host, /(?:^|;)\s*border-radius:\s*0\s*(?:;|$)/);
+  assert.match(css, /\.modal\.watch-host:not\(\.watch-full\)\s+:is\(\.pbtn,\s*\.pskip button\)\s*\{\s*backdrop-filter:\s*none\s*;?\s*\}/);
+});
+
 // Execute the production presentation functions: a cached VOD stream must
 // keep unknown player dimensions distinct from a known original picture.
 const infoStart = source.indexOf("function playbackInfoOverview(");

@@ -444,7 +444,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     if(native) preparedNativeAttach(p,state,spare);
     else preparedHlsAttach(p,state,spare);
   }catch(error){
-    failPreparedReplacement(p,state,String(error&&error.message||error));
+    failPreparedReplacement(p,state,String(error&&error.message||error),"attach_failed");
     return null;
   }
   return state;
@@ -538,7 +538,13 @@ function preparedHlsAttach(p,state,spare){
   });
   hls.on(Hls.Events.ERROR,(_,d)=>{
     if(!current()||!d||!d.fatal) return;
-    failPreparedReplacement(p,state,String(d.details||d.type||"hls.js fatal error"));
+    const {error_code}=playbackControlHlsFatal(d,state.metadata).observation;
+    const detail=String(d.details||d.type||"hls.js fatal error");
+    // A playlist parse failure is about the playlist even when hls.js
+    // groups it with media failures in the broader playback diagnostic.
+    const reason=/^(manifest|level|playlist)ParsingError$/i.test(detail)?"playlist_parse_error":
+      {manifest:"manifest_error",network:"network_error",decoder:"decode_error",media:"media_error"}[error_code];
+    failPreparedReplacement(p,state,detail,reason||"stream_error");
   });
 }
 // After the first visible frame, the successor needs the same recovery and
@@ -694,7 +700,10 @@ function preparedNativeAttach(p,state,spare){
   };
   const onProgress=()=>{ if(current()) notePreparedBuffer(p,state); };
   const onError=()=>{
-    if(current()) failPreparedReplacement(p,state,"the successor element reported an error");
+    if(!current()) return;
+    const code=spare.error?.code;
+    const reason=code===2?"network_error":code===3?"decode_error":code===4?"unsupported_source":"stream_error";
+    failPreparedReplacement(p,state,`the successor element reported an error (code=${code??"unknown"})`,reason);
   };
   state.nativeListeners=[["loadedmetadata",onMetadata],["progress",onProgress],
     ["timeupdate",onProgress],["error",onError]];
@@ -794,13 +803,14 @@ function notePreparedBuffer(p,state){
   if(!v||!spare) return;
   if(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent)
     &&(p.waitAt||v.seeking||(!v.paused&&bufferRunway(v)<10))){
-    failPreparedReplacement(p,state,"incumbent pressure during voluntary trial");
+    failPreparedReplacement(p,state,"incumbent pressure during voluntary trial",
+      v.seeking?"intent_changed":"incumbent_pressure");
     return;
   }
   if(p.directedChange&&p.directedChange.autoMove&&p.directedChange.autoMove.retainIncumbent){
     const id=p.directedChange.autoMove.candidateId;
     if(!state.selection||state.selection.candidate_id!==id){
-      failPreparedReplacement(p,state,"prepared route identity changed");return;
+      failPreparedReplacement(p,state,"prepared route identity changed","route_changed");return;
     }
     if(!preparedQualityProofReady(p,state)) return;
   }
@@ -880,7 +890,7 @@ function preparedChaseIncumbent(p,state,v,spare,filmMs){
   const attempt=state.chaseAttempts||0;
   const lagMs=Math.round(filmMs-(state.mediaOriginMs+(Number(spare.currentTime)||0)*1000));
   if(attempt>=PREPARED_CHASE_ATTEMPTS){
-    failPreparedReplacement(p,state,`successor stayed ${lagMs} ms behind the incumbent after ${attempt} re-aims`);
+    failPreparedReplacement(p,state,`successor stayed ${lagMs} ms behind the incumbent after ${attempt} re-aims`,"successor_lag");
     return;
   }
   state.chaseAttempts=attempt+1;
@@ -961,7 +971,7 @@ async function alignPreparedReplacement(p,state,v,spare){
       const rate=Number(v.playbackRate),startedAt=performance.now();
       if(!live()) return false;
       if(v.paused||v.seeking||p.wantsPlayback===false||!Number.isFinite(rate)||!(rate>0)){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent");return false;
+        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
       }
       // Only the range containing the incumbent can supply this aim. Keep
       // the existing post-seek runway through the advancing-frame proof,
@@ -980,32 +990,32 @@ async function alignPreparedReplacement(p,state,v,spare){
         }
       }catch(e){}
       if(wanted==null){
-        failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer");return false;
+        failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer","alignment_buffer");return false;
       }
       deadlineAtMs=startedAt+(wanted-target)*1000/rate+PREPARED_ALIGN_SEEK_MS;
-      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor");return false; }
+      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor","alignment_hold");return false; }
       const landed=await preparedAlignSeek(spare,wanted);
       if(!live()) return false;
       if(v.paused||v.seeking||p.wantsPlayback===false||Number(v.playbackRate)!==rate){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent");return false;
+        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
       }
       clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_forward",
         message:`prepared ${state.sessionId} native forward alignment seeked=${landed} `+
           `elapsed_ms=${Math.round(performance.now()-startedAt)} wanted_ms=${Math.round(wanted*1000)} `+
           `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
-      if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out");return false; }
+      if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out","alignment_seek");return false; }
     }
     if(!await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs)||!live()) return false;
     try{
       spare.playbackRate=v.playbackRate;
       const started=spare.play();
       if(started&&started.catch) started.catch(()=>{
-        if(live()&&state.state==="committing") failPreparedReplacement(p,state,"native successor could not resume");
+        if(live()&&state.state==="committing") failPreparedReplacement(p,state,"native successor could not resume","resume_failed");
       });
-    }catch(e){ failPreparedReplacement(p,state,"native successor could not resume"); return false; }
+    }catch(e){ failPreparedReplacement(p,state,"native successor could not resume","resume_failed"); return false; }
     return exposePreparedReplacementAtFrame(p,state,v,spare);
   }
-  let lastAlignment="";
+  let lastAlignment="",lastFailure="alignment_seek",lastDriftMs;
   for(let attempt=0;attempt<PREPARED_ALIGN_ATTEMPTS;attempt++){
     if(!live()) return false;
     const wanted=Math.max(0,
@@ -1027,10 +1037,14 @@ async function alignPreparedReplacement(p,state,v,spare){
     // `readyState` answers for the element, not for this position, and a seek
     // that landed in a hole reports HAVE_FUTURE_DATA about a range the
     // playhead is not in. Both questions have to be asked here.
-    if(landed&&preparedAlignedBuffered(spare)){
+    const buffered=landed&&preparedAlignedBuffered(spare);
+    lastFailure=!landed?"alignment_seek":!buffered?"alignment_buffer":"alignment_drift";
+    if(buffered){
       const filmMs=playbackFilmPositionMs(v,p);
       const target=preparedLocalPositionMs(filmMs,state.mediaOriginMs)/1000;
-      if(Math.abs((spare.currentTime||0)-target)*1000<=preparedClockAlignmentSlackMs(p))
+      const driftMs=((spare.currentTime||0)-target)*1000;
+      lastDriftMs=Math.round(driftMs);
+      if(Math.abs(driftMs)<=preparedClockAlignmentSlackMs(p))
         return exposePreparedReplacementAtFrame(p,state,v,spare);
     }
   }
@@ -1038,7 +1052,7 @@ async function alignPreparedReplacement(p,state,v,spare){
   // The incumbent is untouched and still playing. `failPreparedReplacement`
   // settles the staging with the server and hands the directed change its one
   // reopen.
-  failPreparedReplacement(p,state,`could not align: ${lastAlignment}`);
+  failPreparedReplacement(p,state,`could not align: ${lastAlignment}`,lastFailure,lastDriftMs);
   return false;
 }
 // A bounded rendezvous, driven by the incumbent rather than the paused spare.
@@ -1056,7 +1070,9 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
       settled=true;
       if(state.exposeFrameTimer!=null){ clearTimeout(state.exposeFrameTimer); state.exposeFrameTimer=null; }
       detachPreparedOverlapListeners(state);
-      if(!ok&&live()) failPreparedReplacement(p,state,`native alignment hold: ${reason}`);
+      if(!ok&&live()) failPreparedReplacement(p,state,`native alignment hold: ${reason}`,
+        reason==="viewer-intent"?"intent_changed":reason==="insufficient incumbent runway"?"incumbent_pressure":
+          reason==="successor lost held buffer"||reason==="successor not ready at rendezvous"?"alignment_buffer":"alignment_hold");
       resolve(ok);
     };
     if(!live()||v.paused||v.seeking||p.wantsPlayback===false||!(rate>0)){
@@ -1185,7 +1201,7 @@ function preparedFramesMeet(incumbent,target,frameSeconds,rate){
 function exposePreparedReplacementAtFrame(p,state,v,spare){
   const voluntary=!!(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent));
   if(voluntary&&streamHasVideo(p,spare)&&typeof spare.requestVideoFrameCallback!=="function"){
-    failPreparedReplacement(p,state,"no parallel video presentation proof");
+    failPreparedReplacement(p,state,"no parallel video presentation proof","proof_unavailable");
     return false;
   }
   if(!streamHasVideo(p,spare))
@@ -1195,7 +1211,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   // default, so a viewer at another rate failed every handoff as lost
   // alignment. Take the viewer's rate now, as native resume already does.
   try{ spare.playbackRate=v.playbackRate; }
-  catch(e){ failPreparedReplacement(p,state,"could not match the viewer's rate");return false; }
+  catch(e){ failPreparedReplacement(p,state,"could not match the viewer's rate","playback_rate_failed");return false; }
   // No frame callbacks: the successor still has to show decoded frames at the
   // aligned position before it takes the picture. `readyState` and a landed
   // seek describe the element, not this position.
@@ -1237,7 +1253,8 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     restoreRate();
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
-      failPreparedReplacement(p,state,"quality proof expired or incumbent pressure before voluntary commit");
+      failPreparedReplacement(p,state,"quality proof expired or incumbent pressure before voluntary commit",
+        v.paused||v.seeking?"intent_changed":p.waitAt||bufferRunway(v)<10?"incumbent_pressure":"quality_proof_expired");
       return;
     }
     if(ready){
@@ -1261,7 +1278,8 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       `drift_ms=${driftMs} ready_state=${spare.readyState} buffered=${buffered}`;
     // A timed-out or misaligned successor has not earned exposure. The
     // incumbent is still visible and audible, so failure can restore it.
-    failPreparedReplacement(p,state,`${reason}: ${diagnostic}`);
+    failPreparedReplacement(p,state,`${reason}: ${diagnostic}`,reason==="viewer-intent"?"intent_changed":
+      reason==="lost-alignment"?"frame_misaligned":reason.endsWith("callback-error")?"proof_unavailable":"frame_timeout");
   };
   const requestFrame=()=>{
     if(settled) return;
@@ -1439,7 +1457,7 @@ function preparedDecodedFrameCount(element){
 function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
   const initial=preparedDecodedFrameCount(spare);
   if(initial==null){
-    failPreparedReplacement(p,state,"no decoded-frame observation on this engine");
+    failPreparedReplacement(p,state,"no decoded-frame observation on this engine","proof_unavailable");
     return false;
   }
   const live=()=>PLAYER===p&&preparedState(p)===state
@@ -1452,7 +1470,7 @@ function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
     state.exposeFrameTimer=null;
     if(!live()) return;
     if(v.paused||v.seeking||spare.paused||spare.seeking||p.wantsPlayback===false){
-      failPreparedReplacement(p,state,"viewer-intent");
+      failPreparedReplacement(p,state,"viewer-intent","intent_changed");
       return;
     }
     const count=preparedDecodedFrameCount(spare);
@@ -1467,7 +1485,7 @@ function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
     }
     if(performance.now()-started>=PREPARED_FRAME_PROOF_MS){
       failPreparedReplacement(p,state,`decoded-frame deadline: frames=${count==null?"none":count-initial} `+
-        `drift_ms=${Math.round(Math.abs(at-target)*1000)} ready_state=${spare.readyState}`);
+        `drift_ms=${Math.round(Math.abs(at-target)*1000)} ready_state=${spare.readyState}`,"frame_timeout");
       return;
     }
     state.exposeFrameTimer=setTimeout(observe,40);
@@ -1673,7 +1691,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     state.state="failed";
     if(p.preparedCommitting===state) p.preparedCommitting=null;
     if(rollbackPreparedReplacement(p,state,spare)&&typeof declinePreparedEnhancement==="function")
-      declinePreparedEnhancement(p,state,"The enhanced stream did not display a frame. Playback continued on the original picture.");
+      declinePreparedEnhancement(p,state,"first_frame_timeout");
     queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
     reportPreparedSeamAfterWindow(p,state,"switched_without_a_frame");
     // Rolled back to the incumbent, which is the quality the viewer was

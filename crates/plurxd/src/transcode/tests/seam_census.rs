@@ -1052,10 +1052,11 @@ fn seam_census_of_the_workspace() {
         routes.is_empty(),
         "the HLS route group keeps no test-only site: {routes:?}"
     );
-    // The manager keeps two cfg(test)-gated observation families: six
-    // normalized-catalog omission records and the Source Activity record.
-    // Pin exact files, owners, classes and multiplicity so no other manager
-    // seam passes as either family. All records are absent from production.
+    // The manager keeps six normalized-catalog omission records, the
+    // Source Activity record, and two Chrome split startup faults. The
+    // task-local faults are reachable only in Linux test builds and exercise
+    // the real scratch binding and producer launch failure paths.
+    // Pin exact files, owners, classes and multiplicity for these sites.
     // The test-build decoder fallback remains deleted; its test names the
     // decoder through `with_decoders`.
     let manager: Vec<&Site> = sites
@@ -1072,6 +1073,11 @@ fn seam_census_of_the_workspace() {
         owner: "TranscodeManager::prepare_source_encoded_recipe".to_owned(),
         seam: Seam::Record,
     };
+    let expected_browser_start_fault = Site {
+        file: "crates/plurxd/src/transcode/manager/start.rs".to_owned(),
+        owner: "TranscodeManager::start_copy_with_audio_offset".to_owned(),
+        seam: Seam::Fault,
+    };
     assert_eq!(
         manager,
         [
@@ -1081,9 +1087,11 @@ fn seam_census_of_the_workspace() {
             &expected_catalog_record,
             &expected_catalog_record,
             &expected_catalog_record,
+            &expected_browser_start_fault,
+            &expected_browser_start_fault,
             &expected_record,
         ],
-        "manager seams are exactly the test-only catalog and Source Activity records: {manager:?}"
+        "manager seams match the reviewed records and Chrome split startup faults: {manager:?}"
     );
     let source_actor =
         std::fs::read_to_string(workspace.join("crates/plurxd/src/transcode/source_actor.rs"))
