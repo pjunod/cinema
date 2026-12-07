@@ -14765,6 +14765,38 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
+/// The apply-path index extension sits on `analysis_requests` and the
+/// fragment tables the historical downgrade rebuilds. Remove it whole (the
+/// indexes and its marker) so the reopen finds it absent, not half-present,
+/// and reinstalls it.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn rewind_apply_path_extensions(client: &Client) {
+    client
+        .txn([
+            (
+                "DROP INDEX analysis_requests_source_identity".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_heads_generation".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_jobs_file".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE apply_indexes_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+        ])
+        .await
+        .expect("remove apply-path extensions from historical fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit apply-path extension removal");
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
     [
@@ -14801,6 +14833,7 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
+    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
