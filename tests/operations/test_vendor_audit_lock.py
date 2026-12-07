@@ -52,14 +52,15 @@ def packages(path: Path) -> list[tuple[str, str, str]]:
 class VendorAuditLockCase(unittest.TestCase):
     def test_every_vendored_dependency_retains_exact_registry_checksum(self):
         script = load_script()
-        evidence = script.merge_package_inventories(
-            (ROOT / "spikes/hiqlite-m0/Cargo.lock").read_text(),
-            [(ROOT / f"vendor/{name}/registry-provenance.lock").read_text()
-             for name in ("gemm-common", "ksni", "openraft")],
-        )
+        registry_locks = [ROOT / "spikes/hiqlite-m0/Cargo.lock"] + [
+            ROOT / f"vendor/{name}/registry-provenance.lock"
+            for name in ("dolby_vision", "gemm-common", "ksni", "openraft")
+        ]
         expected = {
             (package["name"], package["version"]): package
-            for package in tomllib.loads(evidence)["package"]
+            for lock in registry_locks
+            for package in tomllib.loads(lock.read_text())["package"]
+            if package.get("source") == REGISTRY
         }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "audit.lock"
@@ -74,6 +75,10 @@ class VendorAuditLockCase(unittest.TestCase):
         self.assertEqual(
             expected["gemm-common", "0.19.0"]["checksum"],
             "88027625910cc9b1085aaaa1c4bc46bb3a36aad323452b33c25b5e4e7c8e2a3e",
+        )
+        self.assertEqual(
+            expected["dolby_vision", "3.4.0"]["checksum"],
+            "9a5f4ca7214c0353837ad9f9f7ac48df4da212aa0333b1adf5a515f1bae1e171",
         )
 
     def test_missing_registry_checksum_refuses_synthesis(self):
