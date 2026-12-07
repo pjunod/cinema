@@ -50,7 +50,7 @@ general/high-cpu pool while six more measurements waited behind it.
 | `lab4` swap | The existing 8 GiB swap file is activated and restored in fstab; no new disk allocation. |
 | General VM jobs | Runner container options: `--cpus 3 --memory 7g --memory-swap 14g --pids-limit 4096`; one Cargo job and two Rust test threads. Host-mode runner services also have a 7 GiB cgroup cap and 300% CPU quota. |
 | Coverage | Reserved `lab6` second VM, `ci-coverage` label only, two CPUs and 6 GiB memory. Manual dispatch replaces push-triggered coverage. |
-| `lab3` | Both runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. Production and observability retain its disk. |
+| `lab3` | The plurx learner. Both general runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. One host-mode compile carrier, `gha-lab3-plurx-compile-01`, runs in `plurx-heavy.slice` (20 GiB, no swap, CPUs 0-3, 4096 tasks). Production, the forge and observability retain the rest. |
 | Apple janitor | Fixed 25 GiB job reserve, no reset for a cache below 1 GiB, verified bounded bootstrap retries, unloaded-daemon recovery before cache inspection, five-minute checks. Intentional `launchctl disable` is respected. |
 
 Each active guest has a persistent 4 GiB swap file. Reconciliation creates it
@@ -121,8 +121,9 @@ those registrations and their private rollback backups.
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
 4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one `gha-lab5-plurx-compile-01` (lab5 is a
-nonvoter). Host-mode and package jobs, the receipt-pinned unit suite
+labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
+learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`
 `CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
 heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
