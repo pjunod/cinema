@@ -3727,8 +3727,9 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_every_publishing_job_runs_on_the_one_release_host(self):
         # A release image must not change build host with queue order. The
-        # heavy test pool may span hosts, so every publishing job asks for the
-        # release label instead, and exactly one rostered runner carries it.
+        # heavy test pool may span hosts, so the publishing jobs that ran on
+        # heavy ask for the release label instead, and exactly one rostered
+        # runner carries it. Publishers on the general pools are not pinned yet.
         release = ("ci-nonvoter-release-amd64",)
         publishing = {
             (".forgejo/workflows/ci.yml", "publish_main"),

@@ -121,7 +121,8 @@ arch = "X64"
 implicit_labels = false
 labels = ["maintenance-lab1-exclusive"]
 
-# The one `ci-nonvoter-release-amd64` carrier. Every publishing job (the
+# The one `ci-nonvoter-release-amd64` carrier. The publishing jobs that ran on
+# heavy (the
 # main and release image publishers' AMD legs, the media runtime's AMD leg and
 # the Linux player APT releases) asks for that label and nothing else carries
 # it: a release image must not change build host with queue order. Keep it on
@@ -205,9 +206,12 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # no-swap box but answer different questions:
 #
 # - `ci-nonvoter-release-amd64` answers "which host built this release?".
-#   Every publishing job asks for it, and exactly one runner carries it
+#   The publishing jobs that ran on heavy ask for it, and exactly one runner
+#   carries it
 #   (`gha-lab1-plurx-heavy-01`): a release image must not change build host
-#   with queue order.
+#   with queue order. Publishers on the general pools
+#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
+#   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
 #   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
 #   lanes. Any qualified carrier gives them the same reproducible box, so a

@@ -99,7 +99,7 @@ The current nonvoter capacity and voter bounds below supersede this earlier reci
 ### Dedicated nonvoter compiler capacity
 
 Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
-no-swap box. `ci-nonvoter-release-amd64` pins every publishing job (the AMD
+no-swap box. `ci-nonvoter-release-amd64` pins the publishing jobs that ran on heavy (the AMD
 legs of `publish_main`, the release image and the media runtime, and the Linux
 player APT releases) to one fixed build host: the repository-only
 `gha-lab1-plurx-heavy-01` worker, its only carrier. `ci-nonvoter-heavy-amd64`
