@@ -305,11 +305,22 @@ function marqueeDefaultPlaceholder(){
   const input=/** @type {HTMLInputElement|null} */(template.content.querySelector("input"));
   return input?input.placeholder:"";
 }
+// marquee-sheet-key-adapter:begin
+// The one key this layout owns: Escape closes the phone Libraries sheet, as it
+// does Catalog's. Nothing here decodes a playback or remote key, and it stands
+// aside while the lightbox or a modal is open so one press closes one thing.
 function marqueeOnKeydown(event){
   if(layoutId()!=="marquee"||event.key!=="Escape")return;
+  const modal=document.getElementById("modal");
+  if(lightboxOpen()||(modal&&modal.classList.contains("open")))return;
   const shell=document.querySelector("[data-layout-shell]");
   if(shell&&shell.classList.contains("mq-open")){event.preventDefault();marqueeToggleSheet(null);}
 }
+function marqueeSheetKey(on){
+  if(on)document.addEventListener("keydown",marqueeOnKeydown);
+  else document.removeEventListener("keydown",marqueeOnKeydown);
+}
+// marquee-sheet-key-adapter:end
 function marqueeOnChange(event){
   const target=/** @type {HTMLElement|null} */(event.target instanceof HTMLElement?event.target:null);
   if(layoutId()==="marquee"&&target&&target.closest(".mq-detail .preplay"))marqueeRefreshSelection();
@@ -318,7 +329,7 @@ function marqueeOnChange(event){
 // paint and released by leave(), so another layout runs with none of it.
 function marqueeWire(){
   if(MARQUEE_WIRING)return;
-  document.addEventListener("keydown",marqueeOnKeydown);
+  marqueeSheetKey(true);
   document.addEventListener("change",marqueeOnChange);
   // The title bar becomes visible when the player drops its idle class; that
   // is the moment the facts must be current. The observer reads, never writes,
@@ -341,7 +352,7 @@ function marqueeLeave(){
   root.classList.remove("mq-sheet-open");
   delete root.dataset.marqueeSurface;
   if(MARQUEE_WIRING){
-    document.removeEventListener("keydown",marqueeOnKeydown);
+    marqueeSheetKey(false);
     document.removeEventListener("change",marqueeOnChange);
     if(MARQUEE_WIRING.observer)MARQUEE_WIRING.observer.disconnect();
     MARQUEE_WIRING=null;
