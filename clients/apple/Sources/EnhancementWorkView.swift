@@ -41,6 +41,7 @@ struct EnhancementJobRef: Identifiable, Equatable {
 }
 
 struct EnhancementWorkView: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let jobId: String
     let close: () -> Void
     @EnvironmentObject private var model: AppModel
@@ -97,7 +98,7 @@ struct EnhancementWorkView: View {
                 HStack(alignment: .top) {
                     StageLine(marker: PictureRowView.marker(stage.state), label: stage.label, detail: stage.detail)
                     if let at = Self.time(stage.atMs) {
-                        Text(at).font(.system(size: FactMetrics.labelSize + 1, design: .rounded))
+                        Text(at).font(.system(size: MarqueeTVType.size(FactMetrics.labelSize + 1, marquee: marqueeTV), design: .rounded))
                             .foregroundStyle(Palette.muted)
                     }
                 }
