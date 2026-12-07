@@ -940,8 +940,13 @@ WHERE d.file_id=json_extract($1,'$.payload.file_id')
     Ok(store.background_job(&episode).await?.is_some())
 }
 
-/// Retire the pre-v4 FEL state of up to `limit` titles: verdict rows with no
-/// encoder class, requests below the v4 recipe version, and the v1 verdict.
+/// Retire the FEL state no lookup reads, on up to `limit` titles. A title
+/// whose complete-title scan rules out a full enhancement layer (MEL, or RPUs
+/// that disagree; [`TITLE_SCAN_RULES_OUT_FEL`]) loses
+/// every FEL key: it is never reconstructed, and a request left on it held
+/// its title scan back forever. Otherwise the pre-v4 state goes: verdict rows
+/// with no encoder class, requests below the v4 recipe version, and the v1
+/// verdict.
 /// None of it is read: a v4 lookup is keyed by the reconstruction and
 /// encoder class, so a title holding only pre-v4 rows is re-measured once
 /// under v4 (the exact-identity carry-over it once waited on never matched,
@@ -952,13 +957,13 @@ WHERE d.file_id=json_extract($1,'$.payload.file_id')
 /// such mark.
 /// Idempotent; returns the number of titles rewritten, so a caller drains
 /// until zero.
-pub(super) async fn retire_pre_v4_fel<T: QueueSql>(
+pub(super) async fn retire_obsolete_fel<T: QueueSql>(
     store: &T,
     limit: u32,
 ) -> Result<u64, StoreError> {
     if limit == 0 || limit > 512 {
         return Err(StoreError::Task(
-            "invalid pre-v4 FEL retirement bound".into(),
+            "invalid obsolete FEL retirement bound".into(),
         ));
     }
     let body = encode(&serde_json::json!({"limit": limit}))?;
@@ -970,7 +975,7 @@ pub(super) async fn retire_pre_v4_fel<T: QueueSql>(
     // not a replicated write. The write re-selects against committed state.
     let count = format!(
         "SELECT json_object('count',count(*)) AS result_json
-FROM (SELECT f.id {PRE_V4_FEL_FROM} LIMIT json_extract($1,'$.limit'))"
+FROM (SELECT f.id {OBSOLETE_FEL_FROM} LIMIT json_extract($1,'$.limit'))"
     );
     let pending = match store.local_replica_sql(count.clone(), body.clone()).await? {
         Some(rows) => rows,
@@ -987,7 +992,9 @@ FROM (SELECT f.id {PRE_V4_FEL_FROM} LIMIT json_extract($1,'$.limit'))"
     let rows = store
         .queue_sql(
             format!(
-                r#"UPDATE files SET probe_json=json_remove(
+                r#"UPDATE files SET probe_json=CASE WHEN {rules_out}
+ THEN json_remove(probe_json,'$.plurx_dv_fel_variants_v3','$.plurx_dv_fel_requests_v3','$.plurx_dv_fel_v1')
+ ELSE json_remove(
  CASE WHEN json_type(probe_json,'$.plurx_dv_fel_variants_v3')='object'
    OR json_type(probe_json,'$.plurx_dv_fel_v1') IS NOT NULL
  THEN json_set(
@@ -1001,12 +1008,13 @@ FROM (SELECT f.id {PRE_V4_FEL_FROM} LIMIT json_extract($1,'$.limit'))"
    WHERE CASE WHEN e.type='object' THEN json_type(e.value,'$.encoder')='object' ELSE 0 END), '{{}}'))
  ELSE json_set(probe_json,'$.plurx_dv_fel_requests_v3',{requests})
  END,
- '$.plurx_dv_fel_v1')
-WHERE id IN (SELECT f.id {PRE_V4_FEL_FROM} ORDER BY f.id LIMIT json_extract($1,'$.limit'))
+ '$.plurx_dv_fel_v1') END
+WHERE id IN (SELECT f.id {OBSOLETE_FEL_FROM} ORDER BY f.id LIMIT json_extract($1,'$.limit'))
 RETURNING 'true' AS result_json"#,
                 requests = "COALESCE((SELECT json_group_object(e.key,json(e.value)) FROM json_each(
    json_extract(files.probe_json,'$.plurx_dv_fel_requests_v3')) e
-   WHERE CASE WHEN e.type='object' THEN json_extract(e.value,'$.recipe_version')>=4 ELSE 0 END), '{}')"
+   WHERE CASE WHEN e.type='object' THEN json_extract(e.value,'$.recipe_version')>=4 ELSE 0 END), '{}')",
+                rules_out = TITLE_SCAN_RULES_OUT_FEL.replace("f.probe_json", "probe_json"),
             ),
             body,
             true,
@@ -1016,19 +1024,40 @@ RETURNING 'true' AS result_json"#,
     Ok(rows.len() as u64)
 }
 
-/// Profile 7 FEL titles holding pre-v4 state: a v1 verdict, a verdict row
-/// with no encoder class, or a request below recipe v4. An entry that is not
-/// a JSON object is pre-v4 state too, so one malformed entry is dropped
-/// instead of failing every pass.
-const PRE_V4_FEL_FROM: &str = r#"FROM files f
-WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND (
-  json_type(f.probe_json,'$.plurx_dv_fel_v1') IS NOT NULL
+/// The complete-title scan recorded that `f` has no full enhancement layer
+/// (a consistent minimal one, or RPUs that disagree): the SQL form of
+/// [`crate::scan::dv_title::title_scan_rules_out_fel`]. An unknown kind or a
+/// document without the record rules nothing out.
+macro_rules! title_scan_rules_out_fel {
+    () => {
+        "(json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='inconsistent' \
+OR (json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='consistent' \
+AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') IS NOT 'fel'))"
+    };
+}
+const TITLE_SCAN_RULES_OUT_FEL: &str = title_scan_rules_out_fel!();
+
+/// Profile 7 enhancement-layer titles holding FEL state no lookup reads: any
+/// FEL key on a title whose scan rules out a full layer, else pre-v4 state
+/// (a v1 verdict, a verdict row with no encoder class, or a request below
+/// recipe v4). An entry that is not a JSON object is pre-v4 state too, so one
+/// malformed entry is dropped instead of failing every pass.
+const OBSOLETE_FEL_FROM: &str = concat!(
+    "FROM files f
+WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
+    title_scan_rules_out_fel!(),
+    " AND (json_type(f.probe_json,'$.plurx_dv_fel_variants_v3') IS NOT NULL
+  OR json_type(f.probe_json,'$.plurx_dv_fel_requests_v3') IS NOT NULL
+  OR json_type(f.probe_json,'$.plurx_dv_fel_v1') IS NOT NULL))
+  OR ",
+    r#"json_type(f.probe_json,'$.plurx_dv_fel_v1') IS NOT NULL
   OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
    THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END) v
    WHERE CASE WHEN v.type='object' THEN json_type(v.value,'$.encoder') IS NOT 'object' ELSE 1 END)
   OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_requests_v3')='object'
    THEN json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END) r
-   WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#;
+   WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
+);
 
 /// Settled, complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
@@ -1056,6 +1085,7 @@ FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
 WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
  AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
  AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
+ AND NOT {rules_out}
  AND (json_type(f.probe_json,'$.{key}')='object' OR json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object')
  AND json_extract(f.probe_json,'$.{key}.identity') IS NOT json_extract($1,'$.identity')
  AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
@@ -1066,7 +1096,8 @@ WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
   AND job.state IN ('queued','running','cancelling')
   AND json_extract(job.payload_json,'$.file_id')=f.id)
 ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
-                key = crate::transcode::dv_fel_qualification::PROBE_KEY
+                key = crate::transcode::dv_fel_qualification::PROBE_KEY,
+                rules_out = TITLE_SCAN_RULES_OUT_FEL,
             ),
             encode(&serde_json::json!({"identity": identity, "scanner": scanner, "limit": limit}))?,
             false,

@@ -879,7 +879,7 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 #[cfg(target_os = "linux")]
 async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
     const REQUESTS_PER_PASS: usize = 16;
-    retire_pre_v4_fel(state).await;
+    retire_obsolete_fel(state).await;
     if !state.transcode.fel_qualification_capable() {
         return;
     }
@@ -949,17 +949,18 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
     }
 }
 
-/// Drain the store's pre-v4 FEL rows a bounded page at a time. Every node
+/// Drain the store's obsolete FEL state (pre-v4 rows, and every FEL key on a
+/// title scanned as MEL) a bounded page at a time. Every node
 /// runs it; the write is idempotent, so concurrent passes only shorten it.
 #[cfg(target_os = "linux")]
-async fn retire_pre_v4_fel(state: &AppState) {
+async fn retire_obsolete_fel(state: &AppState) {
     const PAGE: u32 = 64;
     const PAGES_PER_PASS: usize = 8;
     for _ in 0..PAGES_PER_PASS {
-        match state.store.retire_pre_v4_dv_fel(PAGE).await {
+        match state.store.retire_obsolete_dv_fel(PAGE).await {
             Ok(0) => return,
             Ok(retired) => {
-                tracing::info!(target: "plurxd::dv", retired, "retired pre-v4 FEL verdicts")
+                tracing::info!(target: "plurxd::dv", retired, "retired obsolete FEL state")
             }
             Err(error) => {
                 tracing::warn!(%error, "retiring pre-v4 FEL verdicts");
@@ -1232,6 +1233,12 @@ async fn execute(
     } else {
         match result {
             Ok(TitleAcquisition::Complete(stats)) => {
+                // A title this scan found to have no full layer (MEL, or RPUs
+                // that disagree) is never FEL-qualified: a request left on it
+                // can never be answered by a measurement, so it must not hold
+                // the aggregate back.
+                #[cfg(target_os = "linux")]
+                let full_layer = !plurx_core::scan::dv_title::el_kind_rules_out_fel(stats.el_kind);
                 let output = TitleOutput {
                     file_id: file.id,
                     probe_revision: demand.probe_revision,
@@ -1241,22 +1248,23 @@ async fn execute(
                     stats,
                 };
                 #[cfg(target_os = "linux")]
-                let pending_here = match (
-                    state.store.get_file_probe_json(file.id).await,
-                    state
-                        .transcode
-                        .fel_identity(&tools.fel_reconstruction_identity())
-                        .await,
-                ) {
-                    (Ok(Some(document)), Ok(backend)) => {
-                        plurx_core::transcode::dv_fel_qualification::pending_recipes(
-                            &document, file.size, file.mtime,
-                        )
-                        .iter()
-                        .any(|request| request.backend_identity == backend)
-                    }
-                    _ => true,
-                };
+                let pending_here = full_layer
+                    && match (
+                        state.store.get_file_probe_json(file.id).await,
+                        state
+                            .transcode
+                            .fel_identity(&tools.fel_reconstruction_identity())
+                            .await,
+                    ) {
+                        (Ok(Some(document)), Ok(backend)) => {
+                            plurx_core::transcode::dv_fel_qualification::pending_recipes(
+                                &document, file.size, file.mtime,
+                            )
+                            .iter()
+                            .any(|request| request.backend_identity == backend)
+                        }
+                        _ => true,
+                    };
                 #[cfg(not(target_os = "linux"))]
                 let pending_here = false;
                 if pending_here {

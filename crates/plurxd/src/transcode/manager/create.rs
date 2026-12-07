@@ -2326,6 +2326,15 @@ impl TranscodeManager {
         if !self.fel_qualification_capable() {
             return Err(Self::fel_recipe_unqualified().into());
         }
+        if planning
+            .probe_json
+            .as_deref()
+            .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
+        {
+            return Err(
+                "the complete-title scan found no full enhancement layer to reconstruct".into(),
+            );
+        }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
             .ok_or("the processing helper is unavailable on this node")?;
