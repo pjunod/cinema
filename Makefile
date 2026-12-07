@@ -1679,6 +1679,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/marquee-contrast.test.js
 	@node tests/web/activity-node-names.test.js
 	@node tests/web/activity-controls.test.js
+	# Activity gap fixes: causes, retry, drain, restored facts and controls.
+	@node --test tests/web/activity-gaps.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
 	@node --test tests/web/activity-cluster-path.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
