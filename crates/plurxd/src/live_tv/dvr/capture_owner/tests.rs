@@ -3,6 +3,32 @@ use crate::serving_fence::ServingFence;
 use plurx_core::cluster::migration::status::ReplicationMonitor;
 use tokio::io::AsyncWriteExt;
 
+#[tokio::test(start_paused = true)]
+async fn last_capture_owner_stops_the_parked_driver() {
+    let owners = CaptureOwners::new();
+    let driver = owners
+        .driver
+        .state
+        .lock()
+        .expect("driver state")
+        .original
+        .as_ref()
+        .expect("original driver")
+        .abort_handle();
+
+    tokio::task::yield_now().await;
+    assert!(!driver.is_finished());
+    let before_drop = tokio::time::Instant::now();
+    drop(owners);
+    tokio::task::yield_now().await;
+
+    assert_eq!(tokio::time::Instant::now(), before_drop);
+    assert!(
+        driver.is_finished(),
+        "the parked driver must be cancelled promptly"
+    );
+}
+
 async fn fixture(
     id: &str,
 ) -> (
