@@ -134,6 +134,64 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation() {
+    use plurx_core::transcode::dv_fel_qualification::FelVerdict;
+
+    let mut request = ready_native_fel_request();
+    request.start_seconds = 1006.468;
+    request.split_audio = true;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+
+    request
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        Some(NativeFelStartPreference::ProveResume)
+    );
+    assert_eq!(native_fel_start_preference(&request, None), None);
+    let declined = FelVerdict {
+        schema: 1,
+        identity: "measured-recipe".to_owned(),
+        source_size: 1,
+        source_mtime: 1,
+        admitted: false,
+        served_mean: 2.0,
+        dropped_mean: 1.0,
+        served_p99: 2.0,
+        dropped_p99: 1.0,
+        p99_tolerance: 0.0,
+        measured_at_ms: 1,
+        windows: Vec::new(),
+        derived_from: None,
+    };
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Current(declined))),
+        None
+    );
+
+    request.split_audio = false;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+    request.split_audio = true;
+    request.start_seconds = 0.0;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     use crate::transcode::manager_start::NATIVE_FEL_START_UNAVAILABLE;
     let error = vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, "copy producer unavailable");
@@ -145,6 +203,19 @@ fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     assert!(!native_fel_can_try_vod(&error, Some(now)));
     let authority_lost = vod_refusal_error("serving_fence", "serving authority changed");
     assert!(!native_fel_can_try_vod(&authority_lost, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unproved_native_resume_preference_returns_to_vod_before_publication() {
+    use crate::transcode::manager_start::native_cra_media_origin;
+
+    let refusal = native_cra_media_origin(None, true).expect_err("the preference requires proof");
+    assert!(native_fel_can_try_vod(
+        &refusal,
+        Some(tokio::time::Instant::now() + Duration::from_secs(1))
+    ));
+    assert_eq!(native_cra_media_origin(None, false), Ok(None));
 }
 
 #[cfg(target_os = "linux")]

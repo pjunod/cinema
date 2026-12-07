@@ -1433,6 +1433,22 @@ pub(crate) fn record_output_preparation_drained(kind: plurx_core::store::backgro
     OUTPUT_PREPARATION_DRAINS[index].fetch_add(1, Ordering::Relaxed);
 }
 
+static OVERSIZED_COPY_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// A queued copy preparation cancelled because its source is larger than the
+/// retained-output budget, so no claim could ever admit it.
+pub(crate) fn record_oversized_copy_preparation_drained() {
+    OVERSIZED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
+}
+
+static SUPERSEDED_COPY_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// A queued copy preparation cancelled because it asks for more than its
+/// footprint (the former twice-the-source cap); a playback requeues it.
+pub(crate) fn record_superseded_copy_preparation_drained() {
+    SUPERSEDED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_output_preparation_drains(out: &mut String) {
     render_counters(
         out,
@@ -1442,6 +1458,16 @@ fn render_output_preparation_drains(out: &mut String) {
         &OUTPUT_PREPARATION_DRAIN_KINDS,
         &OUTPUT_PREPARATION_DRAINS,
     );
+    let name = "plurx_output_preparation_oversized_copy_drained_total";
+    out.push_str(&format!(
+        "# HELP {name} Queued copy preparation rows cancelled because their source is larger than the retained-output budget (reason copy_larger_than_output_budget).\n# TYPE {name} counter\n{name} {}\n",
+        OVERSIZED_COPY_PREPARATION_DRAINS.load(Ordering::Relaxed)
+    ));
+    let name = "plurx_output_preparation_superseded_copy_drained_total";
+    out.push_str(&format!(
+        "# HELP {name} Queued copy preparation rows cancelled because they ask for more than their footprint, the former twice-the-source cap (reason copy_cap_superseded).\n# TYPE {name} counter\n{name} {}\n",
+        SUPERSEDED_COPY_PREPARATION_DRAINS.load(Ordering::Relaxed)
+    ));
 }
 
 /// Why a rolling start skipped its retained-output lookup instead of failing

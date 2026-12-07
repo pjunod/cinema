@@ -7759,7 +7759,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testNativeAppearanceChoicesMatchTheOtherNativeViewer() {
-        XCTAssertEqual(ViewerTheme.allCases.map(\.label), ["Classic", "Terminal", "noirr", "Meridian"])
+        XCTAssertEqual(ViewerTheme.allCases.map(\.label), ["Classic", "Terminal", "noirr", "Meridian", "Marquee"])
         XCTAssertEqual(
             ViewerAppearance.allCases.map(\.label),
             ["Auto (system)", "Light", "Dark"]

@@ -3647,3 +3647,22 @@ async fn release_with_unavailable_actor_settles_the_projected_release() {
     );
     assert_eq!(settled_retirement_cause(&session), "client_released");
 }
+
+/// The stale-FEL pass runs at most once per interval on a node, whatever the
+/// title backlog: the first maintenance turn claims it, the next one waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stale_fel_pass_is_due_once_per_interval() {
+    use plurx_core::store::SqliteStore;
+    let root = crate::test_tempdir().expect("root");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let manager = TranscodeManager::new(
+        store,
+        root.path().join("transcode"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    assert!(manager.fel_stale_pass_due());
+    assert!(!manager.fel_stale_pass_due());
+    assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::FEL_REQUALIFICATION_INTERVAL);
+}
