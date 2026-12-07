@@ -3636,11 +3636,11 @@ async fn single_voter_create_publishes_its_local_route() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    let budgets = create_budget_lines(&node.diagnostics()).len();
+    let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
         .bearer_auth(&token)
-        .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
+        .json(&json!({"playback_id": playback_id, "height": height}))
         .send()
         .await
         .unwrap_or_else(|error| node.create_request_failed("adaptive create", error));
@@ -3652,17 +3652,42 @@ async fn single_voter_create_publishes_its_local_route() {
         "adaptive create refused: {body}\nlog:\n{}",
         node.diagnostics()
     );
-    let line = create_budget_lines(&node.diagnostics())
-        .into_iter()
-        .nth(budgets)
-        .expect("the create logged its budget line");
     let uses_local_worker = needs_whole_planner || !cfg!(target_os = "linux");
-    assert_eq!(
-        line.phases.contains("worker:"),
-        uses_local_worker,
-        "unexpected create protocol for the available planner authority: {line:?}"
-    );
     let started: Value = serde_json::from_str(&body).expect("start JSON");
+    let session_id = started["session_id"].as_str().expect("session ID");
+    let (has_attempt, adopted): (bool, bool) = {
+        let store = rusqlite::Connection::open_with_flags(
+            data.join("hiqlite/state_machine/db/plurx.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open isolated voter Store for route readback");
+        store
+            .busy_timeout(Duration::from_secs(1))
+            .expect("bound route readback");
+        store
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 WHERE a.route_incarnation_id = s.incarnation_id OR a.session_id = s.session_id
+             ), EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 JOIN media_resource_requests r USING(owner_key, request_id, request_incarnation_id)
+                 WHERE a.route_incarnation_id = s.incarnation_id AND a.session_id = s.session_id
+                   AND a.worker_node_id = s.owner_node_id AND a.phase = 'winner'
+                   AND r.disposition = 'adopted' AND r.winner_attempt_id = a.attempt_id
+             ) FROM media_sessions s
+             WHERE s.session_id = ?1 AND s.playback_id = ?2 AND s.owner_node_id = ?3
+               AND s.state = 'active' AND s.publication_ready_at_ms = 0",
+                [session_id, playback_id, node_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the response must name the active, published local route")
+    };
+    assert_eq!(
+        (has_attempt, adopted),
+        (!uses_local_worker, !uses_local_worker),
+        "incorrect route for the worker's native startup prerequisites"
+    );
     let playlist = started["playlist_url"].as_str().expect("playlist URL");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
