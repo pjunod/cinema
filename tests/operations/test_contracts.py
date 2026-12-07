@@ -478,8 +478,13 @@ class OperationsContractCase(unittest.TestCase):
             script,
         )
         self.assertNotIn('if activity_poll_paused and name != "settings":', script)
-        self.assertIn('if name == "analysis":', script)
-        self.assertIn("if (PAGE_TIMER) clearInterval(PAGE_TIMER);", script)
+        # The legacy Analysis URL runs the canonical Activity Work view.
+        # It must wait for that route's retained page poll and its responses.
+        self.assertIn('activity_view = name in {"activity", "analysis"}', script)
+        self.assertIn('location.hash === "#/activity"', script)
+        self.assertIn('ACTIVITY_UI.work.group === "analysis"', script)
+        self.assertIn("window.__plurxActivityCaptureTick === true", script)
+        self.assertIn("!ACTIVITY_DATA.workBusy && !ACTIVITY_ANALYSIS.busy", script)
         self.assertIn("if (ACT_TIMER) clearInterval(ACT_TIMER);", script)
         player_open = script.index(
             'if route.get("player"):', script.index("def capture_route")
@@ -519,12 +524,14 @@ class OperationsContractCase(unittest.TestCase):
             counted(
                 "analysis",
                 {},
-                ["GET /api/v1/analysis/summary"] * 2
-                + ["GET /api/v1/analysis/jobs"] * 2,
+                ["GET /api/v1/activity/detail"] * 3
+                + ["GET /api/v1/cluster/jobs/overview"] * 2
+                + ["GET /api/v1/cluster/jobs"],
             ),
             {
-                "GET /api/v1/analysis/jobs": 2,
-                "GET /api/v1/analysis/summary": 2,
+                "GET /api/v1/activity/detail": 3,
+                "GET /api/v1/cluster/jobs/overview": 2,
+                "GET /api/v1/cluster/jobs": 1,
             },
         )
 
@@ -4724,7 +4731,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(preflight.index('Restore attributable main Python successes'),
                         preflight.index('Publish preflight attempt-start journal'))
         self.assertLess(preflight.index('Publish preflight attempt-start journal'),
-                        preflight.index('Audit corrective-history evidence'))
+                        preflight.index('Check validation catalog and static contracts'))
 
     def test_workflow_cancellation_preserves_qualification_and_python_receipts(self):
         workflow = read(".forgejo/workflows/ci.yml")
@@ -5041,7 +5048,7 @@ assert.equal(context.ACT_TIMER, null);
                 budget = {"ci": 30, "effort-ci": 30, "main-fast-lane": 30}[workflow]
                 self.assertIn(f"timeout-minutes: {budget}", preflight)
                 for command in (
-                    "make history-check",
+                    *(() if workflow == "main-fast-lane" else ("make history-check",)),
                     "make validation-lint",
                     "python3 -m validation.python_unit_receipts run"
                     if workflow == "effort-ci" else

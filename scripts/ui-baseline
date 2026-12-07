@@ -376,7 +376,17 @@ DOM_JS = """
   const desc = (el) => {
     const tag = el.tagName.toLowerCase();
     let s = tag;
-    if (el.id) s += "#" + el.id;
+    // These file-specific mounts include a scanner-assigned ID. Keep the
+    // mount's identity and structure portable across scan orders.
+    if (tag === "dd" && /^picture-[0-9]+$/.test(el.id)
+        && el.id === "picture-" + el.getAttribute("data-picture-row")) {
+      s += "#picture-<id>";
+    } else if (tag === "div" && /^prep-file-[0-9]+$/.test(el.id)
+               && el.classList.contains("prep-status")) {
+      s += "#prep-file-<id>";
+    } else if (el.id) {
+      s += "#" + el.id;
+    }
     // Array.from(): classList is a DOMTokenList, and SVG elements carry one
     // too (their `className` is an SVGAnimatedString and would stringify to
     // "[object SVGAnimatedString]").
@@ -1302,7 +1312,7 @@ def pause_activity_polling(page, name, timeout_ms):
     This changes neither the endpoint nor its response; it makes the measured
     polling window begin at a named boundary instead of at browser-load luck.
     """
-    if name in {"activity", "auth"}:
+    if name in {"activity", "analysis", "auth"}:
         return False
     page.evaluate("""() => {
       if (ACT_TIMER) clearInterval(ACT_TIMER);
@@ -1810,7 +1820,8 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
     # tests/web/section-nav.test.js. The request itself is still logged.
     # Inspect the actual readiness response, preserving API/schema failures and
     # every unknown/new row. Only the bounded runtime host facts are pinned.
-    if name == "activity":
+    activity_view = name in {"activity", "analysis"}
+    if activity_view:
         for pattern in ("**/api/v1/activity/detail", "**/api/v1/cluster/jobs?*"):
             page.route(pattern, lambda request: capture_activity_clock(request, problems))
     page.route("**/api/v1/developer/readiness",
@@ -1924,14 +1935,15 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
             resume_activity_polling(page)
         settle_ms = args.settle_ms
         if name == "analysis":
-            # The status page has already published one settled queue
-            # snapshot. Freeze its two-second route poll at that named state;
-            # otherwise a loaded runner can fit either two or three identical
-            # requests into the later 4.5s observation window.
-            page.evaluate("""() => {
-              if (PAGE_TIMER) clearInterval(PAGE_TIMER);
-              PAGE_TIMER = null;
-            }""")
+            # The legacy URL opens Work → Analysis inside Activity. Its
+            # canonical route owns the same retained three-second poll.
+            page.wait_for_function(
+                """() => location.hash === "#/activity"
+                  && ACTIVITY_UI.tab === "work"
+                  && ACTIVITY_UI.work.group === "analysis"
+                """,
+                timeout=args.timeout,
+            )
         if name == "settings":
             # The Libraries tab loads scan status once, then polls every 2s.
             # The two ticks the golden records are retained and stopped inside
@@ -1994,12 +2006,13 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
                 "() => window.__plurxGlobalActivityCaptureTick === true && !ACT_POLLING",
                 timeout=args.timeout,
             )
-        if name == "activity":
-            # The initial render and exactly one shipped timer callback must
-            # both finish. Do not normalize counts: an extra application fetch
-            # remains in api_calls and must still fail the unchanged golden.
+        if activity_view:
+            # Record the initial render and exactly one Activity poll. Work
+            # loads its analysis details separately from the activity detail.
             page.wait_for_function(
-                "() => window.__plurxActivityCaptureTick === true && ACTIVITY_DETAIL_BUSY === 0",
+                """() => window.__plurxActivityCaptureTick === true
+                  && ACTIVITY_DETAIL_BUSY === 0 && !ACTIVITY_DATA.overviewBusy
+                  && !ACTIVITY_DATA.workBusy && !ACTIVITY_ANALYSIS.busy""",
                 timeout=args.timeout,
             )
         if route.get("player"):

@@ -83,7 +83,8 @@ impl TranscodeManager {
         args: &[String],
         deadline: Instant,
     ) -> Result<NativeCraResume, String> {
-        let (args, audio_recipe) = preflight_args(args)?;
+        let (mut args, audio_recipe) = preflight_args(args)?;
+        normalize_cra_decode_prefix(&mut args)?;
         let permit = Arc::new(
             Arc::clone(&PREVIEW_SLOTS)
                 .try_acquire_owned()
@@ -301,6 +302,30 @@ async fn wait_for_preview<T: Send + 'static>(
         .map_err(|error| error.to_string())?;
     check_preview_deadline(deadline)?;
     result
+}
+
+/// Keep the independent PTS during the CRA preroll. Give only the first three
+/// packets an earlier decode schedule, then rejoin the original clock at
+/// the fourth packet. The published producer must use exactly the
+/// same recipe on both outputs as the successful private proof.
+pub(super) fn normalize_cra_decode_prefix(args: &mut [String]) -> Result<(), &'static str> {
+    let mut filters = args
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| (pair[0] == "-bsf:v").then_some(index + 1));
+    let (Some(media), Some(witness), None) = (filters.next(), filters.next(), filters.next())
+    else {
+        return Err("native CRA Resume video output filters differ");
+    };
+    if args[media] != "filter_units=remove_types=63"
+        || args[witness] != "filter_units=pass_types=0-31"
+    {
+        return Err("native CRA Resume video output filters differ");
+    }
+    for index in [media, witness] {
+        args[index].push_str(r",setts=pts=PTS:dts=if(lt(N\,3)\,DTS-(3-N)*DURATION\,DTS)");
+    }
+    Ok(())
 }
 
 fn preflight_args(args: &[String]) -> Result<(Vec<String>, EncodedAudioClock), String> {
@@ -698,6 +723,33 @@ mod tests {
             .await
             .expect("both completed operations release their slots")
             .expect("the preview semaphore remains open");
+    }
+
+    #[test]
+    fn normalize_cra_prefix_uses_the_same_recipe_on_both_video_outputs() {
+        let mut args = [
+            "-bsf:v",
+            "filter_units=remove_types=63",
+            "-c:a",
+            "eac3",
+            "pipe:1",
+            "-bsf:v",
+            "filter_units=pass_types=0-31",
+            "pipe:7",
+        ]
+        .map(str::to_owned);
+        let before = args.clone();
+        normalize_cra_decode_prefix(&mut args).expect("the copy media and picture witness filters");
+        let correction = args[1]
+            .strip_prefix(&before[1])
+            .expect("intact media filter");
+        assert!(correction.starts_with(",setts=pts=PTS:"));
+        assert_eq!(args[6].strip_prefix(&before[6]), Some(correction));
+        assert_eq!(&args[2..6], &before[2..6]);
+        assert_eq!(args[7], before[7]);
+        let normalized = args.clone();
+        assert!(normalize_cra_decode_prefix(&mut args).is_err());
+        assert_eq!(args, normalized);
     }
 
     #[test]

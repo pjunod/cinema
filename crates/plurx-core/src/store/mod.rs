@@ -357,6 +357,7 @@ pub fn validation_expanded_source_lease_fixture(
         conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
         conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(source_leases::JOB_RESOURCES_MIGRATION)?;
     }
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }

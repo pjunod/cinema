@@ -1618,7 +1618,7 @@ async fn clear_front<T: QueueSql + ?Sized>(store: &T, job_id: &str) {
     }
 }
 
-const RENEW_SQL: &str = r#"
+pub(super) const RENEW_SQL: &str = r#"
 WITH inputs AS (
   SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms
   FROM json_each($1, '$.tokens') token

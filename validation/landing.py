@@ -49,6 +49,8 @@ from validation.history import (
     HistoryError,
     _excuse,
     _git,
+    _git_env,
+    audit_history,
     git_tree_reader,
     landing_commit_title,
     load_merge_ledger,
@@ -598,7 +600,44 @@ def prepare(forge, pull: dict, number: int, head: str, root: Path,
         raise LandRefused(f"#{number} has {REGRESSION_TRAILER} lines that do not resolve in the tree "
                           f"the merge will produce:\n" + "\n".join(f"  - {problem}" for problem in problems))
     subject, message = landing_message({**pull, "number": number}, untested)
+    # Errors main already has are not this pull request's; main's own landing
+    # check reports them.
+    own, _inherited = bookkeeping(root, main_sha, head, tree, subject, message)
+    if own:
+        raise LandRefused(f"#{number} would bring bookkeeping errors {TARGET} {main_sha[:9]} does not have "
+                          f"(make history-check names each fix):\n"
+                          + "\n".join(f"  - {error}" for error in own))
     return subject, message, landing_lines(fields), main_sha
+
+
+def bookkeeping(root: Path, main_sha: str, head: str, tree: str, subject: str,
+                message: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the errors landing would bring to main, those main already has).
+
+    The corrective-history audit (`validation.history`) of the landing commit
+    this merge would make -- its tree, both parents and this very message --
+    against the audit of main. Paperwork asks the same at every push, but of
+    a merge with whatever main was then; this is the last look, at the main
+    the merge lands on, so two pull requests that each add one anchor row for
+    the same fix cannot both land (#2249 and #2250, 2026-12-05).
+    """
+
+    stamp = {"GIT_AUTHOR_NAME": "scripts/land", "GIT_AUTHOR_EMAIL": "land@plurx.invalid",
+             "GIT_COMMITTER_NAME": "scripts/land", "GIT_COMMITTER_EMAIL": "land@plurx.invalid"}
+    made = subprocess.run(
+        ["git", "commit-tree", tree, "-p", main_sha, "-p", head, "-F", "-"],
+        cwd=root, input=subject + ("\n\n" + message if message else "") + "\n", text=True,
+        capture_output=True, env={**_git_env(), **stamp}, check=False,
+    )
+    if made.returncode != 0 or not FULL_SHA_RE.fullmatch(made.stdout.strip()):
+        raise HistoryError(f"cannot build the landing commit to audit: {made.stderr.strip()}")
+    try:
+        report = audit_history(root, coverage_path=root / "validation" / "regressions.d",
+                               merge_target=main_sha, candidate=made.stdout.strip())
+    except HistoryError as error:
+        # Unauditable is not passed: nothing is merged on evidence never checked.
+        raise LandRefused(f"the landing commit's corrective history cannot be audited: {error}") from error
+    return report.errors, report.inherited
 
 
 def _unchanged(forge, number: int, head: str, main_sha: str, body: str,
