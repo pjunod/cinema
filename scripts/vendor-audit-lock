@@ -162,7 +162,7 @@ def main() -> None:
     # The spike also patches Dolby Vision from a local path. Start with its
     # registry identity so merging the spike drops the duplicate path package.
     root = Path(__file__).resolve().parents[1]
-    dolby_registry = root / "vendor/dolby_vision/registry-provenance.lock"
+    dolby_registry = root / "validation/dolby-vision-registry-provenance.lock"
     additional_registry = [args.registry_evidence] + [
         root / f"vendor/{name}/registry-provenance.lock"
         for name in ("gemm-common", "ksni", "openraft")

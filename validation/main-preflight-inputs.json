@@ -3092,6 +3092,8 @@
       "id_prefix": "operations:test_vendor_audit_lock.",
       "inputs": [
         "scripts/vendor-audit-lock",
+        "spikes/hiqlite-m0/Cargo.lock",
+        "validation/dolby-vision-registry-provenance.lock",
         "vendor/gemm-common/registry-provenance.lock",
         "vendor/ksni/registry-provenance.lock",
         "vendor/openraft/registry-provenance.lock"

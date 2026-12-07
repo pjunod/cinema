@@ -1,4 +1,4 @@
-# crates.io package identity before the local path patch.
+# crates.io package identity before the local path patch. Used only for the advisory audit.
 version = 4
 
 [[package]]

@@ -52,9 +52,12 @@ def packages(path: Path) -> list[tuple[str, str, str]]:
 class VendorAuditLockCase(unittest.TestCase):
     def test_every_vendored_dependency_retains_exact_registry_checksum(self):
         script = load_script()
-        registry_locks = [ROOT / "spikes/hiqlite-m0/Cargo.lock"] + [
+        registry_locks = [
+            ROOT / "spikes/hiqlite-m0/Cargo.lock",
+            ROOT / "validation/dolby-vision-registry-provenance.lock",
+        ] + [
             ROOT / f"vendor/{name}/registry-provenance.lock"
-            for name in ("dolby_vision", "gemm-common", "ksni", "openraft")
+            for name in ("gemm-common", "ksni", "openraft")
         ]
         expected = {
             (package["name"], package["version"]): package
