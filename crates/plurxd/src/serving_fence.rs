@@ -2797,7 +2797,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn distributed_trial_observes_pending_serving_loss_before_commit_guard_releases() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let authority = fence.authority();
         let generation = authority.admit().expect("initial serving generation");
         let trial = authority
