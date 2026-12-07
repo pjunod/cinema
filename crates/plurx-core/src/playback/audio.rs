@@ -154,11 +154,23 @@ impl AudioClaim {
         (!was_muxed_only).then_some(self)
     }
 
+    /// The claim never stores `audio_sink_version`: `from_caps` admitted it
+    /// only after the all-or-nothing evidence check, so evidence on its sinks
+    /// is the version. Rebuilding caps without it would make every versioned
+    /// claim fail its own validation.
+    fn sink_version(&self) -> Option<u8> {
+        self.sinks
+            .iter()
+            .any(|sink| sink.evidence.is_some())
+            .then_some(super::DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION)
+    }
+
     pub fn profile(&self) -> DeviceProfile {
         DeviceProfile::from_caps_v2(&super::DeviceCaps {
             v: super::DeviceCaps::VERSION,
             audio: self.decoders.clone(),
             audio_sinks: self.sinks.clone(),
+            audio_sink_version: self.sink_version(),
             ..super::DeviceCaps::default()
         })
     }
@@ -174,6 +186,7 @@ impl AudioClaim {
             })
             && super::DeviceCaps {
                 audio_sinks: self.sinks.clone(),
+                audio_sink_version: self.sink_version(),
                 hls_truehd_sample_entry: self.hls_truehd_sample_entry.clone(),
                 ..super::DeviceCaps::default()
             }
@@ -791,6 +804,28 @@ fn encoded(
 /// That distinction is intentional. Treating an absent sink claim as a new
 /// two-channel refusal would downmix existing direct plays before any client
 /// had learned to report its route.
+/// A direct play serves the source file byte for byte, so the selected
+/// stream reaches the client untouched whatever a remux route would admit.
+pub fn direct_play_audio(source: Option<&AudioStream>) -> AudioDelivery {
+    let Some(source) = source else {
+        return AudioDelivery {
+            source_index: None,
+            action: AudioAction::None,
+            downmix: None,
+            reason: "source has no audio stream".to_owned(),
+        };
+    };
+    AudioDelivery {
+        source_index: None,
+        action: AudioAction::Copy {
+            codec: source.codec.trim().to_ascii_lowercase(),
+            channels: channels(source),
+        },
+        downmix: None,
+        reason: "direct play serves the source file unchanged".to_owned(),
+    }
+}
+
 pub fn resolve_audio(
     source: Option<&AudioStream>,
     profile: &DeviceProfile,
@@ -1789,6 +1824,58 @@ mod tests {
         claim.sinks = vec![sink(8, true)];
         claim.hls_truehd_sample_entry = None;
         assert!(!claim.admits_split_truehd(&truehd, 0));
+    }
+
+    /// Every server gate re-checks a stored claim with `valid_snapshot`; a
+    /// versioned claim must pass it and keep its evidence in the profile, and
+    /// a claim with evidence on only some sinks must still be refused.
+    #[test]
+    fn a_versioned_claim_survives_its_own_snapshot_check() {
+        let sink = |codec: &str, evidence: Option<AudioSinkEvidence>| AudioSink {
+            codec: codec.into(),
+            max_channels: 8,
+            passthrough: evidence.is_some_and(|e| e.passthrough),
+            sample_rates_hz: vec![48_000],
+            evidence,
+        };
+        let passthrough = AudioSinkEvidence {
+            passthrough: true,
+            objects: true,
+            ..AudioSinkEvidence::default()
+        };
+        let decode = AudioSinkEvidence {
+            decode: true,
+            ..AudioSinkEvidence::default()
+        };
+        let caps = DeviceCaps {
+            v: DeviceCaps::VERSION,
+            audio: vec!["aac".into(), "eac3".into()],
+            audio_sinks: vec![sink("eac3", Some(passthrough)), sink("aac", Some(decode))],
+            audio_sink_version: Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION),
+            ..DeviceCaps::default()
+        };
+        let claim = AudioClaim::from_caps(&caps)
+            .expect("versioned caps validate")
+            .expect("a claim");
+        assert!(
+            claim.valid_snapshot(),
+            "a versioned claim must pass its snapshot check"
+        );
+        assert!(claim.profile().audio_sink_version_claimed());
+
+        let mut half = claim.clone();
+        half.sinks[1].evidence = None;
+        assert!(!half.valid_snapshot(), "evidence stays all-or-nothing");
+
+        let legacy = AudioClaim::from_caps(&DeviceCaps {
+            v: DeviceCaps::VERSION,
+            audio_sinks: vec![sink("eac3", None)],
+            ..DeviceCaps::default()
+        })
+        .expect("legacy caps validate")
+        .expect("a claim");
+        assert!(legacy.valid_snapshot());
+        assert!(!legacy.profile().audio_sink_version_claimed());
     }
 
     #[test]
