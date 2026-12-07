@@ -23,6 +23,8 @@ registry.
    `CARGO_BUILD_JOBS = max(1, min(CPUs, memory / 12 GiB))`. The 20 GiB gate
    runs one Cargo job at a time. Full CI pins the same single-job limit. On a shared carrier, concurrent Clippy
    drivers exhausted host memory before reaching the container limit.
+   The Rust unit archive build has its own profile (`--profile archive`,
+   [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)); nothing here uses it.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first

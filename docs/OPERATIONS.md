@@ -4998,7 +4998,8 @@ counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`output preparation disabled; cancelled queued row`) with its job id. A row a
 node claimed in the same moment goes to `cancelling` and is settled by its
 executor's heartbeat, or by store upkeep at lease expiry if that executor is
-gone. Activity shows the rows as cancelled.
+gone. Activity shows the rows as cancelled. Copies over `cache.max_gb` go
+too (`plurx_output_preparation_oversized_copy_drained_total`).
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not

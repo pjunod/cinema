@@ -478,8 +478,13 @@ class OperationsContractCase(unittest.TestCase):
             script,
         )
         self.assertNotIn('if activity_poll_paused and name != "settings":', script)
-        self.assertIn('if name == "analysis":', script)
-        self.assertIn("if (PAGE_TIMER) clearInterval(PAGE_TIMER);", script)
+        # The legacy Analysis URL runs the canonical Activity Work view.
+        # It must wait for that route's retained page poll and its responses.
+        self.assertIn('activity_view = name in {"activity", "analysis"}', script)
+        self.assertIn('location.hash === "#/activity"', script)
+        self.assertIn('ACTIVITY_UI.work.group === "analysis"', script)
+        self.assertIn("window.__plurxActivityCaptureTick === true", script)
+        self.assertIn("!ACTIVITY_DATA.workBusy && !ACTIVITY_ANALYSIS.busy", script)
         self.assertIn("if (ACT_TIMER) clearInterval(ACT_TIMER);", script)
         player_open = script.index(
             'if route.get("player"):', script.index("def capture_route")
@@ -519,12 +524,14 @@ class OperationsContractCase(unittest.TestCase):
             counted(
                 "analysis",
                 {},
-                ["GET /api/v1/analysis/summary"] * 2
-                + ["GET /api/v1/analysis/jobs"] * 2,
+                ["GET /api/v1/activity/detail"] * 3
+                + ["GET /api/v1/cluster/jobs/overview"] * 2
+                + ["GET /api/v1/cluster/jobs"],
             ),
             {
-                "GET /api/v1/analysis/jobs": 2,
-                "GET /api/v1/analysis/summary": 2,
+                "GET /api/v1/activity/detail": 3,
+                "GET /api/v1/cluster/jobs/overview": 2,
+                "GET /api/v1/cluster/jobs": 1,
             },
         )
 
@@ -5437,6 +5444,17 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotIn(label, labels_in_use)
             labels_in_use.add(label)
             ephemeral[key] = profile
+        # A scaler pool's labels are carried by no rostered runner: ci-fleet's AWS overflow
+        # scaler launches a VM for each job that asks. Only the job the pool names may ask, and
+        # that job must keep a rostered route for when the scaler is not to be used.
+        scaler = {}
+        for pool in runner_fleet_module.scaler_pools(runner_fleet()):
+            labels = tuple(pool["labels"])
+            self.assertNotIn(labels, scaler)
+            self.assertFalse([runner for runner, carried in runners if set(labels) & carried])
+            scaler[labels] = (pool["workflow"], pool["job"])
+        self.assertEqual(set(scaler), set(runner_fleet_module.SCALER_LABEL_SETS))
+        seen_scaler = set()
 
         workflow_paths = sorted(
             path.relative_to(ROOT).as_posix()
@@ -5484,9 +5502,19 @@ assert.equal(context.ACT_TIMER, null);
                                  else f"vars.{profile['switch_variable']} == '{profile['switch_value']}'")
                         expected = f"{main_only} && {route}"
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {expected} }}}}"])
-                for labels in self_hosted_label_sets(block):
+                routes = self_hosted_label_sets(block)
+                for labels in routes:
                     parsed.append(labels)
                     selections += 1
+                    if labels in scaler:
+                        # Not a subtest: a borrowed scaler label must stop the whole check.
+                        self.assertEqual(scaler[labels], (path, name),
+                                         f"{path}:{name} selects {list(labels)}, which only a "
+                                         "scaler-launched VM carries and another job owns")
+                        self.assertTrue([other for other in routes if other not in scaler],
+                                        f"{path}:{name} has no rostered route beside the scaler's")
+                        seen_scaler.add(labels)
+                        continue
                     with self.subTest(path=path, job=name, labels=labels):
                         self.assertTrue(
                             [
@@ -5525,6 +5553,29 @@ assert.equal(context.ACT_TIMER, null);
         # loop above passing vacuously.
         self.assertGreater(selections, 20)
         self.assertEqual(seen_ephemeral, set(ephemeral))
+        self.assertEqual(seen_scaler, set(scaler))
+
+    def test_a_scaler_pool_label_serves_only_the_job_its_pool_names(self):
+        pool = runner_fleet_module.scaler_pools(runner_fleet())[0]
+        original_read = read
+
+        def add_job(path):
+            workflow = original_read(path)
+            if path == pool["workflow"]:
+                sibling = f'\n  borrower:\n    runs-on: [{pool["labels"][0]}]\n'
+                workflow = workflow.replace("\njobs:\n", "\njobs:" + sibling, 1)
+            return workflow
+
+        with mock.patch(f"{__name__}.read", side_effect=add_job):
+            with self.assertRaisesRegex(AssertionError, "another job owns"):
+                self.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner()
+        for broken in ({**pool, "labels": ["ci-nonvoter-compile-amd64"]}, {**pool, "labels": []},
+                       {**pool, "job": ""}, {key: pool[key] for key in pool if key != "workflow"},
+                       {**pool, "max_vms": 2}):
+            with self.subTest(pool=broken), self.assertRaises(ValueError):
+                runner_fleet_module.scaler_pools({"scaler_pools": [broken]})
+        with self.assertRaises(ValueError):
+            runner_fleet_module.scaler_pools({"scaler_pools": [pool, pool]})
 
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
@@ -5684,7 +5735,8 @@ assert.equal(context.ACT_TIMER, null);
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
-                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
+                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]

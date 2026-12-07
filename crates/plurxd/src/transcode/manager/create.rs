@@ -2,6 +2,8 @@
 use super::manager_publication::RollingHdr10PictureConstraints;
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
+#[cfg(target_os = "linux")]
+use plurx_core::transcode::dv_fel_qualification::VerdictState;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
@@ -77,6 +79,39 @@ fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
             .and_then(crate::copyseg::selected_split_eac3_channels)
             .is_none()
         && may_start_native_fel(req)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum NativeFelStartPreference {
+    Qualified,
+    ProveResume,
+}
+
+#[cfg(target_os = "linux")]
+fn native_fel_start_preference(
+    req: &SessionRequest,
+    verdict: Option<VerdictState>,
+) -> Option<NativeFelStartPreference> {
+    match verdict {
+        Some(VerdictState::Current(verdict)) if verdict.admitted => {
+            Some(NativeFelStartPreference::Qualified)
+        }
+        // The ordinary split opening can prove its own clock while the
+        // independently qualified FEL renderer is still unavailable.
+        Some(VerdictState::Missing)
+            if req.start_seconds > 0.0
+                && req.split_audio
+                && req
+                    .candidate_context
+                    .as_deref()
+                    .and_then(|context| context.canonical_caps.as_ref())
+                    .is_some_and(|caps| caps.plays_split_av()) =>
+        {
+            Some(NativeFelStartPreference::ProveResume)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1179,7 +1214,10 @@ impl TranscodeManager {
                     && file.dolby_vision.el_present == Some(true)
                     && preferences.fel_reencode
                     && preferences.conversion_permitted
-                    && self.native_fel_start_verdict(source) != Some(false)
+                    && !matches!(
+                        self.native_fel_start_verdict(source),
+                        Some(VerdictState::Current(verdict)) if !verdict.admitted
+                    )
             });
         #[cfg(not(target_os = "linux"))]
         let initial_native_fel = false;
@@ -1447,7 +1485,8 @@ impl TranscodeManager {
                 )
                 .audio_index;
                 if audio_index == head.audio_index {
-                    if let Some(start) = self.reserve_prepared_native_fel_start(source, Some(head))
+                    if let Some(start) =
+                        self.reserve_prepared_native_fel_start(source, Some(head), false)
                     {
                         return Some(start);
                     }
@@ -1464,11 +1503,12 @@ impl TranscodeManager {
         {
             return None;
         }
-        if self.native_fel_start_verdict(source) == Some(true) {
-            self.reserve_prepared_native_fel_start(source, None)
-        } else {
-            None
-        }
+        let preference = native_fel_start_preference(req, self.native_fel_start_verdict(source))?;
+        self.reserve_prepared_native_fel_start(
+            source,
+            None,
+            preference == NativeFelStartPreference::ProveResume,
+        )
     }
 
     /// Whether a typed VOD prerequisite refusal may fall back to the retained
