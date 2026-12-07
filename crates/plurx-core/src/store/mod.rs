@@ -105,6 +105,7 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub(crate) mod apply_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -1501,7 +1502,8 @@ pub use fragment_index_cluster::{
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
 pub(crate) use sqlite::{
-    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
 };
 
 use async_trait::async_trait;

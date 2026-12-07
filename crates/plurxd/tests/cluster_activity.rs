@@ -3576,9 +3576,10 @@ async fn single_voter_create_publishes_its_local_route() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // Verify ordinary software eligibility for the rendition height. With no
-    // media peer to probe the library roots, the playback decision supplies
-    // the source presence check needed by the offer.
+    // Verify worker eligibility for the rendition height. Linux needs a
+    // software offer for the adaptive path. Other platforms can offer a local
+    // hardware encoder. The playback decision supplies the source presence
+    // check that would otherwise come from a media peer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3620,7 +3621,7 @@ async fn single_voter_create_publishes_its_local_route() {
             offers.iter().any(|offer| {
                 offer["node_id"] == node_id.as_str()
                     && offer["eligible"] == true
-                    && offer["encoder"] == "software"
+                    && (!cfg!(target_os = "linux") || offer["encoder"] == "software")
             })
         });
         if eligible {
@@ -3628,7 +3629,7 @@ async fn single_voter_create_publishes_its_local_route() {
         }
         assert!(
             Instant::now() < deadline,
-            "the voter never offered itself as an adaptive software worker: {offers}"
+            "the voter never offered itself as an eligible playback worker: {offers}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

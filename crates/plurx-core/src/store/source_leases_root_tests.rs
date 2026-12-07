@@ -1047,6 +1047,7 @@ async fn correlated_job_resource_checks_search_one_job() {
 /// subtitle model job without a target (a NULL key nothing can satisfy).
 #[test]
 fn per_job_resources_match_their_predecessor() {
+    // The predecessor stays at v152 as later migrations are appended.
     let conn = SqliteStore::open_migrated_through(
         super::super::sqlite::JOB_RESOURCES_VERSION as usize - 1,
     )

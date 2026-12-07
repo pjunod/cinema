@@ -157,11 +157,17 @@ const _: () = assert!(
 pub(crate) const PRE_PROMOTION_NATIVE_AUTHORITY_VERSION: i64 = 152;
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION: i64 = 153;
 pub(super) const JOB_RESOURCES_VERSION: i64 = 153;
-const NATIVE_AUTHORITY_VERSION: i64 = 154;
+const APPLY_INDEXES_VERSION: i64 = 154;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION: i64 = APPLY_INDEXES_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 155;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
+));
+const _: () = assert!(migration_is(
+    APPLY_INDEXES_VERSION,
+    super::apply_indexes::SCHEMA
 ));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1434,7 +1440,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v153: a job's required resources are searched per job, not rebuilt for
     // every job on each correlated background-job write.
     super::source_leases::JOB_RESOURCES_MIGRATION,
-    // v154: database identity and generation bound by the native storage manifest.
+    // v154: indexes for lookups that replicated applies make on every node.
+    super::apply_indexes::SCHEMA,
+    // v155: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2091,17 +2099,19 @@ impl SqliteStore {
                 }
                 super::access_tokens::verify_sqlite(&tx)?;
             }
-            let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
+            if matches!(version, APPLY_INDEXES_VERSION | NATIVE_AUTHORITY_VERSION) {
                 if !super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
                     return Err(StoreError::Migration(
                         "per-job required resources view is missing".into(),
                     ));
                 }
                 super::access_tokens::verify_sqlite(&tx)?;
-                Self::native_authority_schema_exists(&tx)?
-            } else {
-                false
-            };
+            }
+            if version == NATIVE_AUTHORITY_VERSION {
+                super::apply_indexes::verify_sqlite(&tx)?;
+            }
+            let native_already_installed =
+                version == NATIVE_AUTHORITY_VERSION && Self::native_authority_schema_exists(&tx)?;
             if !native_already_installed {
                 tx.execute_batch(sql)
                     .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
@@ -2115,6 +2125,9 @@ impl SqliteStore {
         }
         if version == 133 {
             super::delegation::verify_sqlite(&tx)?;
+        }
+        if version == APPLY_INDEXES_VERSION {
+            super::apply_indexes::verify_sqlite(&tx)?;
         }
         // Foreign keys are OFF for the step (see the caller), so integrity is
         // checked here, before the step can commit.
@@ -2193,6 +2206,13 @@ impl SqliteStore {
             // predates the published v153 per-job view. Replay the published
             // step without disturbing the original native binding.
             JOB_RESOURCES_VERSION - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION
+            && Self::native_authority_schema_exists(conn)?
+            && !super::apply_indexes::sqlite_schema_present(conn)?
+        {
+            // The private v154 carried native identity and per-job resources.
+            // Install the published v154 indexes before preserving that binding at v155.
+            APPLY_INDEXES_VERSION - 1
         } else {
             current
         };
@@ -2263,6 +2283,7 @@ impl SqliteStore {
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
+        super::apply_indexes::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

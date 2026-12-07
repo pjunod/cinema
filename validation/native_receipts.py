@@ -130,8 +130,8 @@ BUILD_SPECS = {
     # no native recipe changes.
     # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
     # browser journey to the browser recipe; no native recipe changes.
-    # Standalone storage adjusts independent Rust recipes without changing native commands.
-    'Makefile': 'fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee',
+    # The standalone storage and Store query changes add Rust checks.
+    'Makefile': 'd55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

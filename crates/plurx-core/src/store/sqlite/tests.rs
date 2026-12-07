@@ -885,9 +885,10 @@ async fn v6_rebuild_preserves_everything() {
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 adds personal access tokens and API-key end dates.
     // v153 searches a job's required resources per job.
-    // v154 records native storage identity and generation.
+    // v154 indexes lookups that replicated applies make on every node.
+    // v155 records native storage identity and generation.
     assert_eq!(
-        version, 154,
+        version, 155,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2484,6 +2485,123 @@ fn sqlite_v153_lineages_preserve_tokens_and_install_the_per_job_view() {
                 ))
             );
         }
+    }
+}
+
+#[test]
+fn sqlite_v154_lineages_keep_bindings_and_install_apply_indexes() {
+    let binding = ("instance-a", "node-a", "generation-a");
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+                params![binding.0, binding.1, binding.2],
+            )
+            .expect("bind private v154");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v154 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v154 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::apply_indexes::verify_sqlite(&db).expect("exact apply-path indexes");
+            let token: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(token, "automation");
+            let actual: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                actual.as_ref().map(|(instance, node, generation)| {
+                    (instance.as_str(), node.as_str(), generation.as_str())
+                }),
+                private_native.then_some(binding)
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v154_damaged_lineages_do_not_advance() {
+    for (private_native, damage, reason) in [
+        (
+            true,
+            "CREATE TABLE apply_indexes_schema (singleton INTEGER PRIMARY KEY);",
+            "apply index schema is partial",
+        ),
+        (
+            true,
+            "DROP VIEW background_job_required_resources;",
+            "source lease schema partial or incompatible",
+        ),
+        (
+            false,
+            "DROP INDEX analysis_requests_source_identity;
+             DROP INDEX cluster_fragment_index_heads_generation;
+             DROP INDEX cluster_fragment_index_jobs_file;
+             DROP TABLE apply_indexes_schema;",
+            "apply index schema missing",
+        ),
+        (
+            false,
+            "DELETE FROM apply_indexes_schema;",
+            "apply index marker missing",
+        ),
+    ] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(damage).expect("damage v154 catalogue");
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains(reason)
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            APPLY_INDEXES_VERSION
+        );
     }
 }
 

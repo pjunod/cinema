@@ -323,6 +323,10 @@ ANDROID_MAKEFILE_EQUIVALENTS = {
     # recipes, variables and includes are those of PR #2179's Makefile.
     '89660ff26242e06fd96d921e6a218ddcd2fc125d96f81a8c0072b7bc021782f7':
     '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
+    # The Store query-efficiency merge adds only the writer plan contract
+    # to cluster-wal-check. Every Android Make assignment and recipe matches.
+    'd55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c':
+        'fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee',
 }
 
 

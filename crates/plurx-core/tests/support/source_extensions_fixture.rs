@@ -1291,6 +1291,34 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Remove the v154 apply-path index extension: three indexes over tables
+/// that stay, and the marker. Indexes hold no data of their own; the exact
+/// marker must be present, as for every other extension.
+fn rewind_apply_indexes_to_v153(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("apply index ordinal");
+    if version != 154 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM apply_indexes_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("apply index marker");
+    assert_eq!(marker, 1, "exact apply index marker required");
+    conn.execute_batch(
+        "DROP INDEX analysis_requests_source_identity; \
+         DROP INDEX cluster_fragment_index_heads_generation; \
+         DROP INDEX cluster_fragment_index_jobs_file; \
+         DROP TABLE apply_indexes_schema; \
+         PRAGMA user_version=153;",
+    )
+    .expect("remove apply index extension");
+}
+
 /// Step the v153 per-job required-resources overlay back to v152. The view
 /// holds no data; like the v148 AI overlay it stays in place until the lease
 /// rewind, which checks the exact current catalogue (per-job view included)
@@ -1573,11 +1601,11 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 }
 
 /// Remove the empty native identity extension from a historical Store fixture.
-fn rewind_empty_native_identity_to_v153(conn: &rusqlite::Connection) {
+fn rewind_empty_native_identity_to_v154(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
-    if version != 154 {
+    if version != 155 {
         return;
     }
     within_fixture_savepoint(conn, || {
@@ -1588,7 +1616,7 @@ fn rewind_empty_native_identity_to_v153(conn: &rusqlite::Connection) {
             identities, 0,
             "historical fixture must not discard a native identity"
         );
-        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=153;")
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=154;")
             .expect("rewind the unused native identity extension");
     });
 }
@@ -1596,11 +1624,12 @@ fn rewind_empty_native_identity_to_v153(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind the empty native identity, per-job resources, access tokens,
-    // and the title Prepare request in reverse migration order. The per-job
-    // view stays installed until the lease rewind in this savepoint.
+    // Rewind native identity, apply-path indexes, per-job resources, access
+    // tokens, and title Prepare in reverse order. The per-job view stays
+    // installed until the lease rewind inside the same savepoint.
     within_fixture_savepoint(conn, || {
-        rewind_empty_native_identity_to_v153(conn);
+        rewind_empty_native_identity_to_v154(conn);
+        rewind_apply_indexes_to_v153(conn);
         rewind_job_resources_to_v152(conn);
         rewind_empty_access_tokens_to_v151(conn);
         rewind_title_v4_to_v150(conn);
