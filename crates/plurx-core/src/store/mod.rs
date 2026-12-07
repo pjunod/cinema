@@ -6066,7 +6066,12 @@ pub trait MediaSessionStore: Send + Sync + 'static {
     ) -> Result<Option<crate::domain::MediaSessionRequestProgress>, StoreError>;
 
     /// Bind a Library-channel start's canonical worker recipe to its claimed
-    /// durable identity before producer placement.
+    /// durable identity: once before producer placement, so the purpose is
+    /// durable before anything can attach, and again with the sealed recipe
+    /// the session activates with. Only the incarnation the claim currently
+    /// names (state `starting`, unexpired) can write, so a retry that
+    /// reacquired the request rebinds the row and a superseded attempt's late
+    /// write changes nothing. `false` means no such claim.
     async fn record_library_channel_session_recipe(
         &self,
         principal: &crate::playback_principal::PlaybackPrincipal,

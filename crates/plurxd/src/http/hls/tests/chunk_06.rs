@@ -8922,3 +8922,33 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
         Err(preparation::QualifiedUpgradeReplanError::Terminal(_))
     ));
 }
+
+/// A channel create records its purpose before placement, then the worker
+/// seals its VOD or rolling layout and retained output into the recipe, and
+/// activation admits a channel session only against the exact recipe bound to
+/// its claim. Recording only the pre-seal recipe refused every such tune with
+/// "session ownership could not be prepared". Source pin: the sealed recipe is
+/// bound after its last rewrite and before the activation is built.
+#[test]
+fn a_library_channel_binds_its_sealed_recipe_before_activation() {
+    let body: String = include_str!("../create.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bind = "record_channel_session_recipe(&state,user.id,&request_claim_id,&incarnation_id,&recipe_json).await?;";
+    let early = body.find(bind).expect("the purpose is recorded before placement");
+    let placement = body
+        .find("letplacement_deadline=crate::media_pool::create_stage_deadline(START_DEADLINE);")
+        .expect("placement");
+    assert!(early < placement, "the purpose is durable before any producer attaches");
+    let sealed = body
+        .rfind("recipe_json=selected.selected_recipe_json.clone();")
+        .expect("the last recipe rewrite");
+    let rebind = body[sealed..].find(bind).map(|at| sealed + at).expect(
+        "the sealed recipe is bound to the claim after its last rewrite",
+    );
+    let activation = body
+        .find("letactivation=MediaSessionActivation{")
+        .expect("the activation");
+    assert!(sealed < rebind && rebind < activation);
+}

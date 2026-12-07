@@ -5282,6 +5282,36 @@ async fn initial_hardware_peer_discovery_waits_for_busy_and_current_ingress() {
     assert_eq!(calls.get(), 2);
 }
 
+/// Bind a Library-channel start's recipe to the claim it holds. `false`
+/// means the claim no longer names this attempt (it expired, or a newer
+/// attempt reacquired it), which is the cluster moving under this start.
+async fn record_channel_session_recipe(
+    state: &AppState,
+    user_id: i64,
+    request_claim_id: &str,
+    incarnation_id: &str,
+    recipe_json: &str,
+) -> Result<(), ApiError> {
+    let recorded = state
+        .store
+        .record_library_channel_session_recipe(
+            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id },
+            request_claim_id,
+            incarnation_id,
+            recipe_json,
+            unix_ms(),
+        )
+        .await
+        .map_err(|error| session_store_error("recording the channel session purpose", error))?;
+    if recorded {
+        Ok(())
+    } else {
+        Err(ApiError::ServiceUnavailable(
+            "the channel session purpose could not be recorded; retry shortly".to_owned(),
+        ))
+    }
+}
+
 /// A create's 503 always names its code: a bare one is a refusal no client
 /// retries, which for a start the next attempt would get is the one answer
 /// that cannot be right. The sites that know their cause say it; a refusal
@@ -6315,22 +6345,9 @@ async fn create_with_purpose_attempt(
         request: worker_request,
     };
     let mut recipe_json = serde_json::to_string(&remote_request)?;
-    if library_channel.is_some()
-        && !state
-            .store
-            .record_library_channel_session_recipe(
-                &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id },
-                &request_claim_id,
-                &incarnation_id,
-                &recipe_json,
-                unix_ms(),
-            )
-            .await
-            .map_err(|error| session_store_error("recording the channel session purpose", error))?
-    {
-        return Err(ApiError::ServiceUnavailable(
-            "the channel session purpose could not be recorded; retry shortly".to_owned(),
-        ));
+    if library_channel.is_some() {
+        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json)
+            .await?;
     }
     let placement_deadline = crate::media_pool::create_stage_deadline(START_DEADLINE);
 
@@ -7458,6 +7475,13 @@ async fn create_with_purpose_attempt(
         } else {
             serde_json::to_string(&response)?
         };
+    // The worker sealed its layout and retained output into the recipe after
+    // the purpose was first recorded, and activation admits a channel session
+    // only against the exact recipe bound to its claim, so bind the sealed one.
+    if library_channel.is_some() {
+        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json)
+            .await?;
+    }
     let activation_now_ms = unix_ms();
     let activation = MediaSessionActivation {
         // The one mint for this start, from the local bound above placement.
