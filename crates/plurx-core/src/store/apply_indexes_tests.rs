@@ -5,12 +5,12 @@
 use super::super::sqlite::{SqliteStore, MIGRATIONS};
 use rusqlite::{params, types::Null, Connection, StatementStatus};
 
-fn current() -> Connection {
+pub(crate) fn current() -> Connection {
     SqliteStore::open_migrated_through(MIGRATIONS.len()).expect("current schema")
 }
 
 /// The plan detail lines of `sql`, every parameter bound to NULL.
-fn plan(conn: &Connection, sql: &str) -> String {
+pub(crate) fn plan(conn: &Connection, sql: &str) -> String {
     let mut statement = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap_or_else(|error| panic!("plan {error}:\n{sql}"));
@@ -56,7 +56,7 @@ const ADVERSARIAL_STATS: &str = "
  ('files',NULL,'3'),
  ('subtitle_translation_stored_tracks',NULL,'1000000')";
 
-fn with_stats(conn: &Connection, stats: &str) {
+pub(crate) fn with_stats(conn: &Connection, stats: &str) {
     conn.execute_batch(&format!(
         "ANALYZE; DELETE FROM sqlite_stat1; \
          INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES {stats}; \
@@ -86,7 +86,7 @@ fn predictions_admission() -> String {
 }
 
 /// A trigger body's statements with `OLD.x`/`NEW.x` as named parameters.
-fn trigger_statements(conn: &Connection, trigger: &str) -> Vec<String> {
+pub(crate) fn trigger_statements(conn: &Connection, trigger: &str) -> Vec<String> {
     let sql: String = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -116,7 +116,7 @@ fn trigger_statements(conn: &Connection, trigger: &str) -> Vec<String> {
         .collect()
 }
 
-fn assert_no(plan: &str, what: &str, forbidden: &[&str]) {
+pub(crate) fn assert_no(plan: &str, what: &str, forbidden: &[&str]) {
     for scan in forbidden {
         assert!(!plan.contains(scan), "{what} plans `{scan}`:\n{plan}");
     }
@@ -271,7 +271,7 @@ fn apply_index_extension_is_exact() {
     assert!(super::verify_sqlite(&conn).is_err());
 }
 
-fn seed_catalogue(conn: &Connection) {
+pub(crate) fn seed_catalogue(conn: &Connection) {
     conn.execute_batch(
         "INSERT INTO libraries(id,name,kind,paths) VALUES(1,'Films','movies','[\"/films\"]');
          INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','A','A'),(2,1,'movie','B','B');
