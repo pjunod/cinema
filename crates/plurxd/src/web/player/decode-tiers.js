@@ -278,9 +278,8 @@ function buildPlayCaps(hevc){
   if(can('audio/flac')||mse('audio/mp4; codecs="flac"')) ac.push("flac");
   if(can('audio/mp4; codecs="ac-3"')) ac.push("ac3");    // Safari: "maybe"; most others ""
   if(can('audio/mp4; codecs="ec-3"')) ac.push("eac3");
-  // Asked once here because the SERVER only ever hears the boot-time answer —
-  // it rides in CAPS_Q and there is no way to re-tell it mid-session. The badge
-  // re-asks per render via the same displayIsHdr(); see its comment.
+  // A newly admitted playback uses the current display answer. An admitted
+  // session keeps the capability snapshot it negotiated at startup.
   const hdrDisplay=displayIsHdr();
   const hdr=hdrDisplay && (vc.includes("hevc")||vc.includes("av1"));
   // Dolby Vision, asked separately from HDR because the two answers differ
@@ -501,17 +500,23 @@ function hdrDisplayPeakCaps(){
   }catch(e){return {};}
 }
 function currentCapsDocument(incumbent=null){
+  const retained=incumbent?.capsSnapshot;
+  // Play can arrive before the browser dispatches its media-query change.
+  if(typeof retained?.display?.hdr!=="boolean"&&typeof window!=="undefined"
+    &&typeof window.matchMedia==="function"&&displayIsHdr()!==!!PLAY_CAPS.hdrDisplay){
+    rebuildPlayCapsForDisplay();
+  }
   const sinks=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
-  const caps=capsDocument(sinks.length?Object.assign({}, PLAY_CAPS, {audioSinks:sinks}):PLAY_CAPS,
-    decodeLimits());
-  // Re-decisions for an admitted playback keep its original peak, including
-  // Unknown. Geometry/decoder refreshes must not change the rendering target.
-  const retained=incumbent&&incumbent.capsSnapshot;
+  const deliveryCaps=sinks.length?{...PLAY_CAPS,audioSinks:sinks}:{...PLAY_CAPS};
+  // A re-decision keeps the admitted display and its HEVC PQ claim together.
+  // Decoder and geometry refreshes can still describe the current browser.
+  if(typeof retained?.display?.hdr==="boolean"){
+    deliveryCaps.hdrDisplay=retained.display.hdr;
+    deliveryCaps.hdr10t=retained.display.hdr&&retained.video?.some(
+      entry=>entry.codec==="hevc"&&entry.present?.includes("pq"))?1:0;
+  }
+  const caps=capsDocument(deliveryCaps,decodeLimits());
   const peak=retained?(retained.display||{}):hdrDisplayPeakCaps();
-  // The HDR display claim is part of the rendering target too: the browser can
-  // change its answer mid-playback (a window moved to another monitor), and a
-  // seek must not switch the admitted session between tone-mapped and HDR.
-  if(retained&&typeof retained.display?.hdr==="boolean") caps.display.hdr=retained.display.hdr;
   if(peak.max_nits!=null&&peak.peak_source!=null){
     Object.assign(caps.display,{max_nits:peak.max_nits,peak_source:peak.peak_source});
   }
@@ -652,7 +657,7 @@ const PLAY_CAPS_READY=(async()=>{
 
 // The display half of the claims, re-asked when the browser changes its mind.
 //
-// `(dynamic-range: high)` is not a constant for the page. Chrome on Linux
+// The video and page dynamic-range queries can differ and can change. Chrome on Linux
 // (Wayland) answers false until its GPU process has started and true a few
 // seconds later, so a plurx tab restored with the browser booted claiming an
 // SDR screen and every session it started was tone-mapped to SDR on an HDR
@@ -672,13 +677,16 @@ function rebuildPlayCapsForDisplay(){
 }
 function watchDisplayDynamicRange(){
   try{
-    const query=window.matchMedia&&window.matchMedia("(dynamic-range: high)");
-    if(!query||typeof query.addEventListener!=="function") return false;
-    query.addEventListener("change",()=>{
-      if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
-    });
+    const queries=["(video-dynamic-range: high)","(dynamic-range: high)"]
+      .map(feature=>window.matchMedia?.(feature))
+      .filter(query=>typeof query?.addEventListener==="function");
+    if(!queries.length) return false;
+    const update=()=>{
+      if(displayIsHdr()!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    };
+    for(const query of queries) query.addEventListener("change",update);
     // The answer may already have changed while MediaCapabilities was probing.
-    if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    update();
     return true;
   }catch(e){ return false; }
 }
@@ -1018,11 +1026,11 @@ function capturePlayInputs(fileId,meta,retryIntent){
         priorKbps:PLAYER.priorKbps})
     : null;
   const continuingPlayback=!!(samePlaybackFile(PLAYER,fileId,meta));
-  // File identity survives Close, but its admitted display peak belongs only
-  // to the open presentation. An explicit retry carries its own snapshot.
+  // File identity survives Close. The admitted display and decoder
+  // presentation claims belong to the open presentation or its retry.
   const peakIncumbent=retryIntent?.peakIncumbent||(continuingPlayback
     &&document.getElementById("modal")?.classList.contains("open")
-    ?{capsSnapshot:{display:{...(PLAYER.capsSnapshot?.display||{})}}}:null);
+    ?{capsSnapshot:PLAYER.capsSnapshot||{display:{}}}:null);
   const carriedSeek=retryIntent?.controlSeek||(continuingPlayback&&PLAYER.controlSeek);
   const replacementControlSeek=carriedSeek
     ? Object.assign({},carriedSeek,{executed:false,frameFloor:0,audioPositionMs:null})
@@ -1766,7 +1774,9 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
       detail:"the HLS index is still building — remuxing without segmentation"});
     resetMediaSource(v);
     if(live && !live()) return false;
-    const player=PLAYER,attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
+    const player=PLAYER;
+    player.started=false;
+    const attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
     v.onloadedmetadata=()=>{if(!attachment.current())return;v.onloadedmetadata=null;applyPlaybackAttachmentPosition(v,player,attachment,0);};
     setPlaybackMediaSource(v,remuxUrl(context,aidx,from));
     markPlaybackControlSeekExecuted(PLAYER,from);
@@ -1781,6 +1791,8 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
   }
   PLAYER.method='remux'; PLAYER.copyHls=true;
   if(beforeAttach)beforeAttach();
+  // The successor owns its own first presentation and supply-stall clock.
+  PLAYER.started=false;
   armStall(attachSession(v, PLAYER, info, startSec));
   return true;
 }

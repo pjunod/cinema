@@ -1,0 +1,165 @@
+"use strict";
+// Shipped assets in a real browser, intercepted server authority. A Library
+// channel play begun on the channels page owns a stage on that page: Smaller
+// returns the picture there instead of closing it, the stage survives the
+// page's own repaints and re-tunes, and only a slotless play hides the size
+// control. Layout and ownership only: no frame has to decode, so the bundled
+// headless shell (no H.264) is enough. WATCH_MEDIA is any local MP4.
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
+const {test}=require("node:test");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+const root=path.resolve(__dirname,"../../crates/plurxd/src/web");
+const media=process.env.WATCH_MEDIA?fs.readFileSync(process.env.WATCH_MEDIA):Buffer.alloc(0);
+const now=Date.now();
+const lc=(id,name,title,fileId)=>({id,name,enabled:true,favourite:false,can_edit:false,revision:1,
+  now:{channel_id:id,title,item_id:fileId-100,file_id:fileId,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null});
+const channels=[lc("lc-1","Coastline","Beyond the horizon",120),{...lc("lc-2","Harbour","Open water",121),can_edit:true}];
+test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
+  const browser=await chromium.launch({headless:true});
+  const page=await browser.newPage({viewport:{width:1440,height:1000}});
+  const errors=[];page.on("pageerror",e=>errors.push(e.message));
+  await page.addInitScript(()=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout","classic");localStorage.setItem("plurx_watch_player_size","compact");});
+  await page.route("http://watch.test/**",async route=>{
+    const u=new URL(route.request().url()),p=u.pathname,k=p.replace("/api/v1","");
+    if(p==="/")return route.fulfill({contentType:"text/html",body:fs.readFileSync(path.join(root,"index.html"))});
+    if(p.startsWith("/assets/")){const f=path.join(root,p.slice(8));return fs.existsSync(f)?route.fulfill({contentType:p.endsWith(".css")?"text/css":"text/javascript",body:fs.readFileSync(f)}):route.fulfill({status:404,body:""});}
+    if(p==="/fixture.mp4")return route.fulfill({contentType:"video/mp4",headers:{"accept-ranges":"bytes"},body:media});
+    let answer={};
+    if(k==="/server")answer={name:"Cinema",version:"dev",setup_required:false,features:{library_channels:true}};
+    else if(k==="/me")answer={id:"1",username:"Viewer",is_admin:false};
+    else if(k==="/libraries")answer=[];
+    else if(k==="/library-channels")answer=channels;
+    else if(k==="/library-channels/guide")answer=channels.map(row=>row.now);
+    else if(/^\/library-channels\/[^/]+\/resolve$/.test(k)){
+      const row=channels.find(c=>c.id===k.split("/")[2]);
+      answer={source:"library",channel_id:row.id,definition_revision:1,generation_id:"g1",occurrence:{cycle:1,ordinal:1},
+        server_now_ms:Date.now(),starts_at_ms:row.now.starts_at_ms,ends_at_ms:row.now.ends_at_ms,item_id:row.now.item_id,
+        file_id:row.now.file_id,position_ms:60000,capabilities:{join_schedule:true,watch_from_start:true,seek_while_following:false,record:false}};
+    }
+    else if(k.includes("/files/999/"))return route.fulfill({status:500,contentType:"application/json",body:JSON.stringify({error:"Fixture refused"})});
+    else if(k.includes("/decision"))answer={method:"direct_play",play_url:"/fixture.mp4",source:{video_codec:"h264",width:640,height:360,duration_ms:3600000},audio:[],subtitles:[],ladder:[],reasons:[],delivered_dynamic_range:"sdr"};
+    else if(k==="/activity")answer={streams:0,scanning:0};
+    else if(k==="/dvr/overview")answer={counts:{},active:[],availability:"complete"};
+    else if(k==="/dvr/reminders")answer={rows:[]};
+    return route.fulfill({contentType:"application/json",body:JSON.stringify(answer)});
+  });
+  const state=()=>page.evaluate(()=>{
+    const stage=document.getElementById("lc-stage"),slot=document.getElementById("watch-slot");
+    const larger=document.getElementById("pblarger");
+    return {stage:!!stage,stageFirst:!!stage&&document.getElementById("main").firstChild===stage,
+      slotInStage:!!slot&&!!stage&&stage.contains(slot),mode:WATCH?.mode||null,size:WATCH?.size||null,
+      open:document.getElementById("modal").classList.contains("open"),
+      full:document.getElementById("modal").classList.contains("watch-full"),
+      wide:!!stage?.classList.contains("watch-wide"),larger:larger&&larger.isConnected?larger.textContent:null,
+      now:document.getElementById("lc-stage-now")?.textContent||""};
+  });
+  try{
+    await page.goto("http://watch.test/#/library-channels");
+    await page.waitForFunction(()=>document.querySelector(".lc-row"));
+    // A row's More menu closes on Esc through the shared keyboard adapter.
+    await page.click(".lc-more>summary");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(()=>!document.querySelector(".lc-more[open]")&&document.activeElement?.tagName==="SUMMARY"),true,
+      "Esc closes the More menu and returns focus to it");
+
+    await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
+    await page.waitForFunction(()=>WATCH?.channel&&document.getElementById("modal").classList.contains("open"));
+    let s=await state();
+    assert.equal(s.mode,"slot","a play begun on the channels page lands in the page stage");
+    assert.ok(s.stage&&s.stageFirst&&s.slotInStage,"the stage leads the page and holds the slot");
+    assert.equal(s.full,false,"the picture is not page-filling");
+    assert.match(s.now,/Beyond the horizon/,"the stage says what is playing");
+    assert.equal(s.larger,"Larger","the size control is offered");
+
+    await page.click("#pblarger");
+    s=await state();
+    assert.deepEqual([s.size,s.wide,s.larger,s.open],["wide",true,"Smaller",true],"Larger widens the stage");
+    await page.click("#pblarger");
+    s=await state();
+    assert.deepEqual([s.size,s.wide,s.open],["compact",false,true],"Smaller narrows it and keeps playing");
+
+    // The reported bug: page-filling, Smaller closed the player.
+    await page.evaluate(()=>{WATCH.mode="full";watchLayout();});
+    s=await state();
+    assert.equal(s.larger,"Smaller","page-filling offers Smaller");
+    await page.click("#pblarger");
+    s=await state();
+    assert.deepEqual([s.mode,s.full,s.open],["slot",false,true],"Smaller returns to the stage instead of closing");
+
+    const slotBefore=await page.evaluateHandle(()=>document.getElementById("watch-slot"));
+    await page.evaluate(()=>libraryChannelsPaint());
+    s=await state();
+    assert.ok(s.stageFirst&&s.slotInStage,"a page repaint keeps the stage at the top");
+    assert.equal(await page.evaluate(before=>before===document.getElementById("watch-slot")&&watchSlotMounted(),slotBefore),true,
+      "the slot is the same node after a repaint, so the picture stays attached to it");
+
+    // A re-tune (another programme) keeps the stage instead of collapsing the page.
+    await page.evaluate(()=>{closePlayer({keepChannelStage:true});return libraryChannelWatchProgramme("lc-1",120,20,"Second programme");});
+    await page.waitForFunction(()=>WATCH?.channel&&document.getElementById("modal").classList.contains("open"));
+    s=await state();
+    assert.equal(s.mode,"slot","the replacement play takes the same stage");
+    assert.match(s.now,/Second programme/,"and the stage follows it");
+
+    // With the channel playing beside the rows, Esc still closes the menu
+    // and leaves the play alone.
+    await page.click(".lc-more>summary");
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await page.evaluate(()=>[!!document.querySelector(".lc-more[open]"),!!WATCH,document.getElementById("modal").classList.contains("open")]),
+      [false,true,true],"Esc in the menu closes only the menu while a channel plays");
+
+    await page.evaluate(()=>closePlayer());
+    await page.waitForFunction(()=>!document.getElementById("modal").classList.contains("open"));
+    s=await state();
+    assert.equal(s.stage,false,"closing gives the page its space back");
+
+    // Tune in, then another channel: the same stage, not a collapse and remount.
+    await page.evaluate(()=>{libraryChannelTune("lc-1");});
+    await page.waitForFunction(()=>WATCH?.channel?.following&&document.getElementById("lc-stage"));
+    const stageBefore=await page.evaluateHandle(()=>document.getElementById("lc-stage"));
+    s=await state();
+    assert.deepEqual([s.mode,s.full],["slot",false],"Tune in plays in the page stage");
+    await page.evaluate(()=>{libraryChannelTune("lc-2");});
+    await page.waitForFunction(()=>WATCH?.channel?.name==="Harbour");
+    assert.equal(await page.evaluate(before=>before===document.getElementById("lc-stage"),stageBefore),true,
+      "a re-tune keeps the same stage node");
+    assert.equal((await state()).mode,"slot","and the new tune is in it");
+
+    // A reopen of the same file with an item page still remembered from an
+    // earlier visit must not turn the channel play into an item play.
+    await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
+    await page.waitForFunction(()=>WATCH?.channel&&!WATCH.channel.following);
+    await page.evaluate(()=>{WATCH_ITEM_PAGE={item:{id:"20",kind:"movie",title:"Beyond the horizon"},files:[{id:"120"}]};
+      return play(PLAYER.fileId,PLAYER.title,0,0,PLAYER.meta);});
+    assert.equal(await page.evaluate(()=>location.hash),"#/library-channels","the route stays on the channels page");
+    assert.equal(await page.evaluate(()=>WATCH&&WATCH.page),null,"and the play stays the stage's, not the item's");
+    await page.evaluate(()=>{WATCH_ITEM_PAGE=null;});
+
+    // A play refused before it can attach leaves no empty stage behind.
+    await page.evaluate(()=>libraryChannelWatchProgramme("lc-1",999,899).catch(()=>{}));
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(()=>{const stage=document.getElementById("lc-stage");return !stage||(!!WATCH&&WATCH.channelStage===stage);}),true,
+      "a stage on the page is always the open player's");
+    await page.evaluate(()=>closePlayer());
+    await page.waitForFunction(()=>!document.getElementById("lc-stage"));
+
+    // Narrow: the stage stacks and the picture keeps a phone-sized slot.
+    await page.setViewportSize({width:500,height:900});
+    await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
+    await page.waitForFunction(()=>WATCH?.channel);
+    const narrow=await page.evaluate(()=>({display:getComputedStyle(document.getElementById("lc-stage")).display,
+      height:document.getElementById("watch-slot").getBoundingClientRect().height,mode:WATCH.mode}));
+    assert.equal(narrow.mode,"slot","narrow still plays in the stage");
+    assert.equal(narrow.display,"block","the stage stacks under 760 px");
+    assert.ok(narrow.height>200,"and the slot keeps a usable picture height");
+    await page.evaluate(()=>closePlayer());
+    await page.setViewportSize({width:1440,height:1000});
+
+    // Slotless: no page to return to, so no Smaller that would only close.
+    await page.evaluate(()=>play(120,"Elsewhere",0,0,{title:"Elsewhere"}));
+    await page.waitForFunction(()=>WATCH&&document.getElementById("modal").classList.contains("open"));
+    s=await state();
+    assert.deepEqual([s.mode,s.larger],["full",null],"a slotless play does not offer Smaller");
+    await page.evaluate(()=>closePlayer());
+    assert.deepEqual(errors,[],"no page errors");
+  }finally{await browser.close();}
+});

@@ -28,7 +28,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runs_on: '["ci-nonvoter-heavy-amd64"]'
+            runs_on: '["ci-nonvoter-release-amd64"]'
           - arch: arm64
             runs_on: '["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]'
     steps:

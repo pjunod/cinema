@@ -25,6 +25,7 @@ async fn original_application_lease_waits_for_last_actor_snapshot_before_same_ro
         epoch,
         capacity,
         crate::admission::software_budget() as u64,
+        0.0,
     )
     .expect("production request from the authentic fixture");
     let application_bytes = RollingControlHandle::original_actor_frame_bytes()
@@ -138,6 +139,7 @@ async fn original_actor_fixture() -> OriginalActorFixture {
         epoch,
         runtime.accounting().expect("capacity").capacity,
         crate::admission::software_budget() as u64,
+        0.0,
     )
     .expect("production request");
     let application_bytes =

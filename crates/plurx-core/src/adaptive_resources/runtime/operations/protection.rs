@@ -37,62 +37,13 @@ impl NodeResourceRuntime {
                     }
                 }
                 crate::resource_custody::ObligationInventory::TypedV2 { manifest, .. } => {
-                    for member in &manifest.members {
-                        let paths = match member {
-                            crate::resource_custody::codec_v2::MemberPlan::LegacyV1 { planned } => {
-                                &planned.protected_paths
-                            }
-                            crate::resource_custody::codec_v2::MemberPlan::SourceV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::DirectSourceV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::FixedProbeDiscoverSourceV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::VodOutputTaskV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::FixedProbeTaskV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::FixedProbeDiscoverTaskV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::FixedPlanningEngineTaskV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::FixedProbeMetadataV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::ScratchAssetsV1 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::ScratchAssetsV2 {
-                                slot,
-                                ..
-                            }
-                            | crate::resource_custody::codec_v2::MemberPlan::ScratchAssetsV3 {
-                                slot,
-                                ..
-                            } => &slot.protected_paths,
-                            crate::resource_custody::codec_v2::MemberPlan::DirectReadDomainV1 {
-                                ..
-                            } => continue,
-                        };
-                        if paths.iter().any(|protected| overlaps(path, protected)) {
-                            return true;
-                        }
+                    if manifest.members.iter().any(|member| {
+                        member
+                            .protected_paths()
+                            .iter()
+                            .any(|protected| overlaps(path, protected))
+                    }) {
+                        return true;
                     }
                 }
             }

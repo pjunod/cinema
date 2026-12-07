@@ -126,7 +126,11 @@ BUILD_SPECS = {
     # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
     # PR #2259 adds two Node tests to web-unit-check and the separate
     # activity-browser-check target; no native recipe changes.
-    'Makefile': '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f',
+    # The Library channel stage fix adds library-channel-stage-browser-check;
+    # no native recipe changes.
+    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
+    # browser journey to the browser recipe; no native recipe changes.
+    'Makefile': 'ff39b9838f1225baa6b0a7e3de8fd4a6c1665a299cfdfb303bd1dd3b470778a7',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

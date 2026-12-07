@@ -268,6 +268,61 @@ macro_rules! expanded_lease_translation_authority {
 pub(crate) const AI_AUTHORITY_MIGRATION: &str = lease_translation_authority!(current);
 pub(crate) const EXPANDED_AI_AUTHORITY_MIGRATION: &str =
     expanded_lease_translation_authority!(current);
+/// Per-job required resources: replaces only `background_job_required_resources`
+/// with a projection keyed on the job row, on either lease generation. A
+/// correlated `required.job_id = job.id` then searches one job instead of
+/// rebuilding the compound view for every job (`source_job_resources.sql`).
+pub(crate) const JOB_RESOURCES_MIGRATION: &str = include_str!("source_job_resources.sql");
+const JOB_RESOURCES_VIEW: &str = "background_job_required_resources";
+
+/// (predecessor, per-job) canonical text of the required-resources view.
+static JOB_RESOURCES_TEXT: LazyLock<(String, String)> = LazyLock::new(|| {
+    let predecessor = EXPANDED_CATALOGUE
+        .iter()
+        .find(|(name, _)| name == JOB_RESOURCES_VIEW)
+        .map(|(_, sql)| canonical(sql))
+        .expect("expanded required-resources view");
+    let db = rusqlite::Connection::open_in_memory().expect("per-job view fixture");
+    let create = statements(JOB_RESOURCES_MIGRATION)
+        .into_iter()
+        .find(|sql| sql.contains("CREATE VIEW"))
+        .expect("per-job view statement");
+    db.execute_batch(&create).expect("per-job view");
+    let per_job = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [JOB_RESOURCES_VIEW],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("per-job view text");
+    (predecessor, canonical(&per_job))
+});
+
+/// `installed` with a per-job required-resources view read as its
+/// predecessor, and whether it was per-job. The overlay changes no other
+/// object, so every generation check applies unchanged to the rest.
+fn without_job_resources(installed: &[(String, String)]) -> (Vec<(String, String)>, bool) {
+    let (predecessor, per_job) = &*JOB_RESOURCES_TEXT;
+    let mut found = false;
+    let rows = installed
+        .iter()
+        .map(|(name, sql)| {
+            if name == JOB_RESOURCES_VIEW && canonical(sql) == *per_job {
+                found = true;
+                (name.clone(), predecessor.clone())
+            } else {
+                (name.clone(), sql.clone())
+            }
+        })
+        .collect();
+    (rows, found)
+}
+
+/// Whether an exact source lease generation carries the per-job view.
+pub(crate) fn job_resources_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
+    Ok(classify(installed)?.is_some_and(|(_, _, per_job)| per_job))
+}
+
 /// SQLite schema version before the expand and after it.
 pub(crate) const PRE_LEASE_VERSION: usize = 139;
 pub(crate) const EXPANDED_VERSION: usize = 140;
@@ -456,6 +511,7 @@ pub(crate) fn accepts_extension_shape(
     installed: &[(String, String)],
     own: &[(String, String)],
 ) -> bool {
+    let (installed, _) = without_job_resources(installed);
     let canonical_rows = |rows: &[(String, String)]| {
         let mut rows = rows
             .iter()
@@ -464,7 +520,7 @@ pub(crate) fn accepts_extension_shape(
         rows.sort();
         rows
     };
-    let installed = canonical_rows(installed);
+    let installed = canonical_rows(&installed);
     let variant = |catalogue: &[(String, String)]| {
         canonical_rows(
             &catalogue
@@ -502,29 +558,31 @@ pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError
 /// contracted. An installed generation requires the exact objects written by
 /// its migration, including the views and triggers borrowed from earlier steps.
 pub(crate) fn version(installed: &[(String, String)]) -> Result<Option<i64>, StoreError> {
-    Ok(classify(installed)?.map(|(generation, _)| generation))
+    Ok(classify(installed)?.map(|(generation, _, _)| generation))
 }
 
 /// Whether the exact installed source lease generation uses AI subtitle authority.
 pub(crate) fn ai_authority_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
-    Ok(classify(installed)?.is_some_and(|(_, ai_authority)| ai_authority))
+    Ok(classify(installed)?.is_some_and(|(_, ai_authority, _)| ai_authority))
 }
 
-fn classify(installed: &[(String, String)]) -> Result<Option<(i64, bool)>, StoreError> {
-    let installed = shape(installed);
+/// (generation, AI authority, per-job required resources) of an exact layout.
+fn classify(installed: &[(String, String)]) -> Result<Option<(i64, bool, bool)>, StoreError> {
+    let (installed, per_job) = without_job_resources(installed);
+    let installed = shape(&installed);
     if !installed
         .iter()
         .any(|(name, _)| name.starts_with("source_lease"))
     {
         Ok(None)
     } else if installed == *EXPANDED {
-        Ok(Some((2, false)))
+        Ok(Some((2, false, per_job)))
     } else if installed == *CONTRACTED {
-        Ok(Some((3, false)))
+        Ok(Some((3, false, per_job)))
     } else if installed == *EXPANDED_AI {
-        Ok(Some((2, true)))
+        Ok(Some((2, true, per_job)))
     } else if installed == *CONTRACTED_AI {
-        Ok(Some((3, true)))
+        Ok(Some((3, true, per_job)))
     } else {
         Err(StoreError::Migration(
             "source lease schema partial or incompatible".into(),

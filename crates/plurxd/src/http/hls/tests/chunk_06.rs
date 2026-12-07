@@ -1277,6 +1277,85 @@ async fn auto_asks_the_ladder_with_everything_it_was_given() {
     }
 }
 
+/// A Library channel recomputes where its programme is now on every post.
+/// The web create-retry ladder re-posts a "still building" 503 under the same
+/// `request_id`, so that position must not enter the claim's fingerprint: a
+/// retry seconds later is the same intent and has to join the start under
+/// way, not be refused with "request_id was already used for a different
+/// session intent". The server's position must still be the one the session
+/// is built at, and a different tune is still a different intent.
+#[tokio::test]
+async fn a_library_channel_retry_keeps_its_fingerprint_while_the_server_start_moves() {
+    use super::create::{resolve_plan_with_scope, ServiceCreatePurpose};
+    let state = resolver_state();
+    let source = dolby_vision_p8_file();
+    // What the client posts: its own idea of the position, which may differ
+    // between attempts, and is not what the session is built at.
+    let client = |start| CreateSession {
+        playback_id: "player-a".into(),
+        request_id: Some("tune-retry".into()),
+        start: Some(start),
+        ..bare_create()
+    };
+    let inputs = || PlanInputs {
+        snapshot: None,
+        state: &state,
+        user_id: 7,
+        file_id: source.id,
+        source: Some(&source),
+        network_prior: None,
+        network_identity: None,
+        incumbent_receipt: None,
+    };
+    let tune = |tune_sequence, start_seconds| ServiceCreatePurpose::LibraryChannel {
+        purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose {
+            channel_id: "channel-a".into(),
+            generation_id: "generation-a".into(),
+            cycle: 3,
+            ordinal: 4,
+            tune_sequence,
+            starts_at_ms: 1_000_000,
+            ends_at_ms: 4_600_000,
+        },
+        start_seconds,
+    };
+    // Through the route's own body builder, so a route that wrote the server
+    // position (or kept the client's) into the body fails here.
+    let resolve = |client_start: f64, tune_sequence: u64, position_ms: i64| {
+        let (body, start_seconds) =
+            crate::http::library_channels::channel_create_body(client(client_start), position_ms);
+        let purpose = tune(tune_sequence, start_seconds);
+        let inputs = inputs();
+        async move {
+            let mut resolved = resolve_plan_with_scope(inputs, None, body, purpose.plan_scope())
+                .await
+                .expect("resolve the channel create");
+            let fingerprint = purpose
+                .bind_policy(&mut resolved.request, resolved.intent_fingerprint.clone())
+                .expect("bind the channel purpose");
+            (fingerprint, resolved.request.start_seconds)
+        }
+    };
+
+    let (first, first_start) = resolve(600.0, 9, 600_125).await;
+    let (retry, retry_start) = resolve(603.5, 9, 604_871).await;
+    assert_eq!(
+        first, retry,
+        "a retry of the same tune under one request_id must fingerprint \
+         identically even though the server's position (and the client's \
+         echo of it) moved, or it is refused with a 409 instead of joining \
+         its own start",
+    );
+    assert_eq!(first_start, 600.125, "the server's position is applied");
+    assert_eq!(retry_start, 604.871, "not the client's echo of it");
+
+    let (other_tune, _) = resolve(600.0, 10, 600_125).await;
+    assert_ne!(
+        first, other_tune,
+        "a different tune is a different intent and must still conflict",
+    );
+}
+
 /// The fingerprint is taken from the intent as sent, before the review is
 /// applied — so a retry of the same body recovers the same session even on
 /// a node whose review would decide differently.
