@@ -933,12 +933,18 @@ pub fn resolve_audio_for_method(
     profile: &DeviceProfile,
     method: PlaybackMethod,
 ) -> AudioDelivery {
+    // The same stream `evaluate` judged for `audio_ok`.
+    let selected = file
+        .audio_streams
+        .iter()
+        .find(|stream| stream.default)
+        .or_else(|| file.audio_streams.first());
+    if method == PlaybackMethod::DirectPlay {
+        return audio::direct_play_audio(selected);
+    }
     audio::resolve_program_audio(
         &file.audio_streams,
-        file.audio_streams
-            .iter()
-            .find(|stream| stream.default)
-            .or_else(|| file.audio_streams.first()),
+        selected,
         profile,
         if method == PlaybackMethod::Transcode {
             AudioRoute::RollingHls

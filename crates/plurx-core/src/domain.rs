@@ -822,7 +822,9 @@ impl MediaFile {
                 .checked_add(stream.codec.capacity())?
                 .checked_add(option_string_capacity(stream.channel_layout.as_ref()))?
                 .checked_add(option_string_capacity(stream.language.as_ref()))?
-                .checked_add(option_string_capacity(stream.title.as_ref()))?;
+                .checked_add(option_string_capacity(stream.title.as_ref()))?
+                .checked_add(option_string_capacity(stream.profile.as_ref()))?
+                .checked_add(option_string_capacity(stream.stream_id.as_ref()))?;
         }
         for stream in &self.subtitle_streams {
             bytes = bytes
@@ -2638,6 +2640,18 @@ mod tests {
         assert_eq!(sort_title_for("Heat"), "heat");
         // Degenerate: the whole title is an article-ish word.
         assert_eq!(sort_title_for("The "), "the ");
+    }
+
+    /// Memory budgets size a file by its counted heap, so every probed audio
+    /// string fact must be counted, including the profile and container id.
+    #[test]
+    fn audio_profile_and_stream_id_count_toward_the_file_heap() {
+        let mut file = crate::testfixtures::hevc_media_file("/x.mkv".into());
+        file.audio_streams = vec![AudioStream::default()];
+        let base = file.requested_heap_bytes().expect("bounded");
+        file.audio_streams[0].profile = Some(String::with_capacity(40));
+        file.audio_streams[0].stream_id = Some(String::with_capacity(24));
+        assert_eq!(file.requested_heap_bytes(), Some(base + 64));
     }
 }
 
