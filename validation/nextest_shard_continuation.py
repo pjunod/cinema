@@ -147,12 +147,19 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
 # the container overlay that resource custody refuses; its nextest command, filters, image
 # and bounds are unchanged.
+# rust-units.yml re-reviewed for the archive VM route (docs/ci/RUST-UNIT-ARCHIVE-VM.md): with
+# the repository variable RUST_UNITS_ARCHIVE=aws the archive job builds on a scaler-launched VM
+# in a 56 GiB / 16 CPU container with 16 Cargo jobs, checking those bounds first. Without the
+# variable its runner, container and checked bounds are the compile pool's, unchanged. A new
+# second step fails the job on a runner that is not its route's. Both routes use the same
+# archive command, filter and image, and the build step prints its time and peak memory.
+# Runner routing leaves select, shard, verdict and merge-base behavior unchanged.
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': 'f541f4ba1a3fee7841734996b20cd30442758e41632b8fcb0d57f78f08e81acd',
+ '.github/workflows/rust-units.yml': '43b818d2c41422787abbe5c38ca49e65a584822df76d2392e29281c975f85f6d',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
@@ -160,6 +167,8 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
+# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
+# fan-out above); the pin follows those bytes.
 RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
 
 
