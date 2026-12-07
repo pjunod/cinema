@@ -66,6 +66,9 @@ struct Pms {
     refused: Arc<Mutex<HashMap<String, StatusCode>>>,
     /// Tokens whose account's share hides movie 1.
     hidden: Arc<Mutex<Vec<String>>>,
+    /// Section keys a viewer's own token is not shared (T4c): its section
+    /// list leaves them out.
+    unshared_sections: Arc<Mutex<Vec<String>>>,
     /// Requests under a path prefix with a token answered with this status
     /// instead: one call refused while the others serve.
     refused_at: Arc<Mutex<Vec<RefusedAt>>>,
@@ -153,6 +156,23 @@ fn json_body(name: &str) -> Response {
     ([("content-type", "application/json")], fixture(name)).into_response()
 }
 
+/// Whether a request carried a viewer's own token (T4c): its catalogue
+/// answers are the shared viewer's captures (`*-Bs`).
+fn viewer_token(h: &HeaderMap) -> bool {
+    h.get("x-plex-token").is_some_and(|v| v == VIEWER_TOKEN)
+}
+
+/// Plex's answer for a ratingKey the token cannot see: 404 with an HTML
+/// body, never JSON (T0 capture, T4c).
+fn html_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [("content-type", "text/html")],
+        "<html><head><title>Not Found</title></head><body><h1>404 Not Found</h1></body></html>",
+    )
+        .into_response()
+}
+
 async fn serve() -> (String, Pms) {
     let pms = Pms::default();
     let app = axum::Router::new()
@@ -160,8 +180,53 @@ async fn serve() -> (String, Pms) {
         .route(
             "/library/sections",
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                answer(&p, &uri, &h, || json_body("pms/sections-A.json"))
+                if !viewer_token(&h) {
+                    return answer(&p, &uri, &h, || json_body("pms/sections-A.json"));
+                }
+                let unshared = p.unshared_sections.lock().expect("unshared").clone();
+                answer(&p, &uri, &h, || {
+                    let mut body: Value =
+                        serde_json::from_str(&fixture("pms/sections-B.json")).expect("sections");
+                    body["MediaContainer"]["Directory"]
+                        .as_array_mut()
+                        .expect("directories")
+                        .retain(|d| !unshared.iter().any(|k| d["key"] == json!(k)));
+                    ([("content-type", "application/json")], body.to_string()).into_response()
+                })
             }),
+        )
+        .route(
+            "/library/sections/{key}/all",
+            get(
+                |State(p): State<Pms>,
+                 axum::extract::Path(key): axum::extract::Path<String>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let viewer = viewer_token(&h);
+                    answer(&p, &uri, &h, || match key.as_str() {
+                        "1" if viewer => json_body("pms/t4c-section-movie-page-Bs.json"),
+                        "1" => json_body("pms/section-movie-all.json"),
+                        _ => json_body("pms/section-show-all.json"),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/library/metadata/{keys}",
+            get(
+                |State(p): State<Pms>,
+                 axum::extract::Path(keys): axum::extract::Path<String>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let viewer = viewer_token(&h);
+                    answer(&p, &uri, &h, || match keys.as_str() {
+                        "1,2" if viewer => json_body("pms/t4c-metadata-batch-Bs.json"),
+                        "1,2" => json_body("pms/metadata-batch.json"),
+                        "2" => json_body("pms/metadata-movie-2.json"),
+                        _ => html_not_found(),
+                    })
+                },
+            ),
         )
         .route(
             "/library/metadata/1",
@@ -172,12 +237,27 @@ async fn serve() -> (String, Pms) {
                     .get("x-plex-token")
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|t| p.hidden.lock().expect("hidden").iter().any(|h| h == t));
+                let viewer = viewer_token(&h);
                 answer(&p, &uri, &h, || {
                     if hidden {
-                        StatusCode::NOT_FOUND.into_response()
+                        html_not_found()
+                    } else if viewer {
+                        json_body("pms/t4c-metadata-movie-1-Bs.json")
                     } else {
                         json_body("pms/metadata-movie-1.json")
                     }
+                })
+            }),
+        )
+        .route(
+            "/photo/:/transcode",
+            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                answer(&p, &uri, &h, || {
+                    (
+                        [("content-type", "image/jpeg")],
+                        vec![0xff_u8, 0xd8, 0xff, 0xd9],
+                    )
+                        .into_response()
                 })
             }),
         )
@@ -521,6 +601,40 @@ async fn harness() -> Harness {
         locator,
         pms,
     }
+}
+
+/// A bystander's Plex link: removing the viewer's own link then leaves the
+/// Plex switch on (it turns off with the last link).
+async fn keep_plex_switch_on(h: &Harness) {
+    let state = h.state();
+    let user = state
+        .store
+        .create_user("plex-bystander", "fixture-hash", false)
+        .await
+        .expect("bystander");
+    state
+        .store
+        .put_plex_account(&plurx_core::domain::PlexAccountLink {
+            user_id: user.id,
+            account_uuid: "bystander".into(),
+            username: "plex-bystander".into(),
+            token: state
+                .sharing
+                .key
+                .seal_plex(
+                    plurx_core::secrets::PlexSecret::Account {
+                        user_id: user.id,
+                        account_uuid: "bystander",
+                    },
+                    "bystander-token",
+                )
+                .expect("seal"),
+            linked_at_ms: 1,
+            last_checked_at_ms: 0,
+            last_error: None,
+        })
+        .await
+        .expect("bystander link");
 }
 
 fn start_request(playback_id: &str) -> Value {
@@ -1177,6 +1291,14 @@ mod decision {
     #[tokio::test]
     async fn a_shared_server_viewer_without_a_link_is_refused_typed_before_starting() {
         let h = harness().await;
+        // A viewer with no Plex link of their own (T4c): plex.tv is not
+        // asked, and nothing is read with the importer's token for them.
+        keep_plex_switch_on(&h).await;
+        h.state()
+            .store
+            .delete_plex_account(h.viewer)
+            .await
+            .expect("unlink");
         rusqlite::Connection::open(h.receiver.path())
             .expect("writer")
             .execute(

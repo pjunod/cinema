@@ -81,6 +81,30 @@ function sharedCatalogueUnreachableHtml(name,admin,library=true,reason=null){
   const why=SHARED_SOURCE_REASONS[typeof reason==="string"&&Object.hasOwn(SHARED_SOURCE_REASONS,reason)?reason:"source_unreachable"];
   return `<div class="empty" role="status"><strong>${esc(name)} ${why.title}</strong><br>${library?why.library:why.item} <button class="ghost sm" onclick="render()">Try again</button>${admin?`<br><span class="hint">${why.admin}</span>`:""}</div>`;
 }
+// A Plex server shared with the administrator who imported it is read and
+// played with each viewer's own linked Plex account (T4c): Plex's own share
+// decides what they see, and nobody is shown the importer's view. The
+// viewer's library row says `account_link_required` before anything is
+// read; a read refused with one of these codes says why after. Closed
+// sentences, never the server's prose; linking is in Settings → Account.
+const SHARED_ACCOUNT_REFUSALS=Object.freeze({
+  sharing_plex_viewer_link_required:{text:"To watch from this Plex server, link a Plex account it is shared with.",link:"Link Plex account"},
+  sharing_plex_viewer_relink_required:{text:"Plex no longer accepts your linked Plex account. Link it again to watch from this Plex server.",link:"Link it again"},
+  sharing_plex_viewer_token_rejected:{text:"This Plex server refused your Plex account. Try again later, or ask the server's owner to check your access.",link:null},
+  sharing_plex_account_unavailable:{text:"Plex could not confirm your linked Plex account right now. Try again shortly.",link:null}});
+const SHARED_ACCOUNT_LINK_REQUIRED="account_link_required";
+function sharedCatalogueAccountHtml(name,code){
+  const why=SHARED_ACCOUNT_REFUSALS[Object.hasOwn(SHARED_ACCOUNT_REFUSALS,code)?code:"sharing_plex_viewer_link_required"];
+  const action=why.link?`<a class="ghost sm" href="#/settings/account" data-shared-plex-link="1">${why.link}</a>`:'<button class="ghost sm" onclick="render()">Try again</button>';
+  return `<div class="empty" role="status"><strong>${esc(name)} plays with your own Plex account.</strong><br>${why.text} ${action}</div>`;
+}
+// A failed catalogue read: the viewer's own Plex account when that is why,
+// otherwise the source's closed reason.
+function sharedCatalogueFailureHtml(name,admin,library,error){
+  return typeof error?.code==="string"&&Object.hasOwn(SHARED_ACCOUNT_REFUSALS,error.code)
+    ?sharedCatalogueAccountHtml(name,error.code)
+    :sharedCatalogueUnreachableHtml(name,admin,library,error?.reason);
+}
 // A Play that failed: a typed refusal is its own sentence (the closed map in
 // core/shared-decision.js); an unreachable or unexplained one says the source
 // is away, in words that fit every kind of source.
@@ -151,12 +175,18 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       const ref=parsed.reference,group=groups.get(sharedCatalogueGroupKey(ref));
       if(!group||!group.assigned.has(ref.library_id)) throw new Error("This shared library is not assigned to you.");
       const source=sharedCatalogueSourceName(group),base=`/shared/imports/${ref.import_id}`;
+      // A shared Plex server and no Plex account of the viewer's that it is
+      // shared with: nothing is read, the viewer is asked to link one.
+      if(group.availability===SHARED_ACCOUNT_LINK_REQUIRED){
+        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueAccountHtml(source,"sharing_plex_viewer_link_required"));
+        if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
+      }
       // Watch history is kept per episode, so Show applies to movie libraries.
       let libraryName="Shared library",watchable=true;
       try{const reply=await sharedCatalogueRead(`${base}/libraries`,capture,true);if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(ref)||!Array.isArray(reply.libraries)||reply.libraries.length>64)throw new Error("Shared source changed");const lib=reply.libraries.find(l=>l.library_id===ref.library_id);if(typeof lib?.name==="string"&&lib.name)libraryName=lib.name;watchable=lib?.kind!=="shows";}
       catch(error){
         // The source is away: keep the page in place with the standard empty box.
-        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin,true,error?.reason));
+        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueFailureHtml(source,admin,true,error));
         if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
       }
       const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:libHref,label:libraryName}];
@@ -168,7 +198,7 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
         await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",{q:parsed.q,sort:parsed.sort,show:watchable?parsed.show:"all"},page=>{
           if(Array.isArray(page.sorts)&&page.sorts.length>1){const bar=document.getElementById("shared-libbar");if(bar&&!document.getElementById("shared-sort")){bar.innerHTML=sharedCatalogueLibbarHtml(parsed,page.sorts.filter(s=>SHARED_SORTS.some(([v])=>v===s)),watchable);sharedCatalogueWireLibbar(parsed,ref,capture);}}
           const count=document.getElementById("libcount");if(count&&Number.isSafeInteger(page.total))count.textContent=`${page.total.toLocaleString()} ${page.total===1?"item":"items"}`;
-        },error=>paint(`${head}${sharedCatalogueUnreachableHtml(source,admin,true,error?.reason)}`));
+        },error=>paint(`${head}${sharedCatalogueFailureHtml(source,admin,true,error)}`));
       }
     }
   }catch(error){paint(sharedCatalogueError(error));}
@@ -219,7 +249,8 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
     while(next<entries.length&&sharedCatalogueCurrent(capture)){
       const index=next++,group=entries[index],name=sharedCatalogueSourceName(group);
       let html;
-      try{
+      if(group.availability===SHARED_ACCOUNT_LINK_REQUIRED)html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueAccountHtml(name,"sharing_plex_viewer_link_required")}`;
+      else try{
         const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture);
         if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.libraries)||reply.libraries.length>64) throw new Error("Shared source changed");
         const libraries=reply.libraries.filter(lib=>group.assigned.has(sharedCatalogueId(lib.library_id)));
@@ -231,10 +262,10 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
           const libName=typeof lib.name==="string"&&lib.name?lib.name:"Shared library",href=sharedCatalogueHref(ref,"library");
           const total=Number.isSafeInteger(page?.total)?page.total.toLocaleString():"";
           const cards=Array.isArray(page?.items)?page.items.slice(0,12).map(item=>sharedCatalogueItemHtml(item,ref,capture)).join(""):"";
-          return `<h2 class="section"><a href="${esc(href)}">${esc(libName)}</a>${sharedCatalogueSourcePill(name)} <a class="muted" style="font-size:12px" href="${esc(href)}">· view all${total?` (${total})`:""}</a></h2>${page?`<div class="grid">${cards||'<div class="empty">No items.</div>'}</div>`:sharedCatalogueUnreachableHtml(name,admin,true,failure?.reason)}`;
+          return `<h2 class="section"><a href="${esc(href)}">${esc(libName)}</a>${sharedCatalogueSourcePill(name)} <a class="muted" style="font-size:12px" href="${esc(href)}">· view all${total?` (${total})`:""}</a></h2>${page?`<div class="grid">${cards||'<div class="empty">No items.</div>'}</div>`:sharedCatalogueFailureHtml(name,admin,true,failure)}`;
         })());
         html=sections.join("")||`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2><div class="empty">No libraries are currently available.</div>`;
-      }catch(error){html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueUnreachableHtml(name,admin,true,error?.reason)}`;}
+      }catch(error){html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueFailureHtml(name,admin,true,error)}`;}
       if(!sharedCatalogueCurrent(capture))return;
       const el=document.getElementById(`shared-source-${index}`);if(el){el.innerHTML=html;SHARED_ARTWORK.hydrate(el);}
     }
@@ -245,7 +276,7 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
 async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
   let detail;
   try{detail=await sharedCatalogueRead(`${base}/items/${ref.item_id}`,capture);}
-  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin,false,error?.reason)));return;}
+  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueFailureHtml(trail.source,trail.admin,false,error)));return;}
   const item=detail.item,current=sharedCatalogueReference(item?.reference);
   if(sharedCatalogueGroupKey(current)!==sharedCatalogueGroupKey(ref)||current.library_id!==ref.library_id||current.item_id!==ref.item_id) throw new Error("Shared source changed");
   if(!Array.isArray(detail.files)||detail.files.length>64) throw new Error("Shared details unavailable");

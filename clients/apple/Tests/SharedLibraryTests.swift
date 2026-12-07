@@ -99,6 +99,37 @@ final class SharedLibraryTests: XCTestCase {
         XCTAssertEqual(working.count, 1); XCTAssertEqual(working[0].identity, other)
         XCTAssertTrue(SharedBrowseHTTP.requests.allSatisfy { $0.url!.path.hasPrefix("/api/v1/shared/") })
     }
+    /// `tests/sharing/protocol-cases.json` `assigned_libraries`, the rows Rust,
+    /// web and Kotlin read too: `availability` is decoded as a plain string, so
+    /// every row (B's `account_link_required` and a word added later alike) is
+    /// listed as sent, and a link-required import's read keeps B's typed 409.
+    func testFixtureAssignedLibrariesDecodeEveryAvailabilityWordAndKeepTheLinkRefusal() async throws {
+        let url = try XCTUnwrap(Bundle(for: SharedLibraryTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let group = try XCTUnwrap(fixture["assigned_libraries"] as? [String: Any])
+        let rows = try XCTUnwrap(group["rows"] as? [[String: Any]]).filter { ["client", "both"].contains($0["layer"] as? String) }
+        XCTAssertTrue(rows.contains { $0["link_required"] as? Bool == true })
+        let refusal = try XCTUnwrap(group["refusal"] as? [String: Any]), body = try XCTUnwrap(refusal["body"] as? [String: Any])
+        let linkImport = try XCTUnwrap(rows.first { $0["link_required"] as? Bool == true }?["row"] as? [String: Any])["import_id"] as! String
+        SharedBrowseHTTP.respond = { request in
+            if request.url!.path == "/api/v1/shared/libraries" { return (200, ["libraries": rows.map { $0["row"]! }]) }
+            XCTAssertTrue(request.url!.path.contains(linkImport))
+            return (refusal["status"] as! Int, body)
+        }
+        let api = try client(); let assigned = try await api.assignments()
+        XCTAssertEqual(assigned.map(\.availability), rows.map { ($0["row"] as! [String: Any])["availability"] as! String })
+        let link = try XCTUnwrap(assigned.first { $0.importId == linkImport })
+        do { _ = try await api.libraries([link]); XCTFail("link-required import read accepted") }
+        catch { XCTAssertEqual((error as? APIError)?.refusalCode, body["code"] as? String) }
+        // The Source group shows the link sentence and never reads a
+        // link-required import's libraries.
+        let (readable, linkRequired) = SharedPlexAccountLink.split(assigned)
+        XCTAssertTrue(linkRequired)
+        XCTAssertFalse(readable.contains { $0.importId == linkImport })
+        XCTAssertEqual(readable.count, assigned.count - assigned.filter { $0.availability == SharedPlexAccountLink.availability }.count)
+        XCTAssertEqual(SharedPlexAccountLink.split([link]).readable.count, 0)
+        XCTAssertTrue(SharedPlexAccountLink.message.contains("Settings → Account"))
+    }
     func testCursorAdvancesAcrossDuplicatePageAndRejectsCrossSourceCollision() throws {
         var browse = SharedBrowseAccumulator()
         try browse.append(page(first, cursor: "opaque-1", ids: [item]), requestedCursor: nil, library: first)

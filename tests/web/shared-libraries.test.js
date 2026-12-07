@@ -422,10 +422,73 @@ test("the unreachable box follows the server's neutral reason and names no sourc
   if(reason&&reason!=="source_unreachable"&&reason.startsWith("source_"))assert.doesNotMatch(viewer,/by itself/);
  }
  vm.runInContext("this.playFailure=sharedCataloguePlayFailureHtml",context);
- const typed=context.playFailure("Basement",Object.assign(new Error("Only the Plex account that imported this Plex server can play from it."),{code:"sharing_plex_viewer_link_required"}));
- assert.doesNotMatch(typed,/reachable/);assert.match(typed,/Only the Plex account/);
+ const typed=context.playFailure("Basement",Object.assign(new Error("To watch from this Plex server, link a Plex account it is shared with under Settings → Account."),{code:"sharing_plex_viewer_link_required"}));
+ assert.doesNotMatch(typed,/reachable/);assert.match(typed,/link a Plex account it is shared with/);
  const away=context.playFailure("Basement",Object.assign(new Error("x"),{code:"sharing_decision_unavailable",reason:"source_unreachable"}));
  assert.match(away,/Basement isn’t reachable right now\./);
  const refused=context.playFailure("Basement",Object.assign(new Error("refused access"),{code:"sharing_decision_unavailable",reason:"source_access_refused"}));
  assert.doesNotMatch(refused,/reachable/);
+});
+// T4c: a Plex server shared with the administrator who imported it plays
+// under each viewer's own Plex account. Without one it is shared with, the
+// row says so before anything is read; a read refused for the viewer's own
+// account says why, with a link action, never "not reachable".
+test("a shared Plex server without the viewer's link shows the marker and a link action and reads nothing of it",async()=>{
+ const fixture=harness(async path=>{
+  if(path==="/shared/continue-watching?limit=200")return reply({groups:[]});
+  if(path==="/shared/libraries")return reply({libraries:[{...ref,source_name:"Friend's Plex",availability:"account_link_required"},{...other,source_name:"Online",availability:"unverified"}]});
+  if(path.includes(ref.import_id))throw new Error("must not be read");
+  if(path.includes("/items?"))return reply({...other,items:[movie(other,"Good title")],next_cursor:null,total:1});
+  return reply({...other,libraries:[{library_id:other.library_id,name:"Good library"}]});
+ });
+ await fixture.h.view(1);await settle();
+ const marked=fixture.elements.get("shared-source-0").innerHTML;
+ assert.match(marked,/link a Plex account it is shared with/);assert.match(marked,/href="#\/settings\/account"[^>]*>Link Plex account</);
+ assert.doesNotMatch(marked,/reachable/);
+ assert.ok(!fixture.requests.some(path=>path.includes(ref.import_id)));
+ assert.match(fixture.elements.get("shared-source-1").innerHTML,/Good title/);
+ // The library page of that server: the same marker, nothing read.
+ const page=harness(shareSource(async()=>{throw new Error("must not be read");},[{...ref,availability:"account_link_required"}]));page.context.location.hash=libraryHref("");
+ await page.h.view(1);assert.match(page.elements.get("shared-catalogue").innerHTML,/Link Plex account/);
+ assert.ok(!page.requests.some(path=>path.startsWith("/shared/imports/")));
+});
+test("a catalogue read refused for the viewer's own Plex account says why and offers the right action",async()=>{
+ const cases=[["sharing_plex_viewer_link_required",/link a Plex account it is shared with/,/>Link Plex account</],
+  ["sharing_plex_viewer_relink_required",/no longer accepts your linked Plex account/,/>Link it again</],
+  ["sharing_plex_viewer_token_rejected",/refused your Plex account/,/Try again/],
+  ["sharing_plex_account_unavailable",/could not confirm your linked Plex account/,/Try again/]];
+ for(const [code,text,action]of cases){
+  const refused=harness(async path=>{
+   if(path==="/shared/continue-watching?limit=200")return reply({groups:[]});
+   if(path==="/shared/libraries")return reply({libraries:[{...ref,source_name:"Friend's Plex",availability:"unverified"}]});
+   throw Object.assign(new Error("untrusted peer detail"),{status:code==="sharing_plex_account_unavailable"?503:409,code});
+  });
+  await refused.h.view(1);await settle();
+  const html=refused.elements.get("shared-source-0").innerHTML;
+  assert.match(html,text,code);assert.match(html,action,code);
+  assert.doesNotMatch(html,/reachable|untrusted/,code);
+ }
+});
+// tests/sharing/protocol-cases.json `assigned_libraries`, the rows Rust,
+// Swift and Kotlin read too: the marker shows exactly for the rows that say
+// so, and a word this client does not know is listed and read as before.
+test("fixture assigned_libraries: the link marker shows only where the row asks for it",async()=>{
+ const F=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).assigned_libraries;
+ const rows=F.rows.filter(r=>r.layer==="client"||r.layer==="both");
+ assert.ok(rows.some(r=>r.link_required)&&rows.some(r=>!r.link_required));
+ for(const r of rows){
+  const row=r.row;
+  const fixture=harness(async path=>{
+   if(path==="/shared/continue-watching?limit=200")return reply({groups:[]});
+   if(path==="/shared/libraries")return reply({libraries:[row]});
+   if(path===`/shared/imports/${row.import_id}/libraries`)return reply({import_id:row.import_id,server_id:row.server_id,catalogue_epoch:row.catalogue_epoch,libraries:[{library_id:row.library_id,name:"Fixture library"}]});
+   if(path.includes("/items?"))return reply({import_id:row.import_id,server_id:row.server_id,catalogue_epoch:row.catalogue_epoch,items:[],next_cursor:null,total:0});
+   throw new Error("unexpected "+path);
+  });
+  await fixture.h.view(1);await settle();
+  const html=fixture.elements.get("shared-source-0").innerHTML;
+  assert.equal(/Link Plex account/.test(html),r.link_required,r.id);
+  assert.equal(fixture.requests.some(path=>path.startsWith(`/shared/imports/${row.import_id}/`)),!r.link_required,r.id);
+  if(!r.link_required)assert.match(html,/Fixture library/,r.id);
+ }
 });

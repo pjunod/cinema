@@ -25,6 +25,19 @@ struct SharedLibraryAssignment: Decodable, Identifiable {
     var identity: SharedLibraryIdentity { .init(importId: importId, serverId: serverId, catalogueEpoch: catalogueEpoch, libraryId: libraryId) }
     var id: String { identity.id }
 }
+/// A shared Plex server whose viewer must first link a Plex account it is
+/// shared with (T4c): its rows say `account_link_required`, nothing of it is
+/// read, and the viewer is told where to link.
+enum SharedPlexAccountLink {
+    static let availability = "account_link_required"
+    static let message = "To watch from this Plex server, link a Plex account it is shared with under Settings → Account in the Cinema web app."
+    /// The assignments a Source group may read, and whether any of them
+    /// waits for a link.
+    static func split(_ assignments: [SharedLibraryAssignment]) -> (readable: [SharedLibraryAssignment], linkRequired: Bool) {
+        let readable = assignments.filter { $0.availability != availability }
+        return (readable, readable.count != assignments.count)
+    }
+}
 struct SharedLibraryMetadata: Decodable {
     let libraryId: String
     let name: String

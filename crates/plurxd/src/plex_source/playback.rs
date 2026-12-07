@@ -128,17 +128,17 @@ fn capacity() -> ApiError {
 }
 
 /// A shared (not owned) server, and a viewer who is not the account that
-/// imported it (D1): answered by the decision and the Start alike. Until
-/// shared servers play under viewers' own links (T4c), linking does not
-/// help, so the sentence says who can play rather than asking for a link
-/// (A-9890ACD9); T4c changes it here, and native apps show it as sent.
+/// imported it and has no link the server is shared with (D1): answered by
+/// the decision, the Start and the catalogue reads alike (T4c). Linking is
+/// web-only and native apps show the sentence as sent, so it names where.
 pub(crate) fn viewer_link_required() -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_viewer_link_required",
-        "Only the Plex account that imported this server can play from it",
+        VIEWER_LINK_REQUIRED,
     )
 }
+pub(crate) const VIEWER_LINK_REQUIRED: &str = "To watch from this Plex server, link a Plex account it is shared with under Settings → Account in the Cinema web app.";
 
 /// Forwarding headers from a peer that is not a trusted proxy (D2).
 pub(crate) fn viewer_address_unverified() -> ApiError {
@@ -314,9 +314,6 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     )
     .await
     .map_err(|error| reader_failure(error, input.viewer_admin))?;
-    if !reader.viewer_allowed(input.user_id) {
-        return Err(viewer_link_required());
-    }
     let viewer = admit(
         &input.headers,
         input.peer,

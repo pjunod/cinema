@@ -191,6 +191,7 @@ fn log_source_peer_failure(
         PeerError::StartNotYet { .. } => ("start_not_yet", Some(503)),
         PeerError::StartNotPrepared { .. } => ("source_not_prepared", Some(503)),
         PeerError::SourceFailed { reason, .. } => (reason.reason(), None),
+        PeerError::ViewerAccount(refusal) => (refusal.reason(), None),
     };
     tracing::warn!(target: "plurx::sharing", operation, stage, error_class, http_status, "receiver Source exchange refused");
 }

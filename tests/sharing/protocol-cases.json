@@ -275,5 +275,15 @@
       {"id":"cinema-row-failing-validation","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-00000000000d","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"Source F","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":null,"state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":"1234567890abcdef"},"expected":"error"},
       {"id":"unknown-shape","layer":"client","row":{"unexpected":true},"expected":"error"}
     ]
+  },
+  "assigned_libraries": {
+    "note": "Rows of GET /api/v1/shared/libraries, the viewer's assigned libraries. availability is an open word: every client decodes it as a plain string, so a value added later never fails an older client's list; an older client lists the row and its reads answer the typed refusal. values is what B sends today. unverified: nothing was read to list the row. account_link_required (T4c): a Plex server shared with the administrator who imported it, read and played only with a Plex account of the viewer's own that it is shared with; the viewer has none, so B reads nothing for them and every read of that import answers refusal. link_required: whether a client that knows the word shows the link marker instead of reading.",
+    "values": ["unverified","account_link_required"],
+    "refusal": {"status":409,"body":{"code":"sharing_plex_viewer_link_required","message":"To watch from this Plex server, link a Plex account it is shared with under Settings → Account in the Cinema web app."}},
+    "rows": [
+      {"id":"unverified","layer":"both","row":{"import_id":"10000000-0000-4000-8000-000000000003","server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","library_id":"1","source_name":"Source A","availability":"unverified"},"link_required":false},
+      {"id":"plex-account-link-required","layer":"both","row":{"import_id":"10000000-0000-4000-8000-000000000010","server_id":"10000000-0000-4000-8000-000000000014","catalogue_epoch":"10000000-0000-4000-8000-000000000011","library_id":"1","source_name":"Plex Movies","availability":"account_link_required"},"link_required":true},
+      {"id":"future-word","layer":"client","row":{"import_id":"10000000-0000-4000-8000-000000000020","server_id":"10000000-0000-4000-8000-000000000024","catalogue_epoch":"10000000-0000-4000-8000-000000000021","library_id":"2","source_name":"Source G","availability":"some_future_word"},"link_required":false}
+    ]
   }
 }

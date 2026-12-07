@@ -2238,6 +2238,20 @@ fn catalogue_cache_key(
     .map_err(|_| crate::sharing_client::PeerError::InvalidResponse)?;
     Ok(writer.0.finalize().into())
 }
+/// The reply-dedup key of one catalogue read: the request's key, whose
+/// reply it is when that is a viewer's own Plex account (T4c), and the reply
+/// bytes. A viewer's own reads are never another account's; the import's
+/// own reads (`playing` None) keep the key they always had.
+fn reply_cache_key(request: &[u8; 32], playing: Option<&str>, bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new().chain_update(request);
+    if let Some(playing) = playing {
+        hasher = hasher
+            .chain_update(b"plex-playing-account\0")
+            .chain_update(playing.as_bytes());
+    }
+    hasher.chain_update(Sha256::digest(bytes)).finalize().into()
+}
 impl SharingManager {
     /// The current active import, the viewer's assignment to the file's
     /// library and a verified pinned connection to its Source. Shared by every
@@ -2483,11 +2497,34 @@ impl SharingManager {
         tokio::time::timeout(Duration::from_secs(5), async {
             let summary = &import.summary;
             if summary.kind == plurx_core::sharing::ImportKind::Plex {
+                use crate::plex_source::account::CatalogueAccount;
                 let reader = crate::plex_source::reader::PlexReader::open(
                     &self.plex, &self.key, state, import,
                 )
                 .await?;
-                let art = reader.artwork(state, &reference.source).await?;
+                // A shared server's art is read with the viewer's own token,
+                // as its catalogue is (T4c).
+                let user = reference.user_id;
+                let reader =
+                    match crate::plex_source::account::catalogue(state, reader.record(), user)
+                        .await
+                        .map_err(PeerError::ViewerAccount)?
+                    {
+                        CatalogueAccount::Import => reader,
+                        CatalogueAccount::Viewer { token, .. } => reader.with_viewer_token(token),
+                    };
+                let art = reader.artwork(state, &reference.source).await;
+                if matches!(
+                    art,
+                    Err(PeerError::SourceFailed {
+                        reason: crate::sharing_client::SourceFailure::CredentialsRejected,
+                        credential: crate::sharing_client::SourceCredential::Viewer,
+                    })
+                ) {
+                    state.plex_accounts.evict(user);
+                    self.plex.forget_viewer(user);
+                }
+                let art = art?;
                 self.ensure_current(state, summary).await?;
                 return Ok(art);
             }
@@ -2734,22 +2771,70 @@ impl SharingManager {
             crate::sharing_client::PeerError::Unavailable
         })?
     }
-    /// A catalogue read answered by a Plex import's server (Plex plan §3.2).
+    /// A catalogue read answered by a Plex import's server (Plex plan §3.2),
+    /// with the token [`crate::plex_source::account::catalogue`] chooses for
+    /// `user`: the import's own, or on a shared server the viewer's own
+    /// (T4c), so Plex's share filters decide what they see. Also answers
+    /// whose reply it is: a viewer's own reads are never deduplicated with
+    /// another account's (`None` for the import's token, whose key is
+    /// unchanged).
     async fn read_plex_catalogue(
         &self,
         state: &AppState,
         import: &plurx_core::sharing::StoredImport,
         user: i64,
-        request: CatalogueRead,
-    ) -> Result<CatalogueReply, crate::sharing_client::PeerError> {
-        use crate::sharing_client::PeerError;
-        let reader =
-            crate::plex_source::reader::PlexReader::open(&self.plex, &self.key, state, import)
-                .await?;
-        if !reader.viewer_allowed(user) {
-            return Err(PeerError::Authentication);
+        request: &CatalogueRead,
+    ) -> Result<(CatalogueReply, Option<String>), crate::sharing_client::PeerError> {
+        use crate::plex_source::account::{CatalogueAccount, ViewerAccountRefusal};
+        use crate::sharing_client::{PeerError, SourceCredential, SourceFailure};
+        let mut refetched = false;
+        loop {
+            let reader =
+                crate::plex_source::reader::PlexReader::open(&self.plex, &self.key, state, import)
+                    .await?;
+            let (reader, playing, fresh) =
+                match crate::plex_source::account::catalogue(state, reader.record(), user)
+                    .await
+                    .map_err(PeerError::ViewerAccount)?
+                {
+                    CatalogueAccount::Import => (reader, None, false),
+                    CatalogueAccount::Viewer {
+                        account_uuid,
+                        token,
+                        fresh,
+                    } => (
+                        reader.with_viewer_token(token),
+                        Some(format!("viewer:{user}:{account_uuid}")),
+                        fresh,
+                    ),
+                };
+            self.ensure_current(state, &import.summary).await?;
+            match Self::plex_reply(state, &reader, request).await {
+                // The server rejected the viewer's own token: forget it, and
+                // ask plex.tv once more if it was reused; a fresh one
+                // rejected is final, and never reported as a dead import.
+                Err(PeerError::SourceFailed {
+                    reason: SourceFailure::CredentialsRejected,
+                    credential: SourceCredential::Viewer,
+                }) => {
+                    state.plex_accounts.evict(user);
+                    self.plex.forget_viewer(user);
+                    if fresh || refetched {
+                        return Err(PeerError::ViewerAccount(
+                            ViewerAccountRefusal::TokenRejected,
+                        ));
+                    }
+                    refetched = true;
+                }
+                answer => return answer.map(|reply| (reply, playing)),
+            }
         }
-        self.ensure_current(state, &import.summary).await?;
+    }
+    async fn plex_reply(
+        state: &AppState,
+        reader: &crate::plex_source::reader::PlexReader<'_>,
+        request: &CatalogueRead,
+    ) -> Result<CatalogueReply, crate::sharing_client::PeerError> {
         Ok(match request {
             CatalogueRead::Libraries => CatalogueReply::Libraries(reader.libraries(state).await?),
             CatalogueRead::Page {
@@ -2764,20 +2849,18 @@ impl SharingManager {
                     .page(
                         state,
                         crate::plex_source::reader::PageRequest {
-                            library: &library,
+                            library,
                             parent: parent.as_ref(),
-                            q: &q,
+                            q,
                             cursor: cursor.as_deref(),
-                            limit,
-                            sort,
+                            limit: *limit,
+                            sort: *sort,
                         },
                     )
                     .await?,
             ),
-            CatalogueRead::Item(item) => CatalogueReply::Item(reader.item(state, &item).await?),
-            CatalogueRead::Batch(batch) => {
-                CatalogueReply::Batch(reader.batch(state, &batch).await?)
-            }
+            CatalogueRead::Item(item) => CatalogueReply::Item(reader.item(state, item).await?),
+            CatalogueRead::Batch(batch) => CatalogueReply::Batch(reader.batch(state, batch).await?),
         })
     }
     async fn read_catalogue_inner(
@@ -2842,9 +2925,15 @@ impl SharingManager {
             _ => {}
         }
         let cache_key = catalogue_cache_key(&import.summary, user, &request)?;
+        // Whose reply this is when it is not the import's own (T4c).
+        let mut playing = None;
         let mut reply = if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
-            self.read_plex_catalogue(state, &import, user, request)
-                .await?
+            let (reply, account) = self
+                .read_plex_catalogue(state, &import, user, &request)
+                .await
+                .inspect_err(crate::plex_source::metrics::browse_refused)?;
+            playing = account;
+            reply
         } else {
             let local = state
                 .store
@@ -3016,12 +3105,7 @@ impl SharingManager {
         // Closed response bytes include the received revisions and observed
         // scope/catalogue counters. A different current witness gets a distinct
         // entry, even when the request and receiver generations are unchanged.
-        use sha2::{Digest, Sha256};
-        let cache_key: [u8; 32] = Sha256::new()
-            .chain_update(cache_key)
-            .chain_update(Sha256::digest(&bytes))
-            .finalize()
-            .into();
+        let cache_key = reply_cache_key(&cache_key, playing.as_deref(), &bytes);
         let now = std::time::Instant::now();
         let mut cache = self.catalogue_cache.lock().expect("catalogue cache");
         if let Some(previous) = cache.fresh(&cache_key, now) {
@@ -3041,6 +3125,26 @@ impl SharingManager {
 #[cfg(test)]
 mod catalogue_admission_tests {
     use super::*;
+    /// T4c: a viewer's own Plex reads are keyed by the account that read
+    /// them, so identical bytes read by two accounts are two entries; the
+    /// import's own reads keep the key they had before viewer reads existed.
+    #[test]
+    fn reply_dedup_is_keyed_by_the_playing_account_and_import_reads_keep_their_key() {
+        use sha2::{Digest, Sha256};
+        let request = [7_u8; 32];
+        let bytes = br#"{"items":[]}"#;
+        let before: [u8; 32] = Sha256::new()
+            .chain_update(request)
+            .chain_update(Sha256::digest(bytes))
+            .finalize()
+            .into();
+        assert_eq!(reply_cache_key(&request, None, bytes), before);
+        let a = reply_cache_key(&request, Some("viewer:2:acct-a"), bytes);
+        let b = reply_cache_key(&request, Some("viewer:2:acct-b"), bytes);
+        assert_ne!(a, b);
+        assert_ne!(a, before);
+        assert_eq!(a, reply_cache_key(&request, Some("viewer:2:acct-a"), bytes));
+    }
     #[test]
     fn sharing_catalogue_admission_is_bounded_and_releases_on_cancellation() {
         let admission = Arc::new(CatalogueAdmission::default());

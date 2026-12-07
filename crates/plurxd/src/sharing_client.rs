@@ -124,6 +124,11 @@ pub(crate) enum PeerError {
         reason: SourceFailure,
         credential: SourceCredential,
     },
+    /// A shared Plex server's catalogue cannot be read with the viewer's
+    /// own Plex account (T4c): no link the server is shared with, a link
+    /// plex.tv rejects, or plex.tv unreachable. Answered with the Plex
+    /// decision's and Start's own typed codes, never the importer's view.
+    ViewerAccount(crate::plex_source::account::ViewerAccountRefusal),
 }
 
 /// Why a Source's server could not answer, in the closed, source-neutral
@@ -196,16 +201,13 @@ impl SourceFailure {
     }
 }
 
-/// Whose credential a failed read used: the import's own (every read
-/// today), or a viewer's own (a viewer-token read). A rejected import
-/// credential asks an administrator to act; a rejected viewer credential
-/// never reports the import as dead.
+/// Whose credential a failed read used: the import's own, or a viewer's
+/// own (a shared Plex server read with the viewer's token, T4c). A
+/// rejected import credential asks an administrator to act; a rejected
+/// viewer credential never reports the import as dead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceCredential {
     Import,
-    // Constructed by viewer-token reads (T4c); every mapping already
-    // handles it, so those reads cannot report a dead import.
-    #[cfg_attr(not(test), allow(dead_code))]
     Viewer,
 }
 

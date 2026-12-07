@@ -27,9 +27,9 @@ const SHARED_DECISION=(()=>{
       // A Plex server's own refusals. None is 401/403: those retire this
       // viewer's authorization, and a Plex refusal leaves it intact.
       sharing_plex_remote_not_allowed:"This Plex server does not allow playback away from its home network.",
-      // Until shared Plex servers play under viewers' own links (T4c),
-      // linking does not help: say who can play (A-9890ACD9).
-      sharing_plex_viewer_link_required:"Only the Plex account that imported this Plex server can play from it.",
+      // A Plex server shared with the administrator who imported it plays
+      // under each viewer's own linked Plex account (T4c).
+      sharing_plex_viewer_link_required:"To watch from this Plex server, link a Plex account it is shared with under Settings → Account.",
       sharing_plex_viewer_address_unverified:"This server cannot confirm where you are watching from, so it cannot play from this Plex server.",
       sharing_plex_subtitle_unsupported:"Subtitles from this Plex server can only be burned in. Choose burned-in subtitles to play with them.",
       // The account a Plex title plays as (T4b): the viewer's own link, or

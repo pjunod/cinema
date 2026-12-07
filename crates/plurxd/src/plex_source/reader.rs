@@ -39,6 +39,32 @@ use super::catalogue;
 const SELECTION_TTL: Duration = Duration::from_secs(300);
 /// One PMS request; the catalogue read around it has its own deadline.
 const PMS_TIMEOUT: Duration = Duration::from_secs(6);
+/// Requests viewers' own tokens may send one Plex server per second, all
+/// viewers together, with as many again in a burst (T4c, amendment 9).
+/// Reads with the import's token keep the catalogue admission they had.
+pub(crate) const VIEWER_READS_PER_SECOND: u32 = 20;
+/// How long a viewer's read waits for the budget before it is refused busy.
+const VIEWER_READ_WAIT: Duration = Duration::from_secs(1);
+/// How long a viewer's own section list is reused for their library list.
+const VIEWER_SECTIONS_TTL: Duration = Duration::from_secs(60);
+
+/// One server's budget for viewer-token reads: a token bucket.
+struct ViewerBudget {
+    available: f64,
+    at: Instant,
+    /// Reads admitted so far (what tests count).
+    admitted: u64,
+}
+
+/// The sections one viewer's own token lists on one import's server.
+struct ViewerSections {
+    /// The link and the import adjunct it was read under: a re-link or a
+    /// refresh reads again.
+    account_uuid: String,
+    updated_at_ms: i64,
+    until: Instant,
+    keys: std::collections::BTreeSet<String>,
+}
 
 #[derive(Clone)]
 struct Selected {
@@ -60,6 +86,10 @@ pub(crate) struct PlexConnections {
     /// refresh writes a new token and a new `updated_at_ms`, which retires
     /// the mark without touching it; a later accepted read clears it.
     rejected: std::sync::Mutex<HashMap<uuid::Uuid, i64>>,
+    /// Viewer-token request budgets, by Plex server (client identifier).
+    viewer_budget: std::sync::Mutex<HashMap<String, ViewerBudget>>,
+    /// Viewers' own section lists, by user and import.
+    viewer_sections: std::sync::Mutex<HashMap<(i64, uuid::Uuid), ViewerSections>>,
 }
 
 impl PlexConnections {
@@ -130,6 +160,87 @@ impl PlexConnections {
             .expect("plex rejected tokens")
             .get(&import)
             .is_some_and(|at| *at == updated_at_ms)
+    }
+
+    /// Take one read from `server`'s viewer-token budget without waiting;
+    /// `false` when it is spent. Tests use it to spend the budget.
+    #[cfg(test)]
+    pub(crate) fn charge_viewer(&self, server: &str) -> bool {
+        let admitted = self.try_charge_viewer(server).is_ok();
+        super::metrics::viewer_read(admitted);
+        admitted
+    }
+
+    /// Take one read from `server`'s viewer-token budget, waiting up to
+    /// [`VIEWER_READ_WAIT`] for it to refill before refusing: a burst of
+    /// posters is spread out rather than answered busy. One catalogue read a
+    /// viewer's own token makes (a page, an image, an item, a library list) is
+    /// one charge, however many requests it sends the server, whichever
+    /// viewer and import it reads for.
+    pub(crate) async fn admit_viewer(&self, server: &str) -> bool {
+        let deadline = Instant::now() + VIEWER_READ_WAIT;
+        loop {
+            let wait = match self.try_charge_viewer(server) {
+                Ok(()) => {
+                    super::metrics::viewer_read(true);
+                    return true;
+                }
+                Err(wait) => wait,
+            };
+            if Instant::now() + wait > deadline {
+                super::metrics::viewer_read(false);
+                return false;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// One charge, or how long until the budget holds one.
+    fn try_charge_viewer(&self, server: &str) -> Result<(), Duration> {
+        let rate = f64::from(VIEWER_READS_PER_SECOND);
+        let now = Instant::now();
+        let mut budgets = self.viewer_budget.lock().expect("plex viewer budget");
+        if budgets.len() > 256 {
+            // A server unused for a while is back at a full budget anyway.
+            budgets.retain(|_, b| now.saturating_duration_since(b.at) < Duration::from_secs(5));
+        }
+        let budget = budgets.entry(server.to_owned()).or_insert(ViewerBudget {
+            available: rate,
+            at: now,
+            admitted: 0,
+        });
+        budget.available = (budget.available
+            + now.saturating_duration_since(budget.at).as_secs_f64() * rate)
+            .min(rate);
+        budget.at = now;
+        if budget.available >= 1.0 {
+            budget.available -= 1.0;
+            budget.admitted += 1;
+            Ok(())
+        } else {
+            Err(Duration::from_secs_f64((1.0 - budget.available) / rate)
+                .max(Duration::from_millis(5)))
+        }
+    }
+
+    /// How many viewer reads `server`'s budget admitted so far.
+    #[cfg(test)]
+    pub(crate) fn viewer_reads_admitted(&self, server: &str) -> u64 {
+        self.viewer_budget
+            .lock()
+            .expect("plex viewer budget")
+            .get(server)
+            .map_or(0, |b| b.admitted)
+    }
+
+    /// Forget a viewer's own section lists when the server rejected their
+    /// token. Unlinking or relinking changes the account a cached list was
+    /// made for, so it is never reused after that; it expires instead.
+    pub(crate) fn forget_viewer(&self, user: i64) {
+        self.viewer_sections
+            .lock()
+            .expect("plex viewer sections")
+            .retain(|(u, _), _| *u != user);
     }
 
     /// Forget a connection that failed, or one an import's refresh replaced,
@@ -259,7 +370,9 @@ pub(crate) struct PlayablePart {
     pub(crate) subtitles: BTreeMap<i64, i64>,
 }
 
-/// Reads one Plex import's server with the import's own token.
+/// Reads one Plex import's server: catalogue reads with the import's own
+/// token, or with a viewer's own ([`PlexReader::with_viewer_token`]); playback and
+/// the scope proof always with the import's.
 pub(crate) struct PlexReader<'a> {
     connections: &'a PlexConnections,
     client: PmsClient,
@@ -268,6 +381,10 @@ pub(crate) struct PlexReader<'a> {
     target: ServerTarget,
     info: ClientInfo,
     token: PlexToken,
+    /// The token catalogue reads use, and whose it is: the import's, or a
+    /// viewer's own on a shared server (T4c).
+    read_token: PlexToken,
+    credential: SourceCredential,
     record: PlexImportRecord,
     summary: ImportSummary,
     /// This receiver's locator key, which signs the Plex art resources
@@ -324,11 +441,40 @@ impl<'a> PlexReader<'a> {
             client,
             target,
             info,
+            read_token: token.clone(),
+            credential: SourceCredential::Import,
             token,
             record,
             summary: import.summary.clone(),
             art_key,
         })
+    }
+
+    /// This reader's catalogue reads use a viewer's own server token: Plex's
+    /// own share filters then decide what that viewer sees. A rejection is
+    /// reported as the viewer's credential, never the import's, and every
+    /// request is charged to the server's viewer budget.
+    pub(crate) fn with_viewer_token(mut self, token: PlexToken) -> Self {
+        self.read_token = token;
+        self.credential = SourceCredential::Viewer;
+        self
+    }
+
+    /// Before each catalogue read with the read token (once per read, not
+    /// per request): a viewer's own is charged to the server's budget,
+    /// waiting briefly for it, and refused as busy once it stays spent.
+    async fn admit(&self) -> Result<(), PeerError> {
+        if self.credential == SourceCredential::Viewer
+            && !self
+                .connections
+                .admit_viewer(&self.record.client_identifier)
+                .await
+        {
+            return Err(PeerError::Busy {
+                retry_after_secs: 1,
+            });
+        }
+        Ok(())
     }
 
     async fn art_key(
@@ -414,9 +560,10 @@ impl<'a> PlexReader<'a> {
                 crate::state::clock_ms(),
             )
             .map_err(|_| PeerError::Authentication)?;
+        self.admit().await?;
         let page = self
             .client
-            .item(&self.token, reference.item_id.as_str())
+            .item(&self.read_token, reference.item_id.as_str())
             .await
             .map_err(|e| self.fail(e))?
             .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
@@ -452,7 +599,14 @@ impl<'a> PlexReader<'a> {
         };
         let (bytes, content_type) = self
             .client
-            .artwork(&self.token, &m.rating_key, plex_kind, stamp, width, height)
+            .artwork(
+                &self.read_token,
+                &m.rating_key,
+                plex_kind,
+                stamp,
+                width,
+                height,
+            )
             .await
             .map_err(|e| self.fail(e))?;
         let mime = match content_type
@@ -476,16 +630,27 @@ impl<'a> PlexReader<'a> {
         })
     }
 
-    /// A failed read with the import's own token.
+    /// A failed catalogue read with the read token.
     fn fail(&self, error: PmsError) -> PeerError {
+        self.fail_as(error, self.credential)
+    }
+
+    /// A failed read with the import's own token (playback and scope).
+    fn fail_import(&self, error: PmsError) -> PeerError {
+        self.fail_as(error, SourceCredential::Import)
+    }
+
+    fn fail_as(&self, error: PmsError, credential: SourceCredential) -> PeerError {
         if matches!(error, PmsError::Transport(_) | PmsError::WrongServer) {
             self.connections.forget_selection(self.record.import_id);
         }
-        if matches!(error, PmsError::Unauthorized) {
+        // Only the import's own token rejected is marked for its
+        // administrator; a viewer's is theirs (the caller forgets it).
+        if matches!(error, PmsError::Unauthorized) && credential == SourceCredential::Import {
             self.connections
                 .mark_token_rejected(self.record.import_id, self.record.updated_at_ms);
         }
-        peer(self.record.import_id, error, SourceCredential::Import)
+        peer(self.record.import_id, error, credential)
     }
 
     /// The import's server rotated (PF-23): disable the import, which bumps
@@ -523,13 +688,18 @@ impl<'a> PlexReader<'a> {
     /// The server's sections, folded into its epoch record. Refuses (and
     /// disables the import) when the server's epoch is no longer the one the
     /// import was made under.
+    ///
+    /// Not charged to a viewer's budget itself: it is part of the read that
+    /// asks for it, which was.
     async fn sections(&self, state: &AppState) -> Result<Vec<Section>, PeerError> {
         let sections = self
             .client
-            .sections(&self.token)
+            .sections(&self.read_token)
             .await
             .map_err(|e| self.fail(e))?;
-        self.connections.clear_token_rejected(self.record.import_id);
+        if self.credential == SourceCredential::Import {
+            self.connections.clear_token_rejected(self.record.import_id);
+        }
         let observed: BTreeMap<String, String> = sections
             .iter()
             .filter_map(|s| Some((s.key.clone(), s.uuid.clone()?)))
@@ -630,6 +800,7 @@ impl<'a> PlexReader<'a> {
         &self,
         state: &AppState,
     ) -> Result<Vec<SourceLibrary>, PeerError> {
+        self.admit().await?;
         Ok(self
             .sections(state)
             .await?
@@ -638,12 +809,54 @@ impl<'a> PlexReader<'a> {
             .collect())
     }
 
-    /// Shared servers (D1): until viewer links land, only the account that
-    /// linked the server reads it; others are refused rather than shown the
-    /// admin's view (PF-21).
-    pub(crate) fn viewer_allowed(&self, user: i64) -> bool {
-        self.record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned
-            || self.record.linked_user_id == user
+    /// The section keys a viewer's own token lists (a reader made
+    /// [`PlexReader::with_viewer_token`]), reused for 60 s per viewer and import
+    /// while the link and the import stay the same: what their library
+    /// list is intersected with (PF-21).
+    pub(crate) async fn viewer_section_keys(
+        &self,
+        state: &AppState,
+        user: i64,
+        account_uuid: &str,
+    ) -> Result<std::collections::BTreeSet<String>, PeerError> {
+        let key = (user, self.record.import_id);
+        let now = Instant::now();
+        if let Some(cached) = self
+            .connections
+            .viewer_sections
+            .lock()
+            .expect("plex viewer sections")
+            .get(&key)
+            .filter(|c| {
+                c.account_uuid == account_uuid
+                    && c.updated_at_ms == self.record.updated_at_ms
+                    && c.until > now
+            })
+        {
+            return Ok(cached.keys.clone());
+        }
+        let keys: std::collections::BTreeSet<String> = self
+            .libraries(state)
+            .await?
+            .into_iter()
+            .map(|l| l.library_id.as_str().to_owned())
+            .collect();
+        let mut cache = self
+            .connections
+            .viewer_sections
+            .lock()
+            .expect("plex viewer sections");
+        cache.retain(|_, c| c.until > now);
+        cache.insert(
+            key,
+            ViewerSections {
+                account_uuid: account_uuid.to_owned(),
+                updated_at_ms: self.record.updated_at_ms,
+                until: now + VIEWER_SECTIONS_TTL,
+                keys: keys.clone(),
+            },
+        );
+        Ok(keys)
     }
 
     pub(crate) async fn page(
@@ -659,6 +872,7 @@ impl<'a> PlexReader<'a> {
             limit,
             sort,
         } = request;
+        self.admit().await?;
         let sections = self.sections(state).await?;
         let section = sections
             .iter()
@@ -700,7 +914,7 @@ impl<'a> PlexReader<'a> {
             None => self
                 .client
                 .section_items(
-                    &self.token,
+                    &self.read_token,
                     &ListQuery {
                         section: &section.key,
                         plex_type,
@@ -712,11 +926,19 @@ impl<'a> PlexReader<'a> {
                 )
                 .await
                 .map_err(|e| self.fail(e))?,
-            Some(parent) => self
+            Some(parent) => match self
                 .client
-                .children(&self.token, parent.as_str(), start, size)
+                .children(&self.read_token, parent.as_str(), start, size)
                 .await
-                .map_err(|e| self.fail(e))?,
+            {
+                Ok(page) => page,
+                // A parent this token cannot see (Plex answers 404) is
+                // absent, as the item read answers it, never an outage.
+                Err(PmsError::NotFound) => {
+                    return Err(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))
+                }
+                Err(e) => return Err(self.fail(e)),
+            },
         };
         if page.section_id.map(|s| s.to_string()).as_deref() != Some(library.as_str()) {
             return Err(PeerError::Authentication);
@@ -753,9 +975,10 @@ impl<'a> PlexReader<'a> {
         state: &AppState,
         item: &SourceId,
     ) -> Result<SourceItemDetails, PeerError> {
+        self.admit().await?;
         let page = self
             .client
-            .item(&self.token, item.as_str())
+            .item(&self.read_token, item.as_str())
             .await
             .map_err(|e| self.fail(e))?
             .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
@@ -826,7 +1049,7 @@ impl<'a> PlexReader<'a> {
             .client
             .item(&self.token, reference.item_id.as_str())
             .await
-            .map_err(|e| self.fail(e))?
+            .map_err(|e| self.fail_import(e))?
             .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
         self.check_section(state, &page).await?;
         let m = page
@@ -897,11 +1120,14 @@ impl<'a> PlexReader<'a> {
         })
     }
 
-    /// Whether the account behind `token` sees the item `rating_key` on
-    /// this server (T4b): Plex's own share filters decide what a viewer's
-    /// account may play. A 404 or 403 hides it; a rejected token (401) and
-    /// any other failure are the caller's to answer. Logs never carry the
-    /// token.
+    /// Whether the account behind `token`, a viewer's own, sees the item
+    /// `rating_key` on this server (T4b): Plex's own share filters decide
+    /// what a viewer's account may play. A 404 (Plex answers one with an
+    /// HTML body, never parsed) or a 403 hides it; a rejected token (401)
+    /// and any other failure are the caller's to answer. Not charged to the
+    /// viewer budget: a decision or Start is bounded by the transcode
+    /// admission already, and poster traffic must not refuse it. Logs never
+    /// carry the token.
     pub(crate) async fn item_visible(
         &self,
         token: &PlexToken,
@@ -932,7 +1158,7 @@ impl<'a> PlexReader<'a> {
     /// A client on the same verified connection with a playback deadline:
     /// a transcode start answers slower than a catalogue read.
     pub(crate) fn playback_client(&self, timeout: Duration) -> Result<PmsClient, PeerError> {
-        PmsClient::new(&self.info, &self.target, timeout).map_err(|e| self.fail(e))
+        PmsClient::new(&self.info, &self.target, timeout).map_err(|e| self.fail_import(e))
     }
 
     pub(crate) async fn batch(
@@ -941,9 +1167,10 @@ impl<'a> PlexReader<'a> {
         batch: &MetadataBatch,
     ) -> Result<CataloguePeerBatch, PeerError> {
         let keys: Vec<&str> = batch.item_ids.iter().map(SourceId::as_str).collect();
+        self.admit().await?;
         let found = self
             .client
-            .items(&self.token, &keys)
+            .items(&self.read_token, &keys)
             .await
             .map_err(|e| self.fail(e))?;
         // Batch answers carry no section UUID per item: fold the sections in,
@@ -999,7 +1226,7 @@ impl<'a> PlexReader<'a> {
             .client
             .items(&self.token, &keys)
             .await
-            .map_err(|e| self.fail(e))?;
+            .map_err(|e| self.fail_import(e))?;
         let in_library = |item: &SourceId, library: &SourceId| {
             found
                 .iter()
@@ -1029,6 +1256,27 @@ mod tests {
 
     use super::super::test_support::{serve, MOVIES_UUID};
     use crate::sharing::{CatalogueRead, CatalogueReply};
+
+    /// T4c: viewers' own tokens share one per-server budget of 20 requests
+    /// a second, whichever viewer and import they read for; another server
+    /// has its own, and a spent budget refills with time.
+    #[test]
+    fn viewer_reads_share_one_budget_per_server() {
+        let connections = PlexConnections::default();
+        for n in 0..VIEWER_READS_PER_SECOND {
+            assert!(connections.charge_viewer("server-a"), "request {n}");
+        }
+        assert!(
+            !connections.charge_viewer("server-a"),
+            "the 21st within the second"
+        );
+        assert!(
+            connections.charge_viewer("server-b"),
+            "another server's budget"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(connections.charge_viewer("server-a"), "refilled");
+    }
 
     #[tokio::test]
     async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {

@@ -1,0 +1,141 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Image": [
+          {
+            "alt": "Spike HDR Movie",
+            "type": "coverPoster",
+            "url": "/library/metadata/1/thumb/1796340090"
+          },
+          {
+            "alt": "Spike HDR Movie",
+            "type": "background",
+            "url": "/library/metadata/1/art/1796340090"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "container": "mkv",
+                "duration": 90015,
+                "id": 1,
+                "key": "/library/parts/1/1796338873/file.mkv",
+                "size": 140944212,
+                "videoProfile": "main 10"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 6,
+            "audioCodec": "eac3",
+            "bitrate": 12523,
+            "container": "mkv",
+            "duration": 90015,
+            "height": 2160,
+            "id": 1,
+            "videoCodec": "hevc",
+            "videoFrameRate": "24p",
+            "videoProfile": "main 10",
+            "videoResolution": "4k",
+            "width": 3840
+          }
+        ],
+        "UltraBlurColors": {
+          "bottomLeft": "2f34c5",
+          "bottomRight": "0505f6",
+          "topLeft": "550c05",
+          "topRight": "242394"
+        },
+        "addedAt": 1796340088,
+        "art": "/library/metadata/1/art/1796340090",
+        "duration": 90015,
+        "guid": "local://1",
+        "key": "/library/metadata/1",
+        "ratingKey": "1",
+        "summary": "",
+        "thumb": "/library/metadata/1/thumb/1796340090",
+        "title": "Spike HDR Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      },
+      {
+        "Image": [
+          {
+            "alt": "Spike Test Movie",
+            "type": "coverPoster",
+            "url": "/library/metadata/2/thumb/1796340090"
+          },
+          {
+            "alt": "Spike Test Movie",
+            "type": "background",
+            "url": "/library/metadata/2/art/1796340090"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "audioProfile": "lc",
+                "container": "mkv",
+                "duration": 360021,
+                "id": 2,
+                "key": "/library/parts/2/1796338723/file.mkv",
+                "size": 236523074,
+                "videoProfile": "high"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 2,
+            "audioCodec": "aac",
+            "audioProfile": "lc",
+            "bitrate": 5252,
+            "container": "mkv",
+            "duration": 360021,
+            "height": 1080,
+            "id": 2,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "1080",
+            "width": 1920
+          }
+        ],
+        "UltraBlurColors": {
+          "bottomLeft": "b20101",
+          "bottomRight": "0406f7",
+          "topLeft": "4a0707",
+          "topRight": "23229b"
+        },
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "guid": "local://2",
+        "key": "/library/metadata/2",
+        "ratingKey": "2",
+        "summary": "",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Spike Test Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      }
+    ],
+    "allowSync": true,
+    "art": "/:/resources/movie-fanart.jpg",
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 1,
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "offset": 0,
+    "size": 2,
+    "thumb": "/:/resources/movie.png",
+    "title1": "Movies",
+    "title2": "All Movies",
+    "totalSize": 2,
+    "viewGroup": "movie",
+    "viewMode": 65592
+  }
+}

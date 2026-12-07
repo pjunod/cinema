@@ -1570,6 +1570,12 @@ pub(crate) fn source_failed(
     )
 }
 fn peer_failure(error: crate::sharing_client::PeerError) -> ApiError {
+    // A shared Plex server and the viewer's own Plex account: the same
+    // typed answer the decision and Start give (T4c), so the viewer is told
+    // to link or link again, never shown a missing library.
+    if let crate::sharing_client::PeerError::ViewerAccount(refusal) = error {
+        return refusal.answer();
+    }
     if let crate::sharing_client::PeerError::SourceFailed { reason, credential } = error {
         return source_failed(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2463,6 +2469,10 @@ async fn viewer_watched(
         _ => Err(missing()),
     }
 }
+/// A library row's `availability` when the viewer must link a Plex account
+/// the server is shared with before anything can be read or played (T4c).
+/// Every other row says `unverified`: nothing is read to list it.
+pub(crate) const ACCOUNT_LINK_REQUIRED: &str = "account_link_required";
 async fn viewer_assigned_libraries(
     State(state): State<AppState>,
     super::extract::AuthUser(user): super::extract::AuthUser,
@@ -2471,8 +2481,8 @@ async fn viewer_assigned_libraries(
     // An import is listed only while its kind's switch is on; with none
     // listed, the body answers while any switch is on.
     let (switches, imports) = receiver_listing_switches(&state).await?;
-    let mut libraries = Vec::new();
-    let mut scopes = Vec::new();
+    let mut listed = Vec::new();
+    let mut shared_plex = Vec::new();
     for import in imports
         .into_iter()
         .filter(|i| i.state == "active" && switches.on(i.kind))
@@ -2487,6 +2497,35 @@ async fn viewer_assigned_libraries(
             )
             .await
             .map_err(unavailable)?;
+        if !assigned.is_empty() && import.kind == plurx_core::sharing::ImportKind::Plex {
+            if let Some(stored) = state
+                .store
+                .sharing_import(import.id)
+                .await
+                .map_err(unavailable)?
+            {
+                shared_plex.push((listed.len(), stored));
+            }
+        }
+        listed.push((import, assigned, "unverified"));
+    }
+    // A shared Plex server shows a viewer what their own Plex account sees,
+    // or asks them to link one (T4c, PF-21): checked for every import at
+    // once, under one deadline.
+    let (rows, stored): (Vec<usize>, Vec<_>) = shared_plex.into_iter().unzip();
+    let accesses = crate::plex_source::account::library_accesses(&state, stored, user.id).await;
+    for (row, access) in rows.into_iter().zip(accesses) {
+        use crate::plex_source::account::LibraryAccess;
+        let (_, assigned, availability) = &mut listed[row];
+        match access {
+            LibraryAccess::Assigned => {}
+            LibraryAccess::Only(keys) => assigned.retain(|l| keys.contains(l.as_str())),
+            LibraryAccess::LinkRequired => *availability = ACCOUNT_LINK_REQUIRED,
+        }
+    }
+    let mut libraries = Vec::new();
+    let mut scopes = Vec::new();
+    for (import, assigned, availability) in listed {
         if !assigned.is_empty() {
             scopes.push(receiver_scope(
                 &import,
@@ -2496,7 +2535,7 @@ async fn viewer_assigned_libraries(
             )?);
         }
         for library in assigned {
-            libraries.push(json!({"import_id":import.id,"server_id":import.source_server_id,"catalogue_epoch":import.catalogue_epoch,"library_id":library,"source_name":import.source_name,"availability":"unverified"}));
+            libraries.push(json!({"import_id":import.id,"server_id":import.source_server_id,"catalogue_epoch":import.catalogue_epoch,"library_id":library,"source_name":import.source_name,"availability":availability}));
         }
     }
     receiver_json(

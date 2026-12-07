@@ -865,26 +865,10 @@ async fn assignments(
         })
         .collect::<Vec<Assignment>>();
     let import_id = id(&value)?;
-    // A Plex server shared with (not owned by) the importing account is read
-    // only by that account until viewer links exist (PF-21, D-T3a-3), so
-    // assigning it to anyone else would show them nothing.
-    if let Some(record) = state
-        .store
-        .plex_import(import_id)
-        .await
-        .map_err(authority)?
-    {
-        if record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Shared
-            && assignments
-                .iter()
-                .any(|a| a.user_id != record.linked_user_id)
-        {
-            return Err(failure(
-                StatusCode::CONFLICT,
-                "sharing_plex_viewer_link_required",
-            ));
-        }
-    }
+    // A Plex server shared with (not owned by) the importing account may be
+    // assigned to anyone (T4c): each viewer reads and plays it with their
+    // own linked Plex account, sees what Plex shares with that account, and
+    // without such a link is asked to link one, never shown the importer's.
     let outcome = state
         .store
         .assign_share_viewers(
@@ -1138,7 +1122,8 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         | PeerError::StartNotYet { .. }
         | PeerError::DolbyVisionUnsupported
         | PeerError::SourceRefused { .. }
-        | PeerError::SourceFailed { .. } => "sharing_peer_unavailable",
+        | PeerError::SourceFailed { .. }
+        | PeerError::ViewerAccount(_) => "sharing_peer_unavailable",
     }
 }
 fn peer_error(error: crate::sharing_client::PeerError) -> ApiError {
@@ -1890,7 +1875,7 @@ mod plex_kind_tests {
     }
 
     #[tokio::test]
-    async fn shared_plex_libraries_are_assigned_only_to_the_linking_account() {
+    async fn shared_plex_libraries_are_assigned_to_any_viewer() {
         let state = super::super::source_actor_test_state();
         let admin = state
             .store
@@ -1947,10 +1932,16 @@ mod plex_kind_tests {
                 "assignments": [{"library_id": "1", "user_ids": users}],
             })
         };
-        let (status, body) = call(&state, token, "PUT", &uri, Some(request(vec![viewer.id]))).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["__code"], json!("sharing_plex_viewer_link_required"));
-        let (status, body) = call(&state, token, "PUT", &uri, Some(request(vec![admin.id]))).await;
+        // Each viewer reads it with their own Plex account (T4c), so it is
+        // assigned to anyone, the importing account included.
+        let (status, body) = call(
+            &state,
+            token,
+            "PUT",
+            &uri,
+            Some(request(vec![viewer.id, admin.id])),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 

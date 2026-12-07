@@ -21,7 +21,7 @@ use crate::sharing_client::PeerError;
 use crate::state::AppState;
 
 use super::address::{admit, attached_networks};
-use super::playback::{invalid, viewer_address_unverified, viewer_link_required};
+use super::playback::{invalid, viewer_address_unverified};
 use super::reader::PlexReader;
 
 /// Why a Plex decision is not answered.
@@ -86,9 +86,6 @@ pub(crate) async fn facts(
     let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, import)
         .await
         .map_err(|error| input.peer(error))?;
-    if !reader.viewer_allowed(user) {
-        return Err(Refusal::Typed(viewer_link_required()));
-    }
     admit(
         input.headers,
         input.peer,
@@ -98,6 +95,12 @@ pub(crate) async fn facts(
         &attached_networks(),
     )
     .map_err(|_| Refusal::Typed(viewer_address_unverified()))?;
+    // The account the Start would play as (T4b), chosen before the item is
+    // read with the import's token: a viewer who must link (again) is told
+    // so whatever the import itself sees.
+    let chosen = super::account::choose(state, &reader, user, input.viewer_admin)
+        .await
+        .map_err(Refusal::Typed)?;
     let (part, file) = reader
         .playable_file(
             state,
@@ -107,13 +110,19 @@ pub(crate) async fn facts(
         )
         .await
         .map_err(|error| input.peer(error))?;
-    // The account the Start would play as (T4b), with the Start's own
-    // refusals: a viewer's link plex.tv rejects, an item their share hides,
-    // a token the server rejects, plex.tv unreachable. Advisory like the
-    // rest: the Start chooses again.
-    super::account::confirm(state, &reader, user, input.viewer_admin, &part.rating_key)
-        .await
-        .map_err(Refusal::Typed)?;
+    // Proven on the item with the Start's own refusals: an item their
+    // share hides, a token the server rejects. Advisory like the rest: the
+    // Start chooses again.
+    super::account::prove(
+        state,
+        &reader,
+        user,
+        input.viewer_admin,
+        chosen,
+        &part.rating_key,
+    )
+    .await
+    .map_err(Refusal::Typed)?;
     let file_id = reference
         .file_id
         .as_str()

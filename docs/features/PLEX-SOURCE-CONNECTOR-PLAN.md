@@ -359,6 +359,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
 **PF-21:** on a server shared with the admin, a viewer's visible sections
 are the assignment **intersected** with the sections the viewer's own token
 lists (TTL-cached 60 s); reads still use the playing token per D1.
+*As built (T4c):* see [SHARED-SERVERS](PLEX-SOURCE-CONNECTOR-SHARED-SERVERS.md).
 Every reply passes the existing assignment re-filter. `Guid` `tmdb://` /
 `imdb://` fill `presentation`.
 
@@ -472,6 +473,9 @@ subtitles become WebVTT and image subtitles are burned by Plex.
   (`plex_viewer_address_unverified`).
 - plex.tv `subscription` fields are used only to explain likely refusals in
   advance on the admin server list.
+- **Shared servers (D1, T4c):** browse and play only under a viewer's own
+  link the server is shared with; the item is read with that token first
+  (SHARED-SERVERS).
 
 ## 10. Failures
 
@@ -483,7 +487,7 @@ Typed reasons mapped to the existing availability states plus a `reason`. On the
 | `plex_server_unreachable` | all probes failed | "*Server* is offline or unreachable." |
 | `plex_library_unshared` | the section is missing from `/library/sections` (not item 403/404, which is an item error) | library hidden; admin sees which one disappeared. |
 | `plex_remote_not_allowed` | decision `generalDecisionCode` 2013 (HTTP 200), or 403 on part bytes for a remote viewer (T0 F4, F7) | "Plex only allows remote streaming when the server owner has Plex Pass or you have a Remote Watch Pass." No retry loop. |
-| `plex_viewer_link_required` | D1: shared server, viewer not linked or cannot reach it | "Link your own Plex account to play from *Server*." |
+| `plex_viewer_link_required` | D1: shared server, viewer not linked or cannot reach it | "Link your own Plex account to play from *Server*." *T4c:* also on browse; rows carry `account_link_required`. |
 | `plex_transcoder_busy` | transcoder limit / 503 | existing `busy` with retry. |
 | `plex_protocol` | unexpected shape | logged with endpoint, token redacted. |
 
@@ -521,8 +525,9 @@ Unreachable-source copy on web, Apple and Android names the source, not
   older member neither reads nor acts on that table. The effort reaches main
   as one unit.
 - **Budgets, observability** (*T5, A-D66818FD*): ≤2 Plex transcodes per
-  import; catalogue reads bounded by concurrency, not 20 rps (revisit in
-  T4c); `plurx_plex_source_*` metrics; no tokens in logs. See
+  import; import-token catalogue reads bounded by concurrency, viewer-token
+  reads (T4c) by 20 rps per server; `plurx_plex_source_*` metrics; no
+  tokens in logs. See
   [OPERATIONS](PLEX-SOURCE-CONNECTOR-OPERATIONS.md).
 
 ## 12. Build sequence and file ownership

@@ -391,6 +391,7 @@ fn clone_error(error: &PeerError) -> PeerError {
         PeerError::StartNotYet { retry_after_secs } => PeerError::StartNotYet {
             retry_after_secs: *retry_after_secs,
         },
+        PeerError::ViewerAccount(refusal) => PeerError::ViewerAccount(*refusal),
     }
 }
 

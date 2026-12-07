@@ -57,9 +57,18 @@ façade for Kodi-family clients (REQ-PLEX-3) never does.
   whose own linked Plex account the server is shared with plays under that
   account (Plex's share filters and their Plex history apply); any other
   viewer plays under the administrator's account. A server shared *with* the
-  administrator plays only for the administrator until per-viewer playback of
-  shared servers lands (T4c); other viewers are refused with
-  `sharing_plex_viewer_link_required`.
+  administrator plays for the administrator, and for any other viewer only
+  under their own linked Plex account that the server is shared with, which
+  also browses it (T4c): they see what Plex shares with them. Other viewers
+  see its libraries marked "link your Plex account" and are refused with
+  `sharing_plex_viewer_link_required`. A viewer sees only the assigned
+  libraries their own share holds (none: no rows for that server), and only
+  while the importing account still holds them. Assigning shows the
+  importer's library names, also to another administrator. A poster a viewer
+  was served can stay in this node's art snapshot for about 5 minutes after
+  they unlink or their share narrows (their own view, never the importer's).
+  The viewer read budget (20 a second per server) and the section cache are
+  per node.
 - **Unlinking** removes the link first, then ends this node's sessions under
   that account and every session of the imports it made, waits at most 10 s,
   then signs out of plex.tv. Other nodes' sessions end at their next renewal
@@ -113,7 +122,8 @@ in the logs (`import` field) and in the administrator's server list.
 | `plurx_plex_source_requests_total{endpoint,outcome}` | Every request to plex.tv (`tv_pins`, `tv_user`, `tv_resources`, `tv_signout`) and to a Plex server (`pms_identity`, `pms_sections`, `pms_section_items`, `pms_metadata`, `pms_children`, `pms_art`, `pms_decision`, `pms_master`, `pms_index`, `pms_segment`, `pms_part`, `pms_stop`, `pms_timeline`, `pms_status_sessions`, `pms_transcode_sessions`, `other`), by HTTP outcome: `ok`, `unauthorized` (401: a token rejected), `forbidden` (403), `not_found`, `busy` (429/503: the server pushes back), `status` (any other), `transport` (no answer: connection, TLS or the first-byte deadline), `cancelled` (the caller stopped waiting, e.g. a seek dropped a segment or a viewer left a browse; not a server problem). A rising `pms_*`/`unauthorized` means an import's token died: see `token_rejected` below |
 | `plurx_plex_source_sessions{account}` | Plex sessions this node holds, by whose token plays them: `importer`, `admin` (the import's token for a viewer Plex does not know), `viewer` (the viewer's own). **Node-local**: the transcode budget is cluster-wide, so add every node's value before comparing with 2 per import |
 | `plurx_plex_source_decisions_total{result}` | Plex's answers to Start decisions: `accepted`, `remote_not_allowed` (no Plex Pass / Remote Watch Pass), `refused` (any other refusal), `error` (no answer) |
-| `plurx_plex_source_refusals_total{code}` | Typed refusals the Plex decision and Start answered viewers with, by code (closed list; anything else is `other`) |
+| `plurx_plex_source_refusals_total{surface,code}` | Typed refusals answered viewers of Plex imports, by surface (`playback`: the decision and Start; `browse`: a catalogue read refused for the viewer's own Plex account or the viewer budget) and code (closed list; anything else is `other`) |
+| `plurx_plex_source_viewer_reads_total{result}` | Catalogue reads (a page, an image, an item, a library list) viewers' own Plex tokens asked to make of a shared Plex server (T4c): `admitted` within the server's 20-a-second budget (after waiting up to 1 s), `throttled` past it (browse answers `429 sharing_metadata_capacity`). Per node: a cluster may send one server N × 20 a second |
 
 ## Troubleshooting
 
@@ -130,7 +140,7 @@ there.
 | `sharing_metadata_capacity` (429), `sharing_decision_busy`; log `plex_busy` | The catalogue budget is full, or the server answered 429/503 | Wait; watch `outcome="busy"` |
 | `sharing_start_capacity` (429) | The import already plays its two transcodes, or the server's transcoder is busy | Wait for a stream to end |
 | `sharing_plex_remote_not_allowed` (422); log `plex_remote_not_allowed` | Plex refuses playback away from its home network | The server owner needs Plex Pass, or the viewer a Remote Watch Pass, or the viewer watches on the server's network |
-| `sharing_plex_viewer_link_required` (409) | A server shared with the administrator, and a viewer who is not that administrator | Expected until T4c; only the importing account plays it |
+| `sharing_plex_viewer_link_required` (409) | A server shared with the administrator, and a viewer with no linked Plex account the server is shared with | The viewer links such an account in Settings → Account (web app); the server's owner may need to share it with that account |
 | `sharing_plex_viewer_address_unverified` (409) | The viewer's address cannot be confirmed (see *Trusted proxies*) | Configure `PLURX_TRUSTED_PROXIES`, or watch from the server's subnet |
 | `sharing_plex_viewer_relink_required` (409) | plex.tv refused the viewer's own link | The viewer links again in Settings → Account (web app) |
 | `sharing_plex_viewer_not_permitted` (409) | The viewer's own Plex account cannot play this title (their share hides it) | The server owner changes the share |
