@@ -159,13 +159,18 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    # These packages are not part of the Hiqlite spike. Preserve their exact
-    # registry identities for advisory scanning after path patching.
+    # Start with the registry identity that the spike now resolves by path.
+    # The merge drops that duplicate path package and preserves checksums
+    # for advisory scanning.
     root = Path(__file__).resolve().parents[1]
+    dolby_registry = root / "vendor/dolby_vision/registry-provenance.lock"
     registry_evidence = merge_package_inventories(
-        args.registry_evidence.read_text(encoding="utf-8"),
-        [(root / f"vendor/{name}/registry-provenance.lock").read_text(encoding="utf-8")
-         for name in ("gemm-common", "ksni", "openraft")],
+        dolby_registry.read_text(encoding="utf-8"),
+        [
+            args.registry_evidence.read_text(encoding="utf-8"),
+            *((root / f"vendor/{name}/registry-provenance.lock").read_text(encoding="utf-8")
+              for name in ("gemm-common", "ksni", "openraft")),
+        ],
     )
     output = synthesize(
         args.root.read_text(encoding="utf-8"), registry_evidence
