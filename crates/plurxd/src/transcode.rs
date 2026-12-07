@@ -585,6 +585,15 @@ pub(crate) enum FelGate {
 pub(crate) const FEL_REQUALIFICATION_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(6 * 60 * 60);
 
+/// How often one node runs its stale-FEL pass (retire pre-v4 rows, then ask
+/// for a bounded batch of stale titles) from the title maintenance loop.
+/// The pass runs whatever the title-scan backlog, so it is time-bounded
+/// instead of waiting for an empty maintenance page that a rebuilt backlog
+/// never yields.
+#[cfg(target_os = "linux")]
+pub(crate) const FEL_STALE_PASS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+
 /// How long a live reconstructed 8.1 waits for a FEL qualification it has
 /// asked to yield the worker's reconstruction slot. The qualification kills
 /// and reaps its window children on the signal; that is well under a second.
@@ -864,6 +873,9 @@ pub struct TranscodeManager {
     #[cfg(target_os = "linux")]
     fel_requalification_requests:
         std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    /// When this node last ran its stale-FEL pass.
+    #[cfg(target_os = "linux")]
+    fel_stale_pass_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// Validated hot rate-control state. Published only after every usable
     /// family has completed its production-argument probe.
     rate_control: std::sync::RwLock<RateControlSnapshot>,
