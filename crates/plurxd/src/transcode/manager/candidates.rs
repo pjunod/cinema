@@ -2680,7 +2680,7 @@ fn candidate_heights(source_height: Option<i64>) -> Vec<i64> {
 /// some of them as unset. Capacity's four raw keys and verified installation
 /// also participate in the versioned admission binding, without normalizing
 /// this map or changing recipe-content identities.
-pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
+pub(crate) const QUALITY_PLANNING_KEYS: [&str; 33] = [
     keys::HWACCEL,
     keys::DV_CONVERT,
     keys::DV_HDR_PROCESSING,
@@ -2714,7 +2714,6 @@ pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
     keys::VOD_BLOCK_BUDGET_SECS,
     keys::VOD_MATERIALIZE_BUDGET_SECS,
     keys::VOD_BLOCKED_GET_CAP,
-    keys::VOD_INDEX_CLUSTER_CACHE,
     keys::HEVC_UNVERIFIED_COPY,
     keys::VOD_LIVE_RECOVERY,
     // the recorded playlist shape (`cluster_playlist_is_typeless`):

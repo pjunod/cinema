@@ -959,11 +959,6 @@ pub(super) enum AttachmentPurpose {
     SelectedDetail,
 }
 
-/// How many refused titles the local index pass is asked to put first.
-/// More than one pass's worth on purpose, and small, because a viewer whose
-/// start was refused asks again on the next start.
-const LOCAL_INDEX_DEMAND_CAP: usize = 64;
-
 impl Shared {
     /// Why a start has no local fragment index for `identity`, as the code
     /// and words of its VOD refusal.
@@ -971,8 +966,8 @@ impl Shared {
     /// The recorded outcome decides, so the refusal says what the indexer
     /// found rather than "pending" for a title it will never index:
     /// terminal is `vod_index_unavailable` with the stored reason; a wait
-    /// says when the next attempt is due; due, or never tried, asks the
-    /// local pass to examine the file next (`demand_local_index`).
+    /// says when the next attempt is due; due, or never tried, is pending
+    /// until the cluster analysis queue indexes the file.
     pub(super) async fn local_index_refusal(
         &self,
         file_id: i64,
@@ -989,7 +984,6 @@ impl Shared {
             }
         };
         let Some(outcome) = outcome else {
-            self.demand_local_index(file_id);
             return ("vod_index_pending", untried);
         };
         let found = crate::http::index_refusal_summary(std::slice::from_ref(&outcome), now)
@@ -1007,38 +1001,18 @@ impl Shared {
                 "vod_index_unavailable",
                 format!("this node cannot index this title: {found}"),
             ),
-            IndexOutcomeState::WaitUntil(at) => {
-                self.demand_local_index(file_id);
-                (
-                    "vod_index_pending",
-                    format!(
-                        "the last index attempt failed ({failure}); the next is due in {} s",
-                        (at.saturating_sub(now).max(0) + 999) / 1_000
-                    ),
-                )
-            }
-            IndexOutcomeState::Due => {
-                self.demand_local_index(file_id);
-                (
-                    "vod_index_pending",
-                    format!(
-                        "{untried}; the last index attempt failed ({failure}) and is due again"
-                    ),
-                )
-            }
+            IndexOutcomeState::WaitUntil(at) => (
+                "vod_index_pending",
+                format!(
+                    "the last index attempt failed ({failure}); the next is due in {} s",
+                    (at.saturating_sub(now).max(0) + 999) / 1_000
+                ),
+            ),
+            IndexOutcomeState::Due => (
+                "vod_index_pending",
+                format!("{untried}; the last index attempt failed ({failure}) and is due again"),
+            ),
         }
-    }
-
-    /// A start for `file_id` was refused for want of a local fragment index:
-    /// ask the node-local pass to examine it before its backlog.
-    pub(super) fn demand_local_index(&self, file_id: i64) {
-        let mut demand = self
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        demand.retain(|demanded| *demanded != file_id);
-        demand.push_front(file_id);
-        demand.truncate(LOCAL_INDEX_DEMAND_CAP);
     }
 
     pub(super) async fn reconcile_obsolete_encoded_generations(&self) -> usize {

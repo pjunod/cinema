@@ -1734,9 +1734,11 @@ impl VodServe {
             None => crate::fragindex::identity_for(file, video),
         };
         let issued_v3 = issued_index.filter(|key| key.starts_with("copy-index-v3:"));
-        let cluster_cache_enabled = prepared.encoding.is_none()
+        // The shared index serves every copy rendition except generated
+        // HDR10+ and a recovery whose issued cuts came from another index.
+        let cluster_index_applies = prepared.encoding.is_none()
             && video.hdr10plus_generated().is_none()
-            && issued_video.map_or(settings.index_cluster_cache, |_| issued_index.is_some());
+            && (issued_video.is_none() || issued_index.is_some());
         // Fresh sessions prefer the best available index. Recovery picks the
         // index generation that owns the already-issued video and audio cuts.
         // A copy carrying generated HDR10+ is served only from its own local
@@ -1791,7 +1793,7 @@ impl VodServe {
             )))
         } else if prepared.encoding.is_some() {
             Ok(None)
-        } else if cluster_cache_enabled {
+        } else if cluster_index_applies {
             self.try_cluster_fragment_index_matching(
                 file,
                 video,
@@ -1804,7 +1806,7 @@ impl VodServe {
         } else {
             Ok(None)
         };
-        let needs_attestation = cluster_cache_enabled && matches!(&cluster_index, Ok(None));
+        let needs_attestation = cluster_index_applies && matches!(&cluster_index, Ok(None));
         let unavailable_reason = cluster_index.as_ref().err().cloned();
         let (index, source_object_version, cluster_cache_key) = match cluster_index {
             Ok(Some((index, object_version, cache_key))) => {
@@ -1886,13 +1888,9 @@ impl VodServe {
                                 == self.shared.cluster_node_id.as_deref()
                     })
                     .and_then(|proof| proof.current_refusal());
-                let mut preparation = if cluster_cache_enabled {
-                    "HEVC copy needs preparation".to_owned()
-                } else {
-                    "HEVC copy needs preparation; shared preparation is disabled".to_owned()
-                };
+                let mut preparation = "HEVC copy needs preparation".to_owned();
                 if reason.is_none()
-                    && cluster_cache_enabled
+                    && cluster_index_applies
                     && purpose == AttachmentPurpose::Playback
                 {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
@@ -1965,17 +1963,14 @@ impl VodServe {
                     None => "this process has no cluster index identity".to_owned(),
                 }
             } else {
-                // The node-local pass builds this index; what its last
-                // attempt found decides the refusal (`local_index_refusal`).
+                // No shared index applies to this rendition; what the last
+                // analysis found decides the refusal (`local_index_refusal`).
                 let (code, reason) = self
                     .shared
                     .local_index_refusal(
                         file.id,
                         &identity,
-                        unavailable_reason.unwrap_or_else(|| {
-                            "shared preparation is disabled; no matching local index exists"
-                                .to_owned()
-                        }),
+                        unavailable_reason.unwrap_or_else(|| "no matching index exists".to_owned()),
                     )
                     .await;
                 return Err(crate::transcode::vod_refusal_error(code, reason));
@@ -4618,20 +4613,8 @@ impl VodServe {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
         };
-        let cluster_cache_enabled = prepared.encoding.is_none()
-            && video.hdr10plus_generated().is_none()
-            && self
-                .shared
-                .store
-                .get_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE)
-                .await
-                .map_err(|error| format!("reading the cluster index gate: {error}"))?
-                .is_some_and(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                });
+        let cluster_index_applies =
+            prepared.encoding.is_none() && video.hdr10plus_generated().is_none();
         // The origin's published v3 copy index serves a Source rendition too:
         // reading it queues nothing and joins no local viewer interest.
         let copy_index = if prepared.encoding.is_none() && video.hdr10plus_generated().is_none() {
@@ -4652,7 +4635,7 @@ impl VodServe {
             )))
         } else if prepared.encoding.is_some() || source_binding.is_some() {
             Ok(None)
-        } else if cluster_cache_enabled {
+        } else if cluster_index_applies {
             self.try_cluster_fragment_index(
                 file,
                 video,
@@ -4664,7 +4647,7 @@ impl VodServe {
         } else {
             Ok(None)
         };
-        let needs_attestation = cluster_cache_enabled && matches!(&cluster_index, Ok(None));
+        let needs_attestation = cluster_index_applies && matches!(&cluster_index, Ok(None));
         let unavailable_reason = cluster_index.as_ref().err().cloned();
         let (index, source_object_version, cluster_cache_key) = match cluster_index {
             Ok(Some((index, object_version, cache_key))) => {
@@ -4734,12 +4717,8 @@ impl VodServe {
                                 == self.shared.cluster_node_id.as_deref()
                     })
                     .and_then(|proof| proof.current_refusal());
-                let mut preparation = if cluster_cache_enabled {
-                    "HEVC copy needs preparation".to_owned()
-                } else {
-                    "HEVC copy needs preparation; shared preparation is disabled".to_owned()
-                };
-                if reason.is_none() && cluster_cache_enabled && source_binding.is_none() {
+                let mut preparation = "HEVC copy needs preparation".to_owned();
+                if reason.is_none() && cluster_index_applies && source_binding.is_none() {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
                         preparation =
                             match crate::state::enqueue_copy_preparation_for_object_with_viewer(
@@ -4810,17 +4789,14 @@ impl VodServe {
                     None => "this process has no cluster index identity".to_owned(),
                 }
             } else {
-                // The node-local pass builds this index; what its last
-                // attempt found decides the refusal (`local_index_refusal`).
+                // No shared index applies to this rendition; what the last
+                // analysis found decides the refusal (`local_index_refusal`).
                 let (code, reason) = self
                     .shared
                     .local_index_refusal(
                         file.id,
                         &identity,
-                        unavailable_reason.unwrap_or_else(|| {
-                            "shared preparation is disabled; no matching local index exists"
-                                .to_owned()
-                        }),
+                        unavailable_reason.unwrap_or_else(|| "no matching index exists".to_owned()),
                     )
                     .await;
                 return Err(crate::transcode::vod_refusal_error(code, reason));
@@ -5299,7 +5275,6 @@ mod principal_demand_tests {
             block_budget: Duration::from_secs(30),
             materialize_budget: Duration::from_secs(30),
             blocked_get_cap: initial_cap + 7,
-            index_cluster_cache: false,
             hevc_unverified_copy: false,
             live_recovery: true,
             output_preparation: OutputPreparation::Off,

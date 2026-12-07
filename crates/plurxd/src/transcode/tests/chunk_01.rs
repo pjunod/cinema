@@ -2558,7 +2558,6 @@ async fn vod_copy_create_reads_settings_once() {
     store
         .put_settings(&[
             (keys::VOD_PRESENTATION, "1"),
-            (keys::VOD_INDEX_CLUSTER_CACHE, "1"),
             (keys::HEVC_UNVERIFIED_COPY, "1"),
             (keys::VOD_LIVE_RECOVERY, "0"),
         ])
@@ -2573,7 +2572,6 @@ async fn vod_copy_create_reads_settings_once() {
     let reads = sqlite.take_settings_reads();
     assert_eq!(reads.len(), 1, "one settings statement: {reads:?}");
     for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
         keys::HEVC_UNVERIFIED_COPY,
         keys::VOD_LIVE_RECOVERY,
     ] {
@@ -2582,7 +2580,7 @@ async fn vod_copy_create_reads_settings_once() {
             "{key} is in the batch: {reads:?}"
         );
     }
-    assert!(settings.index_cluster_cache && settings.hevc_unverified_copy);
+    assert!(settings.hevc_unverified_copy);
     assert!(!settings.live_recovery);
 }
 

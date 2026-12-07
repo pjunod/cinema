@@ -70,7 +70,6 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // The background work lanes' switches and tunables between passes; the
     // claim, the output drain and every build or publication read the Store.
     ("state.rs", "lane_analysis_retry_policy", 1, true),
-    ("state.rs", "lane_cluster_fragment_index_enabled", 1, true),
     ("state.rs", "lane_subtitle_source_queue_enabled", 1, true),
     ("state.rs", "read_preparation_lanes", 1, true),
     // Live TV loops: whether this node has recording, reminder, library or
@@ -221,12 +220,6 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "state.rs",
-        "lane_cluster_fragment_index_enabled",
-        "state.rs",
-        "background_work_loop_with_ready",
-    ),
-    (
-        "state.rs",
         "lane_subtitle_source_queue_enabled",
         "subtitle_work.rs",
         "work_subtitle_queue",
@@ -321,7 +314,6 @@ const STAYS_CHAINS: &[(&str, &str, &str, &str)] = &[(
 const IDLE_LOOP_READS: &[(&str, &str)] = &[
     ("playback_cache.rs", "ceiling_setting"),
     ("state.rs", "lane_analysis_retry_policy"),
-    ("state.rs", "lane_cluster_fragment_index_enabled"),
     ("state.rs", "lane_subtitle_source_queue_enabled"),
     ("state.rs", "read_preparation_lanes"),
 ];

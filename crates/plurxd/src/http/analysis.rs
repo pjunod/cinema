@@ -11,14 +11,14 @@ use crate::state::AppState;
 
 fn summary_value(
     summary: plurx_core::store::AnalysisStatusSummary,
-    enabled: bool,
+    paused: bool,
     now_ms: i64,
     queue_health: Option<crate::state::AnalysisQueueHealthReport>,
     failed_by_code: Option<[i64; plurx_core::store::ANALYSIS_FAILURE_CODE_SLOTS]>,
 ) -> serde_json::Value {
     serde_json::json!({
         "available": true,
-        "enabled": enabled,
+        "paused": paused,
         "scope": "active_and_recent_terminal",
         "terminal_window": 8192,
         "total": summary.total,
@@ -76,7 +76,7 @@ pub(crate) async fn activity_summary(state: &AppState) -> Result<serde_json::Val
     let metrics = state.store_metrics.snapshot();
     let mut value = summary_value(
         summary,
-        state.jobs.analysis_queue_enabled().await,
+        state.jobs.analysis_paused().await,
         now_ms,
         metrics.queue_health,
         metrics.sample.map(|sample| sample.analysis.failed_by_code),
@@ -100,13 +100,16 @@ pub(crate) async fn activity_summary(state: &AppState) -> Result<serde_json::Val
         &roots,
     );
     // When this node next looks for new files to analyze, by the scheduler's
-    // own rule; `next_ms` is null while the pass is paused.
+    // own rule; `next_ms` is null while Activity has analysis paused, since a
+    // paused group does not look.
     let (every_mins, last) = state.jobs.analysis_discovery().await;
+    let paused = state.jobs.analysis_paused().await;
     let now_secs = now_ms.div_euclid(1000);
     let discovery = serde_json::json!({
         "every_mins": every_mins,
         "last_ms": last.map(|secs| secs.saturating_mul(1000)),
         "next_ms": crate::schedule::next_due(now_secs, last, every_mins)
+            .filter(|_| !paused)
             .map(|secs| secs.saturating_mul(1000)),
     });
     if let Some(object) = value.as_object_mut() {
@@ -326,11 +329,6 @@ pub async fn request(
     let components = components
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
-    if !state.jobs.analysis_queue_enabled().await {
-        return Err(ApiError::Conflict(
-            "analysis queue is paused; enable it in Analysis settings".to_owned(),
-        ));
-    }
     if state.store.get_file(file_id).await?.is_none() {
         return Err(ApiError::NotFound("file"));
     }
@@ -777,13 +775,13 @@ pub async fn jobs(
         now_ms,
     };
     let page = state.store.analysis_history(&query).await?;
-    let enabled = state.jobs.analysis_queue_enabled().await;
+    let paused = state.jobs.analysis_paused().await;
     // Every row here is attributed to a node by id, and an id names no
     // machine. `AdminUser` above is the permission this read needs, so it is
     // passed as the caller's own proof rather than re-derived.
     let hostnames = super::system::node_hostnames(&state, true).await;
     Ok(Json(serde_json::json!({
-        "enabled": enabled,
+        "paused": paused,
         "node_id": state.node_id,
         "node_hostnames": hostnames,
         "now_ms": now_ms,
@@ -1130,11 +1128,6 @@ pub async fn reopen(
             "repair_revision": revision,
             "results": results,
         })));
-    }
-    if !dry_run && !state.jobs.analysis_queue_enabled().await {
-        return Err(ApiError::Conflict(
-            "analysis queue is paused; reopened work would sit unclaimed".to_owned(),
-        ));
     }
     let now_ms = crate::state::clock_ms();
     let summary = state.store.analysis_status_summary().await?;

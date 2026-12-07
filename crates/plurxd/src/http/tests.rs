@@ -9352,51 +9352,46 @@ async fn user_management_lifecycle_and_lockout_guards() {
     assert_eq!(users.as_array().expect("array").len(), 1);
 }
 
-/// One stored content-analysis switch, read one way by Settings, the
-/// Developer card and the serving path. Missing is off for all three: the
-/// card used to report it on while creates answered "shared preparation
-/// is disabled", and Settings reported a hand-written `true` as off while
-/// the queue and the serving path treated it as on.
+/// The shared index cache is always on: Settings and Developer no longer
+/// offer its switch, and the analysis summary reports the one analysis
+/// control there is, Activity's pause of the analysis group (or of all
+/// background work).
 #[tokio::test]
-async fn content_analysis_switch_reads_the_same_in_settings_and_developer() {
+async fn retired_index_cache_switch_leaves_activity_pause_as_the_analysis_control() {
     let (app, state) = test_app_with_state();
     let admin = setup_admin(&app).await;
-    for (stored, expected) in [
-        (None, false),
-        (Some("true"), true),
-        (Some(" On "), true),
-        (Some("1"), true),
-        (Some("off"), false),
-        (Some("0"), false),
-    ] {
-        if let Some(value) = stored {
-            state
-                .store
-                .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, value)
-                .await
-                .expect("store the switch");
-        }
-        let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            settings["vod_index_cluster_cache"],
-            json!(expected),
-            "Settings read {stored:?}"
-        );
-        let (status, readiness) =
-            call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        let card = readiness["items"]
+    let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        settings.get("vod_index_cluster_cache").is_none(),
+        "Settings no longer reports the retired switch"
+    );
+    let (status, readiness) = call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !readiness["items"]
             .as_array()
             .expect("items")
             .iter()
-            .find(|item| item["id"] == "content_analysis_repair")
-            .expect("content analysis card");
-        assert_eq!(
-            card["enabled"],
-            json!(expected),
-            "Developer read {stored:?}"
-        );
+            .any(|item| item["id"] == "content_analysis_repair"),
+        "Developer no longer offers the retired switch"
+    );
+    let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["paused"], json!(false));
+    for (key, value, paused) in [
+        ("jobs.paused.analysis", "true", true),
+        ("jobs.paused.analysis", "false", false),
+        ("jobs.paused.all", "true", true),
+    ] {
+        state
+            .store
+            .put_setting(key, value)
+            .await
+            .expect("pause switch");
+        let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["paused"], json!(paused), "{key}={value}");
     }
 }
 
@@ -9483,7 +9478,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "cluster_transport_recovery",
             "playback_control_protocol_v1",
             "prepared_quality_handoff",
-            "content_analysis_repair",
             "live_hls_recovery",
             "pgs_overlay",
             "subtitle_stored_sources",
@@ -11097,17 +11091,32 @@ async fn activity_names_when_this_node_next_looks_for_new_files() {
         "due now, not later: {next} in {before}..={after}"
     );
 
+    // A stored 0 is no longer a stop: the cadence reads as its floor.
     state
         .store
         .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
         .await
-        .expect("pause the pass");
+        .expect("store a retired zero cadence");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let floored = discovery(&detail);
+    assert_eq!(floored["every_mins"], 15, "{floored}");
+    assert!(floored["next_ms"].is_i64(), "{floored}");
+
+    // Activity's pause is the stop, and a paused group names no next look.
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("pause analysis");
     let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
     let paused = discovery(&detail);
-    assert_eq!(paused["every_mins"], 0);
+    assert_eq!(paused["every_mins"], 15);
     assert!(
         paused["next_ms"].is_null(),
-        "a paused pass names no next time: {paused}"
+        "a paused group names no next time: {paused}"
     );
 }
 
@@ -11173,7 +11182,7 @@ async fn activity_requires_auth_and_reports_idle() {
         detail["clustered"], false,
         "SQLite reports its standalone role"
     );
-    assert_eq!(detail["analysis"]["enabled"], false);
+    assert_eq!(detail["analysis"]["paused"], false);
     assert_eq!(detail["analysis"]["total"], 0);
     assert!(
         detail["sessions"].as_array().is_some_and(Vec::is_empty),
@@ -18588,11 +18597,6 @@ async fn configure_chapter_worker(state: &AppState) {
     use plurx_core::store::keys;
     state
         .store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("put setting");
-    state
-        .store
         .put_setting(keys::ANALYSIS_LEASE_SECS, "15")
         .await
         .expect("put setting");
@@ -18820,7 +18824,7 @@ async fn playback_chapter_probe_fences_replacements_and_confirms_chapterless_sou
 
 #[tokio::test]
 async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
-    let (app, state) = test_state();
+    let (app, _state) = test_state();
     let admin = setup_admin(&app).await;
     let url = "/api/v1/analysis/reconcile";
     assert_eq!(
@@ -18847,25 +18851,6 @@ async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
             .await
             .0,
         StatusCode::UNPROCESSABLE_ENTITY
-    );
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("disable analysis queue");
-    assert_eq!(
-        call(
-            &app,
-            post(
-                url,
-                Some(&admin),
-                json!({"dry_run":false,
-            "candidates":[{"request_id":"x","candidate_id":"a".repeat(64)}]})
-            )
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
     );
 }
 
@@ -18964,11 +18949,6 @@ async fn seeded_write_surface() {
     // synchronous ffprobe repair endpoint below. Keep the media worker
     // preempted so this request remains visibly queued for the status API.
     let _waiting_viewer = state.transcode.test_mark_live_waiting();
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     assert_eq!(
         call(
             &app,
@@ -19007,7 +18987,7 @@ async fn seeded_write_surface() {
     assert!(analysis["next_cursor"].is_null());
     let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
-    assert_eq!(summary["enabled"], true);
+    assert_eq!(summary["paused"], false);
     assert_eq!(summary["queued"], 1);
     assert_eq!(summary["active"], 1);
     assert_eq!(summary["total"], 1);
@@ -19032,7 +19012,7 @@ async fn seeded_write_surface() {
         StatusCode::BAD_REQUEST
     );
     let (_, activity) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
-    assert_eq!(activity["analysis"]["enabled"], true);
+    assert_eq!(activity["analysis"]["paused"], false);
     assert_eq!(activity["analysis"]["queued"], 1);
     assert_eq!(activity["analysis"]["active"], 1);
     assert_eq!(activity["analysis"]["total"], 1);
@@ -19723,11 +19703,6 @@ async fn analysis_job_retry_refuses_a_changed_source_revision() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     let (status, requested) = call(
         &app,
         post(

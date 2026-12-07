@@ -1597,9 +1597,8 @@ function presetOpts(pairs, cur, label){
 }
 function analysisSettingsPanel(settings,snapshot,readiness){
   const card=setCard(`${cardHead("Index analysis","Foreground playback always wins: analysis only runs while the media worker is idle.")}
-      ${togRow("an-enabled","Durable analysis queue and shared index cache","Manual Analyze and Retry actions use the queue; background analysis discovers eligible files on the cadence below. Pausing either keeps completed indexes; titles without one use Live HLS when live recovery is on in Playback.",settings.vod_index_cluster_cache)}
       <div class="setfields">
-        <div><label for="an-every">Background analysis</label><select id="an-every" style="min-width:220px">${presetOpts([["0","Paused"],["15","Every 15 minutes"],["60","Hourly"],["360","Every 6 hours"],["1440","Daily"]],settings.vod_index_mins)}</select></div>
+        <div><label for="an-every">Background analysis</label><select id="an-every" style="min-width:220px">${presetOpts([["15","Every 15 minutes"],["60","Hourly"],["360","Every 6 hours"],["1440","Daily"]],settings.vod_index_mins)}</select></div>
       </div>
       <h2 class="section">Retry policy</h2>
       <div class="setfields">
@@ -1610,7 +1609,7 @@ function analysisSettingsPanel(settings,snapshot,readiness){
       </div>
       <div class="err" id="an-error"></div>
       ${setCardFoot("saveAnalysisSettings")}`);
-  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/activity/analysis" style="text-decoration:none">Analysis queue in Activity</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{enabled:false},"settings")}</div>
+  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/activity/analysis" style="text-decoration:none">Analysis queue in Activity</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{},"settings")}</div>
     ${card}${subtitleBackfillCard(settings,readiness)}
     <div class="card"><h2 class="section" style="margin-top:0">How a file becomes VOD HLS ready</h2>
       <div class="analysis-diag-grid"><b>1 · Verify</b><span>Read and hash the exact source without blocking playback.</span><b>2 · Index</b><span>Build a complete fragment timeline on an eligible media worker.</span><b>3 · Publish</b><span>Store the content-addressed artifact and mark the file VOD HLS ready.</span></div>

@@ -377,9 +377,6 @@ pub struct VodSettings {
     /// Node-wide ceiling on blocked segment GETs, from
     /// `playback.vod_blocked_get_cap`.
     pub blocked_get_cap: usize,
-    /// `playback.vod_index_cluster_cache`: whether a copy rendition may use a
-    /// peer's fragment index. Absent means off.
-    pub index_cluster_cache: bool,
     /// `playback.hevc_unverified_copy`: whether an HEVC copy that drops its
     /// in-band parameter sets may skip the per-node configuration proof.
     /// Absent means off; a failed read fails the whole snapshot, so this
@@ -1612,11 +1609,6 @@ struct Shared {
     ordinary_collector_required: AtomicBool,
     #[cfg(target_os = "linux")]
     ordinary_collector_draining: AtomicBool,
-    /// Files a start was refused `vod_index_pending` for, newest first, for
-    /// the node-local fragment-index pass to examine before its round-robin
-    /// backlog ([`VodServe::local_index_demand`]). Bounded: it is a priority
-    /// hint, and a refused start asks again.
-    local_index_demand: StdMutex<VecDeque<i64>>,
     resume_predictions: vod_startup_prediction::ResumePredictions,
     /// Startup-discovered obsolete encoded generations. The directory remains
     /// present until its exact plan row is deleted, so cancellation or Store
@@ -1970,27 +1962,6 @@ impl VodServe {
             #[cfg(target_os = "linux")]
             ordinary_finalizer: None,
         }
-    }
-
-    /// Files whose start was refused `vod_index_pending`, newest first.
-    pub(crate) fn local_index_demand(&self) -> Vec<i64> {
-        self.shared
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    /// The local index pass has examined `file_id`; it no longer jumps the
-    /// queue unless another start is refused for it.
-    pub(crate) fn settle_local_index_demand(&self, file_id: i64) {
-        self.shared
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|demanded| *demanded != file_id);
     }
 }
 
