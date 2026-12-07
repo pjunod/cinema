@@ -165,6 +165,28 @@ test("the settings clamp only counts the interval PAGE_TIMER owns", () => {
   assert.equal(page.window.__plurxSettingsScanCaptureTick, true);
 });
 
+test("the Analysis alias retains one canonical Activity page poll", () => {
+  const page = fakePage("#/analysis");
+  const harness = install(page);
+  page.location.hash = "#/activity";
+  let observed = 0;
+  const owned = harness.schedule(() => { observed += 1; }, 3000);
+  const unrelated = harness.schedule(() => {}, 3000);
+  page.PAGE_TIMER = owned;
+  harness.adopt();
+
+  page.tick(unrelated);
+  assert.ok(page.isScheduled(unrelated));
+  assert.equal(page.window.__plurxActivityCaptureTick, false);
+  page.tick(owned);
+  harness.sync();
+  assert.equal(observed, 1);
+  assert.equal(page.isScheduled(owned), false);
+  assert.equal(page.PAGE_TIMER, null);
+  assert.equal(page.window.__plurxActivityCaptureTick, true);
+  assert.equal(page.window.__plurxGlobalActivityCaptureTick, false);
+});
+
 test("the DOM baseline preserves file mounts across scanner-assigned IDs", () => {
   const match = SOURCE.match(/DOM_JS = """([\s\S]*?)"""/);
   assert.ok(match, "scripts/ui-baseline no longer defines DOM_JS");
