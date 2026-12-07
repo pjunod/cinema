@@ -215,8 +215,10 @@ pub(super) async fn establish<T: QueueSql>(
 /// capacity claim does; nothing reads further back. One claim deletes at
 /// most 256 older attempts, so a request with a long backlog sheds it over
 /// several claims instead of in one large replicated apply. The DELETE runs
-/// only when this claim took the request, and it reads and deletes only that
-/// request's rows (the `(request_id, claim_epoch)` key).
+/// only while this node holds the request at the fence this claim set, so a
+/// repeated claim body sheds up to 256 more; the current attempt has the
+/// highest epoch and is always kept. It reads and deletes only that request's
+/// rows (the `(request_id, claim_epoch)` key).
 pub(super) const COMPACT_ATTEMPTS_SQL: &str = "DELETE FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') AND claim_epoch IN (SELECT claim_epoch FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') ORDER BY claim_epoch DESC LIMIT 256 OFFSET 64) AND EXISTS(SELECT 1 FROM analysis_requests WHERE request_id=json_extract($1,'$.request_id') AND owner_node_id=json_extract($1,'$.node_id') AND fence=json_extract($1,'$.expected_fence')+1 AND state='running')";
 
 /// The permit is installed, consumed by the guarded request CAS, and cleared

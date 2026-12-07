@@ -177,6 +177,33 @@ fn assert_apply_plans(conn: &Connection, stats: &str) {
         );
     }
 
+    // A published fragment's command settles its request only when the head
+    // for that generation exists: each probe seeks the head by its key.
+    let publish = trigger_statements(conn, "background_job_publish_fragment_command");
+    let probes: Vec<_> = publish
+        .iter()
+        .filter(|statement| {
+            statement.contains("FROM cluster_fragment_index_heads")
+                && statement.contains("WHERE generation_cache_key =")
+        })
+        .collect();
+    assert!(
+        probes.len() >= 2,
+        "the publish command probes heads by generation:\n{publish:#?}"
+    );
+    for statement in probes {
+        let detail = plan(conn, statement);
+        assert!(
+            detail.contains("cluster_fragment_index_heads_generation (generation_cache_key=?)"),
+            "{stats}: publish command does not seek heads by generation:\n{detail}"
+        );
+        assert_no(
+            &detail,
+            &format!("{stats}: publish command"),
+            &["SCAN cluster_fragment_index_heads", "AUTOMATIC"],
+        );
+    }
+
     // Stale stored tracks: the track table drives, each file by primary key.
     let tracks = plan(
         conn,
