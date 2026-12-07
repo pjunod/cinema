@@ -165,6 +165,35 @@ test("the settings clamp only counts the interval PAGE_TIMER owns", () => {
   assert.equal(page.window.__plurxSettingsScanCaptureTick, true);
 });
 
+test("the DOM baseline preserves file mounts across scanner-assigned IDs", () => {
+  const match = SOURCE.match(/DOM_JS = """([\s\S]*?)"""/);
+  assert.ok(match, "scripts/ui-baseline no longer defines DOM_JS");
+  const describe = new Function("document", `return (${match[1]})(["#app"]);`);
+  const element = (tagName, id, attributes = {}, names = [], children = []) =>
+    ({ tagName, id, children, childNodes: [],
+      classList: Object.assign(names, { contains: (name) => names.includes(name) }),
+      hasAttribute: (name) => Object.hasOwn(attributes, name),
+      getAttribute: (name) => attributes[name] ?? null,
+      getAttributeNames: () => Object.keys(attributes) });
+  const capture = (id) => {
+    const root = element("DIV", "app", {}, [], [
+      element("DD", `picture-${id}`, { "data-picture-row": `${id}` }),
+      element("DIV", `prep-file-${id}`, {}, ["prep-status"]),
+      element("DD", "picture-19", { "data-picture-row": "20" }),
+      element("DIV", "prep-file-19"),
+    ]);
+    return describe({ querySelector: () => root });
+  };
+  assert.deepEqual(capture(2), capture(173));
+  assert.deepEqual(capture(2), {
+    "^ > div#app": 1,
+    "div#app > dd#picture-<id>": 1,
+    "div#app > div#prep-file-<id>.prep-status": 1,
+    "div#app > dd#picture-19": 1,
+    "div#app > div#prep-file-19": 1,
+  });
+});
+
 test("the focus baseline keeps the quality control stable as video evidence arrives", () => {
   const match = SOURCE.match(/FOCUS_JS = """([\s\S]+?)"""/);
   assert.ok(match, "scripts/ui-baseline no longer defines FOCUS_JS");

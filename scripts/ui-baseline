@@ -376,7 +376,17 @@ DOM_JS = """
   const desc = (el) => {
     const tag = el.tagName.toLowerCase();
     let s = tag;
-    if (el.id) s += "#" + el.id;
+    // These file-specific mounts include a scanner-assigned ID. Keep the
+    // mount's identity and structure portable across scan orders.
+    if (tag === "dd" && /^picture-[0-9]+$/.test(el.id)
+        && el.id === "picture-" + el.getAttribute("data-picture-row")) {
+      s += "#picture-<id>";
+    } else if (tag === "div" && /^prep-file-[0-9]+$/.test(el.id)
+               && el.classList.contains("prep-status")) {
+      s += "#prep-file-<id>";
+    } else if (el.id) {
+      s += "#" + el.id;
+    }
     // Array.from(): classList is a DOMTokenList, and SVG elements carry one
     // too (their `className` is an SVGAnimatedString and would stringify to
     // "[object SVGAnimatedString]").
