@@ -130,7 +130,9 @@ BUILD_SPECS = {
     # no native recipe changes.
     # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
     # browser journey to the browser recipe; no native recipe changes.
-    'Makefile': 'ff39b9838f1225baa6b0a7e3de8fd4a6c1665a299cfdfb303bd1dd3b470778a7',
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    'Makefile': 'd70c28079dbcc3659fbc3928d896504f04ec64aa241c51d8c2e4121fc352b550',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

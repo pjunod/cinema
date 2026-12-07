@@ -45,7 +45,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # library-channel-stage-browser-check target.
 # PR #2318 adds the Marquee registry and contrast Node tests to
 # web-unit-check and the Marquee browser journey to the browser recipe.
-MAKEFILE_SHA256 = 'ff39b9838f1225baa6b0a7e3de8fd4a6c1665a299cfdfb303bd1dd3b470778a7'
+# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
+MAKEFILE_SHA256 = 'd70c28079dbcc3659fbc3928d896504f04ec64aa241c51d8c2e4121fc352b550'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
