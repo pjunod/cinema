@@ -431,9 +431,9 @@ mod tests {
     /// Parks a copy of this test binary when the stand-in tests launch it
     /// with `PLURX_PARKED_STAND_IN`: an executable that genuinely runs from
     /// the runtime tree on every platform (a copied system binary is refused
-    /// by macOS code signing).
+    /// by macOS code signing). In an ordinary test run it returns at once,
+    /// so it needs no ignore entry.
     #[test]
-    #[ignore = "launched only as a stand-in media tool"]
     fn parked_stand_in() {
         if std::env::var_os("PLURX_PARKED_STAND_IN").is_some() {
             std::thread::sleep(Duration::from_secs(60));
@@ -478,11 +478,7 @@ mod tests {
             reason = "fixture media tool that outlived its daemon; killed and reaped below"
         )]
         let mut survivor = std::process::Command::new(&tool)
-            .args([
-                "--exact",
-                "launch_lock::tests::parked_stand_in",
-                "--ignored",
-            ])
+            .args(["--exact", "launch_lock::tests::parked_stand_in"])
             .env("PLURX_PARKED_STAND_IN", "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
