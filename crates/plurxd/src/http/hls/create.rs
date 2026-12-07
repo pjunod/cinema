@@ -5313,16 +5313,24 @@ async fn record_channel_session_recipe(
         )
         .await
         .map_err(|error| match stage {
-            RecipeStage::Purpose => session_store_error("recording the channel session purpose", error),
-            RecipeStage::Sealed => session_store_error("binding the sealed channel session recipe", error),
+            RecipeStage::Purpose => {
+                session_store_error("recording the channel session purpose", error)
+            }
+            RecipeStage::Sealed => {
+                session_store_error("binding the sealed channel session recipe", error)
+            }
         })?;
     if recorded {
         return Ok(());
     }
     Err(ApiError::ServiceUnavailable(
         match stage {
-            RecipeStage::Purpose => "the channel session purpose could not be recorded; retry shortly",
-            RecipeStage::Sealed => "the sealed channel session recipe could not be bound; retry shortly",
+            RecipeStage::Purpose => {
+                "the channel session purpose could not be recorded; retry shortly"
+            }
+            RecipeStage::Sealed => {
+                "the sealed channel session recipe could not be bound; retry shortly"
+            }
         }
         .to_owned(),
     ))
@@ -6362,8 +6370,15 @@ async fn create_with_purpose_attempt(
     };
     let mut recipe_json = serde_json::to_string(&remote_request)?;
     if library_channel.is_some() {
-        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json, RecipeStage::Purpose)
-            .await?;
+        record_channel_session_recipe(
+            &state,
+            user.id,
+            &request_claim_id,
+            &incarnation_id,
+            &recipe_json,
+            RecipeStage::Purpose,
+        )
+        .await?;
     }
     let placement_deadline = crate::media_pool::create_stage_deadline(START_DEADLINE);
 
@@ -7495,8 +7510,15 @@ async fn create_with_purpose_attempt(
     // the purpose was first recorded, and activation admits a channel session
     // only against the exact recipe bound to its claim, so bind the sealed one.
     if library_channel.is_some() {
-        record_channel_session_recipe(&state, user.id, &request_claim_id, &incarnation_id, &recipe_json, RecipeStage::Sealed)
-            .await?;
+        record_channel_session_recipe(
+            &state,
+            user.id,
+            &request_claim_id,
+            &incarnation_id,
+            &recipe_json,
+            RecipeStage::Sealed,
+        )
+        .await?;
     }
     let activation_now_ms = unix_ms();
     let activation = MediaSessionActivation {

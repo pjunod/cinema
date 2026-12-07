@@ -179,7 +179,10 @@ async fn a_rebound_channel_recipe_replaces_the_pre_seal_one() {
             store.adopt_adaptive_winner(&adoption).await.is_err(),
             "the pre-seal recipe is not authority for the sealed session"
         );
-        assert!(record(sealed, 10_004).await, "the same attempt rebinds its sealed recipe");
+        assert!(
+            record(sealed, 10_004).await,
+            "the same attempt rebinds its sealed recipe"
+        );
         assert!(matches!(
             store
                 .adopt_adaptive_winner(&adoption)

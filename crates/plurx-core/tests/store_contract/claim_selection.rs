@@ -818,12 +818,17 @@ async fn a_channel_session_activates_only_against_its_rebound_sealed_recipe() {
             let attempt = attempt.clone();
             async move {
                 store
-                    .record_library_channel_session_recipe(&principal, "tune", &attempt, recipe, now_ms)
+                    .record_library_channel_session_recipe(
+                        &principal, "tune", &attempt, recipe, now_ms,
+                    )
                     .await
                     .unwrap_or_else(|error| panic!("{backend}: record recipe: {error}"))
             }
         };
-        assert!(record(pre_seal, 1_000).await, "{backend}: the purpose before placement");
+        assert!(
+            record(pre_seal, 1_000).await,
+            "{backend}: the purpose before placement"
+        );
         assert!(store
             .assign_media_session_request_owner(&principal, "tune", &attempt, "node-a", 1_000)
             .await
@@ -855,7 +860,10 @@ async fn a_channel_session_activates_only_against_its_rebound_sealed_recipe() {
                 .is_none(),
             "{backend}: the pre-seal recipe is not authority for the sealed session"
         );
-        assert!(record(sealed, 1_200).await, "{backend}: the same attempt rebinds its sealed recipe");
+        assert!(
+            record(sealed, 1_200).await,
+            "{backend}: the same attempt rebinds its sealed recipe"
+        );
         assert!(
             store
                 .activate_media_session(&activation(1_300))
