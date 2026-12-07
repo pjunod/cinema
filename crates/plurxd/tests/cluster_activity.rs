@@ -430,11 +430,12 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
         daemon.assert_running("waiting for readiness");
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            // The startup listener reports this exact answer before the
-            // application router is installed. Busy CI runners can still be
-            // completing runtime probes after the ordinary harness deadline.
+            // A recent startup response allows the app time to acquire serving
+            // authority after the startup listener hands off to the router.
             if deadline == ordinary_deadline
-                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+                && last_starting.is_some_and(|at| {
+                    ordinary_deadline.saturating_duration_since(at) <= Duration::from_secs(5)
+                })
             {
                 deadline = started + Duration::from_secs(120);
                 continue;
@@ -460,24 +461,20 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
                     return;
                 }
                 let body = body.trim();
-                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
-                    .then(Instant::now);
+                if status == StatusCode::SERVICE_UNAVAILABLE && body == "starting" {
+                    last_starting = Some(Instant::now());
+                }
                 last = format!("{status} {body}");
             }
             Ok(Err(error)) => {
-                last_starting = None;
                 last = format!("readiness request failed: {error}");
             }
             Err(_) if remaining >= probe_timeout => {
-                last_starting = None;
                 last = "readiness request timed out".to_owned();
             }
             // The harness cut this probe short to meet its own deadline.
             // A fresh startup answer may still justify the one grace period.
             Err(_) => {}
-        }
-        if deadline != ordinary_deadline && last_starting.is_none() {
-            deadline = ordinary_deadline;
         }
         tokio::time::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
@@ -2608,6 +2605,48 @@ async fn create_and_measure(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn wait_for_idle_create_resources(client: &reqwest::Client, base: &str, token: &str) {
+    // DELETE settles the viewer, but its bounded cleanup owner may still be
+    // reaping the process. The next measured request needs the real ledger.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = client
+            .get(format!("{base}/api/v1/system"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("read node-local resource ownership");
+        let status = response.status();
+        let ownership = if status.is_success() {
+            let system = response
+                .json::<Value>()
+                .await
+                .expect("system resource JSON");
+            system["resource_ownership"].clone()
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            Value::Null
+        };
+        let accounting = &ownership["accounting"];
+        if [
+            "unknown_peak_producers",
+            "unknown_task_peak_producers",
+            "active_bounded_producers",
+        ]
+        .iter()
+        .all(|name| accounting[*name].as_u64() == Some(0))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "measured session producers did not release: {ownership}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn wait_for_library_file(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -2918,25 +2957,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "an Auto encode runs an encoder: {encode}"
     );
     measured.push(("Auto encode, VOD", line));
-    let (rolling, line) = create_and_measure(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        unindexed_file,
-        json!({"playback_id":"create-path-rolling","copy":true}),
-    )
-    .await;
-    assert_ne!(
-        rolling["vod"], true,
-        "an index miss falls back to rolling: {rolling}"
-    );
-    assert!(
-        line.phases.contains("rolling:"),
-        "the index-miss create did not take the rolling fallback: {line:?}"
-    );
-    measured.push(("index miss, rolling copy", line));
-    // The fifth shape is the one a current client sends: capabilities (v2)
+    // A current client sends capabilities (v2)
     // and an intent envelope. The intent adds the selection write, which
     // since D3c rides in the claim's transaction (no write of its own).
     // Since #1802 display-aware Auto is always on, so this create builds its
@@ -2984,6 +3005,53 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "caps-v2 Auto must resolve the ingress catalog once: {line:?}"
     );
     measured.push(("caps-v2 Auto, intent", line));
+
+    // Rolling-copy planning reserves an unknown native producer peak. End the
+    // preceding viewers before measuring it so they cannot consume that slot.
+    // The release requests happen outside the measured create windows.
+    for playback in [first, reopen, encode, with_intent] {
+        let session = playback["session_id"]
+            .as_str()
+            .expect("measured session ID");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = client
+                .delete(format!("{b_base}/api/v1/hls/{session}"))
+                .send()
+                .await
+                .expect("release measured session");
+            let status = response.status();
+            if status == StatusCode::NO_CONTENT {
+                break;
+            }
+            assert!(
+                status == StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline,
+                "release of a measured session failed: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    wait_for_idle_create_resources(&client, &b_base, &token).await;
+
+    let (rolling, line) = create_and_measure(
+        &client,
+        &mut node_b,
+        &b_base,
+        &token,
+        unindexed_file,
+        json!({"playback_id":"create-path-rolling","copy":true}),
+    )
+    .await;
+    assert_ne!(
+        rolling["vod"], true,
+        "an index miss falls back to rolling: {rolling}"
+    );
+    assert!(
+        line.phases.contains("rolling:"),
+        "the index-miss create did not take the rolling fallback: {line:?}"
+    );
+    measured.push(("index miss, rolling copy", line));
 
     let table = measured
         .iter()
@@ -3060,8 +3128,8 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         ("first play, VOD index", (21, 1, 6)),
         ("reopen, new position", (30, 1, 8)),
         ("Auto encode, VOD", (17, 1, 7)),
-        ("index miss, rolling copy", (18, 1, 8)),
         ("caps-v2 Auto, intent", (19, 1, 7)),
+        ("index miss, rolling copy", (18, 1, 8)),
     ];
     let observed = measured
         .iter()
@@ -3188,6 +3256,24 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             ],
         ),
         (
+            "caps-v2 Auto, intent",
+            &[
+                ("activate_media_session", (2, 0, 1)),
+                ("assign_media_session_request_owner", (0, 0, 1)),
+                // The claim's one transaction carries the ask (D3c); its
+                // second authority read is the recorded row.
+                ("claim_media_session_request", (2, 0, 1)),
+                ("get_file_probe_json", (1, 0, 0)),
+                ("local_playback_planning_snapshot", (0, 1, 0)),
+                ("media_session_route_for_playback", (1, 0, 0)),
+                ("publish_media_session_activation", (2, 0, 1)),
+                ("register_foreground_source", (0, 0, 1)),
+                ("session_layout", (8, 0, 0)),
+                ("settle_media_session_activation", (1, 0, 2)),
+                ("timeline_annotation_set", (2, 0, 0)),
+            ],
+        ),
+        (
             "index miss, rolling copy",
             &[
                 ("activate_media_session", (2, 0, 1)),
@@ -3204,24 +3290,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("session_layout", (7, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("suspend_playback_analysis_interest", (0, 0, 1)),
-            ],
-        ),
-        (
-            "caps-v2 Auto, intent",
-            &[
-                ("activate_media_session", (2, 0, 1)),
-                ("assign_media_session_request_owner", (0, 0, 1)),
-                // The claim's one transaction carries the ask (D3c); its
-                // second authority read is the recorded row.
-                ("claim_media_session_request", (2, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("media_session_route_for_playback", (1, 0, 0)),
-                ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
-                ("session_layout", (8, 0, 0)),
-                ("settle_media_session_activation", (1, 0, 2)),
-                ("timeline_annotation_set", (2, 0, 0)),
             ],
         ),
     ];
