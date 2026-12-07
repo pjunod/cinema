@@ -889,7 +889,8 @@ impl TranscodeManager {
     ) -> TranscodeOptions {
         let audio = retained.cloned().or_else(|| {
             claim.map(|claim| {
-                plurx_core::playback::audio::resolve_audio(
+                plurx_core::playback::audio::resolve_program_audio(
+                    &file.audio_streams,
                     options
                         .audio_index
                         .and_then(|index| {
@@ -2478,7 +2479,7 @@ impl TranscodeManager {
                     u64::try_from(RollingScratchSizing::session_ceiling(Self::ahead_limits_from(&settings)))
                         .unwrap_or(0),
                 )
-                .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(opts.audio.as_ref().and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
                 .with_unprocessed_projection()
                 .with_expected_layout(expected_layout.cloned())
             )),
@@ -3957,7 +3958,7 @@ impl TranscodeManager {
                 )
                 .with_writer_layout()
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
-                .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(audio_delivery.and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
                 .with_eac3_channels(split_eac3_channels)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {

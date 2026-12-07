@@ -696,6 +696,7 @@ mod tests {
             audio_delivery: plurx_core::playback::audio::AudioDelivery {
                 action: plurx_core::playback::audio::AudioAction::None,
                 downmix: None,
+                source_index: None,
                 reason: "no_audio".into(),
             },
             subtitle_burn: None,

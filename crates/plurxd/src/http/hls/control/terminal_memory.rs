@@ -167,6 +167,7 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         video: _,
         audio: _,
         audio_sinks: _,
+        audio_sink_version: _,
         hls_audio_sample_entries: _,
         hls_audio_sinks: _,
         containers: _,

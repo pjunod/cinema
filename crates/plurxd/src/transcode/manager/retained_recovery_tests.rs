@@ -99,6 +99,7 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
             sample_rate: 48_000,
         },
         downmix: None,
+        source_index: None,
         reason: String::new(),
     });
     assert!(may_start_native_fel(&eac3));

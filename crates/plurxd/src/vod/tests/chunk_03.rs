@@ -5782,6 +5782,7 @@ fn silent_copy_plan_ends_at_indexed_video_despite_later_container_end() {
 
     recipe.audio_index = Some(0);
     recipe.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+        source_index: None,
         action: plurx_core::playback::audio::AudioAction::None,
         downmix: None,
         reason: "silent copy fixture".into(),

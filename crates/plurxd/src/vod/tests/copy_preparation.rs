@@ -350,6 +350,7 @@ async fn prepared_copy_consumer(control: u8) {
     let intent = CopyOutputIntent {
         target_node_id: "test-local".into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
         audio_delivery: plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None, downmix: None, reason: "no_audio".into(),
         }, aac: true, preserve_dolby_vision: false, convert_dolby_vision: false,
         hdr10_requested: false, grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: true, profile: None,
@@ -640,6 +641,7 @@ async fn d2_queue_copy_row_with_id(
     let intent = CopyOutputIntent {
         target_node_id: target.into(), audio_index: None, audio_offset_ms: 0, audio_claim: None,
         audio_delivery: plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None, downmix: None, reason: "no_audio".into(),
         }, aac: true, preserve_dolby_vision: false, convert_dolby_vision: false,
         hdr10_requested: false, grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: true, profile: None,
@@ -987,7 +989,7 @@ async fn a_30_gib_copy_is_claimed_and_reserved_beside_retained_output() {
             codec: "aac".into(), channels: 2, layout: None, bitrate_kbps: 256,
             sample_rate: plurx_core::playback::audio::AUDIO_SAMPLE_RATE,
         },
-        downmix: None, reason: "encode".into(),
+        downmix: None, source_index: None, reason: "encode".into(),
     };
     assert_eq!(super::retained::copy_added_audio_bytes(&encoded, Some(8_000)), Some(256_000));
     assert_eq!(super::retained::copy_output_cap(file.size, None, &encoded), None);

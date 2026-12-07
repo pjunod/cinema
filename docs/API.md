@@ -2049,9 +2049,13 @@ qualification; the design is
   `intent.selection.quality = {"mode":"auto","candidate_id":…}`. A typed
   recovery names its
   predecessor with `previous_session_id` and `reopen_reason`, one of `stall`,
-  `link`, `encode`, `decode`, `hold` or `authority` (`ReopenReason`,
+  `link`, `encode`, `decode`, `hold`, `authority` or `route` (`ReopenReason`,
   `crates/plurxd/src/transcode/session_request.rs`; an unknown value is
-  refused). `stall` is the legacy untyped reopen. For the other five the
+  refused). `stall` is the legacy untyped reopen. `route` replaces the session
+  because the client's audio output route changed: its `caps` carry the new
+  audio claim, it keeps position and track, it is not a failure cause, and
+  like every activation it takes the playback pointer only from the exact
+  predecessor it names, so a stale route reopen is refused. For the other five the
   server tries to authenticate the cause against the incumbent candidate
   (`authenticate_cause`, `crates/plurxd/src/http/hls/candidate_recovery.rs`):
   `link` needs a fresh negative link proof for that incumbent, `encode` live

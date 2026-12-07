@@ -314,6 +314,7 @@ mod tests {
                 sinks: vec![],
             },
             audio_delivery: crate::playback::audio::AudioDelivery {
+                source_index: None,
                 action: crate::playback::audio::AudioAction::None,
                 downmix: None,
                 reason: "no_audio".into(),
@@ -501,6 +502,7 @@ mod tests {
                 sinks: vec![],
             }),
             audio_delivery: crate::playback::audio::AudioDelivery {
+                source_index: None,
                 action: crate::playback::audio::AudioAction::None,
                 downmix: None,
                 reason: "no_audio".into(),

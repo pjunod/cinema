@@ -1945,6 +1945,7 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
         sinks: ["aac", "mp3"]
             .into_iter()
             .map(|codec| plurx_core::playback::audio::AudioSink {
+                evidence: None,
                 codec: codec.into(),
                 max_channels: 2,
                 passthrough: false,

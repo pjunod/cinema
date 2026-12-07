@@ -556,7 +556,7 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<crate::media_pool::QualityCatalogRequest> {
-        use plurx_core::playback::audio::{resolve_audio, AudioClaim, AudioRoute};
+        use plurx_core::playback::audio::{AudioClaim, AudioRoute};
         Self::processed_catalog_destination(snapshot, query)?;
         let claim = AudioClaim::from_caps(&query.caps).ok()??;
         if !claim.valid_snapshot()
@@ -584,7 +584,8 @@ impl TranscodeManager {
                     .find(|stream| stream.index == index)
             },
         );
-        let mut audio = resolve_audio(
+        let mut audio = plurx_core::playback::audio::resolve_program_audio(
+            &snapshot.file.audio_streams,
             selected,
             &claim.profile(),
             AudioRoute::EncodedVod,
@@ -893,7 +894,8 @@ impl TranscodeManager {
                 CandidateRoute::Encode => plurx_core::playback::audio::AudioRoute::EncodedVod,
                 CandidateRoute::Original => return None,
             };
-            resolved.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
+            resolved.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected,
                 &claim.profile(),
                 route,
@@ -1151,7 +1153,8 @@ impl TranscodeManager {
                                 .find(|stream| stream.index == index)
                         },
                     );
-                    plurx_core::playback::audio::resolve_audio(
+                    plurx_core::playback::audio::resolve_program_audio(
+                        &file.audio_streams,
                         selected,
                         &claim.profile(),
                         claim.muxed_copy_route(),
@@ -1653,7 +1656,8 @@ impl TranscodeManager {
                             CandidateRoute::Remux => claim.muxed_copy_route(),
                             _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
                         };
-                        plurx_core::playback::audio::resolve_audio(
+                        plurx_core::playback::audio::resolve_program_audio(
+                            &file.audio_streams,
                             selected,
                             &claim.profile(),
                             route,
@@ -2917,6 +2921,10 @@ mod snapshot_catalog_regression {
         file.dolby_vision.el_present = Some(true);
         file.dolby_vision.rpu_present = Some(true);
         file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 1,
             codec: "aac".into(),
             channels: Some(2),
@@ -3511,6 +3519,7 @@ mod snapshot_catalog_regression {
             Pipeline::Cpu,
         );
         let audio = AudioDelivery {
+            source_index: None,
             action: AudioAction::None,
             downmix: None,
             reason: "no audio".into(),
@@ -3874,6 +3883,10 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 2,
             codec: "eac3".into(),
             channels: Some(6),
@@ -3896,6 +3909,7 @@ mod snapshot_catalog_regression {
             audio_claim: AudioClaim::from_caps(&caps).expect("claim"),
             caps,
             audio_delivery: Some(AudioDelivery {
+                source_index: None,
                 action: AudioAction::Copy {
                     codec: "eac3".into(),
                     channels: 6,
@@ -4048,6 +4062,10 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 0,
             codec: "ac3".into(),
             channels: Some(6),
@@ -5680,6 +5698,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                         sinks: vec![],
                     }),
                     audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                        source_index: None,
                         action: plurx_core::playback::audio::AudioAction::None,
                         downmix: None,
                         reason: "no_audio".into(),
@@ -6039,6 +6058,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 audio_offset_ms: queued.audio_offset_ms,
                 audio_claim: queued.audio_claim.clone().expect("actual claim"),
                 audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                    source_index: None,
                     action: plurx_core::playback::audio::AudioAction::None,
                     downmix: None,
                     reason: "metadata has no audio stream".into(),
@@ -6157,6 +6177,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         });
         let mut wrong_delivery = queued.clone();
         wrong_delivery.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "x".repeat(257),

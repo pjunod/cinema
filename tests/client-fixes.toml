@@ -4876,14 +4876,17 @@ test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTelemetryT
 test_anchor = "fun decoderFailureRejectsTheCandidateLocallyOnceWithoutServerAcknowledgement()"
 
 # S-09 route sink claims (claude-opus-5-5). Device-route acceptance (M3/M5)
-# remains separate physical evidence.
+# remains separate physical evidence. E-7C1CCB6AAD (PR #2289) keeps the
+# route-following claim and drops the HDMI passthrough guess: tvOS cannot see
+# whether a receiver decodes, so the claim now reports decode evidence only
+# and the renamed test asserts that.
 [[fixes]]
 id = "apple.audio-route-sink-claim"
 commits = ["fa43eab6a0f30a178d1ed112d8c9af6333691eda"]
 source = "clients/apple/Sources/Caps.swift"
 source_anchor = "static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim]"
 test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "testAudioSinkClaimFollowsTheRouteAndPassesThroughOnlyToAMultichannelReceiver"
+test_anchor = "testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough"
 
 [[fixes]]
 id = "android.audio-route-sink-claim"

@@ -1176,7 +1176,7 @@ struct LiveTvStreamInfoPanel: View {
             PlaybackInfoFact(id: "reason", label: "Reason", value: picture.reason, group: "Server work"),
             PlaybackInfoFact(id: "method", label: "Method", value: plan?.playbackMethod ?? "Not reported", group: "Server work"),
             PlaybackInfoFact(id: "status", label: "Server state", value: status?.state ?? "Not reported", note: playbackInfoExplanation("status"), group: "Server work"),
-            PlaybackInfoFact(id: "device_audio", label: "Device audio output", value: "Not reported", note: "Track metadata does not confirm speaker or HDMI output."),
+            PlaybackInfoFact(id: "device_audio", label: "Device audio output", value: AudioRouteFacts.current().displayText, note: playbackInfoExplanation("device_audio")),
             PlaybackInfoFact(id: "decode_audio", label: "Stream audio track", value: plan?.audioDescription ?? "Not reported", note: playbackInfoExplanation("decode_audio")),
             PlaybackInfoFact(id: "subtitles", label: "Subtitles", value: player.captionStatus, note: "Selected stream track; does not confirm rendered caption text."),
             PlaybackInfoFact(id: "player_state", label: "Player state", value: player.playerState),

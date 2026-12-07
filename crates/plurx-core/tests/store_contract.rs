@@ -40187,6 +40187,7 @@ async fn offline_audio_snapshot_survives_claim_and_server_policy_retry() {
     for_each_backend(|store, backend| async move {
         let (user_id, file_id) = seed_file(&store, "offline-audio-snapshot").await;
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode { codec: "aac".into(), channels: 6, layout: Some("5.1".into()), bitrate_kbps: 320, sample_rate: 48_000 },
             downmix: None, reason: "accepted audio route".into(),
         };

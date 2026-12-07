@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 import support
+from plurx_player.audio_route import NO_ROUTE, Route
 from plurx_player.caps import control_capabilities, device_caps
 from plurx_player.trust import TrustStore, ensure_trusted
 
@@ -37,6 +38,28 @@ class CapsTests(unittest.TestCase):
         self.assertLessEqual(set(self.caps["client"]), rust_fields(CAPS_RS, "ClientInfo"))
         for sink in self.caps["audio_sinks"]:
             self.assertLessEqual(set(sink), rust_fields(AUDIO_RS, "AudioSink"))
+            self.assertEqual(set(sink["evidence"]), rust_fields(AUDIO_RS, "AudioSinkEvidence"))
+
+    def test_audio_sinks_are_the_versioned_evidence_claim(self):
+        # caps.rs validate_audio_sinks: every sink carries evidence under
+        # version 2, legacy passthrough equals the evidence, objects need a
+        # codec that carries them; hls_audio_sinks must carry none.
+        proved = Route("receiver", 8, ("TrueHD", "DTS", "AC3"),
+                       (("truehd", 192000), ("dts", 48000), ("ac3", 48000)))
+        for label, caps in [("plain", device_caps("t")),
+                            ("scoped, no route", device_caps("t", split_truehd=True, route=NO_ROUTE)),
+                            ("scoped, receiver", device_caps("t", split_truehd=True, route=proved))]:
+            with self.subTest(label):
+                self.assertEqual(caps["audio_sink_version"], 2)
+                for sink in caps["audio_sinks"]:
+                    self.assertEqual(sink["evidence"], {"decode": True, "offload": False,
+                                                        "passthrough": sink["passthrough"], "objects": False})
+                for sink in caps.get("hls_audio_sinks", []):
+                    self.assertNotIn("evidence", sink)
+        scoped = device_caps("t", split_truehd=True, route=proved)
+        self.assertEqual({s["codec"] for s in scoped["audio_sinks"] if s["evidence"]["passthrough"]},
+                         {"truehd", "dts", "ac3"})
+        self.assertTrue(scoped["hls_audio_sinks"])
 
     def test_unqualified_renderer_negotiates_server_conversion(self):
         caps = device_caps("0.5.0")
