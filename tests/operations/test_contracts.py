@@ -4726,7 +4726,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(preflight.index('Restore attributable main Python successes'),
                         preflight.index('Publish preflight attempt-start journal'))
         self.assertLess(preflight.index('Publish preflight attempt-start journal'),
-                        preflight.index('Audit corrective-history evidence'))
+                        preflight.index('Check validation catalog and static contracts'))
 
     def test_workflow_cancellation_preserves_qualification_and_python_receipts(self):
         workflow = read(".forgejo/workflows/ci.yml")
@@ -5043,7 +5043,7 @@ assert.equal(context.ACT_TIMER, null);
                 budget = {"ci": 30, "effort-ci": 30, "main-fast-lane": 30}[workflow]
                 self.assertIn(f"timeout-minutes: {budget}", preflight)
                 for command in (
-                    "make history-check",
+                    *(() if workflow == "main-fast-lane" else ("make history-check",)),
                     "make validation-lint",
                     "python3 -m validation.python_unit_receipts run"
                     if workflow == "effort-ci" else

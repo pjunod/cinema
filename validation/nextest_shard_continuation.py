@@ -142,11 +142,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # prints one report frame per batch from the executors' checked results; validation/fanout/**
 # joins every crate's key. Without the variable every command, filter, image and bound is
 # unchanged, and a fan-out log still yields exactly its report frames.
-# The merged workflow selects cluster support explicitly where defined and runs
-# the merge-base diagnostic on the checkout filesystem for resource custody.
-# The receipt reader strips the mirror guard before hashing the workflow.
+# The effort's archive and merge-base jobs select cluster support explicitly.
+# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
+# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
+# the container overlay that resource custody refuses; its nextest command, filters, image
+# and bounds are unchanged.
+# main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
+# and its comments leave the job (paperwork, scripts/land and main's landing check run the
+# audit now); every compile and test command, image and resource bound is unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
+ '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
  '.github/workflows/rust-units.yml': 'f541f4ba1a3fee7841734996b20cd30442758e41632b8fcb0d57f78f08e81acd',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
