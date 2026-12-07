@@ -212,7 +212,7 @@ test("an opened analysis job shows its index diagnostics from the job detail", (
   const job = {id: "job-copper", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "source_unavailable", failed_attempts: 1, created_at_ms: 1};
   const index_diagnostic = {selected_stream: 0, expectation_provenance: "container_duration", expected_ms: 5400000, covered_ms: 1260000,
     output_bytes: 182000, elapsed_ms: 41000, budget_ms: 600000, exit_category: "source_io", stderr_tail: ["read error <at> 0x3a1f"]};
-  h.run(`ACTIVITY_DATA.jobDetail.set('job-copper', {at: Date.now(), detail: ${j({job, attempts: [], index_diagnostic})}})`);
+  h.run(`ACTIVITY_DATA.jobDetail.set('job-copper', {at: Date.now(), detail: ${j({job: {...job, index_diagnostic}, attempts: []})}})`);
   h.run("ACTIVITY_UI.open.add('diag:job-copper')");
   const html = h.run(`activityJobDetailHtml(${j(job)})`);
   assert.match(html, /Index diagnostics/);

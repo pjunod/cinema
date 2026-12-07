@@ -257,10 +257,10 @@ function busyCluster({unanswered=false,arrive={}}={}){
     const now=Date.now(),job=jobs().find(j=>j.id===id);
     if(!job)return {status:404,json:{error:"no such job"}};
     const waiters=id==="job-nightferry"?[{consumer_kind:"playback",state:"waiting"}]:[];
-    // The admin detail carries the decoded diagnostic of an index build's last attempt.
+    // The admin detail carries the decoded diagnostic of an index build's last attempt, inside the job.
     const index_diagnostic=id==="job-copper"?{selected_stream:0,expectation_provenance:"container_duration",expected_ms:5400000,covered_ms:1260000,output_bytes:182000,elapsed_ms:41000,budget_ms:600000,exit_category:"source_io",
       stderr_tail:["[matroska] read error at 0x3a1f0000","Error reading /srv/media/movies/Copper Coast.mkv: Input/output error"]}:null;
-    return {json:{job,attempts:jobAttempts(id,now),waiters,index_diagnostic}};
+    return {json:{job:{...job,index_diagnostic},attempts:jobAttempts(id,now),waiters}};
   }
 
   // ---- starts ---------------------------------------------------------------------

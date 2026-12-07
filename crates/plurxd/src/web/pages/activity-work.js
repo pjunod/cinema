@@ -243,7 +243,7 @@ function activityWorkTilesHtml(o){
   // Churn is the selected group's own when the server counts it per group.
   const one=group==="all"?null:gs[0],ch=one?one.churn:o&&o.churn,win=ch&&ch.window_ms?Math.round(ch.window_ms/60000):5;
   const pace=gs.find(g=>g.pace_window_ms),paceMin=pace?Math.round(pace.pace_window_ms/60000):15;
-  return `<div class="act-tiles" data-key="tiles">${tile("Running",o?String(sum("running")):"—",activityClustered(d)?`on ${actPlural(nodes.size,"node")}`:"on this server")}${tile("Queued",o?actNum(sum("queued")):"—",oldest?`oldest ${actSpan(Date.now()-oldest)}`:gs.length===1&&activityPaceText(gs[0])||"")}${tile("Blocked",o?String(sum("blocked")):"—","can’t start as things are",sum("blocked")?"warn":"")}${tile("Failed",o?actNum(sum("failed_24h")):"—",`last 24 h · ${actPlural(causes.length,"cause")}`,sum("failed_24h")?"bad":"")}${tile(`Churn · ${win} min`,ch?String(ch.retries+ch.yields+ch.lost_leases):"—",ch?`${actPlural(ch.retries,"retry","retries")} · ${actPlural(ch.yields,"yield")} · ${actPlural(ch.lost_leases,"lost lease")}`:one&&o?"not counted for this group":"")}</div>
+  return `<div class="act-tiles" data-key="tiles">${tile("Running",o?String(sum("running")):"—",activityClustered(d)?`on ${actPlural(nodes.size,"node")}`:"on this server")}${tile("Queued",o?actNum(sum("queued")):"—",oldest?`oldest ${actSpan(Date.now()-oldest)}`:gs.length===1&&activityPaceText(gs[0])||"")}${tile("Blocked",o?String(sum("blocked")):"—","can’t start as things are",sum("blocked")?"warn":"")}${tile("Failed",o?actNum(sum("failed_24h")):"—",`last 24 h · ${actPlural(causes.length,"cause")} across all kept failures`,sum("failed_24h")?"bad":"")}${tile(`Churn · ${win} min`,ch?String(ch.retries+ch.yields+ch.lost_leases):"—",ch?`${actPlural(ch.retries,"retry","retries")} · ${actPlural(ch.yields,"yield")} · ${actPlural(ch.lost_leases,"lost lease")}`:one&&o?"not counted for this group":"")}</div>
     <p class="muted act-def" data-key="tiles-def">Pace is jobs finished in the last ${paceMin} minutes; time left is the queued work that can start, at that pace, and is not given while a group is paused. Churn is work that had to start again in the last ${win} minutes: retries, hand-backs and lost leases.</p>`;
 }
 function activitySlotsText(){
@@ -530,7 +530,9 @@ function activityJobDetailHtml(j){
   const history=actSection("History",detail?actPlural(hist.length,"attempt"):(cached&&cached.error?"unavailable":"loading…"),[["Node","14%"],["Outcome","16%"],["Reason","36%"],["Started","18%","mono"],["Elapsed","16%","mono"]],hist,cached&&cached.error?`Could not load: ${cached.error}`:"No attempts yet.");
   const note=[activityJobNote(job),yields&&!charged?"A yield hands work back without counting as a failure.":job.state==="failed"&&job.error_code&&!activityRetryCovered(job)?analysisErrorInfo(job.error_code).next:""].filter(Boolean).join(" ");
   // An index build's own diagnostics come with the job detail the row reads.
-  const diag=detail&&detail.index_diagnostic?activityIndexDiagnosticHtml(detail.index_diagnostic,"diag:"+job.id):"";
+  // The admin detail carries the decoded diagnostic inside the job object.
+  const idx=detail&&detail.job&&detail.job.index_diagnostic;
+  const diag=idx?activityIndexDiagnosticHtml(idx,"diag:"+job.id):"";
   return actBox(facts+stage+extras+history+diag+actFoot(note,activityJobActions(job,true)));
 }
 // What some kinds of work are doing, in words, while they run or after they stop.
