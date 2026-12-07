@@ -89,16 +89,22 @@ test("Retry all counts what it would retry and is absent at zero", () => {
   assert.equal((attention.match(/Retry all/g) || []).length, 1);
 });
 
-test("Retry all keeps asking while the server says there is more", async () => {
-  let n = 0;
-  const h = load({}, {api: async (url) => {
+test("Retry all keeps asking from the server's cursor while it says there is more, even past a page of skips", async () => {
+  const bodies = [];
+  const h = load({}, {api: async (url, opts) => {
     if (url !== "/cluster/jobs/retry-cause") return {};
-    n++;
-    return n < 3 ? {retried: 500, existing: 0, skipped: 0, more: true} : {retried: 12, existing: 1, skipped: 0, more: false};
+    bodies.push(opts.body);
+    const n = bodies.length;
+    if (n === 1) return {retried: 0, existing: 0, skipped: 500, more: true, cursor: "c1"};
+    if (n === 2) return {retried: 500, existing: 0, skipped: 0, more: true, cursor: "c2"};
+    return {retried: 12, existing: 1, skipped: 0, more: false, cursor: null};
   }});
   await h.run("activityRetryCause('analysis', 'source_unavailable')");
-  assert.equal(n, 3);
-  assert.ok(h.toasts.some((t) => /Retried 1,012 failed jobs; 1 already had a retry/.test(t)), `toasts: ${h.toasts}`);
+  assert.equal(bodies.length, 3, "a page of skips does not stop the loop");
+  assert.equal(bodies[0].cursor, undefined, "the first call starts from the beginning");
+  assert.equal(bodies[1].cursor, "c1");
+  assert.equal(bodies[2].cursor, "c2");
+  assert.ok(h.toasts.some((t) => /Retried 512 failed jobs; 1 already had a retry; 500 skipped/.test(t)), `toasts: ${h.toasts}`);
 });
 
 test("a failed job with a retry says Retrying or Fixed by retry, and offers no second Retry", () => {

@@ -270,16 +270,17 @@ function activitySetGroupState(group,target){
   });
 }
 // "Retry all" acts on every failure of the cause that has no retry yet. One
-// request retries a bounded number; while the server says `more`, ask again.
+// request acts on a bounded number; while the server says `more`, ask again
+// from its cursor, so failures it skipped never hold back the ones behind.
 function activityRetryCause(group,code,node=null){
   const epoch=ACTIVITY_EPOCH;
   return activityAct(`cause:${group}:${code}`,"Retry requested",async()=>{
-    let retried=0,existing=0,skipped=0,last=null,calls=0;
+    let retried=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
     for(;calls<40&&epoch===ACTIVITY_EPOCH;calls++){
-      last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{})}});
-      const r=Number(last&&last.retried)||0,e=Number(last&&last.existing)||0;
-      retried+=r;existing+=e;skipped+=Number(last&&last.skipped)||0;
-      if(!last||!last.more||!(r+e)){calls++;break;}
+      last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{}),...(cursor?{cursor}:{})}});
+      retried+=Number(last&&last.retried)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
+      cursor=last&&last.cursor||null;
+      if(!last||!last.more||!cursor){calls++;break;}
     }
     // One answer carries the server's own note; several are summed.
     if(!last||calls<=1)return last;
