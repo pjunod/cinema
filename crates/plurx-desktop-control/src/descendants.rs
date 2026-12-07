@@ -834,12 +834,19 @@ mod tests {
     #[test]
     fn processes_running_from_the_runtime_are_named() {
         let (fixture, pids) = daemon("sleep 60 & echo $!", 1);
-        let running = crate::process::executables_by_pid().expect("scan");
-        let (pid, exe) = running
-            .iter()
-            .find(|(pid, _)| *pid == pids[0])
-            .cloned()
-            .expect("the scan sees a live child");
+        // `$!` is printed as soon as the shell forks, so the child may still
+        // be the shell until it execs `sleep`: scan until it is.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (running, pid, exe) = loop {
+            let running = crate::process::executables_by_pid().expect("scan");
+            let child = running.iter().find(|(pid, _)| *pid == pids[0]).cloned();
+            let exec_done = facts(pids[0]).is_some_and(|facts| facts.name == "sleep");
+            if let Some((pid, exe)) = child.filter(|_| exec_done) {
+                break (running, pid, exe);
+            }
+            assert!(Instant::now() < deadline, "the child never ran sleep");
+            std::thread::sleep(POLL);
+        };
         let root = exe.parent().expect("bin").to_path_buf();
         let named = under(running, &root, std::process::id());
         assert!(
