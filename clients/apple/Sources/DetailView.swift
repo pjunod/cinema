@@ -1451,7 +1451,7 @@ struct DetailView: View {
                             Text(file.videoCodec == nil ? "Media metadata has not been read yet." : "Media metadata available.").font(.callout)
                         }
                         FactRowsView(rows: facts.filter { $0.label == "File" })
-                        if file.available == false { Text("This file is unavailable. Choose another version or check its library location.").foregroundStyle(Palette.accent) }
+                        if file.available == false { Text(Self.unavailableFileNotice).foregroundStyle(Palette.accent) }
                     }
                     .padding(.vertical, 8)
                 }
@@ -3377,6 +3377,11 @@ struct EpisodePlayAttempt {
     }
 }
 
+extension DetailView {
+    /// Said wherever a chosen file cannot be played, on every layout.
+    static let unavailableFileNotice = "This file is unavailable. Choose another version or check its library location."
+}
+
 #if os(tvOS)
 // MARK: - Marquee (tv-detail.html; focus map on MarqueeTVDetailLayout)
 
@@ -3553,7 +3558,8 @@ extension DetailView {
     func marqueePhoneContent(_ detail: ItemDetail) -> some View {
         let item = detail.item
         let files = detail.files ?? []
-        let file = files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: item.watch?.positionMs ?? 0)
+        // The same file choice as the calm page, including its last resort.
+        let file = files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: item.watch?.positionMs ?? 0) ?? files.first
         let resume = item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
         let duration = file?.durationMs ?? item.runtimeMs ?? 0
         let canResume = resume > 3000
@@ -3609,6 +3615,13 @@ extension DetailView {
                     .accessibilityLabel(canResume ? "Resume from \(formatTime(resume))" : "Play")
                     .accessibilityIdentifier("marquee-primary-play")
                     .remoteControl("detail:play", label: canResume ? "Resume" : "Play", activate: action)
+                } else if let file, file.available == false {
+                    // Where Play would be, so the viewer is told before anything else.
+                    Text(Self.unavailableFileNotice)
+                        .font(.callout)
+                        .foregroundStyle(Palette.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("marquee-file-unavailable")
                 }
                 mobileSecondaryActions(detail, file: file, durationMs: duration, canResume: canResume)
                 listButtons(item)
@@ -3634,6 +3647,16 @@ extension DetailView {
                         if let outlook = pictureOutlook(for: file) {
                             PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
                                            openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
+                        // The calm page's Preparation and Diagnostics rows.
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Preparation").font(.caption).foregroundStyle(Palette.muted)
+                            Text(file.preparationSummary).font(.callout)
+                            if let reason = file.vodIndexRefusal { Text(reason).font(.caption).foregroundStyle(Palette.muted) }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Diagnostics").font(.caption).foregroundStyle(Palette.muted)
+                            Text(file.videoCodec == nil ? "Media metadata has not been read yet." : "Media metadata available.").font(.callout)
                         }
                     }
                 }
