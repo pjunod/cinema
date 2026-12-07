@@ -171,13 +171,11 @@ struct MarqueePlaybackMethodBadge: View {
     }
 }
 
-#if os(tvOS)
-
 // MARK: - Geometry probe (tests)
 
-/// Lets a test read where Marquee's own views land in the window when they
-/// are rendered inside the real shell (the native TabView hosts each tab in
-/// its own controller, so SwiftUI's `.global` space is not the window's).
+/// Lets a test read whether, and where, Marquee's own views land in the window
+/// when they are rendered inside the real shell (the native TabView hosts each
+/// tab in its own controller, so SwiftUI's `.global` space is not the window's).
 /// Nil in the app: `marqueeProbe` then adds nothing to the view tree.
 final class MarqueeFrameProbe {
     private final class Box { weak var view: UIView? }
@@ -240,6 +238,8 @@ private struct MarqueeProbeModifier: ViewModifier {
 extension View {
     func marqueeProbe(_ name: String?) -> some View { modifier(MarqueeProbeModifier(name: name)) }
 }
+
+#if os(tvOS)
 
 // MARK: - Player header scrim (tv-player.html)
 

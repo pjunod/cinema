@@ -3585,6 +3585,15 @@ extension DetailView {
 // MARK: - Marquee iPhone item page (phone-detail.html)
 
 extension DetailView {
+    /// The file the Marquee phone page shows and plays: the same choice as
+    /// the calm page, including its last resort, the first file.
+    static func marqueePhoneFile(in detail: ItemDetail, selectedID: Int?) -> MediaFile? {
+        let files = detail.files ?? []
+        return files.first(where: { $0.id == selectedID })
+            ?? playbackFile(in: detail, positionMs: detail.item.watch?.positionMs ?? 0)
+            ?? files.first
+    }
+
     /// The TV hierarchy in one column: artwork, title, one metadata line,
     /// pills, a full-width accent Resume, the other actions, the track
     /// choices, the synopsis, then media facts. Every control is the one the
@@ -3592,8 +3601,7 @@ extension DetailView {
     func marqueePhoneContent(_ detail: ItemDetail) -> some View {
         let item = detail.item
         let files = detail.files ?? []
-        // The same file choice as the calm page, including its last resort.
-        let file = files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: item.watch?.positionMs ?? 0) ?? files.first
+        let file = Self.marqueePhoneFile(in: detail, selectedID: selectedMediaFileID)
         let resume = item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
         let duration = file?.durationMs ?? item.runtimeMs ?? 0
         let canResume = resume > 3000
@@ -3656,6 +3664,7 @@ extension DetailView {
                         .foregroundStyle(Palette.accent)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("marquee-file-unavailable")
+                        .marqueeProbe("marquee-file-unavailable")
                 }
                 mobileSecondaryActions(detail, file: file, durationMs: duration, canResume: canResume)
                 listButtons(item)
