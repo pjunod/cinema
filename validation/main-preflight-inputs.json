@@ -3091,6 +3091,7 @@
     {
       "id_prefix": "operations:test_vendor_audit_lock.",
       "inputs": [
+        "Cargo.lock",
         "scripts/vendor-audit-lock",
         "spikes/hiqlite-m0/Cargo.lock",
         "validation/dolby-vision-registry-provenance.lock",

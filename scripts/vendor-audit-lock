@@ -159,17 +159,19 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    # The spike also patches Dolby Vision from a local path. Start with its
-    # registry identity so merging the spike drops the duplicate path package.
+    # Start with the registry identity that the spike now resolves by path.
+    # The merge drops that duplicate path package and preserves checksums
+    # for advisory scanning.
     root = Path(__file__).resolve().parents[1]
+    # Advisory evidence is separate from the Dolby decoder build inputs.
     dolby_registry = root / "validation/dolby-vision-registry-provenance.lock"
-    additional_registry = [args.registry_evidence] + [
-        root / f"vendor/{name}/registry-provenance.lock"
-        for name in ("gemm-common", "ksni", "openraft")
-    ]
     registry_evidence = merge_package_inventories(
         dolby_registry.read_text(encoding="utf-8"),
-        [path.read_text(encoding="utf-8") for path in additional_registry],
+        [
+            args.registry_evidence.read_text(encoding="utf-8"),
+            *((root / f"vendor/{name}/registry-provenance.lock").read_text(encoding="utf-8")
+              for name in ("gemm-common", "ksni", "openraft")),
+        ],
     )
     output = synthesize(
         args.root.read_text(encoding="utf-8"), registry_evidence
