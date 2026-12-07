@@ -10,8 +10,13 @@
 //!   cluster-wide; this gauge is one node's share of it.
 //! - `plurx_plex_source_decisions_total{result}`: Plex's answers to a
 //!   Start's playback decision.
-//! - `plurx_plex_source_refusals_total{code}`: typed refusals a Plex
-//!   decision or Start answered a viewer with.
+//! - `plurx_plex_source_refusals_total{surface,code}`: typed refusals a
+//!   Plex decision or Start (`playback`), or a viewer's catalogue read of a
+//!   Plex import (`browse`), answered a viewer with.
+//! - `plurx_plex_source_viewer_reads_total{result}`: catalogue reads
+//!   (a page, an image, an item, a library list) viewers' own tokens asked
+//!   to make of a Plex server (T4c), `admitted` within the server's
+//!   per-second budget (after waiting up to a second) or `throttled`.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,16 +69,44 @@ const REFUSALS: [&str; 18] = [
     "sharing_metadata_capacity",
     "other",
 ];
-static REFUSAL_COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+/// Where a refusal was answered: a decision or Start, or a catalogue read.
+const SURFACES: [&str; 2] = ["playback", "browse"];
+static REFUSAL_COUNTS: [[AtomicU64; 18]; 2] = [const { [const { AtomicU64::new(0) }; 18] }; 2];
 
-/// Count the refusal a Plex decision or Start answered with.
-pub(crate) fn refused(error: &ApiError) {
-    let code = error.code().unwrap_or("other");
+fn count_refusal(surface: usize, code: &str) {
     let index = REFUSALS
         .iter()
         .position(|c| *c == code)
         .unwrap_or(REFUSALS.len() - 1);
-    REFUSAL_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    REFUSAL_COUNTS[surface][index].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count the refusal a Plex decision or Start answered with.
+pub(crate) fn refused(error: &ApiError) {
+    count_refusal(0, error.code().unwrap_or("other"));
+}
+
+/// Count a viewer's catalogue read of a Plex import refused for their own
+/// Plex account or the server's viewer budget (T4c). Other failures are
+/// the Source's, counted by `requests_total`.
+pub(crate) fn browse_refused(error: &crate::sharing_client::PeerError) {
+    use crate::sharing_client::PeerError;
+    match error {
+        PeerError::ViewerAccount(refusal) => {
+            count_refusal(1, refusal.answer().code().unwrap_or("other"));
+        }
+        PeerError::Busy { .. } => count_refusal(1, "sharing_metadata_capacity"),
+        _ => {}
+    }
+}
+
+/// Viewer-token requests, admitted or throttled by the server's budget.
+const VIEWER_READS: [&str; 2] = ["admitted", "throttled"];
+static VIEWER_READ_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Count one viewer-token request against a server's budget.
+pub(crate) fn viewer_read(admitted: bool) {
+    VIEWER_READ_COUNTS[usize::from(!admitted)].fetch_add(1, Ordering::Relaxed);
 }
 
 const ACCOUNTS: [(TokenSource, &str); 3] = [
@@ -118,14 +151,27 @@ pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
         );
     }
     out.push_str(
-        "# HELP plurx_plex_source_refusals_total Typed refusals this node's Plex decisions and Starts answered viewers with, by code.\n\
+        "# HELP plurx_plex_source_refusals_total Typed refusals this node answered viewers with for Plex imports, by surface (playback: a decision or Start; browse: a catalogue read) and code.\n\
          # TYPE plurx_plex_source_refusals_total counter\n",
     );
-    for (index, code) in REFUSALS.iter().enumerate() {
+    for (surface, label) in SURFACES.iter().enumerate() {
+        for (index, code) in REFUSALS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "plurx_plex_source_refusals_total{{surface=\"{label}\",code=\"{code}\"}} {}",
+                REFUSAL_COUNTS[surface][index].load(Ordering::Relaxed)
+            );
+        }
+    }
+    out.push_str(
+        "# HELP plurx_plex_source_viewer_reads_total Catalogue reads viewers' own Plex tokens asked to make of a Plex server from this node, admitted within the server's per-second budget or throttled past it.\n\
+         # TYPE plurx_plex_source_viewer_reads_total counter\n",
+    );
+    for (index, result) in VIEWER_READS.iter().enumerate() {
         let _ = writeln!(
             out,
-            "plurx_plex_source_refusals_total{{code=\"{code}\"}} {}",
-            REFUSAL_COUNTS[index].load(Ordering::Relaxed)
+            "plurx_plex_source_viewer_reads_total{{result=\"{result}\"}} {}",
+            VIEWER_READ_COUNTS[index].load(Ordering::Relaxed)
         );
     }
     out
@@ -138,6 +184,7 @@ mod tests {
     #[test]
     fn every_series_renders_each_closed_label_once_and_nothing_else() {
         decided(Decision::RemoteNotAllowed);
+        viewer_read(false);
         refused(&ApiError::typed(
             axum::http::StatusCode::CONFLICT,
             "sharing_plex_token_rejected",
@@ -148,6 +195,10 @@ mod tests {
             "some_future_code",
             "x",
         ));
+        browse_refused(&crate::sharing_client::PeerError::ViewerAccount(
+            crate::plex_source::account::ViewerAccountRefusal::LinkRequired,
+        ));
+        browse_refused(&crate::sharing_client::PeerError::Unavailable);
         let text = prometheus(&Default::default());
         let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         let mut names: Vec<&str> = samples
@@ -161,7 +212,11 @@ mod tests {
         let requests = plurx_plex::metrics::requests().len();
         assert_eq!(
             total,
-            requests + ACCOUNTS.len() + DECISIONS.len() + REFUSALS.len()
+            requests
+                + ACCOUNTS.len()
+                + DECISIONS.len()
+                + SURFACES.len() * REFUSALS.len()
+                + VIEWER_READS.len()
         );
         assert!(!text.contains("some_future_code"));
         assert!(text.contains("endpoint=\"pms_segment\",outcome=\"cancelled\"}"));
@@ -175,9 +230,19 @@ mod tests {
         };
         assert!(value("plurx_plex_source_decisions_total{result=\"remote_not_allowed\"}") >= 1);
         assert!(
-            value("plurx_plex_source_refusals_total{code=\"sharing_plex_token_rejected\"}") >= 1
+            value(
+                "plurx_plex_source_refusals_total{surface=\"playback\",code=\"sharing_plex_token_rejected\"}"
+            ) >= 1
         );
-        assert!(value("plurx_plex_source_refusals_total{code=\"other\"}") >= 1);
+        assert!(
+            value("plurx_plex_source_refusals_total{surface=\"playback\",code=\"other\"}") >= 1
+        );
+        assert!(
+            value(
+                "plurx_plex_source_refusals_total{surface=\"browse\",code=\"sharing_plex_viewer_link_required\"}"
+            ) >= 1
+        );
+        assert!(value("plurx_plex_source_viewer_reads_total{result=\"throttled\"}") >= 1);
         assert_eq!(value("plurx_plex_source_sessions{account=\"viewer\"}"), 0);
         // No label names anything outside its closed set.
         for line in &samples {

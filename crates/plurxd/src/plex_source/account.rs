@@ -1,6 +1,6 @@
-//! The account a Plex playback plays as (T4b; T4 design §2, review
-//! amendments 3, 5 and 7; owner decisions D1–D3, asks A-2B136608 and
-//! A-0D767D4F).
+//! The account a Plex playback or catalogue read uses (T4b and T4c; T4
+//! design §2, review amendments 3, 5, 7 and 9; owner decisions D1–D3, asks
+//! A-2B136608 and A-0D767D4F).
 //!
 //! `choose` runs once per Start, after the viewer is admitted and the
 //! Start's request is claimed (an exact retry replays without asking
@@ -12,21 +12,28 @@
 //!    the import's own token. plex.tv is not asked. Without that account's
 //!    link the import's token plays for nobody (`sharing_plex_token_rejected`,
 //!    rules 1 and 4).
-//! 2. A shared server plays for nobody else until T4c
-//!    (`sharing_plex_viewer_link_required`, whose sentence says so).
-//! 3. The viewer's own link lists the owned server with a token:
-//!    [`TokenSource::Viewer`], that token. A plex.tv 401 refuses with
-//!    `sharing_plex_viewer_relink_required` (no fallback, A-0D767D4F); an
-//!    unreachable plex.tv with `sharing_plex_account_unavailable`.
-//! 4. Otherwise (no link, or a link Plex does not list the server for):
-//!    [`TokenSource::Admin`], the import's token (A-2B136608), while the
-//!    importing account is still linked.
+//! 2. The viewer's own link lists the server with a token:
+//!    [`TokenSource::Viewer`], that token, on an owned or a shared server. A
+//!    plex.tv 401 refuses with `sharing_plex_viewer_relink_required` (no
+//!    fallback, A-0D767D4F); an unreachable plex.tv with
+//!    `sharing_plex_account_unavailable`.
+//! 3. Otherwise (no link, or a link Plex does not list the server for): on
+//!    an owned server [`TokenSource::Admin`], the import's token
+//!    (A-2B136608), while the importing account is still linked; on a
+//!    shared server nobody but the importer may use the import's token (D1),
+//!    so `sharing_plex_viewer_link_required`.
 //!
 //! A viewer's token is then proven on the item itself ([`confirm`]): an item
 //! the viewer's share does not show refuses finally
 //! (`sharing_plex_viewer_not_permitted`, never the admin's view), and a
 //! token the server rejects is fetched again once if it was reused; a fresh
 //! one rejected is final (`sharing_plex_viewer_token_rejected`).
+//!
+//! Catalogue reads ([`catalogue`]) follow the same rules on a shared server:
+//! a linked viewer the server is shared with reads with their own server
+//! token, so Plex's own share filters decide what they see; anyone else is
+//! refused with the same codes, never shown the importer's view (PF-21).
+//! Owned servers keep reading with the import's token for every viewer.
 
 use axum::http::StatusCode;
 use plurx_plex::{PlexToken, PmsError};
@@ -256,10 +263,7 @@ pub(crate) async fn choose(
             false,
         ));
     }
-    if record.owner_kind != plurx_core::plex_source::PlexOwnerKind::Owned {
-        // Shared servers for linked viewers are T4c.
-        return Err(super::playback::viewer_link_required());
-    }
+    let owned = record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned;
     match state
         .plex_accounts
         .server_access(user, &record.client_identifier)
@@ -283,6 +287,11 @@ pub(crate) async fn choose(
             },
             fresh,
         )),
+        // On a shared server the import's token is the importing account's
+        // own share: nobody else plays with it (D1).
+        Ok((ServerAccess::NotLinked | ServerAccess::NotListed, _)) if !owned => {
+            Err(super::playback::viewer_link_required())
+        }
         // A viewer Plex does not know plays under the administrator's
         // account on an owned server (A-2B136608), while it is linked.
         Ok((ServerAccess::NotLinked | ServerAccess::NotListed, _)) => {
@@ -317,7 +326,21 @@ pub(crate) async fn confirm(
     viewer_admin: bool,
     rating_key: &str,
 ) -> Result<PlayingAccount, ApiError> {
-    let (mut account, mut fresh) = choose(state, reader, user, viewer_admin).await?;
+    let chosen = choose(state, reader, user, viewer_admin).await?;
+    prove(state, reader, user, viewer_admin, chosen, rating_key).await
+}
+
+/// The second half of [`confirm`], for a caller that chose the account
+/// first (the decision chooses before it reads the item with the import's
+/// token, so its refusals never depend on what the import sees).
+pub(crate) async fn prove(
+    state: &AppState,
+    reader: &PlexReader<'_>,
+    user: i64,
+    viewer_admin: bool,
+    (mut account, mut fresh): (PlayingAccount, bool),
+    rating_key: &str,
+) -> Result<PlayingAccount, ApiError> {
     if account.source != TokenSource::Viewer {
         return Ok(account);
     }
@@ -330,10 +353,11 @@ pub(crate) async fn confirm(
                 if fresh {
                     return Err(viewer_token_rejected());
                 }
+                // plex.tv no longer listing the server refuses within this
+                // Start, never moving to the administrator's account: on a
+                // shared server `choose` itself asks for a link.
                 let (again, _) = choose(state, reader, user, viewer_admin).await?;
                 if again.source != TokenSource::Viewer {
-                    // plex.tv no longer lists the server: refused within
-                    // this Start, never moved to the administrator's account.
                     return Err(not_permitted());
                 }
                 // Read after the eviction (here, or by a request that
@@ -345,10 +369,12 @@ pub(crate) async fn confirm(
                 tracing::warn!(target: "plurx::sharing", import = %reader.record().import_id,
                     %error, "Plex item read under a viewer's account failed");
                 return Err(match error {
+                    // The Plex server itself answered busy (this check is
+                    // not charged to the viewer budget).
                     PmsError::Status(429 | 503) => refusal(
                         StatusCode::TOO_MANY_REQUESTS,
                         "sharing_start_capacity",
-                        "This Plex server is already playing as much as it may",
+                        "This Plex server is busy. Try again shortly",
                     ),
                     _ => start_unavailable(),
                 });
@@ -357,9 +383,240 @@ pub(crate) async fn confirm(
     }
 }
 
+/// Why a viewer's own Plex account cannot read a shared server's
+/// catalogue. Carried by [`crate::sharing_client::PeerError::ViewerAccount`]
+/// and answered with the decision's and Start's codes: all 409 but plex.tv
+/// being unreachable, never 401/403 (A-C7792419).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewerAccountRefusal {
+    /// No link, or a link whose resources do not list the server.
+    LinkRequired,
+    /// plex.tv rejected the viewer's link (review-t5 decision 3).
+    RelinkRequired,
+    /// The server rejected the viewer's server token just fetched from
+    /// plex.tv, which still lists the server (amendment 5).
+    TokenRejected,
+    /// plex.tv could not be asked.
+    Unavailable,
+}
+
+impl ViewerAccountRefusal {
+    pub(crate) fn answer(self) -> ApiError {
+        match self {
+            ViewerAccountRefusal::LinkRequired => super::playback::viewer_link_required(),
+            ViewerAccountRefusal::RelinkRequired => relink_required(),
+            ViewerAccountRefusal::TokenRejected => viewer_token_rejected(),
+            ViewerAccountRefusal::Unavailable => account_unavailable(),
+        }
+    }
+
+    /// The closed word a log line names it by.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            ViewerAccountRefusal::LinkRequired => "viewer_link_required",
+            ViewerAccountRefusal::RelinkRequired => "viewer_relink_required",
+            ViewerAccountRefusal::TokenRejected => "viewer_token_rejected",
+            ViewerAccountRefusal::Unavailable => "viewer_account_unavailable",
+        }
+    }
+}
+
+/// The token a catalogue read uses for one viewer (T4c, amendment 9).
+pub(crate) enum CatalogueAccount {
+    /// The import's own token: an owned server for every viewer, and a
+    /// shared server for the account that imported it.
+    Import,
+    /// A shared server read by a linked viewer it is shared with, with
+    /// their own server token. `fresh` says plex.tv was asked for it now.
+    Viewer {
+        account_uuid: String,
+        token: PlexToken,
+        fresh: bool,
+    },
+}
+
+/// Which token `user` reads the import `record` with. Plex's own share
+/// filters then decide what a viewer sees on a shared server; nobody but
+/// its importer ever reads a shared server with the import's token (D1,
+/// PF-21).
+pub(crate) async fn catalogue(
+    state: &AppState,
+    record: &plurx_core::plex_source::PlexImportRecord,
+    user: i64,
+) -> Result<CatalogueAccount, ViewerAccountRefusal> {
+    if record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned
+        || user == record.linked_user_id
+    {
+        return Ok(CatalogueAccount::Import);
+    }
+    match state
+        .plex_accounts
+        .server_access(user, &record.client_identifier)
+        .await
+    {
+        Ok((
+            ServerAccess::Listed {
+                account_uuid,
+                token,
+            },
+            fresh,
+        )) => Ok(CatalogueAccount::Viewer {
+            account_uuid,
+            token,
+            fresh,
+        }),
+        Ok((ServerAccess::NotLinked | ServerAccess::NotListed, _)) => {
+            Err(ViewerAccountRefusal::LinkRequired)
+        }
+        Err(PlexServersError::Rejected) => Err(ViewerAccountRefusal::RelinkRequired),
+        Err(PlexServersError::Unreachable | PlexServersError::Store) => {
+            Err(ViewerAccountRefusal::Unavailable)
+        }
+    }
+}
+
+/// What a viewer's library list shows of one Plex import (T4c, PF-21).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LibraryAccess {
+    /// Every assigned library, as listed today: an owned server, the
+    /// importer, or an answer this list could not get (browsing then
+    /// answers why).
+    Assigned,
+    /// Only the assigned libraries whose sections the viewer's own token
+    /// lists on a shared server.
+    Only(std::collections::BTreeSet<String>),
+    /// A shared server and no link it is shared with: the rows carry the
+    /// `account_link_required` availability, and nothing is read.
+    LinkRequired,
+}
+
+/// How long one import's check may run in all, in the background past the
+/// list's own deadline, so its answer still fills the caches for the next.
+const LIBRARY_ACCESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long a library list waits, in all, on plex.tv and its shared Plex
+/// servers: rows of an import not answered by then list as assigned
+/// (`unverified`), and browsing answers why.
+const LIBRARY_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`library_access`] for each of `imports`, run at once under one
+/// [`LIBRARY_LIST_DEADLINE`]. A check still running then is left to finish
+/// in the background, filling the viewer's account and section caches, so
+/// the next list answers from them.
+pub(crate) async fn library_accesses(
+    state: &AppState,
+    imports: Vec<plurx_core::sharing::StoredImport>,
+    user: i64,
+) -> Vec<LibraryAccess> {
+    let checks = imports.into_iter().map(|import| {
+        let state = state.clone();
+        async move { library_access(&state, &import, user).await }
+    });
+    settle_by(
+        tokio::time::Instant::now() + LIBRARY_LIST_DEADLINE,
+        checks,
+        || LibraryAccess::Assigned,
+    )
+    .await
+}
+
+/// Run every check at once and answer each by `deadline`, `late()` for one
+/// still running; those keep running, detached.
+async fn settle_by<T, Check>(
+    deadline: tokio::time::Instant,
+    checks: impl IntoIterator<Item = Check>,
+    late: impl Fn() -> T,
+) -> Vec<T>
+where
+    T: Send + 'static,
+    Check: std::future::Future<Output = T> + Send + 'static,
+{
+    let running: Vec<_> = checks.into_iter().map(tokio::spawn).collect();
+    let mut answers = Vec::with_capacity(running.len());
+    for check in running {
+        answers.push(match tokio::time::timeout_at(deadline, check).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => late(),
+        });
+    }
+    answers
+}
+
+/// Which of `user`'s assigned libraries of `import` their own Plex account
+/// can see. Never the importer's view: a viewer of a shared server is
+/// intersected with what their own token lists (cached 60 s).
+pub(crate) async fn library_access(
+    state: &AppState,
+    import: &plurx_core::sharing::StoredImport,
+    user: i64,
+) -> LibraryAccess {
+    let access = async {
+        let record = state.store.plex_import(import.summary.id).await.ok()??;
+        match catalogue(state, &record, user).await {
+            Ok(CatalogueAccount::Import) => Some(LibraryAccess::Assigned),
+            Err(ViewerAccountRefusal::LinkRequired) => Some(LibraryAccess::LinkRequired),
+            Err(_) => None,
+            Ok(CatalogueAccount::Viewer {
+                account_uuid,
+                token,
+                ..
+            }) => {
+                let reader =
+                    PlexReader::open(&state.sharing.plex, &state.sharing.key, state, import)
+                        .await
+                        .ok()?
+                        .with_viewer_token(token);
+                reader
+                    .viewer_section_keys(state, user, &account_uuid)
+                    .await
+                    .ok()
+                    .map(LibraryAccess::Only)
+            }
+        }
+    };
+    tokio::time::timeout(LIBRARY_ACCESS_BUDGET, access)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(LibraryAccess::Assigned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One slow check does not hold the others past the deadline, and it
+    /// still finishes in the background.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_check_answers_late_and_finishes_in_the_background() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow = {
+            let finished = std::sync::Arc::clone(&finished);
+            async move {
+                tokio::time::sleep(LIBRARY_ACCESS_BUDGET - std::time::Duration::from_secs(1)).await;
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                1
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let answers = settle_by(
+            started + LIBRARY_LIST_DEADLINE,
+            [
+                Box::pin(slow) as std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send>>,
+                Box::pin(async { 2 }),
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    3
+                }),
+            ],
+            || 0,
+        )
+        .await;
+        assert_eq!(answers, [0, 2, 3]);
+        assert_eq!(started.elapsed(), LIBRARY_LIST_DEADLINE);
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::sleep(LIBRARY_ACCESS_BUDGET).await;
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     fn account(source: TokenSource) -> PlayingAccount {
         PlayingAccount {

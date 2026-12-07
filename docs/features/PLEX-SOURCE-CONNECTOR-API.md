@@ -78,11 +78,33 @@ sharing_art_not_found`, as Cinema art always was. The lists that span imports,
 include only imports whose switch is on, and answer `503
 sharing_body_authority_unavailable` only when both switches are off.
 
-**Shared servers.** A server shared with the admin (not owned by the admin's
-Plex account) is readable only by the user who linked that account, until
-viewers' own links land (T4). `PUT /api/v1/sharing/imports/{id}/assignments`
-assigning such an import to anyone else is
-`409 sharing_plex_viewer_link_required`.
+**Shared servers (T4c).** A server shared with the admin (not owned by the
+admin's Plex account) may be assigned to anyone. The user who imported it
+reads it with the import's token; any other viewer reads it with their own
+linked Plex account's server token for that server (from plex.tv
+`resources`), so Plex's own sharing decides what they see, and is never shown
+the importer's view:
+
+- `GET /api/v1/shared/libraries` lists the viewer's assigned libraries of
+  that import intersected with the sections their own token lists (reused
+  for 60 s). A viewer with no linked account the server is shared with keeps
+  the assigned rows, each with `availability: "account_link_required"`, and
+  nothing is read for them. Every other row says `"unverified"`.
+  `availability` is an open word: clients decode it as a string and treat an
+  unknown value as `"unverified"` (`tests/sharing/protocol-cases.json`
+  `assigned_libraries`).
+- Every read of that import for such a viewer (libraries, items, children,
+  item details, batches, art) answers `409
+  sharing_plex_viewer_link_required`; a link plex.tv refuses answers `409
+  sharing_plex_viewer_relink_required`, a server token the server rejects
+  even freshly fetched `409 sharing_plex_viewer_token_rejected`, and plex.tv
+  unreachable `503 sharing_plex_account_unavailable`.
+- Catalogue reads with viewers' own tokens share a budget of 20 a second
+  per Plex server on each node (one charge per page, image, item, batch or
+  library list); a read waits up to 1 s for it, then browse answers `429
+  sharing_metadata_capacity` (art `429 sharing_art_source_busy`). A decision
+  or Start is never refused by it.
+- A parent or item the viewer's share hides answers `404 sharing_not_found`.
 
 ## Playback
 
@@ -188,7 +210,7 @@ and on control (`400 invalid_control`).
 
 | Code | Status | Meaning |
 |---|---|---|
-| `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account; only that account plays it. Until shared servers play under viewers' own links (T4c) the sentence says so instead of asking for a link (A-9890ACD9) |
+| `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account, and the viewer has no linked Plex account the server is shared with (none, or plex.tv does not list the server for it). Answered by browse, the decision and the Start (T4c). The sentence asks the viewer to link such an account under Settings → Account in the Cinema web app |
 | `sharing_plex_viewer_relink_required` | 409 | plex.tv refused the viewer's own linked account; the viewer links it again (the settings card shows `last_error: "token_rejected"`). Never played under the administrator's account instead |
 | `sharing_plex_viewer_not_permitted` | 409 | The viewer's own Plex account cannot play this title from this server: their share does not show it or the server refused it access (403), or plex.tv stopped listing the server during the Start. Final; never played under the administrator's account |
 | `sharing_plex_viewer_token_rejected` | 409 | The server rejected the viewer's own token, freshly fetched from plex.tv, which still lists the server. Final |
@@ -208,7 +230,11 @@ account lists the server plays under that account's own server token, so
 Plex's own sharing filters decide what they may play and their own Plex
 history moves; a viewer Plex does not know (no link, or a link that does not
 list the server) plays under the administrator's account. A shared server
-plays only for the account that imported it. The choice is made once per
+plays for the account that imported it under the import's token, and for any
+other viewer only under their own listed account (T4c); without one it
+answers `409 sharing_plex_viewer_link_required`. The item is read with the
+playing token first, so an item the viewer's share hides is `409
+sharing_plex_viewer_not_permitted`. The choice is made once per
 Start (and per decision); a quality, audio or subtitle switch keeps it, and
 an exact Start retry replays without asking plex.tv. None of these refusals
 is ever 401 or 403. A session whose account loses access mid-playback ends;
@@ -229,7 +255,7 @@ closed, source-neutral set, with a sentence this server chose for it:
 |---|---|---|---|
 | `source_unreachable` | `503 sharing_source_unavailable` (browse), `503 sharing_decision_unavailable` | transport failure or a different server answered (`plex_server_unreachable` in the log) | The server isn't reachable right now; try again later |
 | `source_credentials_rejected` | `503 sharing_source_unavailable` (browse only) | PMS 401 on the import's token (`plex_token_rejected`). The decision and Start answer `409 sharing_plex_token_rejected` instead | The server no longer accepts this server's sign-in; an administrator reconnects it |
-| `source_access_refused` | both | PMS 403 (`plex_access_refused`), or a viewer's own token rejected on a catalogue read | The server refused access; its owner may have changed what is shared |
+| `source_access_refused` | both | PMS 403 (`plex_access_refused`) | The server refused access; its owner may have changed what is shared |
 | `source_protocol` | both | an answer of unexpected shape (`plex_protocol`) | The server answered in a way this server does not understand |
 
 A 429 or 503 from Plex stays `sharing_metadata_capacity` /
@@ -242,11 +268,13 @@ on these routes is a sentence this server wrote; no Plex text (error bodies,
 *As built against plan §10 (T5):* the plan's `plex_*` reasons are log and
 admin-route reasons; the viewer wire keeps the generic codes above, and a dead
 import token is `409 sharing_plex_token_rejected` with a sentence chosen for
-the viewer (A-29363311). `sharing_plex_viewer_link_required` says only the
-importing account plays, until T4c (A-9890ACD9). Linking is web-only, so the
+the viewer (A-29363311). `sharing_plex_viewer_link_required` asks the viewer
+to link a Plex account the server is shared with (T4c; until then it said
+only the importing account plays, A-9890ACD9). Linking is web-only, so the
 sentences natives show name the Cinema web app (A-1B232D3E).
-`plex_library_unshared` is left to T4c: the admin assignment editor already
-shows a vanished section as outside the Source's scope.
+`plex_library_unshared` is not a wire code: a section a viewer's own share
+lacks is left out of their library list (T4c), and the admin assignment
+editor already shows a vanished section as outside the Source's scope.
 
 ## Admin routes (admin bearer)
 

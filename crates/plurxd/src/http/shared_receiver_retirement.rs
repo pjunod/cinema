@@ -56,6 +56,7 @@ impl RetirementStep {
             | PeerError::DolbyVisionUnsupported
             | PeerError::SourceRefused { .. }
             | PeerError::SourceFailed { .. }
+            | PeerError::ViewerAccount(_)
             | PeerError::Busy { .. }
             | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }

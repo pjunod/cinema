@@ -365,7 +365,7 @@ test("a dead Plex import token tells an administrator what to do and anyone else
 });
 test("a Plex server's refusal keeps its typed reason and the viewer's authorization",async()=>{
  for(const [code,status,message]of [["sharing_plex_remote_not_allowed",422,"This Plex server does not allow playback away from its home network."],
-   ["sharing_plex_viewer_link_required",409,"Only the Plex account that imported this Plex server can play from it."],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],
+   ["sharing_plex_viewer_link_required",409,"link a Plex account it is shared with under Settings → Account"],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],
    ["sharing_plex_subtitle_unsupported",422,"can only be burned in"],["sharing_plex_viewer_relink_required",409,"Link it again under Settings → Account"],
    ["sharing_plex_viewer_not_permitted",409,"Your Plex account cannot play this title"],["sharing_plex_viewer_token_rejected",409,"refused your Plex account"],
    ["sharing_plex_token_rejected",409,"An administrator needs to refresh the Plex import"],["sharing_plex_account_unavailable",503,"could not confirm your linked Plex account"]]){

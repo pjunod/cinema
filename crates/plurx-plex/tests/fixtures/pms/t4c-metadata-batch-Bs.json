@@ -1,0 +1,243 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Image": [
+          {
+            "alt": "Spike HDR Movie",
+            "type": "coverPoster",
+            "url": "/library/metadata/1/thumb/1796340090"
+          },
+          {
+            "alt": "Spike HDR Movie",
+            "type": "background",
+            "url": "/library/metadata/1/art/1796340090"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 10,
+                    "bitrate": 12139,
+                    "chromaLocation": "left",
+                    "chromaSubsampling": "4:2:0",
+                    "codec": "hevc",
+                    "codedHeight": 2160,
+                    "codedWidth": 3840,
+                    "colorPrimaries": "bt2020",
+                    "colorRange": "tv",
+                    "colorSpace": "bt2020nc",
+                    "colorTrc": "smpte2084",
+                    "displayTitle": "4K HDR10",
+                    "extendedDisplayTitle": "4K HDR10 (HEVC Main 10)",
+                    "frameRate": 24.0,
+                    "height": 2160,
+                    "id": 1,
+                    "index": 0,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "level": 150,
+                    "profile": "main 10",
+                    "refFrames": 1,
+                    "scanType": "progressive",
+                    "streamType": 1,
+                    "width": 3840
+                  },
+                  {
+                    "audioChannelLayout": "5.1(side)",
+                    "bitrate": 384,
+                    "channels": 6,
+                    "codec": "eac3",
+                    "displayTitle": "English (EAC3 5.1)",
+                    "extendedDisplayTitle": "English (EAC3 5.1)",
+                    "id": 2,
+                    "index": 1,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "samplingRate": 48000,
+                    "selected": true,
+                    "streamType": 2
+                  }
+                ],
+                "container": "mkv",
+                "duration": 90015,
+                "id": 1,
+                "key": "/library/parts/1/1796338873/file.mkv",
+                "size": 140944212,
+                "videoProfile": "main 10"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 6,
+            "audioCodec": "eac3",
+            "bitrate": 12523,
+            "container": "mkv",
+            "duration": 90015,
+            "height": 2160,
+            "id": 1,
+            "videoCodec": "hevc",
+            "videoFrameRate": "24p",
+            "videoProfile": "main 10",
+            "videoResolution": "4k",
+            "width": 3840
+          }
+        ],
+        "UltraBlurColors": {
+          "bottomLeft": "2f34c5",
+          "bottomRight": "0505f6",
+          "topLeft": "550c05",
+          "topRight": "242394"
+        },
+        "addedAt": 1796340088,
+        "art": "/library/metadata/1/art/1796340090",
+        "duration": 90015,
+        "guid": "local://1",
+        "key": "/library/metadata/1",
+        "librarySectionID": 1,
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "1",
+        "summary": "",
+        "thumb": "/library/metadata/1/thumb/1796340090",
+        "title": "Spike HDR Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      },
+      {
+        "Image": [
+          {
+            "alt": "Spike Test Movie",
+            "type": "coverPoster",
+            "url": "/library/metadata/2/thumb/1796340090"
+          },
+          {
+            "alt": "Spike Test Movie",
+            "type": "background",
+            "url": "/library/metadata/2/art/1796340090"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 8,
+                    "bitrate": 5092,
+                    "chromaLocation": "left",
+                    "chromaSubsampling": "4:2:0",
+                    "codec": "h264",
+                    "codedHeight": 1088,
+                    "codedWidth": 1920,
+                    "colorRange": "tv",
+                    "displayTitle": "1080p",
+                    "extendedDisplayTitle": "1080p (H.264)",
+                    "frameRate": 24.0,
+                    "hasScalingMatrix": false,
+                    "height": 1080,
+                    "id": 3,
+                    "index": 0,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "level": 40,
+                    "profile": "high",
+                    "refFrames": 4,
+                    "scanType": "progressive",
+                    "streamType": 1,
+                    "width": 1920
+                  },
+                  {
+                    "audioChannelLayout": "stereo",
+                    "bitrate": 160,
+                    "channels": 2,
+                    "codec": "aac",
+                    "displayTitle": "English (AAC Stereo)",
+                    "extendedDisplayTitle": "English (AAC Stereo)",
+                    "id": 4,
+                    "index": 1,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "profile": "lc",
+                    "samplingRate": 48000,
+                    "selected": true,
+                    "streamType": 2
+                  },
+                  {
+                    "bitrate": 0,
+                    "codec": "srt",
+                    "displayTitle": "English",
+                    "extendedDisplayTitle": "English (SRT)",
+                    "id": 5,
+                    "index": 2,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "selected": true,
+                    "streamType": 3
+                  }
+                ],
+                "audioProfile": "lc",
+                "container": "mkv",
+                "duration": 360021,
+                "id": 2,
+                "key": "/library/parts/2/1796338723/file.mkv",
+                "size": 236523074,
+                "videoProfile": "high"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 2,
+            "audioCodec": "aac",
+            "audioProfile": "lc",
+            "bitrate": 5252,
+            "container": "mkv",
+            "duration": 360021,
+            "height": 1080,
+            "id": 2,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "1080",
+            "width": 1920
+          }
+        ],
+        "UltraBlurColors": {
+          "bottomLeft": "b20101",
+          "bottomRight": "0406f7",
+          "topLeft": "4a0707",
+          "topRight": "23229b"
+        },
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "guid": "local://2",
+        "key": "/library/metadata/2",
+        "librarySectionID": 1,
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "2",
+        "summary": "",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Spike Test Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      }
+    ],
+    "allowSync": true,
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 1,
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "size": 2
+  }
+}

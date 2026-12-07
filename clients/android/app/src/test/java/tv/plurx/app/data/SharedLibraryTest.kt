@@ -108,6 +108,36 @@ class SharedLibraryTest {
         val working = api.libraries(listOf(assigned[1])); assertEquals(1, working.size); assertEquals(other, working[0].identity)
         assertTrue(requests.all { it.url.encodedPath.startsWith("/api/v1/shared/") })
     }
+    /** `tests/sharing/protocol-cases.json` `assigned_libraries`, the rows Rust,
+     * web and Swift read too: `availability` is decoded as a plain string, so
+     * every row (B's `account_link_required` and a word added later alike) is
+     * listed as sent, and a link-required import's read keeps B's typed 409. */
+    @Test fun fixtureAssignedLibrariesDecodeEveryAvailabilityWordAndKeepTheLinkRefusal(): Unit = runBlocking {
+        val group = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText())
+            .jsonObject.getValue("assigned_libraries").jsonObject
+        val rows = group.getValue("rows").jsonArray.map { it.jsonObject }
+            .filter { it.getValue("layer").jsonPrimitive.content in setOf("client", "both") }
+        assertTrue(rows.any { it.getValue("link_required").jsonPrimitive.boolean })
+        val refusal = group.getValue("refusal").jsonObject
+        val linkImport = rows.first { it.getValue("link_required").jsonPrimitive.boolean }
+            .getValue("row").jsonObject.getValue("import_id").jsonPrimitive.content
+        handler = { request -> when {
+            request.url.encodedPath == "/api/v1/shared/libraries" -> 200 to buildJsonObject { put("libraries", JsonArray(rows.map { it.getValue("row") })) }
+            else -> { assertTrue(linkImport in request.url.encodedPath); refusal.getValue("status").jsonPrimitive.int to refusal.getValue("body").jsonObject }
+        } }
+        val api = client(); val assigned = api.assignments()
+        assertEquals(rows.map { it.getValue("row").jsonObject.getValue("availability").jsonPrimitive.content }, assigned.map { it.availability })
+        val link = assigned.first { it.import_id == linkImport }
+        val error = runCatching { api.libraries(listOf(link)) }.exceptionOrNull() as RefusalException
+        assertEquals(refusal.getValue("body").jsonObject.getValue("code").jsonPrimitive.content, error.code)
+        // The Source group shows the link sentence and never reads a link-required import's libraries.
+        val (readable, linkRequired) = SharedPlexAccountLink.split(assigned)
+        assertTrue(linkRequired)
+        assertTrue(readable.none { it.import_id == linkImport })
+        assertEquals(assigned.count { it.availability != SharedPlexAccountLink.AVAILABILITY }, readable.size)
+        assertTrue(SharedPlexAccountLink.split(listOf(link)).first.isEmpty())
+        assertTrue("Settings → Account" in SharedPlexAccountLink.MESSAGE)
+    }
     @Test fun cursorAdvancesAcrossDuplicatesWithoutCrossSourceCollision() {
         var browse = SharedBrowseAccumulator()
         browse = browse.append(page(first, "opaque-1", listOf(item)), null, first)

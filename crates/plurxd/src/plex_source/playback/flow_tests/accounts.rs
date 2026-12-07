@@ -531,26 +531,675 @@ async fn a_start_plex_refuses_under_the_viewers_account_is_not_permitted() {
     assert_eq!(h.unsettled().await, 0);
 }
 
-/// D1: on a shared server only the account that imported it plays until
-/// T4c, even for a viewer plex.tv would list; plex.tv is not asked.
-#[tokio::test]
-async fn a_listed_viewer_of_a_shared_import_needs_t4c_and_plex_tv_is_not_asked() {
-    let mut h = harness().await;
-    let a = viewers(&mut h).await;
-    writer(&h)
+/// T4c: the import is of a server Plex shares with the administrator who
+/// imported it (not one they own).
+fn shared(h: &Harness) {
+    writer(h)
         .execute(
             "UPDATE sharing_plex_imports SET owner_kind='shared' WHERE import_id=?1",
             rusqlite::params![h.import.to_string()],
         )
         .expect("shared server");
+}
+
+/// A viewer catalogue read through the public router.
+async fn browse(h: &Harness, path: &str) -> (StatusCode, Value, Option<&'static str>) {
+    let (status, _, bytes, code) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/shared{path}"),
+            VIEWER,
+            &[],
+            None,
+        )
+        .await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        code,
+    )
+}
+
+fn items(h: &Harness, library: &str) -> String {
+    format!("/imports/{}/libraries/{library}/items?limit=12", h.import)
+}
+
+/// Assign `library` of the import to `user` too.
+async fn assign(h: &Harness, users: &[i64], libraries: &[&str]) {
+    let state = h.state();
+    let stored = state
+        .store
+        .sharing_import(h.import)
+        .await
+        .expect("import")
+        .expect("present");
+    let mut assignments = Vec::new();
+    for user in users {
+        for library in libraries {
+            assignments.push(Assignment {
+                library_id: SourceId::parse(library).expect("id"),
+                user_id: *user,
+            });
+        }
+    }
+    assert!(matches!(
+        state
+            .store
+            .assign_share_viewers(
+                h.import,
+                stored.summary.assignment_generation,
+                assignments,
+                clock_ms(),
+            )
+            .await
+            .expect("assign"),
+        MutationOutcome::Applied
+    ));
+}
+
+/// D1 and T4c: a viewer of a shared server whose own Plex link lists it
+/// browses and plays with their own server token; Plex's share decides.
+#[tokio::test]
+async fn a_listed_viewer_of_a_shared_server_browses_and_plays_with_their_own_token() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    let catalogue = h.pms.tokens.lock().expect("tokens").len();
+    let (status, listed, code) = browse(&h, "/libraries").await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
+    let rows = listed["libraries"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["availability"], json!("unverified"));
+    let (status, page, code) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {page}");
+    assert!(!page["items"].as_array().expect("items").is_empty());
+    let (status, item, code) = browse(&h, &format!("/imports/{}/items/1", h.import)).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {item}");
+    // Every catalogue read for this viewer carried their own token: the
+    // section list, the page and the item detail. The import's token only
+    // answers the receiver's own scope proof that the import still holds
+    // the libraries and items it answered (bare section list and metadata
+    // membership reads, never shown to the viewer).
+    let since: Vec<(String, String)> = h.pms.tokens.lock().expect("tokens")[catalogue..].to_vec();
+    for read in ["/library/sections/1/all?", "/library/metadata/1?"] {
+        let tokens: Vec<&String> = since
+            .iter()
+            .filter(|(path, _)| path.starts_with(read))
+            .map(|(_, t)| t)
+            .collect();
+        assert!(
+            !tokens.is_empty() && tokens.iter().all(|t| *t == VIEWER_TOKEN),
+            "{read} {tokens:?}"
+        );
+    }
+    for (path, token) in &since {
+        assert!(
+            token == VIEWER_TOKEN || !path.contains('?'),
+            "{path} {token}"
+        );
+    }
+    // A batch (continue watching, next episode) reads with it too.
+    let before = h.pms.tokens("/library/metadata/1,2").len();
+    let batch = plurx_core::sharing_catalogue::MetadataBatch {
+        item_ids: vec![
+            SourceId::parse("1").expect("id"),
+            SourceId::parse("2").expect("id"),
+        ],
+    };
+    let read = h
+        .state()
+        .sharing
+        .read_catalogue(h.state(), h.import, h.viewer, CatalogueRead::Batch(batch))
+        .await;
+    assert!(matches!(read, Ok((_, CatalogueReply::Batch(_)))));
+    assert_eq!(
+        h.pms.tokens("/library/metadata/1,2")[before..],
+        [VIEWER_TOKEN.to_owned()]
+    );
+
+    // And plays as themselves: decision, Start and transcode all theirs.
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let (session, held) = play(&h, "tv-shared").await;
+    assert_eq!(held.account.source, TokenSource::Viewer);
+    for path in [DECISION, START] {
+        let tokens = h.pms.tokens(path);
+        assert!(
+            !tokens.is_empty() && tokens.iter().all(|t| t == VIEWER_TOKEN),
+            "{path}"
+        );
+    }
+    assert!(a.tv.asked() >= 1);
+    assert_eq!(
+        h.release(&format!("/api/v1/hls/{session}")).await,
+        StatusCode::NO_CONTENT
+    );
+    h.settled().await;
+}
+
+/// PF-21: a viewer's library list is their assignment intersected with the
+/// sections their own token lists; the importer's list is unchanged and
+/// read with the import's token.
+#[tokio::test]
+async fn a_shared_servers_libraries_are_what_the_viewers_own_share_lists() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    assign(&h, &[h.viewer, a.admin], &["1", "2"]).await;
+    h.pms
+        .unshared_sections
+        .lock()
+        .expect("unshared")
+        .push("2".into());
+    let (status, listed, code) = browse(&h, "/libraries").await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
+    let libraries: Vec<&str> = listed["libraries"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["library_id"].as_str().expect("library"))
+        .collect();
+    assert_eq!(libraries, ["1"]);
+    // The viewer's section list is reused for 60 s: listing again asks
+    // Plex nothing with their token.
+    let viewer_sections = |h: &Harness| {
+        h.pms
+            .tokens("/library/sections")
+            .iter()
+            .filter(|t| *t == VIEWER_TOKEN)
+            .count()
+    };
+    let sections = viewer_sections(&h);
+    let (status, _, _) = browse(&h, "/libraries").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(viewer_sections(&h), sections);
+
+    // The importer reads with the import's token and sees both, plex.tv
+    // never asked for them.
+    let asked = a.tv.asked();
+    let read = h
+        .state()
+        .sharing
+        .read_catalogue(h.state(), h.import, a.admin, CatalogueRead::Libraries)
+        .await;
+    let Ok((_, CatalogueReply::Libraries(libraries))) = read else {
+        panic!("importer libraries");
+    };
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(
+        h.pms.tokens("/library/sections").last().map(String::as_str),
+        Some(SERVER_TOKEN)
+    );
+    assert_eq!(a.tv.asked(), asked);
+}
+
+/// A slow plex.tv does not hold a viewer's library list: it answers by its
+/// deadline with the assignment (`unverified`, browsing answers why), and
+/// the check finishes in the background, so the next list is the viewer's
+/// own share, from the caches.
+#[tokio::test]
+async fn a_slow_plex_tv_lists_libraries_by_the_deadline_and_the_next_list_is_cached() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    assign(&h, &[h.viewer], &["1", "2"]).await;
+    h.pms
+        .unshared_sections
+        .lock()
+        .expect("unshared")
+        .push("2".into());
+    *a.tv.delay.lock().expect("delay") = Duration::from_millis(4_500);
+    let libraries = |listed: &Value| -> Vec<String> {
+        listed["libraries"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| {
+                assert_eq!(r["availability"], json!("unverified"));
+                r["library_id"].as_str().expect("library").to_owned()
+            })
+            .collect()
+    };
+    let started = std::time::Instant::now();
+    let (status, listed, code) = browse(&h, "/libraries").await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
+    assert!(
+        started.elapsed() < Duration::from_millis(4_000),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(libraries(&listed), ["1", "2"]);
+    // The check still running fills the caches.
+    let filled = std::time::Instant::now() + Duration::from_secs(10);
+    while h
+        .pms
+        .tokens("/library/sections")
+        .iter()
+        .all(|t| t != VIEWER_TOKEN)
+    {
+        assert!(std::time::Instant::now() < filled, "background check");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = a.tv.asked();
+    let started = std::time::Instant::now();
+    let (status, listed, code) = browse(&h, "/libraries").await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_000),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(libraries(&listed), ["1"]);
+    assert_eq!(a.tv.asked(), asked, "plex.tv answered from the cache");
+}
+
+/// D1: a viewer of a shared server without a link it is shared with (none,
+/// or plex.tv does not list the server for theirs) sees the
+/// `account_link_required` marker and the link code, and nothing is read
+/// for them with the importer's token.
+#[tokio::test]
+async fn an_unlinked_or_unlisted_viewer_of_a_shared_server_is_asked_to_link_and_sees_nothing() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    for unlinked in [false, true] {
+        if unlinked {
+            h.state()
+                .store
+                .delete_plex_account(h.viewer)
+                .await
+                .expect("unlink");
+        } else {
+            a.tv.set(Mode::NotListed);
+        }
+        h.state().plex_accounts.evict(h.viewer);
+        let asked = a.tv.asked();
+        let read = h.pms.tokens.lock().expect("tokens").len();
+        let (status, listed, _) = browse(&h, "/libraries").await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = listed["libraries"].as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "the assigned library stays listed");
+        assert_eq!(
+            rows[0]["availability"],
+            json!(crate::http::shared_library::ACCOUNT_LINK_REQUIRED)
+        );
+        // The row protocol-cases.json `assigned_libraries` pins.
+        let fixture = crate::sharing_protocol_fixture::fixture();
+        let pinned = fixture["assigned_libraries"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["id"] == "plex-account-link-required")
+            .expect("row")["row"]
+            .clone();
+        let keys = |v: &Value| {
+            let mut keys: Vec<String> = v.as_object().expect("row").keys().cloned().collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(keys(&rows[0]), keys(&pinned));
+        for path in [
+            format!("/imports/{}/libraries", h.import),
+            items(&h, "1"),
+            format!("/imports/{}/items/1", h.import),
+        ] {
+            let (status, body, code) = browse(&h, &path).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}");
+            assert_eq!(code, Some("sharing_plex_viewer_link_required"), "{path}");
+            assert_eq!(
+                body["message"],
+                json!(super::super::super::playback::VIEWER_LINK_REQUIRED)
+            );
+        }
+        // Never the importer's view: nothing of the catalogue was read for
+        // this viewer, with any token. At most the import's section list,
+        // the receiver's own proof that the import holds its libraries.
+        let catalogue: Vec<String> = h.pms.tokens.lock().expect("tokens")[read..]
+            .iter()
+            .map(|(path, _)| path.clone())
+            .filter(|path| path.split('?').next() != Some("/library/sections"))
+            .collect();
+        assert!(catalogue.is_empty(), "{catalogue:?}");
+        let (status, _, code) = super::decision::decide(&h, "").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+        let (status, _, code) = h.start(VIEWER, &start_request("tv-unlisted")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+        if unlinked {
+            assert_eq!(a.tv.asked(), asked, "no link: plex.tv is not asked");
+        }
+    }
+    assert!(h.pms.asked("/video/:/transcode/").is_empty());
+    assert_eq!(h.unsettled().await, 0);
+}
+
+/// review-t5 decision 3: plex.tv rejecting the viewer's own link is a
+/// "link again" on browse as on the decision and the Start, never the
+/// source's access refusal; plex.tv down is its own unavailable code.
+#[tokio::test]
+async fn a_shared_server_viewer_whose_link_plex_tv_rejects_is_asked_to_link_again() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    a.tv.set(Mode::Rejected);
+    for path in [format!("/imports/{}/libraries", h.import), items(&h, "1")] {
+        let (status, _, code) = browse(&h, &path).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(code, Some("sharing_plex_viewer_relink_required"), "{path}");
+    }
     let (status, _, code) = super::decision::decide(&h, "").await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code, Some("sharing_plex_viewer_link_required"));
-    let (status, _, code) = h.start(VIEWER, &start_request("tv-shared")).await;
+    assert_eq!(code, Some("sharing_plex_viewer_relink_required"));
+    let (status, _, code) = h.start(VIEWER, &start_request("tv-relink")).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code, Some("sharing_plex_viewer_link_required"));
-    assert_eq!(a.tv.asked(), 0);
+    assert_eq!(code, Some("sharing_plex_viewer_relink_required"));
+    h.state().plex_accounts.evict(h.viewer);
+    a.tv.set(Mode::Down);
+    let (status, _, code) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code, Some("sharing_plex_account_unavailable"));
     assert!(h.pms.asked("/video/:/transcode/").is_empty());
+}
+
+/// Amendment 5: an item the viewer's own share hides (Plex answers 404 with
+/// an HTML body) while the import's token sees it is refused finally,
+/// never played under the importer's account; on browse it is absent.
+#[tokio::test]
+async fn an_item_a_shared_servers_viewer_cannot_see_is_not_visible_to_them() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    shared(&h);
+    h.pms
+        .hidden
+        .lock()
+        .expect("hidden")
+        .push(VIEWER_TOKEN.into());
+    let (status, _, code) = browse(&h, &format!("/imports/{}/items/1", h.import)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{code:?}");
+    // A parent the share hides is absent the same way, never an outage:
+    // the fake answers every `children` read 404, as Plex does then.
+    h.pms.hidden.lock().expect("hidden").clear();
+    let (status, _, code) = browse(
+        &h,
+        &format!("/imports/{}/items/1/children?limit=12", h.import),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{code:?}");
+    assert_eq!(code, Some("sharing_not_found"));
+    h.pms
+        .hidden
+        .lock()
+        .expect("hidden")
+        .push(VIEWER_TOKEN.into());
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_not_permitted"));
+    let (status, _, code) = h.start(VIEWER, &start_request("tv-hidden-shared")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_not_permitted"));
+    assert!(h.pms.asked("/video/:/transcode/").is_empty());
+    assert_eq!(h.unsettled().await, 0);
+}
+
+/// The server rejecting a viewer's reused token on browse: fetched once
+/// more from plex.tv, and a fresh one rejected is final for them, never
+/// reported as a dead import.
+#[tokio::test]
+async fn a_shared_server_rejecting_the_viewers_token_on_browse_is_theirs_not_the_imports() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    let (status, _, _) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let asked = a.tv.asked();
+    h.pms
+        .refused
+        .lock()
+        .expect("refused")
+        .insert(VIEWER_TOKEN.into(), StatusCode::UNAUTHORIZED);
+    let (status, _, code) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_token_rejected"));
+    assert_eq!(a.tv.asked(), asked + 1, "one refetch");
+    let record = h
+        .state()
+        .store
+        .plex_import(h.import)
+        .await
+        .expect("record")
+        .expect("present");
+    assert!(
+        !h.state()
+            .sharing
+            .plex
+            .token_rejected(h.import, record.updated_at_ms),
+        "the import's own token is not marked"
+    );
+}
+
+/// Every art descriptor (kind, variant, url) a shared item answer carries.
+fn art_urls(value: &Value) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    match value {
+        Value::Object(map) => {
+            if let (
+                Some(Value::String(kind)),
+                Some(Value::String(variant)),
+                Some(Value::String(url)),
+            ) = (map.get("kind"), map.get("variant"), map.get("url"))
+            {
+                if url.contains("/art/") {
+                    found.push((kind.clone(), variant.clone(), url.clone()));
+                }
+            }
+            for v in map.values() {
+                found.extend(art_urls(v));
+            }
+        }
+        Value::Array(values) => values.iter().for_each(|v| found.extend(art_urls(v))),
+        _ => {}
+    }
+    found
+}
+
+/// The art URL of `kind` and `variant` the viewer's item answer issued.
+async fn art_url(h: &Harness, kind: &str, variant: &str) -> String {
+    let (status, item, code) = browse(h, &format!("/imports/{}/items/1", h.import)).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {item}");
+    art_urls(&item)
+        .into_iter()
+        .find(|(k, v, _)| k == kind && v == variant)
+        .map(|(_, _, url)| url)
+        .unwrap_or_else(|| panic!("{kind} {variant} in {item}"))
+}
+
+async fn get_art(h: &Harness, url: &str) -> (StatusCode, Option<&'static str>) {
+    let (status, _, _, code) = h.call(Method::GET, url, VIEWER, &[], None).await;
+    (status, code)
+}
+
+/// T4c: a shared server's images are read with the viewer's own token;
+/// a viewer without a link it is shared with gets no image (never the
+/// importer's), and their token the server rejects is evicted.
+#[tokio::test]
+async fn a_shared_servers_art_is_the_viewers_own_or_none() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    shared(&h);
+    // The harness read the item with the importer's token while the server
+    // was still owned; only reads after it became shared are the viewer's.
+    let owned_reads = h.pms.tokens.lock().expect("tokens").len();
+    let poster = art_url(&h, "poster", "w300").await;
+    let backdrop = art_url(&h, "backdrop", "w780").await;
+    let poster_large = art_url(&h, "poster", "w500").await;
+    let (status, code) = get_art(&h, &poster).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let photos = h.pms.tokens("/photo/");
+    assert!(
+        !photos.is_empty() && photos.iter().all(|t| t == VIEWER_TOKEN),
+        "{photos:?}"
+    );
+    let item_reads: Vec<(String, String)> = h.pms.tokens.lock().expect("tokens")[owned_reads..]
+        .iter()
+        .filter(|(path, _)| path.starts_with("/library/metadata/1?"))
+        .cloned()
+        .collect();
+    assert!(
+        !item_reads.is_empty() && item_reads.iter().all(|(_, token)| token == VIEWER_TOKEN),
+        "{item_reads:?}"
+    );
+
+    // The server rejects the viewer's token: refused, and their account
+    // and section lists are forgotten, so the next read asks plex.tv.
+    h.pms.refused_at.lock().expect("refused at").push((
+        "/photo/",
+        VIEWER_TOKEN.into(),
+        StatusCode::UNAUTHORIZED,
+    ));
+    let (status, code) = get_art(&h, &backdrop).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code, Some("sharing_art_unavailable"));
+    let asked = a.tv.asked();
+    h.pms.refused_at.lock().expect("refused at").clear();
+    let (status, _, _) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(a.tv.asked() > asked, "the rejected token was evicted");
+
+    // Unlinked: refused, and nothing is read with the importer's token.
+    h.state()
+        .store
+        .delete_plex_account(h.viewer)
+        .await
+        .expect("unlink");
+    h.state().plex_accounts.evict(h.viewer);
+    let photos = h.pms.tokens("/photo/").len();
+    let (status, code) = get_art(&h, &poster_large).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code, Some("sharing_art_unavailable"));
+    assert_eq!(h.pms.tokens("/photo/").len(), photos);
+}
+
+/// Keeps `server`'s viewer budget spent from another thread until dropped:
+/// every token is taken the moment it refills.
+struct SpentBudget {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpentBudget {
+    fn new(h: &Harness, server: String) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = h.state().clone();
+        let spinning = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !spinning.load(Ordering::SeqCst) {
+                state.sharing.plex.charge_viewer(&server);
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for SpentBudget {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("spinner");
+        }
+    }
+}
+
+async fn client_identifier(h: &Harness) -> String {
+    h.state()
+        .store
+        .plex_import(h.import)
+        .await
+        .expect("record")
+        .expect("present")
+        .client_identifier
+}
+
+/// The viewer budget is charged once per read (a page, an image), waited
+/// on briefly, and refuses browsing busy only while it stays spent; a
+/// decision or Start is never refused by it.
+#[tokio::test]
+async fn the_viewer_budget_waits_refuses_browsing_busy_and_never_a_start() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    shared(&h);
+    let server = client_identifier(&h).await;
+    let poster = art_url(&h, "poster", "w300").await;
+
+    // Spent but refilling: the image waits for its token and is served.
+    while h.state().sharing.plex.charge_viewer(&server) {}
+    let started = std::time::Instant::now();
+    let (status, code) = get_art(&h, &poster).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    assert!(started.elapsed() >= Duration::from_millis(20));
+
+    // One page is one charge, though it sends Plex more than one request.
+    let viewer_requests = |h: &Harness| {
+        h.pms
+            .tokens
+            .lock()
+            .expect("tokens")
+            .iter()
+            .filter(|(_, t)| t == VIEWER_TOKEN)
+            .count()
+    };
+    let requests = viewer_requests(&h);
+    let admitted = h.state().sharing.plex.viewer_reads_admitted(&server);
+    let (status, _, code) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    assert!(viewer_requests(&h) - requests >= 2);
+    assert_eq!(
+        h.state().sharing.plex.viewer_reads_admitted(&server) - admitted,
+        1
+    );
+
+    // Kept spent: browsing answers busy, a Start still plays.
+    let spent = SpentBudget::new(&h, server.clone());
+    let (status, _, code) = browse(&h, &format!("/imports/{}/items/1", h.import)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code, Some("sharing_metadata_capacity"));
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let (session, held) = play(&h, "tv-busy-posters").await;
+    assert_eq!(held.account.source, TokenSource::Viewer);
+    drop(spent);
+    assert_eq!(
+        h.release(&format!("/api/v1/hls/{session}")).await,
+        StatusCode::NO_CONTENT
+    );
+    h.settled().await;
+}
+
+/// The importing account of a shared server reads and plays it with the
+/// import's token exactly as before T4c: plex.tv is not asked.
+#[tokio::test]
+async fn the_importer_of_a_shared_server_reads_and_plays_as_before() {
+    let h = harness().await;
+    shared(&h);
+    let (status, _, code) = browse(&h, &items(&h, "1")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    assert!(h
+        .pms
+        .tokens("/library/sections")
+        .iter()
+        .all(|t| t == SERVER_TOKEN));
+    let (session, held) = play(&h, "importer-shared").await;
+    assert_eq!(held.account.source, TokenSource::Importer);
+    assert!(h.pms.tokens(DECISION).iter().all(|t| t == SERVER_TOKEN));
+    assert_eq!(
+        h.release(&format!("/api/v1/hls/{session}")).await,
+        StatusCode::NO_CONTENT
+    );
+    h.settled().await;
 }
 
 /// The viewer's own session ends before this server signs out of their

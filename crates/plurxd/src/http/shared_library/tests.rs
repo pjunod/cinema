@@ -4143,3 +4143,53 @@ async fn sharing_source_failures_carry_a_neutral_reason_and_cinema_failures_none
         assert_eq!(value["message"], reason.answered(credential).sentence());
     }
 }
+
+/// `tests/sharing/protocol-cases.json` `assigned_libraries`, the rows web,
+/// Swift and Kotlin read too: the words B sends are exactly the fixture's,
+/// its link-required row's reads answer the Plex decision's own typed 409
+/// with B's sentence, and every row carries the fields B emits.
+#[test]
+fn sharing_protocol_fixture_assigned_libraries_match_what_b_sends() {
+    let fixture = crate::sharing_protocol_fixture::fixture();
+    let group = &fixture["assigned_libraries"];
+    assert_eq!(
+        group["values"],
+        serde_json::json!(["unverified", ACCOUNT_LINK_REQUIRED])
+    );
+    let refusal = crate::plex_source::playback::viewer_link_required();
+    assert_eq!(group["refusal"]["status"], refusal.http_status().as_u16());
+    assert_eq!(group["refusal"]["body"]["code"].as_str(), refusal.code());
+    assert_eq!(group["refusal"]["body"]["message"], refusal.refusal_text());
+    let fields = [
+        "availability",
+        "catalogue_epoch",
+        "import_id",
+        "library_id",
+        "server_id",
+        "source_name",
+    ];
+    for row in crate::sharing_protocol_fixture::rows(&group["rows"], "assigned_libraries") {
+        let mut keys: Vec<&str> = row["row"]
+            .as_object()
+            .expect("row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, fields, "{}", row["id"]);
+        let word = row["row"]["availability"].as_str().expect("word");
+        let link = row["link_required"].as_bool().expect("link_required");
+        assert_eq!(link, word == ACCOUNT_LINK_REQUIRED, "{}", row["id"]);
+        if crate::sharing_protocol_fixture::b_layer(row) {
+            assert!(
+                group["values"]
+                    .as_array()
+                    .expect("values")
+                    .iter()
+                    .any(|v| v == word),
+                "{}",
+                row["id"]
+            );
+        }
+    }
+}

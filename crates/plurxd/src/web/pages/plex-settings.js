@@ -10,14 +10,15 @@ function plexAccountCardHtml(state){
   if(s.linked){
     const problem=plexAccountProblem(s.last_error);
     pill=problem?`<span class="pill warn">link again · ${esc(s.username||"?")}</span>`:`<span class="pill ok">linked · ${esc(s.username||"?")}</span>`;
-    // True until shared servers play under viewers' own links (T4c): only a
-    // server an administrator owns and imported plays under this account.
+    // A server plays under this account wherever Plex shares it with this
+    // account (T4c): one an administrator owns, or one shared with the
+    // administrator who imported it, which plays for nobody without it.
     // Link again: the status carries the link and the new PIN together. The
     // code shows under the linked pill with no Cancel (DELETE would unlink
     // the live account); an unused PIN expires by itself.
     const relink=pending&&!pending.error?`<p class="sub">Go to <a href="${esc(pending.link_url)}" target="_blank" rel="noopener">plex.tv/link</a>, sign in, and enter this code:</p>
       <div class="traktcode" id="plexcode">${esc(pending.code)}</div>`:pending&&pending.error?`<p class="sub warn">${esc(pending.error)}</p>`:"";
-    body=`${problem?`<p class="sub warn">${esc(problem)}</p>`:""}${relink}<p class="sub">A Plex server an administrator imported from their own account plays under this account when it is also shared with you, so what you watch lands in your own Plex history.</p>
+    body=`${problem?`<p class="sub warn">${esc(problem)}</p>`:""}${relink}<p class="sub">A Plex server imported here plays under this account when Plex shares it with this account, so what you watch lands in your own Plex history. A server shared with the administrator who imported it plays for you only this way.</p>
       <div class="setfoot"><button class="${problem?"":"ghost "}sm" onclick="plexLink(this)">Link again</button> <button class="ghost sm" onclick="plexUnlink(this)">Unlink</button></div>`;
   }else if(pending&&!pending.error){
     pill=`<span class="pill">waiting for plex.tv</span>`;
@@ -26,7 +27,7 @@ function plexAccountCardHtml(state){
       <div class="setfoot"><button class="ghost sm" onclick="plexUnlink(this)">Cancel</button></div>`;
   }else{
     const failed=pending&&pending.error?`<p class="sub warn">${esc(pending.error)}</p>`:"";
-    body=`${failed}<p class="sub">Link your Plex account so Plex servers imported here that are also shared with you play under your own account and history.</p>
+    body=`${failed}<p class="sub">Link your Plex account so Plex servers imported here that are also shared with you play under your own account and history. A server shared with the administrator who imported it plays for you only once you link.</p>
       <div class="setfoot"><button class="sm" onclick="plexLink(this)">Link Plex account</button></div>`;
   }
   return `<div class="card" id="plexaccountcard">${cardHead("Plex","Your own Plex account. Only you can use it.",pill)}${body}</div>`;

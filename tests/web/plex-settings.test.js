@@ -78,9 +78,10 @@ test('a link Plex rejects says so in words and offers Link again; the linked cop
   assert.match(odd,/Plex reported a problem/);assert.doesNotMatch(odd,/<b>|other/);
   const healthy=ctx.plexAccountCardHtml({linked:true,username:'p'});
   assert.match(healthy,/pill ok/);assert.match(healthy,/Link again/);
-  // Shared servers play only for the account that imported them until T4c.
-  assert.doesNotMatch(healthy,/Shared Plex servers you can reach/);
-  assert.match(healthy,/imported from their own account/);
+  // Every server Plex shares with this account plays under it (T4c); one
+  // shared with its importing administrator plays only this way.
+  assert.match(healthy,/when Plex shares it with this account/);
+  assert.match(healthy,/plays for you only this way/);
 });
 
 test('Link again on a linked account shows the PIN under the linked pill with no Cancel that would unlink',()=>{

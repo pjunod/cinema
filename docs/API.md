@@ -4981,7 +4981,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. `availability` is `unverified` until the Source is read, or, for a Plex server shared with the administrator who imported it, `account_link_required` when the viewer has no linked Plex account the server is shared with (nothing is read; reads answer `409 sharing_plex_viewer_link_required`). For such a server the list is the assignment intersected with the sections the viewer's own Plex account sees. Clients treat an unknown `availability` as `unverified`. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |
@@ -5011,8 +5011,9 @@ Sources refuse delivery. Shared Start dispatches through B's receiver owner.
 A Start for a Plex import plays through Plex's transcoder instead
 ([PLEX-SOURCE-CONNECTOR-API.md](features/PLEX-SOURCE-CONNECTOR-API.md#playback)):
 the same envelope and session routes, HLS only. Its refusals are `409
-sharing_plex_viewer_link_required` (a shared server and a viewer who is not
-the linked account), `409 sharing_plex_viewer_address_unverified` (the viewer's
+sharing_plex_viewer_link_required` (a shared server and a viewer with no
+linked Plex account it is shared with; that import's catalogue reads answer it
+too), `409 sharing_plex_viewer_address_unverified` (the viewer's
 address cannot be established), `422 sharing_plex_remote_not_allowed` (the
 server refuses playback away from its home network), `422
 sharing_plex_subtitle_unsupported` (a native subtitle track; Plex subtitles are

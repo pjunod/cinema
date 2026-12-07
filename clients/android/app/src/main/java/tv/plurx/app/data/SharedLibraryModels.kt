@@ -16,6 +16,17 @@ internal data class SharedLibraryAssignment(val import_id: String, val server_id
     val identity get() = SharedLibraryIdentity(import_id, server_id, catalogue_epoch, library_id)
     val id get() = identity.id
 }
+/** A shared Plex server whose viewer must first link a Plex account it is shared with (T4c): its rows say
+ *  `account_link_required`, nothing of it is read, and the viewer is told where to link. */
+internal object SharedPlexAccountLink {
+    const val AVAILABILITY = "account_link_required"
+    const val MESSAGE = "To watch from this Plex server, link a Plex account it is shared with under Settings → Account in the Cinema web app."
+    /** The assignments a Source group may read, and whether any of them waits for a link. */
+    fun split(assignments: List<SharedLibraryAssignment>): Pair<List<SharedLibraryAssignment>, Boolean> {
+        val readable = assignments.filter { it.availability != AVAILABILITY }
+        return readable to (readable.size != assignments.size)
+    }
+}
 @Serializable
 internal data class SharedLibraryMetadata(val library_id: String, val name: String, val kind: String, val anime: Boolean)
 internal data class SharedLibraryRow(val identity: SharedLibraryIdentity, val name: String, val sourceName: String, val kind: String)

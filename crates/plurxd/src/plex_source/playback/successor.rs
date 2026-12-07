@@ -389,9 +389,9 @@ impl PlexSession {
         let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, &import)
             .await
             .map_err(|_| "plex_server_unavailable")?;
-        if !reader.viewer_allowed(self.user_id()) {
-            return Err("sharing_plex_viewer_link_required");
-        }
+        // The successor plays as its predecessor (D3): its activation SQL
+        // requires that account's link to still be the one recorded, so an
+        // unlink or a re-link refuses it, and no other account is chosen.
         let request: Value = serde_json::from_str(&request_json).map_err(|_| "invalid_request")?;
         let field = |name: &str| {
             request

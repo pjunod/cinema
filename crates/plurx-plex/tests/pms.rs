@@ -316,3 +316,81 @@ async fn selects_the_best_connection_that_is_the_named_server() {
     .await;
     assert!(matches!(none, Err(PmsError::WrongServer)));
 }
+
+/// T4c capture: a shared viewer's own server token reads the same section
+/// pages, items and batches as the owner's, with an extra field
+/// (`UltraBlurColors`) the parsers ignore; a ratingKey the token cannot see
+/// answers 404 with an HTML body, which is "absent", never parsed.
+#[tokio::test]
+async fn a_shared_viewers_token_reads_the_same_shapes_and_an_unseen_item_is_absent() {
+    async fn shared(Path(keys): Path<String>) -> Response {
+        match keys.as_str() {
+            "1" => json(fixture("t4c-metadata-movie-1-Bs")),
+            "1,2" => json(fixture("t4c-metadata-batch-Bs")),
+            _ => (
+                StatusCode::NOT_FOUND,
+                [("content-type", "text/html")],
+                "<html><head><title>Not Found</title></head><body><h1>404 Not Found</h1></body></html>",
+            )
+                .into_response(),
+        }
+    }
+    for name in [
+        "t4c-section-movie-page-Bs",
+        "t4c-metadata-movie-1-Bs",
+        "t4c-metadata-batch-Bs",
+    ] {
+        assert!(fixture(name).contains("UltraBlurColors"), "{name}");
+    }
+    let app = Router::new()
+        .without_v07_checks()
+        .route(
+            "/library/sections",
+            get(|| async { json(fixture("sections-B")) }),
+        )
+        .route(
+            "/library/sections/{key}/all",
+            get(|| async { json(fixture("t4c-section-movie-page-Bs")) }),
+        )
+        .route("/library/metadata/{keys}", get(shared));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let base = format!("http://{addr}");
+    let client = PmsClient::new(
+        &info(),
+        &target(&base, ConnectionClass::Local),
+        std::time::Duration::from_secs(5),
+    )
+    .expect("client");
+    let token = PlexToken::new("viewer-server-token").expect("token");
+    let sections = client.sections(&token).await.expect("sections");
+    assert_eq!(sections.len(), 2);
+    let page = client
+        .section_items(
+            &token,
+            &ListQuery {
+                section: "1",
+                plex_type: 1,
+                sort: ListSort::AddedDesc,
+                title: None,
+                start: 0,
+                size: 50,
+            },
+        )
+        .await
+        .expect("page");
+    assert_eq!(page.total_size, Some(2));
+    assert_eq!(page.items.len(), 2);
+    let item = client
+        .item(&token, "1")
+        .await
+        .expect("item")
+        .expect("present");
+    assert_eq!(item.items[0].rating_key, "1");
+    let batch = client.items(&token, &["1", "2"]).await.expect("batch");
+    assert_eq!(batch.len(), 2);
+    assert!(client.item(&token, "7").await.expect("absent").is_none());
+}

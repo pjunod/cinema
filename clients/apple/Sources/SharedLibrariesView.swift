@@ -133,9 +133,16 @@ private struct SharedSourceLibrariesView: View {
         loading = true; recent = nil; defer { if current() { loading = false } }
         do {
             let client = try SharedLibraryClient()
-            do {
-                let result = try await client.libraries(assignments); try client.requireCurrent(); guard current() else { return }; rows = result; error = nil
-            } catch { guard current() else { return }; rows = []; self.error = "Source libraries unavailable." }
+            // A shared Plex server the viewer has not linked a Plex account
+            // for is not read: they are told where to link (T4c).
+            let (readable, linkRequired) = SharedPlexAccountLink.split(assignments)
+            let linkMessage = linkRequired ? SharedPlexAccountLink.message : nil
+            if readable.isEmpty { rows = []; error = linkMessage }
+            else {
+                do {
+                    let result = try await client.libraries(readable); try client.requireCurrent(); guard current() else { return }; rows = result; error = linkMessage
+                } catch { guard current() else { return }; rows = []; self.error = linkMessage ?? "Source libraries unavailable." }
+            }
             if let historyGroup {
                 do { let result = try await client.continueItems(historyGroup, assigned: assignments); try client.requireCurrent(); guard current() else { return }; recent = result; historyError = nil }
                 catch { guard current() else { return }; recent = nil; historyError = "Continue Watching unavailable for this Source." }

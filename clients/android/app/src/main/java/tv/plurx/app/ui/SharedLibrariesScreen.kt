@@ -139,8 +139,12 @@ private fun SharedSourceGroup(assignments: List<SharedLibraryAssignment>, histor
         loading = true; recent = null
         try {
             val client = SharedLibraryClient.create()
-            try { rows = client.libraries(assignments); client.requireCurrent(); error = null }
-            catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; rows = emptyList(); error = "Source libraries unavailable." }
+            // A shared Plex server the viewer has not linked a Plex account for is not read: they are told where to link (T4c).
+            val (readable, linkRequired) = SharedPlexAccountLink.split(assignments)
+            val linkMessage = if (linkRequired) SharedPlexAccountLink.MESSAGE else null
+            if (readable.isEmpty()) { rows = emptyList(); error = linkMessage }
+            else try { rows = client.libraries(readable); client.requireCurrent(); error = linkMessage }
+            catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; rows = emptyList(); error = linkMessage ?: "Source libraries unavailable." }
             if (historyGroup != null) {
                 try { recent = client.continueItems(historyGroup, assignments); client.requireCurrent(); historyError = null }
                 catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; recent = null; historyError = "Continue Watching unavailable for this Source." }
