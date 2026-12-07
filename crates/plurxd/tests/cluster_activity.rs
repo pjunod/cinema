@@ -3126,7 +3126,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     //   shapes that read source (8/9/8 -> 7/8/7 writes).
     let expected: [(&str, (u64, u64, u64)); 5] = [
         ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (30, 1, 8)),
+        // Reopen runs maintenance, which reads the committed adaptive
+        // request schema and its session layout before checking for work.
+        ("reopen, new position", (32, 1, 8)),
         ("Auto encode, VOD", (17, 1, 7)),
         ("caps-v2 Auto, intent", (19, 1, 7)),
         ("index miss, rolling copy", (18, 1, 8)),
@@ -3230,11 +3232,11 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("fragment_index_source", (1, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("maintain_media_sessions", (1, 0, 0)),
+                ("maintain_media_sessions", (2, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                ("session_layout", (12, 0, 0)),
+                ("session_layout", (13, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
             ],
