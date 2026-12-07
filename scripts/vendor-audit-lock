@@ -163,7 +163,8 @@ def main() -> None:
     # The merge drops that duplicate path package and preserves checksums
     # for advisory scanning.
     root = Path(__file__).resolve().parents[1]
-    dolby_registry = root / "vendor/dolby_vision/registry-provenance.lock"
+    # Advisory evidence is separate from the Dolby decoder build inputs.
+    dolby_registry = root / "validation/dolby-vision-registry-provenance.lock"
     registry_evidence = merge_package_inventories(
         dolby_registry.read_text(encoding="utf-8"),
         [
