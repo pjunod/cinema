@@ -118,6 +118,11 @@ struct HomeView: View {
             header: AnyView(ViewerNavigationHeader(search: { select(.search) }, settings: { select(.settings) }))
         )
         .id(model.diagnosticNamespace)
+        #if os(tvOS)
+        // Marquee's TV rules for shared components (type floor, white focus);
+        // false, the default, for every other layout.
+        .environment(\.marqueeTV, model.layout == .marquee)
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: dvrObservationIdentity) {
             guard scenePhase == .active, model.phase == .ready else { return }

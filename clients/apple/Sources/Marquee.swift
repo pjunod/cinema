@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Marquee — the third selectable layout (docs/clients/MARQUEE-DESIGN-CONTRACT.md).
 // Layout owns geometry; every colour here comes from `Palette` or
@@ -21,7 +22,37 @@ enum MarqueeTVMetrics {
     static let cardSpacing: CGFloat = 40
     static let rowSpacing: CGFloat = 48
     static let focusScale: CGFloat = 1.06
+    /// The tvOS safe area (design reference §3, [Official]). SwiftUI applies
+    /// it; only full-bleed artwork uses this to reach back out of it.
+    static let safeArea = EdgeInsets(top: 60, leading: 80, bottom: 60, trailing: 80)
     static let ringWidth: CGFloat = 4
+}
+
+/// True on every tvOS screen while the Marquee layout is selected (set once by
+/// the shell). Shared components read it to apply Marquee's TV rules without
+/// changing what they draw for Standard or Meridian, where it stays false.
+private struct MarqueeTVKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var marqueeTV: Bool {
+        get { self[MarqueeTVKey.self] }
+        set { self[MarqueeTVKey.self] = newValue }
+    }
+}
+
+/// The one text-size rule shared components follow on Marquee TV screens:
+/// their own size, never under `MarqueeTVMetrics.secondary` (23 pt).
+enum MarqueeTVType {
+    static func size(_ base: CGFloat, marquee: Bool) -> CGFloat {
+        marquee ? max(base, MarqueeTVMetrics.secondary) : base
+    }
+}
+
+/// TV focus (contract §5): white in both appearances, with dark ink on it.
+/// Amber is for progress, never focus. The shadow is what lets white focus
+/// read on the light surface.
+enum MarqueeTVFocus {
+    static let fill = Color.white
+    static let ink = Color(red: 0x16 / 255, green: 0x18 / 255, blue: 0x1D / 255)
 }
 
 // MARK: - Quality pills and the playback-method badge (contract §5)
@@ -142,6 +173,114 @@ struct MarqueePlaybackMethodBadge: View {
 
 #if os(tvOS)
 
+// MARK: - Geometry probe (tests)
+
+/// Lets a test read where Marquee's own views land in the window when they
+/// are rendered inside the real shell (the native TabView hosts each tab in
+/// its own controller, so SwiftUI's `.global` space is not the window's).
+/// Nil in the app: `marqueeProbe` then adds nothing to the view tree.
+final class MarqueeFrameProbe {
+    private final class Box { weak var view: UIView? }
+    private var views: [String: Box] = [:]
+
+    func register(_ name: String, _ view: UIView) {
+        let box = Box()
+        box.view = view
+        views[name] = box
+    }
+
+    /// Frames in window coordinates of every registered view still on screen.
+    func frames() -> [String: CGRect] {
+        views.compactMapValues { box in
+            guard let view = box.view, view.window != nil else { return nil }
+            return view.convert(view.bounds, to: nil)
+        }
+    }
+}
+
+private struct MarqueeFrameProbeKey: EnvironmentKey { static let defaultValue: MarqueeFrameProbe? = nil }
+private struct MarqueeProbeNameKey: EnvironmentKey { static let defaultValue: String? = nil }
+extension EnvironmentValues {
+    var marqueeFrameProbe: MarqueeFrameProbe? {
+        get { self[MarqueeFrameProbeKey.self] }
+        set { self[MarqueeFrameProbeKey.self] = newValue }
+    }
+    /// The name a card's copy reports under; a shelf sets it on its first card.
+    var marqueeProbeName: String? {
+        get { self[MarqueeProbeNameKey.self] }
+        set { self[MarqueeProbeNameKey.self] = newValue }
+    }
+}
+
+private struct MarqueeProbeView: UIViewRepresentable {
+    let name: String
+    let probe: MarqueeFrameProbe
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        probe.register(name, view)
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) { probe.register(name, view) }
+}
+
+private struct MarqueeProbeModifier: ViewModifier {
+    let name: String?
+    @Environment(\.marqueeFrameProbe) private var probe
+    @ViewBuilder func body(content: Content) -> some View {
+        if let probe, let name {
+            content.background(MarqueeProbeView(name: name, probe: probe))
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func marqueeProbe(_ name: String?) -> some View { modifier(MarqueeProbeModifier(name: name)) }
+}
+
+// MARK: - Player header scrim (tv-player.html)
+
+/// The band behind the player's title, pills and playback-method badge. It is
+/// near-solid through the bottom of the header, so every text and pill pair
+/// keeps at least 4.5:1 even over pure white video, and only fades below it.
+enum MarqueePlayerScrim {
+    static let bandOpacity: Double = 0.9
+    /// Solid band past the header's bottom edge before the fade starts.
+    static let bandMargin: CGFloat = 24
+    static let fadeHeight: CGFloat = 200
+    /// Used until the header has been measured, so it is never unscrimmed.
+    static let fallbackBand: CGFloat = 340
+}
+
+struct MarqueePlayerHeaderScrim: View {
+    /// The header's bottom edge in global coordinates.
+    let headerBottom: CGFloat
+
+    var body: some View {
+        GeometryReader { geometry in
+            let top = geometry.frame(in: .global).minY
+            let band = headerBottom > 0
+                ? max(0, headerBottom - top + MarqueePlayerScrim.bandMargin)
+                : MarqueePlayerScrim.fallbackBand
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.black.opacity(MarqueePlayerScrim.bandOpacity))
+                    .frame(height: band)
+                LinearGradient(colors: [.black.opacity(MarqueePlayerScrim.bandOpacity), .black.opacity(0)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: MarqueePlayerScrim.fadeHeight)
+                Spacer(minLength: 0)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Focus treatment (contract §5 "TV focus")
 
 private struct MarqueeFocusedKey: EnvironmentKey { static let defaultValue = false }
@@ -186,7 +325,8 @@ struct MarqueeTVArtwork<Content: View>: View {
             .clipShape(shape)
             .overlay {
                 shape.inset(by: -(MarqueeTVMetrics.ringWidth / 2 + 4))
-                    .stroke(Palette.onBg, lineWidth: MarqueeTVMetrics.ringWidth)
+                    .stroke(MarqueeTVFocus.fill, lineWidth: MarqueeTVMetrics.ringWidth)
+                    .shadow(color: .black.opacity(0.45), radius: 3)
                     .opacity(focused ? 1 : 0)
             }
             .scaleEffect(reduceMotion ? 1 : (focused ? MarqueeTVMetrics.focusScale : 1))
@@ -195,8 +335,9 @@ struct MarqueeTVArtwork<Content: View>: View {
     }
 }
 
-/// Buttons and tabs: white (onBg) fill with bg ink, scale and shadow. Amber is
-/// never a focus cue. `selected` is the resting current-tab treatment.
+/// Buttons and tabs: white fill with dark ink, scale and shadow, in both
+/// appearances. Amber is never a focus cue. `selected` is the resting
+/// current-tab treatment.
 struct MarqueeTVPillButtonStyle: ButtonStyle {
     var selected = false
     var height: CGFloat = 66
@@ -219,11 +360,11 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
             let shape = RoundedRectangle(cornerRadius: style.cornerRadius ?? style.height / 2, style: .continuous)
             configuration.label
                 .font(.system(size: MarqueeTVMetrics.body, weight: style.selected || isFocused ? .semibold : .medium))
-                .foregroundStyle(isFocused ? Palette.bg : (style.selected ? Palette.onBg : (style.restingFill ? Palette.onBg : Palette.muted)))
+                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : (style.selected ? Palette.onBg : (style.restingFill ? Palette.onBg : Palette.muted)))
                 .padding(.horizontal, style.horizontalPadding)
                 .frame(minHeight: style.height)
                 .background {
-                    if isFocused { shape.fill(Palette.onBg) }
+                    if isFocused { shape.fill(MarqueeTVFocus.fill) }
                     else if style.selected { shape.fill(Palette.surfaceHi) }
                     else if style.restingFill { shape.fill(Palette.onBg.opacity(0.12)) }
                 }
@@ -299,6 +440,7 @@ struct MarqueeTVTopBar: View {
             .padding(8)
             .background(Palette.surface, in: Capsule())
             .overlay { Capsule().stroke(Palette.outline, lineWidth: 1) }
+            .marqueeProbe("pill")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Rows scroll to the screen edge beneath the bar; it keeps its own
@@ -372,6 +514,7 @@ struct MarqueeTVCardCopy: View {
     let width: CGFloat
     var titleSize: CGFloat = MarqueeTVMetrics.body
     @Environment(\.marqueeCardFocused) private var focused
+    @Environment(\.marqueeProbeName) private var probeName
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -387,6 +530,7 @@ struct MarqueeTVCardCopy: View {
                 .accessibilityHidden(detail.isEmpty)
         }
         .frame(width: width, alignment: .leading)
+        .marqueeProbe(probeName)
     }
 }
 
@@ -416,6 +560,7 @@ struct MarqueeTVShelf: View {
                     .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
                     .foregroundStyle(Palette.onBg)
                     .accessibilityAddTraits(.isHeader)
+                    .marqueeProbe("title:" + shelf)
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) {
@@ -427,6 +572,7 @@ struct MarqueeTVShelf: View {
                                 .buttonStyle(MarqueeTVCardButtonStyle())
                                 .focusEffectDisabled()
                                 .focused(focus, equals: MarqueeCardFocus(shelf: shelf, item: item.id))
+                                .environment(\.marqueeProbeName, item.id == items.first?.id ? "copy:" + shelf : nil)
                                 .id(item.id)
                                 .remoteControl(shelf + ":item:\(item.id)", label: item.title) {
                                     remoteNavigation.navigate(to: .item(item.id))
@@ -456,108 +602,130 @@ struct MarqueeTVShelf: View {
 
 /*
  Focus map — Marquee tvOS item detail
-   [ Play/Resume ]* [ Start over ] [ Audio/Subtitles… ] [ Watchlist ] [ More ]   ← actions row (focus section)
-   [ Audio · Subtitles · Version  ›  ]                                              ← selection line (one control)
-   Episodes / Other editions row                                                     ← Down from the selection line
-   Info section (read-only facts; Picture prepare / view-job controls when present)  ← Down from episodes
+   [ Play/Resume ]* [ Start over ] [ Watchlist ] [ More ]     ← actions row (focus section)
+   [ Audio · Subtitles · Version  › ]                          ← selection line (one control, when there is a choice)
+   cost notice for the chosen tracks, then the synopsis        ← read-only, first viewport
+   Episodes / Other editions row                               ← Down from the selection line (or the actions)
+   [ Info: media facts, file, ratings ]                        ← one focusable reading block (focus section)
+   [ Picture prepare / view job ] [ Tags… ]                    ← present only when the item has them
  • * Default focus: Play / Resume (the movie or the next episode). Claimed once on
    first arrival; returning from the player keeps the viewer's place.
  • Down from any action lands on the selection line; Down again on the first
-   episode (the row scrolls fully into view); Up reverses each step.
+   episode (the row scrolls fully into view); Down again on the Info block, which
+   scrolls fully into view; Up reverses each step. Nothing below the fold is
+   unreachable: every region under it has a focusable element.
  • Left / Right walk the actions; each row is its own focus section so a move
    never jumps diagonally across rows.
  • Select on the selection line opens the existing pre-play picker; Back closes
-   the picker first, then pops the page.
- • Title, metadata, pills, actions, selection line and synopsis fit in the
-   first viewport: the header is sized to the screen and the synopsis is
-   limited to three lines; technical detail lives in Info, below the fold.
+   the picker first, then pops the page. The Info block has no action, so Back
+   from it (or from anywhere on the page) pops the page.
+ • Title, metadata, quality pills, actions, selection line, the cost notice for
+   the chosen tracks and the synopsis fit in the first viewport; the header is
+   sized to the screen and the synopsis is limited to three lines. Only the
+   detailed facts (codecs, file, ratings) live in Info below the fold.
+ • The backdrop is full-bleed: it ignores the safe area and sits behind the
+   content; only the content keeps to the safe area.
  */
-struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, Rows: View, Info: View>: View {
+struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, Notice: View, Rows: View, Info: View>: View {
     let eyebrow: String?
     let title: String
     let metadata: String
     let pills: [String]
     let synopsis: String?
     let progress: MarqueeProgress?
-    let notice: String?
+    /// Space above the title inside the safe area. The backdrop also covers it.
+    var topPadding: CGFloat = 30
     @ViewBuilder let background: Background
     @ViewBuilder let actions: Actions
     @ViewBuilder let selection: Selection
+    /// Read before pressing Play: errors and the cost of the chosen tracks.
+    @ViewBuilder let notice: Notice
     @ViewBuilder let rows: Rows
     @ViewBuilder let info: Info
 
     var body: some View {
         VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
-            ZStack(alignment: .topLeading) {
-                background
-                VStack(alignment: .leading, spacing: 0) {
-                    if let eyebrow, !eyebrow.isEmpty {
-                        Text(eyebrow)
-                            .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
-                            .foregroundStyle(Palette.muted)
-                            .lineLimit(1)
-                            .padding(.bottom, 8)
-                    }
-                    Text(title)
-                        .font(.system(size: MarqueeTVMetrics.title, weight: .bold))
-                        .foregroundStyle(Palette.onBg)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.75)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !metadata.isEmpty {
-                        Text(metadata)
-                            .font(.system(size: MarqueeTVMetrics.body))
-                            .foregroundStyle(Palette.muted)
-                            .lineLimit(1)
-                            .padding(.top, 16)
-                    }
-                    if !pills.isEmpty {
-                        MarqueePillRow(pills: pills).padding(.top, 20)
-                    }
-                    if let progress {
-                        HStack(spacing: 16) {
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Palette.onBg.opacity(0.22))
-                                Capsule().fill(Palette.accentFill).frame(width: 360 * progress.fraction)
-                            }
-                            .frame(width: 360, height: 6)
-                            Text(progress.label)
-                                .font(.system(size: MarqueeTVMetrics.secondary))
-                                .foregroundStyle(Palette.muted)
-                        }
-                        .padding(.top, 24)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(progress.label)
-                    }
-                    HStack(spacing: 20) { actions }
-                        .padding(.top, 28)
-                        .focusSection()
-                    HStack { selection; Spacer(minLength: 0) }
-                        .padding(.top, 20)
-                        .focusSection()
-                    if let notice, !notice.isEmpty {
-                        Text(notice)
-                            .font(.system(size: MarqueeTVMetrics.secondary))
-                            .foregroundStyle(Palette.muted)
-                            .padding(.top, 12)
-                    }
-                    if let synopsis, !synopsis.isEmpty {
-                        Text(synopsis)
-                            .font(.system(size: MarqueeTVMetrics.body))
-                            .foregroundStyle(Palette.onBg.opacity(0.9))
-                            .lineSpacing(6)
-                            .lineLimit(3)
-                            .frame(maxWidth: 940, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 24)
-                    }
+            header
+                .padding(.top, topPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // Full-bleed: grow the backdrop past the padded content to the
+                // screen edges (SwiftUI has already inset this page by the
+                // tvOS safe area, so the backdrop must reach back out of it).
+                .background(alignment: .topLeading) {
+                    background
+                        .marqueeProbe("detail:backdrop")
+                        .padding(.top, -MarqueeTVMetrics.safeArea.top)
+                        .padding(.leading, -MarqueeTVMetrics.safeArea.leading)
+                        .padding(.trailing, -MarqueeTVMetrics.safeArea.trailing)
                 }
-                .frame(maxWidth: 1320, alignment: .leading)
-            }
             rows
             info
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let eyebrow, !eyebrow.isEmpty {
+                Text(eyebrow)
+                    .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .padding(.bottom, 8)
+            }
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.title, weight: .bold))
+                .foregroundStyle(Palette.onBg)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
+                .fixedSize(horizontal: false, vertical: true)
+            if !metadata.isEmpty {
+                Text(metadata)
+                    .font(.system(size: MarqueeTVMetrics.body))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .padding(.top, 16)
+            }
+            if !pills.isEmpty {
+                MarqueePillRow(pills: pills).padding(.top, 20)
+            }
+            if let progress {
+                HStack(spacing: 16) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Palette.onBg.opacity(0.22))
+                        Capsule().fill(Palette.accentFill).frame(width: 360 * progress.fraction)
+                    }
+                    .frame(width: 360, height: 6)
+                    Text(progress.label)
+                        .font(.system(size: MarqueeTVMetrics.secondary))
+                        .foregroundStyle(Palette.muted)
+                }
+                .padding(.top, 24)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(progress.label)
+            }
+            HStack(spacing: 20) { actions }
+                .padding(.top, 28)
+                .focusSection()
+            HStack { selection; Spacer(minLength: 0) }
+                .padding(.top, 20)
+                .focusSection()
+                .marqueeProbe("detail:selection")
+            VStack(alignment: .leading, spacing: 8) { notice }
+                .padding(.top, 12)
+                .marqueeProbe("detail:notice")
+            if let synopsis, !synopsis.isEmpty {
+                Text(synopsis)
+                    .font(.system(size: MarqueeTVMetrics.body))
+                    .foregroundStyle(Palette.onBg.opacity(0.9))
+                    .lineSpacing(6)
+                    .lineLimit(3)
+                    .frame(maxWidth: 940, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+            }
+        }
+        .frame(maxWidth: 1320, alignment: .leading)
     }
 }
 
@@ -628,10 +796,10 @@ private struct MarqueeTVSelectionLineStyle: ButtonStyle {
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             configuration.label
-                .foregroundStyle(isFocused ? Palette.bg : Palette.onBg)
+                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : Palette.onBg)
                 .padding(.horizontal, 20)
                 .frame(minHeight: 56)
-                .background(isFocused ? Palette.onBg : Palette.surface, in: shape)
+                .background(isFocused ? MarqueeTVFocus.fill : Palette.surface, in: shape)
                 .overlay { shape.stroke(Palette.outline, lineWidth: isFocused ? 0 : 1) }
                 .scaleEffect(reduceMotion ? 1 : (isFocused ? 1.04 : 1))
                 .shadow(color: .black.opacity(isFocused ? 0.5 : 0), radius: 18, y: 8)
@@ -641,19 +809,58 @@ private struct MarqueeTVSelectionLineStyle: ButtonStyle {
     }
 }
 
-/// Info: technical media facts below the first screen, as labelled rows.
-struct MarqueeTVInfoSection<Content: View>: View {
-    @ViewBuilder let content: Content
+/// Info: the detailed media facts below the first screen. A tvOS scroll view
+/// only moves with focus, so the read-only facts are one focusable reading
+/// block (no action; Select does nothing and Back pops the page) that scrolls
+/// fully into view, followed by the section's own controls when it has any.
+struct MarqueeTVInfoSection<Facts: View, Controls: View>: View {
+    @ViewBuilder let facts: Facts
+    @ViewBuilder let controls: Controls
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Info")
-                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
-                .foregroundStyle(Palette.onBg)
-                .accessibilityAddTraits(.isHeader)
-            content
+        VStack(alignment: .leading, spacing: 24) {
+            Button {} label: {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("Info")
+                        .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                        .foregroundStyle(Palette.onBg)
+                        .accessibilityAddTraits(.isHeader)
+                    facts
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(MarqueeTVReadingBlockStyle())
+            .accessibilityRemoveTraits(.isButton)
+            .accessibilityIdentifier("detail:info")
+            .marqueeProbe("detail:info")
+            controls
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .focusSection()
+    }
+}
+
+/// A focusable read-only region: white ring, raised fill and shadow on focus.
+private struct MarqueeTVReadingBlockStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> Body { Body(configuration: configuration) }
+    struct Body: View {
+        let configuration: ButtonStyle.Configuration
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            configuration.label
+                .padding(24)
+                .background(isFocused ? Palette.surfaceHi : Color.clear, in: shape)
+                .overlay {
+                    shape.stroke(MarqueeTVFocus.fill, lineWidth: MarqueeTVMetrics.ringWidth)
+                        .shadow(color: .black.opacity(0.45), radius: 3)
+                        .opacity(isFocused ? 1 : 0)
+                }
+                .shadow(color: .black.opacity(isFocused ? 0.4 : 0), radius: 18, y: 8)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
+                .remoteNativeFocus(isFocused)
+        }
     }
 }
 

@@ -662,6 +662,9 @@ struct DetailBodyFrame<Content: View>: View {
 /// container on iPhone, which is wider than a pushed navigation destination.
 struct DetailViewportFrame<Content: View>: View {
     @ViewBuilder let content: Content
+    /// Marquee's backdrop is full-bleed, so its page must not clip at the
+    /// safe area. False (the default clipping) for every other layout.
+    @Environment(\.marqueeTV) private var marqueeTV
 
     var body: some View {
         GeometryReader { viewport in
@@ -670,6 +673,7 @@ struct DetailViewportFrame<Content: View>: View {
                     .environment(\.detailViewportWidth, viewport.size.width)
                     .frame(width: viewport.size.width, alignment: .leading)
             }
+            .scrollClipDisabled(marqueeTV)
             .frame(width: viewport.size.width, height: viewport.size.height)
         }
     }
@@ -784,6 +788,8 @@ struct DetailView: View {
     @State private var offlineReader: OfflineBook?
     #endif
     #if os(tvOS)
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     @FocusState private var tvFocusedAction: TVDetailFocus?
     @State private var tvDetailAuthorizationGeneration: UInt64?
     @State private var tvFullscreenTarget: PresentationTarget?
@@ -2337,7 +2343,7 @@ struct DetailView: View {
             #endif
             Text([target.subtitle, target.title].compactMap { $0 }.joined(separator: " · "))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 .lineLimit(1)
                 #else
                 .font(.subheadline)
@@ -2686,7 +2692,7 @@ struct DetailView: View {
         #if os(tvOS)
         if let ratings = annotations?.ratings, !ratings.isEmpty {
             Text(ratings.map { "\(RatingFormat.name($0.source, short: true)) \(RatingFormat.text($0))" }.joined(separator: " · "))
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 .foregroundColor(Palette.muted)
                 .lineLimit(1)
                 .accessibilityLabel(ratings.map { RatingFormat.accessibility($0) }.joined(separator: ", "))
@@ -3472,7 +3478,6 @@ extension DetailView {
             pills: MarqueeQualityPills.pills(from: badges),
             synopsis: item.overview,
             progress: progress,
-            notice: actionError,
             background: { MarqueeTVDetailBackdrop(path: item.backdrop ?? item.poster) },
             actions: {
                 if series {
@@ -3502,6 +3507,25 @@ extension DetailView {
                     }
                 }
             },
+            notice: {
+                // Owed before pressing Play, so on the first screen: an action
+                // error, an unplayable file, and the cost of the chosen tracks.
+                if let actionError, !actionError.isEmpty {
+                    Text(actionError)
+                        .font(.system(size: MarqueeTVMetrics.secondary))
+                        .foregroundStyle(Palette.accent)
+                        .lineLimit(2)
+                }
+                if let file, item.isPlayable, !item.isBook {
+                    if file.available == false {
+                        Text(Self.unavailableFileNotice)
+                            .font(.system(size: MarqueeTVMetrics.secondary))
+                            .foregroundStyle(Palette.accent)
+                            .lineLimit(2)
+                    }
+                    tvCostNotice(file)
+                }
+            },
             rows: {
                 audiobookContents(detail)
                 if let editions = detail.editions, !editions.isEmpty {
@@ -3520,18 +3544,28 @@ extension DetailView {
             },
             info: {
                 if let file, item.isPlayable, !item.isBook {
+                    let rows = TrackFacts.mediaFactRows(file)
                     MarqueeTVInfoSection {
-                        tvCostNotice(file)
-                        TVVersionFacts(file: file, picture: pictureOutlook(for: file),
-                                       preparing: pictureBusy, prepare: { preparePicture(file) },
-                                       openJob: { workJob = EnhancementJobRef(id: $0) })
+                        // Read-only facts in one focusable block; the File row
+                        // joins them so nothing read-only sits after a control.
+                        FactRowsView(rows: rows.filter { $0.label != "File" })
+                        let stored = rows.filter { $0.label == "File" }
+                        if !stored.isEmpty {
+                            HairlineDivider()
+                            FactRowsView(rows: stored)
+                        }
                         ratingsRow
+                    } controls: {
+                        if let picture = pictureOutlook(for: file) {
+                            PictureRowView(outlook: picture, busy: pictureBusy, prepare: { preparePicture(file) },
+                                           openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
                         tagsSection(item)
                     }
+                    .frame(maxWidth: 1500, alignment: .leading)
                 }
             }
         )
-        .padding(.top, 30)
         .padding(.bottom, 60)
         .background {
             if !series, model.displayAwareAuto, tvScenePhase == .active {
