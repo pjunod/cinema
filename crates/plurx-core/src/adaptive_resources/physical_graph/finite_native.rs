@@ -228,7 +228,7 @@ fn enter_original_root(
         .native_setup
         .as_mut()
         .expect("registered original native setup");
-    request.factory.verify_finite_limits(request.limits)?;
+    request.factory.verify_finite_limits()?;
     if let Err(error) = request.check_cutoff() {
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
         return Err(error);
@@ -244,7 +244,7 @@ fn enter_original_root(
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
         return Err(error);
     }
-    request.factory.verify_finite_limits(request.limits)?;
+    request.factory.verify_finite_limits()?;
     let domain = match request.factory.root()?.create_domain(request.limits) {
         Ok(domain) => domain,
         Err(failure) => {

@@ -2774,6 +2774,8 @@ impl TranscodeManager {
             operation.fixed_snapshot().map_err(refused)?,
             report,
             None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
         );
         let refinement_frame = std::mem::size_of_val(&refinement);
         let encoding = refinement.await.map_err(refused)?;

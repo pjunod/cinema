@@ -2104,6 +2104,8 @@ impl SqliteStore {
         super::resource_settings_schema::install_sqlite(conn)?;
         super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
         super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::trial_domain::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::dvr_capture_custody::install_sqlite(conn)?;
         super::encoded_output_publications::install_sqlite(conn)?;
         background_jobs::install_enhancement_admin_priority_schema(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;

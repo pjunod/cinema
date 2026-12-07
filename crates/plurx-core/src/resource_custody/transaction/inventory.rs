@@ -258,21 +258,7 @@ pub(super) fn protected_paths(inventory: &ObligationInventory) -> Vec<PathBuf> {
         ObligationInventory::TypedV2 { manifest, .. } => manifest
             .members
             .iter()
-            .flat_map(|m| match m {
-                v2::MemberPlan::LegacyV1 { planned } => planned.protected_paths.as_slice(),
-                v2::MemberPlan::SourceV1 { slot, .. }
-                | v2::MemberPlan::DirectSourceV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, .. }
-                | v2::MemberPlan::VodOutputTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeDiscoverTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedPlanningEngineTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeMetadataV1 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV1 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV2 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV3 { slot, .. } => slot.protected_paths.as_slice(),
-                v2::MemberPlan::DirectReadDomainV1 { .. } => &[],
-            })
+            .flat_map(v2::MemberPlan::protected_paths)
             .map(PathBuf::from)
             .collect(),
     }

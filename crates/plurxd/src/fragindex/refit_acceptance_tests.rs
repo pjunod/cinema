@@ -364,6 +364,7 @@ async fn publish(
         retain_hevc_parameter_sets: false,
         start_entry: start.0,
         policy,
+        parser_input_bytes: crate::vodgen::copy_parser_input_bytes(plan),
     };
     let outcome = crate::vodgen::run(
         feed,

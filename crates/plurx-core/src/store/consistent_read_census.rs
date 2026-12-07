@@ -72,8 +72,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
     // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
     // Enhancement admin priority settles its additive table in the committed catalogue.
+    // Exclusive adaptive trial domains verify the committed sidecar catalogue.
+    // DVR capture custody verifies its grant triggers and journal shape.
     // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
-    ("hiqlite.rs", 104),
+    ("hiqlite.rs", 106),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -621,6 +623,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("storage_domain_pending_schema_version", STARTUP),
     ("install_adaptive_attempt_schema", STARTUP),
     ("install_adaptive_source_scope", STARTUP),
+    ("install_adaptive_trial_domain", STARTUP),
+    ("install_dvr_capture_custody", STARTUP),
     ("install_encoded_output_publications", STARTUP),
     ("install_resource_settings_schema", STARTUP),
     (

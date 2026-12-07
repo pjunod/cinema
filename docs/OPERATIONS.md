@@ -3376,6 +3376,9 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-12-06: protocol 20 — bounded adaptive planning: offers carry
+  `bounded_planning` and a signed `whole_planner_quote`; Prepare gains
+  purpose `whole_planner_create`; drain cohorts.
 - 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
   remote starts and recovery. If a reported-peak start conflicts across
   the upgrade, retry with a fresh playback request ID.
@@ -3396,13 +3399,9 @@ here. Newest first:
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
   `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
   [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
-
-- 2026-11-13: protocol 10 — retain validated source, track and full-capability
-  catalog-query provenance in `CandidateCatalogContext` so processed commits
-  preserve Copy discovery after Encode normalization. This descriptive query
-  grants no execution authority. Follow the cohort/drain sequence above.
-  Old processed rows without provenance cannot commit; retain or reopen
-  ordinary playback instead.
+- 2026-11-13: protocol 10 — validated source, track and catalog-query
+  provenance in `CandidateCatalogContext` (no execution authority). Old
+  processed rows without it cannot commit; retain or reopen ordinary playback.
 - 2026-11-07 (recorded): protocol 9 — resolved audio claim and delivery on
   `SessionRequest`, `QualityCatalogRequest` and `RemoteStartResponse`.
 

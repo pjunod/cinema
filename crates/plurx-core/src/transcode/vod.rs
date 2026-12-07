@@ -295,7 +295,9 @@ impl VodFrameGrid {
         u64::from(self.frames_per_segment) * u64::from(self.denominator)
     }
 
-    fn duration_ticks(self, duration_ms: i64) -> u64 {
+    /// End of the last advertised video frame, in ticks of this grid.
+    /// Computing the boundary does not require building segment entries.
+    pub fn duration_ticks(self, duration_ms: i64) -> u64 {
         let frames = (duration_ms.max(0) as u64)
             .saturating_mul(u64::from(self.numerator))
             .div_ceil(1_000 * u64::from(self.denominator));
@@ -3992,6 +3994,13 @@ mod tests {
             .all(|entry| { entry.start_ticks % 1_001 == 0 && entry.duration_ticks % 1_001 == 0 }));
         assert_eq!(plan.target_duration, 3);
         assert!(plan.entries[0].est_bytes >= 250_000);
+        for duration in [-1, 0, 1, 1_999, 2_000, 4_300, 96_000] {
+            let plan = grid.plan(duration, 0);
+            assert_eq!(
+                grid.duration_ticks(duration),
+                plan.entries.last().map_or(0, PlanEntry::end_ticks)
+            );
+        }
     }
 
     #[test]

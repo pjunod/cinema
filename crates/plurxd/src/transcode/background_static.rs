@@ -868,7 +868,15 @@ impl TranscodeManager {
                 .ok_or(PreparationError::Fail("vod_policy_unavailable"))?;
             let compatibility_report = report.clone();
             let encoding = self
-                .resolve_adaptive_encoding_from_probe(request, file, &snapshot, report, None)
+                .resolve_adaptive_encoding_from_probe(
+                    request,
+                    file,
+                    &snapshot,
+                    report,
+                    None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    None,
+                )
                 .await
                 .map_err(PreparationError::Retry)?;
             if request.candidate_context.as_ref().is_some_and(|context| {

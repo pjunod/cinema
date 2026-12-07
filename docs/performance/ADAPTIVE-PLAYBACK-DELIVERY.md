@@ -300,8 +300,17 @@ that the summed leaf ceilings of every contained producer fit the parent's
 ceilings, read at startup and reverified at each entry; otherwise admission
 refuses and the request stays on ordinary admission. The standing native reaper
 is a daemon thread outside that parent and is charged against node headroom.
-While every leaf is configured with the parent's own ceilings, as today, no two
-contained producers fit and they keep serializing.
+
+Linux deployments can set `PLURX_NATIVE_CGROUP_LEAF_LIMITS` to a comma-separated
+memory byte count and kernel task count for each finite producer, including
+ordinary and trial producers. Both values must be positive and fit inside the
+parent. The memory value must be a host page multiple. Use an explicit
+`PLURX_NATIVE_CGROUP_ROOT` dedicated to this daemon. The factory must find
+its originally pinned parent clean at first use, and this daemon needs exclusive
+controller and task migration authority throughout the factory lifetime. With
+the override absent, each leaf still takes the parent's entire ceiling and
+producers serialize. The override carries no automatic sizing or qualification
+claim. Actual entry, cleanup, and node and parent capacity checks still apply.
 
 Ephemeral support remains an unknown member, but it may join several producers
 when every one is contained: the unknown component is then support alone, no

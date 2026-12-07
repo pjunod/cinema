@@ -1626,7 +1626,7 @@ async fn media_offer_never_opens_an_unproved_profile_five_source() {
 
     assert!(matches!(
         manager
-            .media_offer_probe(&file, 1080, 0.0, None, None, false)
+            .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
             .await,
         Err("source_proof_unavailable")
     ));
