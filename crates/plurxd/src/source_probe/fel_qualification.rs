@@ -276,7 +276,11 @@ pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measure
     };
     for positions in q::sample_positions(sample.duration_ms, count) {
         for at_ms in positions {
-            if let Some((score, served, dropped)) = measure_window(sample, at_ms).await? {
+            if let Some((score, served, dropped)) =
+                measure_window(sample, at_ms).await.map_err(|error| {
+                    format!("window at {at_ms} ms of {}: {error}", sample.duration_ms)
+                })?
+            {
                 measurement.served.extend_from_slice(&served);
                 measurement.dropped.extend_from_slice(&dropped);
                 measurement.windows.push(score);
@@ -730,8 +734,14 @@ async fn render_owned(
         };
         let (lattices, trace, diagnostic) =
             tokio::join!(consume, read_trace(trace), read_diagnostic(stderr));
-        let lattices = lattices?;
         let diagnostic = diagnostic?;
+        // A short read is reported with the children's exits and logs once
+        // the group is closed, not on its own: alone it hides why the
+        // picture stopped.
+        let lattices = match lattices {
+            Ok(lattices) => lattices,
+            Err(short) => return Ok((Err(short), diagnostic)),
+        };
         child_group::wait_dead(id).await;
         if let Some(output) = encode_to {
             let bytes = std::fs::read(output).map_err(|e| e.to_string())?;
@@ -745,29 +755,57 @@ async fn render_owned(
                     .into(),
             );
         }
-        Ok((lattices, diagnostic))
+        Ok((Ok(lattices), diagnostic))
     })
     .await;
     let statuses = stage.close_group_and_wait().await;
     let (lattices, diagnostic) = outcome?;
-    if statuses
+    let failed = statuses
         .iter()
-        .any(|status| !status.as_ref().is_ok_and(|status| status.success()))
-    {
+        .any(|status| !status.as_ref().is_ok_and(|status| status.success()));
+    if failed || lattices.is_err() {
         let helper_log = std::fs::read_to_string(scratch.join(format!("{mode}-{export}.log")))
             .unwrap_or_default();
-        let tail = helper_log
-            .char_indices()
-            .rev()
-            .nth(400)
-            .map_or(helper_log.as_str(), |(at, _)| &helper_log[at..]);
-        return Err(format!(
-            "FEL qualification render or consumer failed: {}; {}",
-            tail.trim(),
-            diagnostic
+        return Err(stage_failure(
+            &format!("FEL qualification render {mode} {export}"),
+            lattices.as_ref().err().map(String::as_str),
+            &statuses,
+            &helper_log,
+            &diagnostic,
         ));
     }
-    Ok(lattices)
+    lattices
+}
+
+/// One error for a qualification stage that stopped short or exited badly:
+/// the short read, every child's exit, the helper log's tail and the
+/// consumer's stderr, so the cause is in the log line that reports it.
+fn stage_failure(
+    stage: &str,
+    short: Option<&str>,
+    statuses: &[std::io::Result<std::process::ExitStatus>],
+    helper_log: &str,
+    diagnostic: &str,
+) -> String {
+    let tail = helper_log
+        .char_indices()
+        .rev()
+        .nth(400)
+        .map_or(helper_log, |(at, _)| &helper_log[at..]);
+    let exits = statuses
+        .iter()
+        .map(|status| match status {
+            Ok(status) => status.to_string(),
+            Err(error) => error.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{stage} failed: {}; exits [{exits}]; helper: {}; consumer: {}",
+        short.unwrap_or("a child exited unsuccessfully"),
+        tail.trim(),
+        diagnostic
+    )
 }
 
 async fn read_diagnostic(stderr: Option<tokio::process::ChildStderr>) -> Result<String, String> {
@@ -893,22 +931,29 @@ async fn decode(sample: &Sample<'_>, encoded: &Path) -> Result<Vec<Lattice>, Str
             lattices(stdout, sample.clock.raster),
             read_diagnostic(child.stderr.take())
         );
-        diagnostic?;
-        let lattices = lattices?;
-        child_group::wait_dead(id).await;
-        Ok(lattices)
+        let diagnostic = diagnostic?;
+        if lattices.is_ok() {
+            child_group::wait_dead(id).await;
+        }
+        Ok((lattices, diagnostic))
     })
     .await;
     let statuses = stage.close_group_and_wait().await;
     stage.close_and_wait().await;
-    let lattices = outcome?;
-    if statuses
+    let (lattices, diagnostic) = outcome?;
+    let failed = statuses
         .iter()
-        .any(|status| !status.as_ref().is_ok_and(|status| status.success()))
-    {
-        return Err("the served window decoder failed".into());
+        .any(|status| !status.as_ref().is_ok_and(|status| status.success()));
+    if failed || lattices.is_err() {
+        return Err(stage_failure(
+            "FEL served window decode",
+            lattices.as_ref().err().map(String::as_str),
+            &statuses,
+            "",
+            &diagnostic,
+        ));
     }
-    Ok(lattices)
+    lattices
 }
 
 /// Raw 16-bit R'G'B' pictures of the input. The helper's own R'G'B' export is
@@ -957,11 +1002,13 @@ async fn lattices(
     let (width, height) = (raster.0 as usize, raster.1 as usize);
     let mut frame = vec![0_u8; width * height * 6];
     let mut out = Vec::with_capacity(q::WINDOW_FRAMES as usize);
-    for _ in 0..q::WINDOW_FRAMES {
-        stdout
-            .read_exact(&mut frame)
-            .await
-            .map_err(|_| "the window ended early")?;
+    for received in 0..q::WINDOW_FRAMES {
+        stdout.read_exact(&mut frame).await.map_err(|error| {
+            format!(
+                "the window ended early after {received} of {} {width}x{height} pictures ({error})",
+                q::WINDOW_FRAMES
+            )
+        })?;
         out.push(Lattice::from_rgb48(&frame, width, height).ok_or("invalid window picture")?);
     }
     Ok(out)
@@ -1470,6 +1517,49 @@ async fn qualify_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that stops short names how far it got, and the stage's
+    /// error carries every child's exit, the helper log and the consumer's
+    /// stderr instead of the bare short read (titles looped for days on
+    /// "the window ended early" with the cause discarded).
+    #[tokio::test]
+    async fn a_short_window_reports_its_count_and_the_childrens_evidence() {
+        use std::os::unix::process::ExitStatusExt;
+        let raster = (64_u32, 64_u32);
+        let picture = 64 * 64 * 6;
+        let mut child = tokio::process::Command::new("head")
+            .args(["-c", &(picture * 3 + 7).to_string(), "/dev/zero"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("short picture source");
+        let short = lattices(child.stdout.take().expect("pictures"), raster)
+            .await
+            .expect_err("three pictures are not a window");
+        child.wait().await.expect("reaped");
+        assert!(
+            short.starts_with(&format!(
+                "the window ended early after 3 of {} 64x64 pictures",
+                q::WINDOW_FRAMES
+            )),
+            "{short}"
+        );
+        let error = stage_failure(
+            "FEL qualification render fel rgb48",
+            Some(&short),
+            &[
+                Ok(std::process::ExitStatus::from_raw(256)),
+                Ok(std::process::ExitStatus::from_raw(0)),
+            ],
+            &format!("{}enhancement layer lost", "x".repeat(2_000)),
+            "pipe:0: Invalid data found",
+        );
+        assert!(error.contains("render fel rgb48 failed: the window ended early after 3"));
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(error.contains("enhancement layer lost"));
+        assert!(error.len() < 1_200, "the helper log is bounded to its tail");
+        assert!(error.ends_with("consumer: pipe:0: Invalid data found"));
+    }
 
     /// The real child can use the evidence directory and NUT writer, while
     /// the parent's original source descriptor remains close-on-exec.
