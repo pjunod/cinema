@@ -119,14 +119,17 @@ A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
 draft, a moved head, a head with no green `Main promotion gate`
 (`--accept-untested '<reason>'` only when the owner ordered a direct merge;
-the reason is recorded in the landing commit) and a `Regression-Test:` line
-that does not resolve in the merge's tree; it merges with the description as
+the reason is recorded in the landing commit), a `Regression-Test:` line
+that does not resolve in the merge's tree, and a landing commit whose
+corrective history (anchor rows, mappings, landing lines) has an error the
+`main` it lands on does not; it merges with the description as
 the landing message and reads the landing commit back. It exits 0 when
 landed, 1 when refused or conflicting and 2 on a usage or forge error
 (nothing merged in either case), and exits 3 when the merge happened but the
 landing commit is wrong and needs an errata row.
 `.forgejo/workflows/landing-check.yml` fails on `main` for a landing made any
-other way that lost its lines.
+other way that lost its lines, and for any corrective-history error on `main`
+at all, naming what that push brought.
 
 The one exception is the fold's own `chore(fold):` pull request
 (`.forgejo/workflows/fold.yml`). It only moves what is already on `main`:
@@ -141,9 +144,11 @@ verified, without the requested lane. Paperwork runs the same check on any
 
 `make paperwork` (`scripts/paperwork`) checks, in about ten seconds, the
 bookkeeping rules CI enforces — doc index rows, mobile marketing versions,
-infra names, `docs/API.md` routes, status-page shape, and the
+infra names, `docs/API.md` routes, status-page shape, the
 `Regression-Test:` lines a `fix(`/`perf(` commit needs in the pull request
-description — and prints the fix under each failure. `make hooks` runs it on
+description, and the corrective history of the merge with `main` (only
+errors `main` does not already have fail it) — and prints the fix under each
+failure. `make hooks` runs it on
 every push. Forgejo runs it as the first job of every pull request, drafts
 included, and nothing else starts until it passes, so skipping it only costs
 you the wait. [docs/ci/PAPERWORK.md](docs/ci/PAPERWORK.md) lists the rules. Never bump a
@@ -304,8 +309,8 @@ the merge base's. The plan and the slice order are in
   --body-file <description> --landing-lines` prints them — because once
   `validation/merge-errata.toml` sets its boundary, `make history-check`
   reads them from the landing commit. A corrective landing without them
-  fails the full audit on `main` and is reported (not failed) in every later
-  pull request's lane until an errata row records it
+  fails `main`'s landing check on every push until an errata row records it,
+  and never fails another pull request
   ([docs/ci/CI-THROUGHPUT.md](docs/ci/CI-THROUGHPUT.md) §2a).
   `.forgejo/default_merge_message/MERGE_TEMPLATE.md` prefills Forgejo's web
   merge form with the description, so a web merge left as prefilled carries

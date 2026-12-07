@@ -39,6 +39,27 @@ RAFT_TESTS = (
 )
 
 
+REPO_CATALOG = """version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "everything"
+title = "Everything"
+contract = "The fixture works."
+paths = ["**"]
+checks = ["baseline"]
+"""
+
+
 def later() -> landing.ForgeError:
     return landing.ForgeError(405, json.dumps({"message": "Please try again later"}))
 
@@ -55,7 +76,12 @@ class Repo:
         self.git("config", "user.email", "land@example.invalid")
         self.git("config", "commit.gpgsign", "false")
         self.write("README.md", "base\n")
-        self.main = self.commit("chore: base")
+        base = self.commit("chore: base")
+        # The corrective-history audit scripts/land runs reads both, as main
+        # has them: a catalog, and a merge ledger whose boundary has passed.
+        self.write("validation/points.toml", REPO_CATALOG)
+        self.write("validation/merge-errata.toml", f'version = 1\nenforce_after = "{base}"\nerrata = []\n')
+        self.main = self.commit("chore: the catalog and the merge ledger")
 
     def git(self, *args: str) -> str:
         return subprocess.run(("git", *args), cwd=self.root, check=True, text=True,
@@ -250,7 +276,8 @@ class LandCase(LandFixture):
         main = self.repo.commit("chore: main moved")
         tree = landing.classic_merge_tree(self.repo.root, main, self.head)
         self.assertEqual(self.repo.git("ls-tree", "-r", "--name-only", tree).splitlines(),
-                         ["README.md", "other.txt", "tests/test_thing.py"])
+                         ["README.md", "other.txt", "tests/test_thing.py",
+                          "validation/merge-errata.toml", "validation/points.toml"])
         if landing._git_version(self.repo.root) >= (2, 38):
             self.assertEqual(landing.merge_tree(self.repo.root, main, self.head), (tree, True))
         clash = self.repo.branch("claude/clash", "fix(thing): clash", {"README.md": "theirs\n"})
@@ -978,7 +1005,95 @@ class PushCheckCase(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+BOOKKEEPING_CATALOG = """version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "app"
+title = "Application"
+contract = "The app works."
+paths = ["clients/**", "tests/**", "validation/**", "README.md"]
+checks = ["baseline"]
+"""
+
+
+class LandBookkeepingCase(unittest.TestCase):
+    """scripts/land audits the corrective history of the exact landing commit.
+
+    #2249 and #2250 each added an anchor row for #2239's client fix, each in
+    a tests/client-fixes.d/ fragment of its own and each right against the
+    main it was written on; both landed through scripts/land, which then
+    judged only `Regression-Test:` lines, and main carried the duplicate.
+    """
+
+    def setUp(self):
+        self.repo = Repo(self)
+        self.repo.write("validation/points.toml", BOOKKEEPING_CATALOG)
+        self.repo.write("clients/app.swift", "func basePolicy() {}\n")
+        self.repo.write("tests/client.swift", "func testBasePolicy() {}\n")
+        boundary = self.repo.commit("chore: seed the client")
+        self.repo.write("tests/client-fixes.toml", f'version = 1\nenforce_after = "{boundary}"\n')
+        self.repo.commit("chore: enforce client anchor rows")
+        self.repo.write("clients/app.swift", "func basePolicy() {}\nfunc mainPolicy() {}\n")
+        self.repo.write("tests/client.swift", "func testBasePolicy() {}\nfunc testMainPolicy() {}\n")
+        self.fix = self.repo.commit("fix(client): restore the main policy")
+        self.repo.main = self.fix
+
+    def repair(self, number: int, name: str) -> tuple[FakeForge, str]:
+        row = (f'[[fixes]]\nid = "{name}"\ncommits = ["{self.fix[:12]}"]\n'
+               'source = "clients/app.swift"\nsource_anchor = "mainPolicy"\n'
+               'test = "tests/client.swift"\ntest_anchor = "testMainPolicy"\n')
+        head = self.repo.branch(name, "chore: anchor the main policy fix",
+                                {f"tests/client-fixes.d/{name}.toml": row})
+        state = pull(number, "chore: anchor the main policy fix", head, "Changelog: none\n", branch=name)
+        return FakeForge(self.repo, state), head
+
+    def land(self, forge: FakeForge, head: str):
+        return landing.land(forge, forge.state["number"], head, self.repo.root,
+                            fetch=self.repo.fetch(head), fetch_commit=lambda _sha: None,
+                            sleep=lambda _seconds: None, say=lambda _line: None)
+
+    def test_the_second_of_two_parallel_anchor_repairs_is_refused_at_landing(self):
+        first, first_head = self.repair(8, "repair-a")
+        second, second_head = self.repair(9, "repair-b")
+        self.assertTrue(self.land(first, first_head))
+        with self.assertRaises(landing.LandRefused) as refused:
+            self.land(second, second_head)
+        self.assertIn("bookkeeping errors", str(refused.exception))
+        self.assertIn(f"client fix commit {self.fix[:12]} is anchored more than once", str(refused.exception))
+        self.assertEqual(second.merges, [], "a refused pull request must never reach the merge API")
+
+    def test_an_error_main_already_has_does_not_refuse_a_landing(self):
+        # main's fix has no anchor row; an unrelated pull request still lands.
+        head = self.repo.branch("docs", "docs: describe the client", {"README.md": "the client\n"})
+        tree = self.repo.git("merge-tree", "--write-tree", self.repo.main, head).split("\n", 1)[0]
+        own, inherited = landing.bookkeeping(
+            self.repo.root, self.repo.main, head, tree,
+            "Merge pull request 'docs: describe the client' (#10) from docs into main", "")
+        self.assertEqual(own, ())
+        self.assertTrue(any(self.fix[:8] in error and "anchor row" in error for error in inherited), inherited)
+        forge = FakeForge(self.repo, pull(10, "docs: describe the client", head, "Changelog: none\n",
+                                          branch="docs"))
+        self.assertTrue(self.land(forge, head))
+
+
 class WiringCase(unittest.TestCase):
+    def test_main_runs_the_full_history_audit_on_every_push_and_says_what_is_new(self):
+        workflow = (ROOT / ".forgejo/workflows/landing-check.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Main's corrective history audits clean", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: always()", step)
+        self.assertIn('python3 -m validation.history --push-before "$LANDING_BEFORE" '
+                      '--candidate "$LANDING_SHA"', step)
+
     def test_the_push_to_main_workflow_runs_the_landing_check_over_the_whole_push(self):
         workflow = (ROOT / ".forgejo/workflows/landing-check.yml").read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n")

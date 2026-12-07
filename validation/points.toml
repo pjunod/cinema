@@ -599,6 +599,7 @@ paths = [
   "crates/plurx-core/src/store/source_leases_{expand,contract}.sql",
   "crates/plurx-core/src/store/source_roots.sql",
   "crates/plurx-core/src/store/source_root_resources.sql",
+  "crates/plurx-core/src/store/source_job_resources.sql",
   "crates/plurx-core/src/store/background_job_claim_effects.sql",
   "crates/plurx-core/tests/fixtures/background-job-claim-effects-v1.sql",
   "crates/plurx-core/tests/fixtures/source-lease-dispatch-current.sql",

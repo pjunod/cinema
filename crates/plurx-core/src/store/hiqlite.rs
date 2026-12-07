@@ -6082,6 +6082,59 @@ impl HiqliteAuthStore {
         }
     }
 
+    /// Per-job required resources: replace only the required-resources view,
+    /// after the AI authority, on whichever lease generation is installed.
+    async fn install_source_lease_job_resources(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::source_leases;
+        let mut installed = self.source_leases_catalogue().await?;
+        loop {
+            if source_leases::job_resources_installed(&installed)? {
+                return Ok(());
+            }
+            let generation = match source_leases::version(&installed)? {
+                Some(generation @ (2 | 3))
+                    if source_leases::ai_authority_installed(&installed)? =>
+                {
+                    generation
+                }
+                _ => {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority is absent before per-job resources".into(),
+                    ));
+                }
+            };
+            let catalogue = source_leases::shape_sql();
+            let predecessor = serde_json::to_string(&installed).expect("schema pairs serialize");
+            let mut statements = vec![(
+                format!("SELECT CASE WHEN (SELECT json_group_array(json_array(name,sql)) FROM ({catalogue}))=$1 AND (SELECT version FROM source_lease_schema WHERE singleton=1)=$2 THEN 1 ELSE json('source lease per-job resources raced') END"),
+                params!(predecessor, generation),
+            )];
+            statements.extend(
+                source_leases::statements(source_leases::JOB_RESOURCES_MIGRATION)
+                    .into_iter()
+                    .map(|sql| (sql, params!())),
+            );
+            admit_schema_migration(admission)?;
+            let attempt = self.schema_migration_transaction(statements).await;
+            installed = self.source_leases_catalogue().await?;
+            if source_leases::job_resources_installed(&installed)? {
+                return Ok(());
+            }
+            // As for the AI authority: a concurrent contract may move v2 to v3
+            // once; offer the contracted predecessor on the next pass.
+            if generation == 2 && source_leases::version(&installed)? == Some(3) {
+                continue;
+            }
+            attempt?;
+            return Err(StoreError::Migration(
+                "source lease per-job resources installation did not settle".into(),
+            ));
+        }
+    }
+
     /// Source leases, installed last. The expand runs on the first start of a
     /// lease-aware binary; v1 objects stay so a node still on the old binary
     /// keeps serving playback. The contract drops them on the first start
@@ -6114,6 +6167,7 @@ impl HiqliteAuthStore {
             }
         }
         self.install_source_lease_ai_authority(admission).await?;
+        self.install_source_lease_job_resources(admission).await?;
         if version == Some(3) {
             return Ok(());
         }
