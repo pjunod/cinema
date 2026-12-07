@@ -85,6 +85,17 @@ pub(crate) enum TypedMemberPlan {
         not(target_os = "linux"),
         allow(
             dead_code,
+            reason = "Original admitted probe refinement is Linux-only."
+        )
+    )]
+    FixedProbeDiscoverTaskV2 {
+        slot: v2::MemberSlot,
+        task: v2::FixedProbeDiscoverTaskV2,
+    },
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
             reason = "Current direct/copy/fixed planning constructors are Linux-only; preserve the portable typed-plan match and ownership shape."
         )
     )]
@@ -158,6 +169,7 @@ pub(crate) struct DirectSourcePlan {
 
 #[derive(Clone)]
 pub(crate) struct FixedProbeDiscoverPlan {
+    pub hevc_configuration: bool,
     pub holder_id: v2::Id,
     pub media_file_id: String,
     pub recipe_source_binding: String,
@@ -309,25 +321,27 @@ impl TypedMemberPlan {
                         parent_copy_id: copy.parent_copy_id,
                     })
                     .collect();
-                v2::MemberPlan::FixedProbeDiscoverSourceV1 {
-                    slot,
-                    source: v2::FixedProbeDiscoverSourceV1 {
-                        version: 1,
-                        holder_id: source.holder_id,
-                        member_id,
-                        media_file_id: source.media_file_id,
-                        recipe_source_binding: source.recipe_source_binding,
-                        absolute_path: source.absolute_path,
-                        scanner_size: source.scanner_size,
-                        scanner_mtime: source.scanner_mtime,
-                        filesystem_domain: source.filesystem_domain.clone(),
-                        planned_copies: copies,
-                        recovery: v2::SourceRecovery::LocalSourceHandlesV1 {
-                            owner_id,
-                            graph_id,
-                            filesystem_domain: source.filesystem_domain,
-                        },
+                let plan = v2::FixedProbeDiscoverSourceV1 {
+                    version: if source.hevc_configuration { 2 } else { 1 },
+                    holder_id: source.holder_id,
+                    member_id,
+                    media_file_id: source.media_file_id,
+                    recipe_source_binding: source.recipe_source_binding,
+                    absolute_path: source.absolute_path,
+                    scanner_size: source.scanner_size,
+                    scanner_mtime: source.scanner_mtime,
+                    filesystem_domain: source.filesystem_domain.clone(),
+                    planned_copies: copies,
+                    recovery: v2::SourceRecovery::LocalSourceHandlesV1 {
+                        owner_id,
+                        graph_id,
+                        filesystem_domain: source.filesystem_domain,
                     },
+                };
+                if source.hevc_configuration {
+                    v2::MemberPlan::FixedProbeDiscoverSourceV2 { slot, source: plan }
+                } else {
+                    v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, source: plan }
                 }
             }
             Self::DirectSource { slot, source } => v2::MemberPlan::DirectSourceV1 {
@@ -430,6 +444,9 @@ impl TypedMemberPlan {
             Self::FixedProbeTask { slot, task } => v2::MemberPlan::FixedProbeTaskV1 { slot, task },
             Self::FixedProbeDiscoverTask { slot, task } => {
                 v2::MemberPlan::FixedProbeDiscoverTaskV1 { slot, task }
+            }
+            Self::FixedProbeDiscoverTaskV2 { slot, task } => {
+                v2::MemberPlan::FixedProbeDiscoverTaskV2 { slot, task }
             }
             Self::FixedPlanningEngineTask { slot, task } => {
                 v2::MemberPlan::FixedPlanningEngineTaskV1 { slot, task }

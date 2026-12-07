@@ -687,6 +687,10 @@ fn main() -> anyhow::Result<()> {
     // First: nothing may be spawned while the launch lock is still inheritable.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     desktop_control::confine_launch_lock()?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(result) = transcode::planner_worker::dispatch() {
+        return result.context("running owned planner worker");
+    }
     if let Some(result) = decode_facts::dispatch_probe_bootstrap() {
         result.context("launching namespace-bound probe")?;
         anyhow::bail!("probe exec unexpectedly returned");
@@ -706,6 +710,35 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(all(not(unix), plurx_dv_segment_probe))]
 compile_error!("DV segment physical probe requires Unix descriptor custody");
 
+/// Set the arena limit before Tokio starts workers. glibc can retain free
+/// pages across its default per-CPU arenas while the idle daemon warms.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_daemon_malloc_arenas() {
+    let legacy_override = ["MALLOC_ARENA_MAX", "MALLOC_ARENA_TEST"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+    let tunables = std::env::var_os("GLIBC_TUNABLES");
+    if !has_glibc_arena_override(legacy_override, tunables.as_deref()) {
+        // SAFETY: M_ARENA_MAX accepts a positive arena count on glibc.
+        // mallopt only changes this process's allocator.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 4) };
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn has_glibc_arena_override(legacy_override: bool, tunables: Option<&std::ffi::OsStr>) -> bool {
+    legacy_override
+        || tunables.is_some_and(|tunables| {
+            tunables
+                .as_encoded_bytes()
+                .split(|&value| value == b':')
+                .any(|setting| {
+                    setting.starts_with(b"glibc.malloc.arena_max=")
+                        || setting.starts_with(b"glibc.malloc.arena_test=")
+                })
+        })
+}
+
 /// How long the runtime's own shutdown may wait for blocking work once the
 /// daemon has returned, before the process exits anyway.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(10);
@@ -714,6 +747,8 @@ const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(10);
 /// handle it still owns) before the process exits: an error's exit status is
 /// set only after that, never with `std::process::exit` from inside it.
 fn daemon_main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_daemon_malloc_arenas();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

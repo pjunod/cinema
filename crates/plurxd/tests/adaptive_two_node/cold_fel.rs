@@ -140,17 +140,23 @@ fn caps() -> Value {
         "v": 2,
         "video": [{"codec":"hevc","profiles":["main10"],"present":["sdr","pq"],"dv_profiles":[8],"max_height":2160}],
         "transports": ["hls"], "hls_hevc_sample_entries": ["hvc1"],
-        "audio": ["aac"], "containers": ["mkv","mp4"], "dv_transport":"hls",
+        "audio": ["aac"],
+        "audio_sinks": [{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
+        "containers": ["mkv","mp4"], "dv_transport":"hls",
         "display": {"hdr":true,"dolby_vision":true}
     })
 }
 
 async fn start(cluster: &Cluster, file: i64, playback: &str) -> Value {
+    // The web viewer gives decision and all Create attempts one 20 s
+    // preparation lifetime. Every retry joins the original durable request.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let decision = cluster
         .client
         .post(format!("{}/api/v1/files/{file}/decision", cluster.a_base))
         .bearer_auth(&cluster.token)
         .json(&json!({"caps": caps()}))
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .send()
         .await
         .expect("negotiate the ordinary Dolby Vision starter");
@@ -178,37 +184,85 @@ async fn start(cluster: &Cluster, file: i64, playback: &str) -> Value {
     let sessions = delivery["sessions_url"]
         .as_str()
         .expect("negotiated sessions URL");
-    let response = cluster
-        .client
-        .post(wire_url(&cluster.a_base, sessions))
-        .bearer_auth(&cluster.token)
-        .json(&json!({
-            "playback_id": playback,
-            "copy": true,
-            "aac": delivery["aac"],
-            "preserve_dolby_vision": delivery["preserve_dolby_vision"],
-            "quality_auto": true,
-            "caps": caps(),
-            "intent": {
-                "lifetime_id": uuid::Uuid::new_v4(),
-                "recipe_revision": 1,
-                "destination_revision": 1,
-                "transport_revision": 1,
-                "selection": {
-                    "quality": {"mode":"auto", "height":height, "candidate_id":candidate_id},
-                    "codec":"hevc", "dynamic_range":"dolby_vision",
-                    "audio_track":null, "audio_offset_ms":0,
-                    "subtitles":{"mode":"off"}
-                }
+    let url = wire_url(&cluster.a_base, sessions);
+    let request = json!({
+        "request_id": uuid::Uuid::new_v4(),
+        "playback_id": playback,
+        "copy": true,
+        "aac": delivery["aac"],
+        "preserve_dolby_vision": delivery["preserve_dolby_vision"],
+        "quality_auto": true,
+        "caps": caps(),
+        "intent": {
+            "lifetime_id": uuid::Uuid::new_v4(),
+            "recipe_revision": 1,
+            "destination_revision": 1,
+            "transport_revision": 1,
+            "selection": {
+                "quality": {"mode":"auto", "height":height, "candidate_id":candidate_id},
+                "codec":"hevc", "dynamic_range":"dolby_vision",
+                "audio_track":null, "audio_offset_ms":0,
+                "subtitles":{"mode":"off"}
             }
-        }))
-        .send()
-        .await
-        .expect("ordinary FEL source start");
-    let status = response.status();
-    let body = response.text().await.expect("start body");
-    assert_eq!(status, StatusCode::OK, "{body}{}", cluster.logs());
-    let response: Value = serde_json::from_str(&body).expect("start response");
+        }
+    });
+    let response: Value = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "FEL preparation deadline expired{}",
+            cluster.logs()
+        );
+        let response = cluster
+            .client
+            .post(url.clone())
+            .bearer_auth(&cluster.token)
+            .header(
+                "x-plurx-startup-remaining-ms",
+                remaining.as_millis().to_string(),
+            )
+            .json(&request)
+            .timeout(remaining)
+            .send()
+            .await
+            .expect("ordinary FEL source start");
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
+        let body = response.text().await.expect("start body");
+        let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+            panic!(
+                "invalid FEL Create response ({status}): {body}{}",
+                cluster.logs()
+            )
+        });
+        if status == StatusCode::OK {
+            break payload;
+        }
+        let code = payload["code"].as_str();
+        assert!(
+            status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(code, Some("media_owner_transition" | "startup_timeout")),
+            "FEL Create returned {status}: {body}{}",
+            cluster.logs()
+        );
+        let delay = retry_after.expect("a retryable Create must supply Retry-After");
+        assert!(
+            delay < deadline.saturating_duration_since(Instant::now()),
+            "FEL Create exhausted its deadline: {body}{}",
+            cluster.logs()
+        );
+        println!(
+            "Replaying original FEL Create after {}",
+            code.unwrap_or("unknown")
+        );
+        tokio::time::sleep(delay).await;
+    };
     assert_eq!(response["quality_candidate_id"], candidate_id, "{response}");
     assert_eq!(
         response["enhancement"]["active"],
@@ -349,7 +403,15 @@ async fn control(
             "capabilities":{
                 "platform":"web", "max_height":2160, "codecs":["hevc"],
                 "dynamic_ranges":["sdr","hdr10","dolby_vision"],
-                "dual_player_preparation":true
+                "dual_player_preparation":true,
+                "decoder_caps":{
+                    "revision":1,
+                    "video":[{
+                        "codec":"hevc","profiles":["main10"],"available":true,
+                        "dynamic_ranges":["sdr","hdr10","dolby_vision"],
+                        "dv_profiles":[8],"max_height":2160
+                    }]
+                }
             },
             "acknowledgement":ack,
             "supported_actions":["hold","retry_resource","terminal","prepare_replacement"]
@@ -437,6 +499,7 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     let source = media.join("Cold FEL Control (2026).mkv");
     std::fs::rename(authored.join("source.mkv"), &source).expect("authored FEL source");
     let ordinary_dump = root.path().join("ordinary.mp4");
+    let incumbent_before_commit = root.path().join("incumbent-before-commit.mp4");
     let occupied_dump = root.path().join("occupied.mp4");
     let peer_window = root.path().join("peer-window");
     std::fs::create_dir(&peer_window).expect("peer sample directory");
@@ -444,6 +507,8 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     let verifier = root.path().join("profile81-verifier");
     let composition = root.path().join("composition-verifier");
     let mut cluster = Cluster::start_with_encoder(root, &encoder, false).await;
+    cluster.node_a.wait_for_boot_caption_probe().await;
+    cluster.node_b.wait_for_boot_caption_probe().await;
     let (a, b) = (cluster.a_base.clone(), cluster.b_base.clone());
     let settings = cluster
         .client
@@ -491,6 +556,19 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+    // The initial HEVC remux strips parameter sets and needs the origin's
+    // own source-object proof. The peer's index completion cannot supply it.
+    // Wait before any viewer opens so the actual startup and FEL deadlines
+    // still apply, and leave the peer's processed rendition cold.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cluster.node_a.has_built_fragment_index(file) {
+        assert!(
+            Instant::now() < deadline,
+            "origin never built the ordinary HEVC fragment index{}",
+            cluster.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let occupied = start(&cluster, file, "fel-original-slot").await;
     let ordinary = start(&cluster, file, "fel-cold-origin").await;
     let relays = cluster.proxy_b.hits(RELAY_PATH);
@@ -532,7 +610,6 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
 
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let adopts = cluster.proxy_b.hits(ADOPT_PATH);
-    let relays = cluster.proxy_b.hits(RELAY_PATH);
     let presented = Instant::now();
     first_frame(&cluster, file, &ordinary, ordinary_ms).await;
     tokio::time::sleep(Duration::from_millis(260)).await;
@@ -604,13 +681,20 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     );
     assert_eq!(
         cluster.proxy_b.hits(ADOPT_PATH),
-        adopts,
-        "viewer has not committed"
+        adopts + 1,
+        "one worker attachment stages the offered output before viewer commit"
     );
     assert_eq!(
         status(&cluster, &a, &ordinary).await,
         StatusCode::OK,
         "incumbent stays usable"
+    );
+    let relays = cluster.proxy_b.hits(RELAY_PATH);
+    decoded_first_picture(&cluster, &ordinary, &ffmpeg, &incumbent_before_commit).await;
+    assert_eq!(
+        cluster.proxy_b.hits(RELAY_PATH),
+        relays,
+        "the incumbent still serves its original media after the worker attaches"
     );
     assert_eq!(action["media_origin_ms"], 0);
     assert_eq!(action["delivered_dolby_vision_profile"], 8);
@@ -665,10 +749,30 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        cluster.proxy_b.hits(ADOPT_PATH) > adopts,
-        "actual viewer commit adopted B"
+    assert_eq!(
+        cluster.proxy_b.hits(ADOPT_PATH),
+        adopts + 1,
+        "viewer commit reuses the original staged worker attachment"
     );
+    // The captured relay bytes suffice for the independent composition
+    // proof. Finish the live viewer and worker before authoring its control.
+    let worker_session = action["session_id"]
+        .as_str()
+        .expect("staged worker session");
+    let ended = cluster
+        .client
+        .delete(format!("{b}/api/v1/hls/{worker_session}"))
+        .bearer_auth(&cluster.token)
+        .send()
+        .await
+        .expect("end the original winning worker session");
+    assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{}", cluster.logs());
+    assert_eq!(
+        status(&cluster, &b, &action).await,
+        StatusCode::GONE,
+        "the winning worker route closes after the viewer ends it"
+    );
+
     let probe = run_tool(
         Command::new(ffprobe)
             .args([
@@ -722,6 +826,18 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         .expect("peer window clock"),
     )
     .expect("write peer window clock");
+    if let Some(path) = std::env::var_os("PLURX_DV_WINDOW_DUMP") {
+        let path = PathBuf::from(path);
+        std::fs::create_dir(&path).expect("create a fresh FEL evidence directory");
+        std::fs::copy(&source, path.join("source.mkv")).expect("retain authored source");
+        std::fs::copy(&peer_dump, path.join("window-000.mp4"))
+            .expect("retain packet-verified peer window");
+        std::fs::copy(
+            peer_window.join("window-000.json"),
+            path.join("window-000.json"),
+        )
+        .expect("retain exact peer window clock");
+    }
     run_tool(
         Command::new("python3")
             .arg(controls().join("fel_composition_proof.py"))

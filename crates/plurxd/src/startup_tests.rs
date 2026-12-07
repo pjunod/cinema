@@ -9,6 +9,28 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
+    use std::ffi::OsStr;
+
+    assert!(has_glibc_arena_override(true, None));
+    assert!(!has_glibc_arena_override(false, None));
+    for settings in [
+        "glibc.malloc.arena_max=8",
+        "glibc.malloc.trim_threshold=4096:glibc.malloc.arena_test=2",
+    ] {
+        assert!(has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+    for settings in [
+        "",
+        "glibc.malloc.trim_threshold=4096",
+        "unrelated.glibc.malloc.arena_max=8",
+    ] {
+        assert!(!has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+}
+
 #[test]
 fn owned_cluster_config_keeps_its_ports_bound_for_every_voter_start() {
     // A fixture that read a port and dropped its listener lost the port to
@@ -3237,6 +3259,13 @@ fn split_children_log_under_their_parent_target() {
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
                         ("plurxd::auto_prepare", "http/hls/preparation.rs"),
+                        // Finite trial startup, kept under the VOD-serve
+                        // filter prefix that the two-node trial enables.
+                        (
+                            "plurxd::vodserve::finite_startup",
+                            "transcode/adaptive_attempts.rs",
+                        ),
+                        ("plurxd::vodserve::finite_startup", "vod/finite_software.rs"),
                     ]
                     .iter()
                     .any(|(channel, owner)| {

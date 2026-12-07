@@ -1245,6 +1245,21 @@ impl SessionRequest {
         }
     }
 
+    /// The presentation this session actually delivers.
+    ///
+    /// A VOD request whose prerequisite was refused falls back to the rolling
+    /// engine and keeps `presentation = Vod`; `seal_rolling_delivery` marks it
+    /// with its `rolling_hls_layout`. Anything that must keep a session on the
+    /// engine it is playing from (a prepared successor, a takeover) reads the
+    /// delivery here, where a sealed layout is rolling, not the request.
+    pub(crate) fn delivery_presentation(&self) -> Presentation {
+        if self.rolling_hls_layout.is_some() {
+            Presentation::Live
+        } else {
+            self.presentation
+        }
+    }
+
     pub(crate) fn discard_muxed_audio(&mut self) {
         self.audio_claim = self
             .audio_claim

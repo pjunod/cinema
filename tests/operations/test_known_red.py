@@ -224,6 +224,38 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd/tests/adaptive_two_node/singleton_trial.rs::"
             "singleton_trial::activated_hiqlite_singleton_adopts_a_native_vod_trial_beside_a_playing_incumbent":
                 "requires private noswap tmpfs, delegated cgroup v2, non-root clone3 and Landlock ABI6, and native FFmpeg/FFprobe",
+            # The adaptive-resources batch's native planning, probe-root and
+            # three-voter DVR checks need the isolated hosts their reasons name.
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/planning_tasks/tests/joined.rs::"
+            "adaptive_resources::runtime::operations::planning_tasks::tests::joined::ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed":
+                "requires the isolated native cgroup, audited FFmpeg package and ordinary toolchain",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/planning_tasks/tests/joined.rs::"
+            "adaptive_resources::runtime::operations::planning_tasks::tests::joined::sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins":
+                "requires the isolated native cgroup, audited package and authored HEVC control",
+            "crates/plurx-core/src/adaptive_resources/runtime/planning_probe/plan/tests.rs::"
+            "adaptive_resources::runtime::planning_probe::plan::tests::adaptive_planning_retires_its_original_contained_probe_roots":
+                "requires the isolated capped cgroup and packaged HEVC control media",
+            "crates/plurx-core/src/adaptive_resources/runtime/planning_probe/plan/tests.rs::"
+            "adaptive_resources::runtime::planning_probe::plan::tests::original_hevc_planning_settles_both_source_aliases_and_keeps_report_charged":
+                "requires the installed FFmpeg and bound FFprobe, and the authored progressive Profile 7 control",
+            "crates/plurx-core/src/process/fixed_planning_engine.rs::"
+            "process::fixed_planning_engine::tests::native_engine_roots_execute_held_ffmpeg_and_report_its_dynamic_dependencies":
+                "requires a private delegated cgroup, real dynamic FFmpeg and the host ldd script",
+            "crates/plurx-core/src/process/fixed_planning_engine.rs::"
+            "process::fixed_planning_engine::tests::sealed_engine_roots_match_the_pre_captured_loader_closure":
+                "requires an isolated cgroup and a real pre-captured glibc FFmpeg closure",
+            "crates/plurx-core/src/process/fixed_probe/tests.rs::"
+            "process::fixed_probe::tests::admitted_hevc_configuration_joins_a_separately_prearmed_original_root":
+                "requires the packaged static FFprobe and independently authored Progressive Profile 7 control",
+            "crates/plurx-core/src/process/fixed_probe/tests.rs::"
+            "process::fixed_probe::tests::native_document_entry_reads_the_original_held_source_and_closes_its_leaf":
+                "needs a private delegated cgroup2 root, packaged FFprobe and synthetic H.264 input",
+            "crates/plurx-core/src/process/fixed_probe/tests.rs::"
+            "process::fixed_probe::tests::native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf":
+                "requires explicit private delegated cgroup2 root and the packaged real FFprobe",
+            "crates/plurxd/tests/adaptive_two_node/singleton_trial.rs::"
+            "singleton_trial::three_voter_dvr_intent_closes_original_native_trial_before_capture_opens":
+                "requires native trial prerequisites and isolated IPv4 tuner fixture ports",
         }
         self.assertEqual(
             {
