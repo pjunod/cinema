@@ -17,6 +17,11 @@
 //!   (a page, an image, an item, a library list) viewers' own tokens asked
 //!   to make of a Plex server (T4c), `admitted` within the server's
 //!   per-second budget (after waiting up to a second) or `throttled`.
+//! - `plurx_plex_source_watch_marks_total{trigger,mark,outcome}`: scrobbles
+//!   and unscrobbles sent to a Plex server under a viewer's own account
+//!   (T4d): at a playback's End (`playback`) or after the watched route
+//!   (`watched`); `ok` (2xx), `refused` (401 or 403), `failed` (anything
+//!   else, the deadline included) or `skipped` (too many marks pending).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +114,67 @@ pub(crate) fn viewer_read(admitted: bool) {
     VIEWER_READ_COUNTS[usize::from(!admitted)].fetch_add(1, Ordering::Relaxed);
 }
 
+/// What sent a mark: a playback's End or the watched route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkTrigger {
+    Playback,
+    Watched,
+}
+
+/// How a mark went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkOutcome {
+    Ok,
+    /// 401 or 403: the account's token, or its access, was refused.
+    Refused,
+    Failed,
+    /// Not sent: too many marks were pending on this node.
+    Skipped,
+}
+
+const MARK_TRIGGERS: [(MarkTrigger, &str); 2] = [
+    (MarkTrigger::Playback, "playback"),
+    (MarkTrigger::Watched, "watched"),
+];
+const MARKS: [(super::scrobble::Mark, &str); 2] = [
+    (super::scrobble::Mark::Scrobble, "scrobble"),
+    (super::scrobble::Mark::Unscrobble, "unscrobble"),
+];
+const MARK_OUTCOMES: [(MarkOutcome, &str); 4] = [
+    (MarkOutcome::Ok, "ok"),
+    (MarkOutcome::Refused, "refused"),
+    (MarkOutcome::Failed, "failed"),
+    (MarkOutcome::Skipped, "skipped"),
+];
+static MARK_COUNTS: [[[AtomicU64; 4]; 2]; 2] =
+    [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; 2];
+
+/// Count one scrobble or unscrobble (T4d).
+pub(crate) fn marked(trigger: MarkTrigger, mark: super::scrobble::Mark, outcome: MarkOutcome) {
+    let t = MARK_TRIGGERS.iter().position(|(x, _)| *x == trigger);
+    let m = MARKS.iter().position(|(x, _)| *x == mark);
+    let o = MARK_OUTCOMES.iter().position(|(x, _)| *x == outcome);
+    if let (Some(t), Some(m), Some(o)) = (t, m, o) {
+        MARK_COUNTS[t][m][o].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many marks were counted so far, for tests.
+#[cfg(test)]
+pub(crate) fn marks(
+    trigger: MarkTrigger,
+    mark: super::scrobble::Mark,
+    outcome: MarkOutcome,
+) -> u64 {
+    let t = MARK_TRIGGERS.iter().position(|(x, _)| *x == trigger);
+    let m = MARKS.iter().position(|(x, _)| *x == mark);
+    let o = MARK_OUTCOMES.iter().position(|(x, _)| *x == outcome);
+    match (t, m, o) {
+        (Some(t), Some(m), Some(o)) => MARK_COUNTS[t][m][o].load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
 const ACCOUNTS: [(TokenSource, &str); 3] = [
     (TokenSource::Importer, "importer"),
     (TokenSource::Admin, "admin"),
@@ -174,6 +240,21 @@ pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
             VIEWER_READ_COUNTS[index].load(Ordering::Relaxed)
         );
     }
+    out.push_str(
+        "# HELP plurx_plex_source_watch_marks_total Scrobbles and unscrobbles this node sent Plex servers under viewers' own Plex accounts, by trigger (playback: a playback's End; watched: the watched route), mark and outcome (refused: 401 or 403; skipped: too many marks pending).\n\
+         # TYPE plurx_plex_source_watch_marks_total counter\n",
+    );
+    for (t, (_, trigger)) in MARK_TRIGGERS.iter().enumerate() {
+        for (m, (_, mark)) in MARKS.iter().enumerate() {
+            for (o, (_, outcome)) in MARK_OUTCOMES.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "plurx_plex_source_watch_marks_total{{trigger=\"{trigger}\",mark=\"{mark}\",outcome=\"{outcome}\"}} {}",
+                    MARK_COUNTS[t][m][o].load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
     out
 }
 
@@ -199,6 +280,11 @@ mod tests {
             crate::plex_source::account::ViewerAccountRefusal::LinkRequired,
         ));
         browse_refused(&crate::sharing_client::PeerError::Unavailable);
+        marked(
+            MarkTrigger::Watched,
+            super::super::scrobble::Mark::Unscrobble,
+            MarkOutcome::Refused,
+        );
         let text = prometheus(&Default::default());
         let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         let mut names: Vec<&str> = samples
@@ -217,6 +303,7 @@ mod tests {
                 + DECISIONS.len()
                 + SURFACES.len() * REFUSALS.len()
                 + VIEWER_READS.len()
+                + MARK_TRIGGERS.len() * MARKS.len() * MARK_OUTCOMES.len()
         );
         assert!(!text.contains("some_future_code"));
         assert!(text.contains("endpoint=\"pms_segment\",outcome=\"cancelled\"}"));
@@ -243,6 +330,11 @@ mod tests {
             ) >= 1
         );
         assert!(value("plurx_plex_source_viewer_reads_total{result=\"throttled\"}") >= 1);
+        assert!(
+            value(
+                "plurx_plex_source_watch_marks_total{trigger=\"watched\",mark=\"unscrobble\",outcome=\"refused\"}"
+            ) >= 1
+        );
         assert_eq!(value("plurx_plex_source_sessions{account=\"viewer\"}"), 0);
         // No label names anything outside its closed set.
         for line in &samples {

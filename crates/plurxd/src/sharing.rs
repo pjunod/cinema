@@ -85,6 +85,8 @@ pub(crate) struct SharingManager {
     pub(crate) plex: crate::plex_source::reader::PlexConnections,
     /// The Plex playback sessions this node owns.
     pub(crate) plex_sessions: crate::plex_source::playback::PlexSessions,
+    /// The watched route's pending Plex marks (T4d).
+    pub(crate) plex_marks: crate::plex_source::scrobble::PlexMarks,
     scope_control: Arc<tokio::sync::Semaphore>,
     wake: SharingWake,
     pub(crate) receiver_recovery: Mutex<ReceiverRecoveryStatus>,
@@ -554,6 +556,7 @@ impl SharingManager {
             catalogue_cache: Mutex::new(CatalogueCache::default()),
             plex: Default::default(),
             plex_sessions: Default::default(),
+            plex_marks: Default::default(),
             scope_control: Arc::new(tokio::sync::Semaphore::new(32)),
             wake: SharingWake::default(),
             receiver_recovery: Mutex::new(ReceiverRecoveryStatus::default()),

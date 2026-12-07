@@ -289,6 +289,17 @@ pub struct Metadata {
     pub chapters: Vec<Chapter>,
     #[serde(default, rename = "Marker")]
     pub markers: Vec<Marker>,
+    /// Where the reading account left off, in milliseconds (T4d). Plex
+    /// answers it per account: the token's own history, never another's.
+    #[serde(default)]
+    pub view_offset: Option<i64>,
+    /// How often the reading account finished it.
+    #[serde(default)]
+    pub view_count: Option<i64>,
+    /// When the reading account last watched it, in **seconds** since the
+    /// epoch (callers convert to milliseconds).
+    #[serde(default)]
+    pub last_viewed_at: Option<i64>,
 }
 
 /// One page of a list, with the container's own offsets.
@@ -613,6 +624,42 @@ impl PmsClient {
             ])
             .header("Accept", "image/jpeg,image/png,image/webp");
         Self::body(req, MAX_IMAGE_BYTES).await
+    }
+
+    /// Mark `rating_key` watched in the token's own account (T4d): Plex
+    /// counts a view and clears that account's resume point. Any 2xx is
+    /// done, its body unread; a 401 ([`PmsError::Unauthorized`]) and a 403
+    /// ([`PmsError::Forbidden`]) stay apart, as everywhere else.
+    pub async fn scrobble(&self, token: &PlexToken, rating_key: &str) -> Result<(), PmsError> {
+        self.mark("/:/scrobble", token, rating_key).await
+    }
+
+    /// Mark `rating_key` unwatched in the token's own account (T4d): Plex
+    /// clears that account's view count and resume point.
+    pub async fn unscrobble(&self, token: &PlexToken, rating_key: &str) -> Result<(), PmsError> {
+        self.mark("/:/unscrobble", token, rating_key).await
+    }
+
+    async fn mark(&self, path: &str, token: &PlexToken, rating_key: &str) -> Result<(), PmsError> {
+        if !valid_key(rating_key) {
+            return Err(PmsError::Protocol("invalid rating key".into()));
+        }
+        let req = self.request(path, Some(token)).query(&[
+            ("key", rating_key),
+            ("identifier", "com.plexapp.plugins.library"),
+        ]);
+        // The status is the answer: a 2xx is done, and its body is never
+        // read (nothing in it is used, so its size cannot fail a mark).
+        let res = crate::metrics::send(req, None)
+            .await
+            .map_err(PmsError::from)?;
+        match res.status().as_u16() {
+            200..=299 => Ok(()),
+            401 => Err(PmsError::Unauthorized),
+            403 => Err(PmsError::Forbidden),
+            404 => Err(PmsError::NotFound),
+            s => Err(PmsError::Status(s)),
+        }
     }
 }
 

@@ -5,7 +5,8 @@
 //! reads for a Plex import from its server; `decision` answers the
 //! pre-session decision for a Plex file; `playback` plays its titles
 //! through Plex's transcoder, `media` serves those sessions' HLS, status and
-//! control, and `sweep` stops and settles what an owner left behind.
+//! control, `sweep` stops and settles what an owner left behind, and
+//! `scrobble` tells Plex a viewer's own watched state (T4d).
 
 pub(crate) mod account;
 pub(crate) mod address;
@@ -18,6 +19,7 @@ pub(crate) mod media;
 pub(crate) mod metrics;
 pub(crate) mod playback;
 pub(crate) mod reader;
+pub(crate) mod scrobble;
 pub(crate) mod sweep;
 #[cfg(test)]
 mod switch_tests;

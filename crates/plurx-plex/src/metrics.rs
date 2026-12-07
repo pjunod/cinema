@@ -32,12 +32,14 @@ pub enum Endpoint {
     PmsTimeline,
     PmsStatusSessions,
     PmsTranscodeSessions,
+    PmsScrobble,
+    PmsUnscrobble,
     /// A path this list does not name: counted, never labelled by itself.
     Other,
 }
 
 impl Endpoint {
-    pub const ALL: [Endpoint; 20] = [
+    pub const ALL: [Endpoint; 22] = [
         Endpoint::TvPins,
         Endpoint::TvUser,
         Endpoint::TvResources,
@@ -57,6 +59,8 @@ impl Endpoint {
         Endpoint::PmsTimeline,
         Endpoint::PmsStatusSessions,
         Endpoint::PmsTranscodeSessions,
+        Endpoint::PmsScrobble,
+        Endpoint::PmsUnscrobble,
         Endpoint::Other,
     ];
 
@@ -81,6 +85,8 @@ impl Endpoint {
             Endpoint::PmsTimeline => "pms_timeline",
             Endpoint::PmsStatusSessions => "pms_status_sessions",
             Endpoint::PmsTranscodeSessions => "pms_transcode_sessions",
+            Endpoint::PmsScrobble => "pms_scrobble",
+            Endpoint::PmsUnscrobble => "pms_unscrobble",
             Endpoint::Other => "other",
         }
     }
@@ -129,6 +135,8 @@ impl Endpoint {
             "/identity" => Endpoint::PmsIdentity,
             "/photo/:/transcode" => Endpoint::PmsArt,
             "/:/timeline" => Endpoint::PmsTimeline,
+            "/:/scrobble" => Endpoint::PmsScrobble,
+            "/:/unscrobble" => Endpoint::PmsUnscrobble,
             "/status/sessions" => Endpoint::PmsStatusSessions,
             "/transcode/sessions" => Endpoint::PmsTranscodeSessions,
             p if p.starts_with("/library/parts/") => Endpoint::PmsPart,
@@ -339,12 +347,14 @@ mod tests {
             ("/:/timeline", Endpoint::PmsTimeline),
             ("/status/sessions", Endpoint::PmsStatusSessions),
             ("/transcode/sessions", Endpoint::PmsTranscodeSessions),
+            ("/:/scrobble", Endpoint::PmsScrobble),
+            ("/:/unscrobble", Endpoint::PmsUnscrobble),
             ("/somewhere/else", Endpoint::Other),
         ] {
             assert_eq!(Endpoint::of_path(path), endpoint, "{path}");
         }
         // Every endpoint but `other` is named by some path above.
-        assert_eq!(Endpoint::ALL.len(), 20);
+        assert_eq!(Endpoint::ALL.len(), 22);
     }
 
     #[test]

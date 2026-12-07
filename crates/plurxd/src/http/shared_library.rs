@@ -2332,9 +2332,23 @@ async fn viewer_item(
         .collect::<Result<Vec<_>, _>>()?;
     let progress = state
         .store
-        .remote_watch(import, metadata.library_id.clone(), item, user.id)
+        .remote_watch(import, metadata.library_id.clone(), item.clone(), user.id)
         .await
         .map_err(unavailable)?;
+    // No Cinema history for a Plex title: where the viewer's own Plex
+    // account left off, best effort (T4d). Nothing is written; Continue
+    // Watching and watched badges stay Cinema's alone.
+    let progress = match progress {
+        None if summary.kind == plurx_core::sharing::ImportKind::Plex
+            && matches!(
+                metadata.kind,
+                SourceItemKind::Movie | SourceItemKind::Episode
+            ) =>
+        {
+            crate::plex_source::scrobble::resume(&state, import, &item, user.id).await
+        }
+        progress => progress,
+    };
     // This detail was just read from the Source under current authority. A
     // file can be launched exactly when B issued its signed locator; this
     // is launch capability, never a claim that a producer is ready.
@@ -2443,6 +2457,8 @@ async fn viewer_watched(
     ) {
         return Err(fail(StatusCode::CONFLICT, "sharing_watch_unsupported"));
     }
+    let plex = (summary.kind == plurx_core::sharing::ImportKind::Plex)
+        .then(|| (metadata.library_id.clone(), item.clone()));
     let (outcome, watch) = state
         .store
         .set_remote_watched(RemoteWatchedOverride {
@@ -2458,10 +2474,20 @@ async fn viewer_watched(
         .await
         .map_err(unavailable)?;
     match (outcome, watch) {
-        (RemoteProgressOutcome::Applied, Some(watch)) => Ok(receiver_private_history(
-            StatusCode::OK,
-            json!({"updated":1,"watch":watch}),
-        )),
+        (RemoteProgressOutcome::Applied, Some(watch)) => {
+            // Plex hears what Cinema now says, under the viewer's own Plex
+            // account only, in the background (T4d): never the answer.
+            if let Some((library, item)) = plex {
+                state
+                    .sharing
+                    .plex_marks
+                    .request(&state, import, library, item, user, watched);
+            }
+            Ok(receiver_private_history(
+                StatusCode::OK,
+                json!({"updated":1,"watch":watch}),
+            ))
+        }
         (RemoteProgressOutcome::Conflict, _) => Err(fail(
             StatusCode::CONFLICT,
             "sharing_history_library_changed",

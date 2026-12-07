@@ -1081,36 +1081,35 @@ async fn a_shared_servers_art_is_the_viewers_own_or_none() {
     assert_eq!(h.pms.tokens("/photo/").len(), photos);
 }
 
-/// Keeps `server`'s viewer budget spent from another thread until dropped:
-/// every token is taken the moment it refills.
+/// Keeps `server`'s viewer budget spent until dropped, then refills it. It
+/// is put an hour of reads in debt rather than drained by a spinning thread,
+/// which a loaded machine could deschedule long enough for a read to slip
+/// through.
 struct SpentBudget {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    state: AppState,
+    server: String,
 }
 
 impl SpentBudget {
     fn new(h: &Harness, server: String) -> Self {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let state = h.state().clone();
-        let spinning = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !spinning.load(Ordering::SeqCst) {
-                state.sharing.plex.charge_viewer(&server);
-            }
-        });
+        let debt = -f64::from(super::super::super::reader::VIEWER_READS_PER_SECOND) * 3600.0;
+        h.state()
+            .sharing
+            .plex
+            .set_viewer_budget(&server, Some(debt));
         Self {
-            stop,
-            thread: Some(thread),
+            state: h.state().clone(),
+            server,
         }
     }
 }
 
 impl Drop for SpentBudget {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            thread.join().expect("spinner");
-        }
+        self.state
+            .sharing
+            .plex
+            .set_viewer_budget(&self.server, None);
     }
 }
 
@@ -1518,3 +1517,5 @@ async fn a_refused_request_and_a_rejected_token_both_end_the_session() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+mod scrobble;

@@ -233,6 +233,32 @@ pub(crate) async fn choose(
     user: i64,
     viewer_admin: bool,
 ) -> Result<(PlayingAccount, bool), ApiError> {
+    choose_as(state, reader, user, viewer_admin, false).await
+}
+
+/// The account `user` would play the reader's import as, for a read that
+/// must leave nothing behind (T4d's resume fallback, amendment 10): the
+/// same rules, but a plex.tv refusal is neither recorded on the link nor
+/// kept ([`crate::plex_account::PlexAccountManager::server_access_quietly`]).
+/// `None` for any refusal.
+pub(crate) async fn chosen_quietly(
+    state: &AppState,
+    reader: &PlexReader<'_>,
+    user: i64,
+) -> Option<PlayingAccount> {
+    choose_as(state, reader, user, false, true)
+        .await
+        .ok()
+        .map(|(account, _)| account)
+}
+
+async fn choose_as(
+    state: &AppState,
+    reader: &PlexReader<'_>,
+    user: i64,
+    viewer_admin: bool,
+    quiet: bool,
+) -> Result<(PlayingAccount, bool), ApiError> {
     let record = reader.record();
     let import_id = record.import_id;
     let import_updated_at_ms = record.updated_at_ms;
@@ -264,11 +290,18 @@ pub(crate) async fn choose(
         ));
     }
     let owned = record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned;
-    match state
-        .plex_accounts
-        .server_access(user, &record.client_identifier)
-        .await
-    {
+    let access = if quiet {
+        state
+            .plex_accounts
+            .server_access_quietly(user, &record.client_identifier)
+            .await
+    } else {
+        state
+            .plex_accounts
+            .server_access(user, &record.client_identifier)
+            .await
+    };
+    match access {
         Ok((
             ServerAccess::Listed {
                 account_uuid,

@@ -652,6 +652,8 @@ pub(super) async fn launch(
             last_activity: Instant::now(),
             open_bodies: 0,
             prepared,
+            watched: false,
+            handed_over: false,
         }),
         handoff: Mutex::new(match &kind {
             Kind::Fresh => successor::Handoff::default(),
@@ -741,6 +743,13 @@ struct Live {
     open_bodies: u32,
     /// Set on a prepared successor (playback §5.2).
     prepared: Option<Prepared>,
+    /// Whether the last applied beat said watched: End then scrobbles the
+    /// viewer's own account (T4d, amendment 10). A commit moves it to the
+    /// successor, so the playback's last End is the one that scrobbles.
+    watched: bool,
+    /// Set at the commit of a successor: this session's watched state is
+    /// the successor's now, and a late beat here no longer sets it.
+    handed_over: bool,
 }
 
 /// A session started as a prepared successor. Until the client commits it
@@ -1433,6 +1442,10 @@ impl PlexSession {
         let current = match outcome {
             ReceiverProgressOutcome::Applied | ReceiverProgressOutcome::Replay => {
                 self.report_position(beat.position_ms, None, Instant::now());
+                let mut live = self.live.lock().expect("plex session");
+                if !live.handed_over {
+                    live.watched = beat.watched;
+                }
                 None
             }
             ReceiverProgressOutcome::Stale | ReceiverProgressOutcome::Conflict => state
@@ -1551,9 +1564,70 @@ impl PlexSession {
         };
         let members = PlexReader::plex_members(state).await.ok().flatten();
         settle(state, self.incarnation, settlement, members.as_ref()).await;
+        // After the stop and the stopped timeline, and after the row is
+        // settled: a failed scrobble changes nothing about the End. Only an
+        // End the viewer drove (their release, or a playback that replaced
+        // this one) whose stop Plex settled; never an idle expiry, a
+        // revocation (an unlink, a deleted user, a refused token) or a
+        // withdrawn successor.
+        if matches!(settlement, Settlement::Stopped | Settlement::Absent)
+            && matches!(reason, "deleted" | "superseded")
+        {
+            self.scrobble_if_watched(state).await;
+        }
         // Gone from the registry before it reads as settled.
         state.sharing.plex_sessions.remove(self.session_id);
         self.phase.send_replace(EndPhase::Settled);
+    }
+
+    /// The playback's scrobble (T4d, amendment 10): only under the
+    /// viewer's own account, only when the last applied beat was watched
+    /// (a committed successor holds its predecessor's) and Cinema's watch
+    /// still says so (the watched route may have cleared it since). Plex
+    /// then counts a view even below its own threshold; playback never
+    /// unscrobbles. Bounded and best effort: a failure is logged and
+    /// counted.
+    async fn scrobble_if_watched(&self, state: &AppState) {
+        if !super::scrobble::own(&self.account) || !self.live.lock().expect("plex session").watched
+        {
+            return;
+        }
+        let reference = &self.intent.recipe.reference;
+        match state
+            .store
+            .remote_watch(
+                reference.import_id,
+                reference.library_id.clone(),
+                reference.item_id.clone(),
+                self.intent.user_id,
+            )
+            .await
+        {
+            Ok(Some(watch)) if watch.watched => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
+                    "Plex scrobble at End: Cinema's watch could not be read");
+                super::metrics::marked(
+                    super::metrics::MarkTrigger::Playback,
+                    super::scrobble::Mark::Scrobble,
+                    super::metrics::MarkOutcome::Failed,
+                );
+                return;
+            }
+        }
+        if let Err(error) = super::scrobble::send(
+            &self.client,
+            &self.token,
+            &self.rating_key,
+            super::scrobble::Mark::Scrobble,
+            super::metrics::MarkTrigger::Playback,
+        )
+        .await
+        {
+            tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
+                "Plex scrobble at End failed");
+        }
     }
 
     /// End the route so nothing more is served. Retried briefly; a route
