@@ -583,15 +583,6 @@ jobs:
         run: |
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
-      - name: Record the job's memory peak
-        # Measures the bounded container's own peak so the compile class can
-        # be sized from data (docs/ci/RUST-UNIT-BURST.md asks for memory.peak).
-        if: always()
-        shell: sh
-        run: |
-          relative=$(awk -F: '$1 == 0 {print $3}' /proc/self/cgroup)
-          peak=$(cat "/sys/fs/cgroup$relative/memory.peak" 2>/dev/null || echo unknown)
-          printf '::notice title=memory.peak::%s bytes\n' "$peak"
 
   check:
     name: Rust unit and SQLite contracts
