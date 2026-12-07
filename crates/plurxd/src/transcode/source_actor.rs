@@ -1097,7 +1097,7 @@ impl SourceViewerActor {
         self.wait_for_settlement_for_test(false).await
     }
     /// Wait for the original owner to finish its settlement retries.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn final_settlement_for_test(&self) -> Result<(), SourceWorkerError> {
         self.wait_for_settlement_for_test(true).await
     }
