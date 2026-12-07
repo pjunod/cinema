@@ -1033,7 +1033,7 @@ macro_rules! title_scan_rules_out_fel {
     () => {
         "COALESCE(json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='inconsistent' \
 OR (json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='consistent' \
-AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') IS NOT 'fel'),0)"
+AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') = 'mel'),0)"
     };
 }
 pub(super) const TITLE_SCAN_RULES_OUT_FEL: &str = title_scan_rules_out_fel!();

@@ -2939,6 +2939,7 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         ("unknown-kind", 7),
         ("fel-scanned", 7),
         ("mel-clean", 7),
+        ("malformed-kind", 7),
     ] {
         let item = store
             .insert_item(&NewItem {
@@ -2984,6 +2985,7 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"unknown"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"fel"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"mel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}}"#,
     ];
     for (file, document) in files.iter().zip(documents) {
         db.execute(
@@ -3003,6 +3005,11 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
             .expect("probe");
         serde_json::from_str(&text).expect("json")
     };
+    assert_eq!(
+        document(files[9]),
+        serde_json::from_str::<serde_json::Value>(documents[9]).expect("malformed scan fixture"),
+        "a malformed layer record keeps current FEL qualification data"
+    );
     assert_eq!(
         document(files[0]),
         serde_json::json!({"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}),
@@ -3048,6 +3055,8 @@ fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
         r#"{"plurx_dv_title_v1":{"el_kind":{"state":"inconsistent"}}}"#,
         r#"{"plurx_dv_title_v1":{"el_kind":{"state":"unknown"}}}"#,
         r#"{"plurx_dv_title_v1":{"el_kind":"garbage"}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"bogus"}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1}}"#,
         r#"{}"#,
     ] {
