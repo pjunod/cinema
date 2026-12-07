@@ -2944,6 +2944,7 @@ assert.equal(context.ACT_TIMER, null);
                 "Run the Rust gate",
                 "Enforce persistent Cargo bounds",
                 "Restore persistent runner workspace ownership",
+                "Record the job's memory peak",
             ],
         )
         self.assertRegex(
