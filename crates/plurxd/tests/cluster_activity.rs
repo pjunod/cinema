@@ -3104,15 +3104,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             },
         ),
     ];
-    let observed = measured
-        .iter()
-        .map(|(shape, line)| {
-            (
-                *shape,
-                (line.authority_reads, line.local_reads, line.mutations),
-            )
-        })
-        .collect::<Vec<_>>();
     // The rolling start reads its three scratch bounds through `ahead_limits`,
     // a process-wide two-second snapshot that the maintenance loop also
     // refreshes. Whether this create finds it fresh is timing, so the rolling
@@ -3132,22 +3123,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 .iter()
                 .any(|(method, counts)| (method.as_str(), *counts) == ROSTER_RELOAD)
     };
-    let observed = observed
-        .into_iter()
-        .zip(&expected)
-        .zip(&measured)
-        .map(
-            |(((shape, (reads, local, writes)), (_, (pinned, _, _))), (_, line))| {
-                let refreshed =
-                    shape.contains("rolling") && reads == pinned + AHEAD_LIMITS_REFRESH_READS;
-                let local = local - u64::from(roster_reloaded(shape, line));
-                (
-                    shape,
-                    (if refreshed { *pinned } else { reads }, local, writes),
-                )
-            },
-        )
-        .collect::<Vec<_>>();
     // Pin the observed methods as well as their sum. On Linux, Auto goes
     // through software-worker discovery and the bounded planning snapshot.
     // The worker offer still makes separate Store reads, including the six
@@ -3318,51 +3293,78 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         .collect::<Vec<_>>()
         .join("\n");
     eprintln!("create-path store operations by method:\n{methods_table}");
-    assert_eq!(observed, expected, "create-path counts changed:\n{table}");
-    // The rolling start's refreshed scratch bounds are `get_setting` reads
-    // (`ahead_limits` -> `num_setting`), so they are subtracted from that
-    // method, not from the total alone.
-    for ((shape, line), (pinned_shape, pinned)) in measured.iter().zip(&expected_methods) {
-        assert_eq!(shape, pinned_shape);
-        let mut observed = line.methods.clone();
-        let roster_reload = roster_reloaded(shape, line);
-        if roster_reload {
-            observed.retain(|(method, counts)| (method.as_str(), *counts) != ROSTER_RELOAD);
+    for (((shape, line), (expected_shape, mut totals)), (pinned_shape, pinned)) in
+        measured.iter().zip(expected).zip(expected_methods)
+    {
+        assert_eq!(*shape, expected_shape);
+        assert_eq!(*shape, pinned_shape);
+        let mut pinned: std::collections::BTreeMap<_, _> = pinned.iter().copied().collect();
+        // A stale applied view may send the single origin snapshot to the
+        // leader. Require that transfer to be visible in both the lookup
+        // phase and the exact corresponding Store method. Rolling's later
+        // planning snapshot is separate, even if it has the same method.
+        let lookup_counts = line
+            .phases
+            .split(',')
+            .find_map(|phase| phase.strip_prefix("lookup:"))
+            .and_then(|phase| phase.split_once('/'))
+            .map(|(_, counts)| counts)
+            .expect("one measured origin lookup phase");
+        assert!(
+            matches!(lookup_counts, "0a/1l/0w" | "1a/0l/0w"),
+            "{shape}: unexpected origin lookup operations: {lookup_counts}"
+        );
+        if lookup_counts == "1a/0l/0w" {
+            let (local, authority) =
+                if pinned.contains_key("local_bounded_playback_planning_snapshot") {
+                    (
+                        "local_bounded_playback_planning_snapshot",
+                        "bounded_playback_planning_snapshot",
+                    )
+                } else {
+                    (
+                        "local_playback_planning_snapshot",
+                        "playback_planning_snapshot",
+                    )
+                };
+            assert_eq!(pinned.remove(local), Some((0, 1, 0)));
+            pinned.entry(authority).or_default().0 += 1;
+            totals.0 += 1;
+            totals.1 -= 1;
         }
-        let reads = line.authority_reads;
-        let total_pinned = expected
-            .iter()
-            .find(|(name, _)| name == shape)
-            .map_or(0, |(_, (authority, _, _))| *authority);
-        if shape.contains("rolling") && reads == total_pinned + AHEAD_LIMITS_REFRESH_READS {
-            let entry = observed
-                .iter_mut()
-                .find(|(method, _)| method == "get_setting")
-                .expect("the refreshed bounds are get_setting reads");
-            entry.1 .0 -= AHEAD_LIMITS_REFRESH_READS;
-            // Since D3b the rolling shape makes no other `get_setting` read.
-            observed.retain(|(_, counts)| *counts != (0, 0, 0));
+        if roster_reloaded(shape, line) {
+            assert_eq!(pinned.insert(ROSTER_RELOAD.0, ROSTER_RELOAD.1), None);
+            totals.1 += 1;
         }
+        if *shape == "index miss, rolling copy"
+            && line.authority_reads == totals.0 + AHEAD_LIMITS_REFRESH_READS
+        {
+            pinned.entry("get_setting").or_default().0 += AHEAD_LIMITS_REFRESH_READS;
+            totals.0 += AHEAD_LIMITS_REFRESH_READS;
+        }
+        let actual = (line.authority_reads, line.local_reads, line.mutations);
+        assert_eq!(
+            actual, totals,
+            "{shape}: create-path counts changed:\n{table}"
+        );
         let pinned = pinned
-            .iter()
-            .map(|(method, counts)| ((*method).to_owned(), *counts))
+            .into_iter()
+            .map(|(method, counts)| (method.to_owned(), counts))
             .collect::<Vec<_>>();
         assert_eq!(
-            observed, pinned,
+            line.methods, pinned,
             "{shape}: operations by Store method changed:\n{methods_table}"
         );
         // The split is the total, not a sample of it.
         let sum = |pick: fn(&(u64, u64, u64)) -> u64| {
-            observed.iter().map(|(_, counts)| pick(counts)).sum::<u64>()
+            line.methods
+                .iter()
+                .map(|(_, counts)| pick(counts))
+                .sum::<u64>()
         };
-        let (authority, local, writes) = (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2));
         assert_eq!(
-            (authority, local, writes),
-            (
-                line.authority_reads - (reads - total_pinned).min(AHEAD_LIMITS_REFRESH_READS),
-                line.local_reads - u64::from(roster_reload),
-                line.mutations
-            ),
+            (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2)),
+            actual,
             "{shape}: the method split does not add up to the totals"
         );
     }
