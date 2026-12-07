@@ -563,3 +563,19 @@ test("fixture start_refusals: only the shared retry class reaches the create lad
  for(const row of rows)if(row.code!==null&&row.body&&typeof row.body==="object"&&![401,403].includes(row.status))
   assert.equal(row.body.message,Object.hasOwn(F.sentences,row.code)?F.sentences[row.code]:F.fallback,row.id);
 });
+
+test("protocol fixture item_watch: a sequence-0 Plex resume point is accepted and the first beat follows it",async()=>{
+ const rows=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).item_watch.rows.filter(r=>r.layer!=="b");
+ assert.ok(rows.some(r=>r.watch.sequence===0));
+ for(const row of rows){
+  const h=harness((u,o)=>{
+   if(o.method==='GET'){const raw=JSON.parse(detail('9007199254740993','1'));raw.watch=row.watch;return response(JSON.stringify(raw),u);}
+   if(u.endsWith('/hls/sessions'))return response(JSON.stringify(startReply()),u);
+   return response('{}',u);
+  });
+  const first=await h.details(ref),c=(await h.start(first.files[0].context,startBody(h)))._sharedContext;
+  await h.progress(c,1000,90000,false);
+  const beat=JSON.parse(h.requests.filter(r=>r.url.endsWith('/progress')).at(-1).options.body);
+  assert.equal(beat.sequence,row.first_beat_sequence,row.id);
+ }
+});

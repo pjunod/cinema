@@ -244,6 +244,20 @@ account (and every session of the imports they made) before this server
 signs out of the account; their sessions under the administrator's account
 play on.
 
+**Watched state and resume (T4d).** Progress beats and
+`POST …/items/{item}/watched` answer exactly as for a Cinema import, from
+Cinema's own history. When the viewer plays or marks a title under their own
+Plex account, Plex is told too: a playback whose last beat was watched
+scrobbles once, at the last End the viewer drives and only while Cinema
+still says watched, and the watched route scrobbles or unscrobbles in
+the background (unwatched clears that account's Plex view count and resume
+point). Under the administrator's account nothing is sent. `GET
+…/items/{item}` of a movie or episode with no Cinema history may carry the
+viewer's own Plex resume point as `watch`: `watched: false`, `sequence: 0`,
+`updated_at_ms` from Plex's `lastViewedAt`. It is read best effort (2 s) and
+never refuses the detail; the client's first beat (sequence 1) then starts
+Cinema's history. Continue Watching and watched badges stay Cinema's alone.
+
 Wire codes on this surface carry the `sharing_plex_` prefix; the unprefixed
 `plex_*` codes below are the admin routes' and log reasons.
 

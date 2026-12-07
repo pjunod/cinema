@@ -455,7 +455,7 @@ subtitles become WebVTT and image subtitles are burned by Plex.
   their progress there (documented, never falsified). The `viewOffset`
   resume fallback and explicit `/:/scrobble`/`/:/unscrobble` are used **only
   when the playing account is the viewer's own link**; otherwise Cinema
-  history alone decides resume.
+  history alone decides resume. Built in T4d ([PLAYBACK](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) §9).
 
 ## 9. Entitlement
 
@@ -547,7 +547,7 @@ paths it relies on.
 | T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe kind (local exclusions, typed ingress refusal); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
 | T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `plex_source/{mod,catalogue,reader,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
 | T3b | Playback in slices T3b-1/2/2b/3 ([PLAYBACK](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) §1): session store, decision gate, synthesized Start/status/control, HLS normalisation, forwarding, direct proxy, successors, End, sweep, assets | `plex_source/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
-| T4 | Viewer links (D1), timeline/scrobble, resume | `plex_source/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
+| T4 | Viewer links (D1), timeline/scrobble, resume (T4a-T4d) | `plex_source/{account,scrobble}.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
 | T5 | Failure reasons, source-neutral copy (web; natives on `main`), budgets, metrics, docs (REQ-PLEX-3/4, API, FEATURES, operator guide) | `http/error.rs`, client copy, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
 | T6 | Live validation (§13), effort → `main` via requested lane and `scripts/land` | receipts | — |
 
@@ -571,7 +571,11 @@ T2 and T3a/T3b touch `sharing.rs`, `shared_artwork.rs` and
   second account; browse/search/detail on web, Apple, Android; direct play
   and forced transcode on LAN; remote playback with and without an
   entitlement; seek and track changes; progress, Continue Watching and Plex
-  history; unlink/refresh/expired token.
+  history; unlink/refresh/expired token. First recapture T4d's synthetic
+  fixtures under a shared account: scrobble/unscrobble answers and
+  `viewOffset`/`viewCount`/`lastViewedAt`. Capture whether `/:/scrobble`
+  after Plex's own timeline auto-scrobble raises `viewCount` again; if so,
+  skip End's scrobble when the stopped position is past Plex's threshold.
 
 ## 14. T0 findings
 

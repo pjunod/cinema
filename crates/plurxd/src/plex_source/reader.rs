@@ -171,6 +171,22 @@ impl PlexConnections {
         admitted
     }
 
+    /// Set what `server`'s viewer budget holds now, for tests: a large
+    /// negative value keeps it spent for that many reads' refill, however
+    /// loaded the machine is; `None` refills it.
+    #[cfg(test)]
+    pub(crate) fn set_viewer_budget(&self, server: &str, available: Option<f64>) {
+        let rate = f64::from(VIEWER_READS_PER_SECOND);
+        let mut budgets = self.viewer_budget.lock().expect("plex viewer budget");
+        let budget = budgets.entry(server.to_owned()).or_insert(ViewerBudget {
+            available: rate,
+            at: Instant::now(),
+            admitted: 0,
+        });
+        budget.available = available.unwrap_or(rate);
+        budget.at = Instant::now();
+    }
+
     /// Take one read from `server`'s viewer-token budget, waiting up to
     /// [`VIEWER_READ_WAIT`] for it to refill before refusing: a burst of
     /// posters is spread out rather than answered busy. One catalogue read a
@@ -1138,6 +1154,22 @@ impl<'a> PlexReader<'a> {
             Ok(None) | Err(PmsError::NotFound | PmsError::Forbidden) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// The item `rating_key` as the account behind `token` sees it, with
+    /// that account's own view state (`viewOffset`, `lastViewedAt`; T4d's
+    /// resume fallback). `None` if the account does not see it. The caller
+    /// charges the viewer budget; logs never carry the token.
+    pub(crate) async fn viewed_as(
+        &self,
+        token: &PlexToken,
+        rating_key: &str,
+    ) -> Result<Option<plurx_plex::pms::Metadata>, PmsError> {
+        Ok(self
+            .client
+            .item(token, rating_key)
+            .await?
+            .and_then(|page| page.items.into_iter().find(|m| m.rating_key == rating_key)))
     }
 
     /// The import's Plex record this reader opened.

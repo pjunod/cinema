@@ -72,6 +72,11 @@ struct Pms {
     /// Requests under a path prefix with a token answered with this status
     /// instead: one call refused while the others serve.
     refused_at: Arc<Mutex<Vec<RefusedAt>>>,
+    /// Movie 1 answers with the reading account's own view state (T4d,
+    /// `t4d-metadata-movie-1-viewed-synthetic`): `viewOffset` 41 s.
+    viewed: Arc<std::sync::atomic::AtomicBool>,
+    /// Tokens whose read of movie 1 answers only after this long (T4d).
+    slow_items: Arc<Mutex<Vec<(String, Duration)>>>,
 }
 
 /// A path prefix, a token, and the status that request is answered with.
@@ -173,6 +178,22 @@ fn html_not_found() -> Response {
         .into_response()
 }
 
+/// Movie 1 with the reading account's own view state (T4d). The viewer's
+/// answer is the synthetic fixture; the import's own is its capture with
+/// the same three fields, so an Admin read would show as a resume point.
+fn viewed_body(viewer: bool) -> Response {
+    if viewer {
+        return json_body("pms/t4d-metadata-movie-1-viewed-synthetic.json");
+    }
+    let mut body: Value =
+        serde_json::from_str(&fixture("pms/metadata-movie-1.json")).expect("metadata");
+    let item = &mut body["MediaContainer"]["Metadata"][0];
+    item["viewOffset"] = json!(41_000);
+    item["viewCount"] = json!(1);
+    item["lastViewedAt"] = json!(1_796_400_000);
+    ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
 async fn serve() -> (String, Pms) {
     let pms = Pms::default();
     let app = axum::Router::new()
@@ -238,15 +259,40 @@ async fn serve() -> (String, Pms) {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|t| p.hidden.lock().expect("hidden").iter().any(|h| h == t));
                 let viewer = viewer_token(&h);
+                let slow = p
+                    .slow_items
+                    .lock()
+                    .expect("slow items")
+                    .iter()
+                    .find(|(t, _)| h.get("x-plex-token").is_some_and(|v| v == t.as_str()))
+                    .map(|(_, d)| *d);
+                if let Some(delay) = slow {
+                    tokio::time::sleep(delay).await;
+                }
+                let viewed = p.viewed.load(std::sync::atomic::Ordering::SeqCst);
                 answer(&p, &uri, &h, || {
                     if hidden {
                         html_not_found()
+                    } else if viewed {
+                        viewed_body(viewer)
                     } else if viewer {
                         json_body("pms/t4c-metadata-movie-1-Bs.json")
                     } else {
                         json_body("pms/metadata-movie-1.json")
                     }
                 })
+            }),
+        )
+        .route(
+            "/:/scrobble",
+            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                answer(&p, &uri, &h, || StatusCode::OK.into_response())
+            }),
+        )
+        .route(
+            "/:/unscrobble",
+            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                answer(&p, &uri, &h, || StatusCode::OK.into_response())
             }),
         )
         .route(

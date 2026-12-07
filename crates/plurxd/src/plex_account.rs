@@ -29,7 +29,7 @@ const MAX_PIN_LIFE: Duration = Duration::from_secs(30 * 60);
 /// list stays unlisted for as long.
 const RESOURCES_TTL: Duration = Duration::from_secs(60);
 /// How long an unreachable plex.tv is remembered before it is asked again.
-const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
+pub(crate) const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
 /// One plex.tv resources request, whatever the client's own timeout: a
 /// Start waits on it.
 const RESOURCES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,6 +59,10 @@ struct CachedResources {
     account_uuid: String,
     read_at: Instant,
     answer: Result<Vec<plurx_plex::Resource>, CachedFailure>,
+    /// A plex.tv refusal a quiet ask read and did not record on the link:
+    /// quiet asks reuse it, the next recording ask reads plex.tv again and
+    /// records what it says.
+    unrecorded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -483,6 +487,30 @@ impl PlexAccountManager {
         user_id: i64,
         client_identifier: &str,
     ) -> Result<(ServerAccess, bool), PlexServersError> {
+        self.server_access_as(user_id, client_identifier, true)
+            .await
+    }
+
+    /// [`PlexAccountManager::server_access`] for a best-effort read that
+    /// must leave nothing behind (T4d's resume fallback): a plex.tv 401 is
+    /// answered as [`PlexServersError::Rejected`] and kept for the usual
+    /// TTL, so quiet asks reuse it, but it records no `last_error` on the
+    /// link; the next Start or browse asks plex.tv itself and records it.
+    pub async fn server_access_quietly(
+        &self,
+        user_id: i64,
+        client_identifier: &str,
+    ) -> Result<(ServerAccess, bool), PlexServersError> {
+        self.server_access_as(user_id, client_identifier, false)
+            .await
+    }
+
+    async fn server_access_as(
+        &self,
+        user_id: i64,
+        client_identifier: &str,
+        record: bool,
+    ) -> Result<(ServerAccess, bool), PlexServersError> {
         let Some(link) = self
             .store
             .get_plex_account(user_id)
@@ -500,15 +528,18 @@ impl PlexAccountManager {
         );
         let mut cached = slot.lock().await;
         let sealed = link.token.as_stored();
+        // A refusal only a quiet ask read is not this ask's to reuse when
+        // it records: it reads plex.tv again and records what it says.
         let fresh = !cached
             .as_ref()
-            .is_some_and(|c| c.current(&link, Instant::now()));
+            .is_some_and(|c| c.current(&link, Instant::now()) && !(record && c.unrecorded));
         if fresh {
-            let answer = self.fetch_resources(&link).await;
+            let answer = self.fetch_resources(&link, record).await;
             *cached = Some(CachedResources {
                 sealed: sealed.to_owned(),
                 account_uuid: link.account_uuid.clone(),
                 read_at: Instant::now(),
+                unrecorded: !record && matches!(answer, Err(CachedFailure::Rejected)),
                 answer,
             });
         }
@@ -529,10 +560,12 @@ impl PlexAccountManager {
         Ok((access, fresh))
     }
 
-    /// One plex.tv resources request for `link`, recorded by outcome.
+    /// One plex.tv resources request for `link`, counted by outcome; a
+    /// refusal is recorded on the link when `record` says so.
     async fn fetch_resources(
         &self,
         link: &PlexAccountLink,
+        record: bool,
     ) -> Result<Vec<plurx_plex::Resource>, CachedFailure> {
         let outcome = async {
             let token = link
@@ -558,7 +591,7 @@ impl PlexAccountManager {
             }
         }
         .await;
-        if matches!(outcome, Err(CachedFailure::Rejected)) {
+        if record && matches!(outcome, Err(CachedFailure::Rejected)) {
             // Only plex.tv's own refusal marks the link; the settings card
             // then asks the viewer to link again.
             if let Err(error) = self
@@ -952,6 +985,64 @@ mod tests {
         assert!(plurx_plex::metrics::requests()
             .iter()
             .any(|(e, o, n)| *e == "tv_resources" && *o == "unauthorized" && *n > 0));
+    }
+
+    /// T4d: the resume fallback's quiet ask records nothing. A plex.tv
+    /// refusal is answered and kept for quiet asks, but never marks the
+    /// link: the next ordinary ask reads plex.tv again and records it, and
+    /// is then reused as usual. A listed answer is shared either way.
+    #[tokio::test]
+    async fn a_quiet_ask_records_no_refusal_and_a_recording_ask_reads_it_again() {
+        let fake = Fake::default();
+        let (mgr, store, user) = manager(fake.clone()).await;
+        linked(&mgr, &store, user).await;
+        fake.rejected.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            mgr.server_access_quietly(user, "server-1").await,
+            Err(PlexServersError::Rejected)
+        ));
+        let row = store
+            .get_plex_account(user)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.last_error, None);
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 1);
+        // Another quiet ask reuses the kept refusal.
+        assert!(matches!(
+            mgr.server_access_quietly(user, "server-1").await,
+            Err(PlexServersError::Rejected)
+        ));
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            mgr.server_access(user, "server-1").await,
+            Err(PlexServersError::Rejected)
+        ));
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 2);
+        // Recorded now, so reused by every ask.
+        assert!(matches!(
+            mgr.server_access(user, "server-1").await,
+            Err(PlexServersError::Rejected)
+        ));
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 2);
+        let row = store
+            .get_plex_account(user)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.last_error.as_deref(), Some("token_rejected"));
+
+        fake.rejected.store(false, Ordering::SeqCst);
+        mgr.evict(user);
+        assert!(matches!(
+            mgr.server_access_quietly(user, "server-1")
+                .await
+                .expect("listed")
+                .0,
+            ServerAccess::Listed { .. }
+        ));
+        mgr.server_access(user, "server-1").await.expect("cached");
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 3);
     }
 
     #[test]

@@ -138,6 +138,33 @@ class SharedLibraryTest {
         assertTrue(SharedPlexAccountLink.split(listOf(link)).first.isEmpty())
         assertTrue("Settings → Account" in SharedPlexAccountLink.MESSAGE)
     }
+    /** `tests/sharing/protocol-cases.json` `item_watch`, the rows Rust, web and
+     * Swift read too: a detail's `watch` with `sequence` 0 (the viewer's own
+     * Plex resume point, T4d), with or without a time and a duration, decodes
+     * and validates like Cinema's history, and the first beat follows it. */
+    @Test fun fixtureItemWatchDecodesEverySequenceFromZero(): Unit = runBlocking {
+        val rows = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText())
+            .jsonObject.getValue("item_watch").jsonObject.getValue("rows").jsonArray.map { it.jsonObject }
+            .filter { it.getValue("layer").jsonPrimitive.content in setOf("client", "both") }
+        assertTrue(rows.any { it.getValue("watch").jsonObject.getValue("sequence").jsonPrimitive.long == 0L })
+        val api = client()
+        for (row in rows) {
+            val watch = row.getValue("watch").jsonObject
+            handler = { 200 to JsonObject(detail(first) + ("watch" to watch)) }
+            val result = api.detail(first.reference(item))
+            val id = row.getValue("id").jsonPrimitive.content
+            assertEquals(id, watch.getValue("sequence").jsonPrimitive.long, result.watch?.sequence)
+            assertEquals(id, watch.getValue("position_ms").jsonPrimitive.long, result.watch?.position_ms)
+            assertEquals(id, watch.getValue("watched").jsonPrimitive.boolean, result.watch?.watched)
+            assertEquals(id, watch.getValue("duration_ms").jsonPrimitive.longOrNull, result.watch?.duration_ms)
+            assertEquals(id, watch.getValue("updated_at_ms").jsonPrimitive.long, result.watch?.updated_at_ms)
+            // The progress order seeds from the detail's sequence: the first
+            // beat is the row's first_beat_sequence.
+            val beat = SharedProgressOrder(checkNotNull(result.watch).sequence)
+                .beat("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 1000, 90000, false)
+            assertEquals(id, row.getValue("first_beat_sequence").jsonPrimitive.long, beat.sequence)
+        }
+    }
     @Test fun cursorAdvancesAcrossDuplicatesWithoutCrossSourceCollision() {
         var browse = SharedBrowseAccumulator()
         browse = browse.append(page(first, "opaque-1", listOf(item)), null, first)

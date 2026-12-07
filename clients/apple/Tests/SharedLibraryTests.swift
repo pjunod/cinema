@@ -130,6 +130,38 @@ final class SharedLibraryTests: XCTestCase {
         XCTAssertEqual(SharedPlexAccountLink.split([link]).readable.count, 0)
         XCTAssertTrue(SharedPlexAccountLink.message.contains("Settings → Account"))
     }
+    /// `tests/sharing/protocol-cases.json` `item_watch`, the rows Rust, web and
+    /// Kotlin read too: a detail's `watch` with `sequence` 0 (the viewer's own
+    /// Plex resume point, T4d), with or without a time and a duration, decodes
+    /// and validates like Cinema's history, and the first beat follows it.
+    func testFixtureItemWatchDecodesEverySequenceFromZero() async throws {
+        let url = try XCTUnwrap(Bundle(for: SharedLibraryTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let group = try XCTUnwrap(fixture["item_watch"] as? [String: Any])
+        let rows = try XCTUnwrap(group["rows"] as? [[String: Any]]).filter { ["client", "both"].contains($0["layer"] as? String) }
+        XCTAssertTrue(rows.contains { (($0["watch"] as? [String: Any])?["sequence"] as? NSNumber)?.int64Value == 0 })
+        let api = try client()
+        for row in rows {
+            let watch = try XCTUnwrap(row["watch"] as? [String: Any])
+            SharedBrowseHTTP.respond = { _ in
+                var detail = try self.detail(self.first)
+                detail["watch"] = watch
+                return (200, detail)
+            }
+            let result = try await api.detail(first.reference(item))
+            let id = row["id"] as? String ?? ""
+            XCTAssertEqual(result.watch?.sequence, (watch["sequence"] as? NSNumber)?.int64Value, id)
+            XCTAssertEqual(result.watch?.positionMs, (watch["position_ms"] as? NSNumber)?.int64Value, id)
+            XCTAssertEqual(result.watch?.watched, watch["watched"] as? Bool, id)
+            XCTAssertEqual(result.watch?.durationMs, (watch["duration_ms"] as? NSNumber)?.int64Value, id)
+            XCTAssertEqual(result.watch?.updatedAtMs, (watch["updated_at_ms"] as? NSNumber)?.int64Value, id)
+            // The progress order seeds from the detail's sequence: the first
+            // beat is the row's first_beat_sequence.
+            var order = try SharedProgressOrder(sequence: result.watch?.sequence ?? 0)
+            let beat = try order.beat(sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", positionMs: 1000, durationMs: 90000, watched: false)
+            XCTAssertEqual(beat.sequence, (row["first_beat_sequence"] as? NSNumber)?.int64Value, id)
+        }
+    }
     func testCursorAdvancesAcrossDuplicatePageAndRejectsCrossSourceCollision() throws {
         var browse = SharedBrowseAccumulator()
         try browse.append(page(first, cursor: "opaque-1", ids: [item]), requestedCursor: nil, library: first)

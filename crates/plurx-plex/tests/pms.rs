@@ -394,3 +394,124 @@ async fn a_shared_viewers_token_reads_the_same_shapes_and_an_unseen_item_is_abse
     assert_eq!(batch.len(), 2);
     assert!(client.item(&token, "7").await.expect("absent").is_none());
 }
+
+/// T4d: the token's own view state on an item, and the scrobble and
+/// unscrobble calls. Synthetic until T0 capture (a) and (b) replaces them:
+/// they follow the shape of `t4c-metadata-movie-1-Bs`, and the fake
+/// answers scrobble as PMS documents it (200, empty body).
+#[tokio::test]
+async fn view_state_and_scrobbles_are_the_tokens_own() {
+    type Marks = Arc<Mutex<Vec<(String, String)>>>;
+    async fn mark(State(marks): State<Marks>, uri: Uri, h: HeaderMap) -> Response {
+        let token = h
+            .get("x-plex-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        marks
+            .lock()
+            .expect("lock")
+            .push((uri.to_string(), token.clone()));
+        match token.as_str() {
+            "viewer-server-token" => StatusCode::OK.into_response(),
+            "forbidden-token" => StatusCode::FORBIDDEN.into_response(),
+            "broken-token" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+    let viewed = fixture("t4d-metadata-movie-1-viewed-synthetic");
+    let marks: Marks = Arc::default();
+    let app = Router::new()
+        .without_v07_checks()
+        .route(
+            "/library/metadata/{keys}",
+            get(move |Path(keys): Path<String>| {
+                let viewed = viewed.clone();
+                async move {
+                    match keys.as_str() {
+                        "1" => json(viewed),
+                        _ => json(fixture("t4c-metadata-movie-1-Bs")),
+                    }
+                }
+            }),
+        )
+        .route("/:/scrobble", get(mark))
+        .route("/:/unscrobble", get(mark))
+        .with_state(marks.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let client = PmsClient::new(
+        &info(),
+        &target(&format!("http://{addr}"), ConnectionClass::Local),
+        std::time::Duration::from_secs(5),
+    )
+    .expect("client");
+    let viewer = PlexToken::new("viewer-server-token").expect("token");
+
+    // The view fields: milliseconds for the offset, seconds for the time.
+    let item = client
+        .item(&viewer, "1")
+        .await
+        .expect("item")
+        .expect("present");
+    let m = &item.items[0];
+    assert_eq!(
+        (m.view_offset, m.view_count, m.last_viewed_at),
+        (Some(41_000), Some(1), Some(1_796_400_000))
+    );
+    // Never watched: the fields are absent, and still parse.
+    let fresh = client
+        .item(&viewer, "2")
+        .await
+        .expect("item")
+        .expect("present");
+    let m = &fresh.items[0];
+    assert_eq!(
+        (m.view_offset, m.view_count, m.last_viewed_at),
+        (None, None, None)
+    );
+
+    // Scrobble and unscrobble: the library identifier and the rating key,
+    // any 2xx is done, and 401 and 403 stay apart.
+    client.scrobble(&viewer, "1").await.expect("scrobble");
+    client.unscrobble(&viewer, "1").await.expect("unscrobble");
+    let seen = marks.lock().expect("lock").clone();
+    assert_eq!(
+        seen,
+        [
+            (
+                "/:/scrobble?key=1&identifier=com.plexapp.plugins.library".to_owned(),
+                "viewer-server-token".to_owned()
+            ),
+            (
+                "/:/unscrobble?key=1&identifier=com.plexapp.plugins.library".to_owned(),
+                "viewer-server-token".to_owned()
+            ),
+        ]
+    );
+    let rejected = PlexToken::new("rejected-token").expect("token");
+    assert!(matches!(
+        client.scrobble(&rejected, "1").await,
+        Err(PmsError::Unauthorized)
+    ));
+    let forbidden = PlexToken::new("forbidden-token").expect("token");
+    assert!(matches!(
+        client.unscrobble(&forbidden, "1").await,
+        Err(PmsError::Forbidden)
+    ));
+    let broken = PlexToken::new("broken-token").expect("token");
+    assert!(matches!(
+        client.scrobble(&broken, "1").await,
+        Err(PmsError::Status(500))
+    ));
+    // A key Plex never writes is refused before anything is sent.
+    let before = marks.lock().expect("lock").len();
+    assert!(matches!(
+        client.scrobble(&viewer, "1&key=2").await,
+        Err(PmsError::Protocol(_))
+    ));
+    assert_eq!(marks.lock().expect("lock").len(), before);
+}

@@ -559,8 +559,15 @@ impl PlexSession {
         // The committed successor is what the viewer watches: it starts
         // from where the viewer last was (playback §6 "T4a"), unless it
         // already heard a newer report of its own.
-        let seed = self.live.lock().expect("plex session").reported;
+        // Its watched state too (T4d): the playback's last End scrobbles,
+        // after its own stopped timeline, never this one at the commit.
+        let (seed, watched) = {
+            let mut live = self.live.lock().expect("plex session");
+            live.handed_over = true;
+            (live.reported, std::mem::take(&mut live.watched))
+        };
         let mut live = successor.live.lock().expect("plex session");
+        live.watched |= watched;
         if let Some(prepared) = live.prepared.as_mut() {
             prepared.committed = true;
         }

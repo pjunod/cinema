@@ -285,5 +285,13 @@
       {"id":"plex-account-link-required","layer":"both","row":{"import_id":"10000000-0000-4000-8000-000000000010","server_id":"10000000-0000-4000-8000-000000000014","catalogue_epoch":"10000000-0000-4000-8000-000000000011","library_id":"1","source_name":"Plex Movies","availability":"account_link_required"},"link_required":true},
       {"id":"future-word","layer":"client","row":{"import_id":"10000000-0000-4000-8000-000000000020","server_id":"10000000-0000-4000-8000-000000000024","catalogue_epoch":"10000000-0000-4000-8000-000000000021","library_id":"2","source_name":"Source G","availability":"some_future_word"},"link_required":false}
     ]
+  },
+  "item_watch": {
+    "note": "The watch of GET /api/v1/shared/imports/{import}/items/{item} (T4d). sequence is the history order a client seeds its next beat from: the next beat is sequence + 1. plex-own-resume is what B answers for a Plex movie or episode with no Cinema history, read from the viewer's own Plex account (viewOffset, lastViewedAt x 1000): unwatched, sequence 0, nothing written; the first beat (sequence 1) creates Cinema's history. Every client decodes and accepts sequence 0. plex-own-resume-no-time is the same when Plex answers no lastViewedAt and no duration: updated_at_ms 0, duration_ms null, still accepted. layer b: B builds plex-own-resume exactly from crates/plurx-plex/tests/fixtures/pms/t4d-metadata-movie-1-viewed-synthetic.json, and plex-own-resume-no-time from it without lastViewedAt and duration.",
+    "rows": [
+      {"id": "plex-own-resume", "layer": "both", "watch": {"position_ms": 41000, "duration_ms": 90015, "watched": false, "sequence": 0, "updated_at_ms": 1796400000000}, "first_beat_sequence": 1},
+      {"id": "plex-own-resume-no-time", "layer": "both", "watch": {"position_ms": 41000, "duration_ms": null, "watched": false, "sequence": 0, "updated_at_ms": 0}, "first_beat_sequence": 1},
+      {"id": "cinema-history", "layer": "client", "watch": {"position_ms": 12000, "duration_ms": 90015, "watched": false, "sequence": 7, "updated_at_ms": 1796400000000}, "first_beat_sequence": 8}
+    ]
   }
 }
