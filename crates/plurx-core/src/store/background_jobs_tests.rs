@@ -3034,3 +3034,31 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         );
     }
 }
+
+/// The SQL rule the FEL sweeps use agrees with the Rust one for every form of
+/// the title scan's record, and is never NULL: `NOT` of a NULL dropped every
+/// FEL title scanned before `el_kind` existed from re-qualification.
+#[test]
+fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
+    let db = rusqlite::Connection::open_in_memory().expect("database");
+    let rule = super::dv_title_jobs::TITLE_SCAN_RULES_OUT_FEL;
+    for document in [
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"fel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"mel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"inconsistent"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"unknown"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":"garbage"}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1}}"#,
+        r#"{}"#,
+    ] {
+        let sql: Option<i64> = db
+            .query_row(
+                &format!("SELECT {rule} FROM (SELECT ?1 AS probe_json) f"),
+                [document],
+                |row| row.get(0),
+            )
+            .expect("rule");
+        let rust = crate::scan::dv_title::title_scan_rules_out_fel(document);
+        assert_eq!(sql, Some(i64::from(rust)), "{document}");
+    }
+}

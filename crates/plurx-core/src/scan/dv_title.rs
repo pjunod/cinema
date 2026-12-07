@@ -202,7 +202,8 @@ pub fn title_el_kind_from_probe(document: Option<&str>) -> Option<TitleElKind> {
 /// (MEL), or the RPUs disagree. The renderer refuses those RPUs, so measuring
 /// such a title can only fail. An unknown kind rules nothing out: a reused
 /// aggregate from before the field is republished as unknown without its
-/// frames ever being classified. Neither does a document without the record.
+/// frames ever being classified. Neither does a malformed record or a
+/// document without one.
 /// [`crate::store`]'s FEL sweeps apply the same test in SQL.
 pub fn title_scan_rules_out_fel(document: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(document)
@@ -210,7 +211,7 @@ pub fn title_scan_rules_out_fel(document: &str) -> bool {
         .and_then(|doc| doc.get(PROBE_FIELD)?.get("el_kind").cloned())
         .is_some_and(|recorded| {
             serde_json::from_value::<TitleConstant<TitleElKind>>(recorded)
-                .map_or(true, el_kind_rules_out_fel)
+                .is_ok_and(el_kind_rules_out_fel)
         })
 }
 
@@ -233,10 +234,12 @@ mod tests {
         assert!(!title_scan_rules_out_fel(&doc(
             serde_json::json!({"state":"unknown"})
         )));
+        assert!(!title_scan_rules_out_fel(&doc(serde_json::json!(
+            "garbage"
+        ))));
         for ruled_out in [
             serde_json::json!({"state":"consistent","value":"mel"}),
             serde_json::json!({"state":"inconsistent"}),
-            serde_json::json!("garbage"),
         ] {
             assert!(
                 title_scan_rules_out_fel(&doc(ruled_out.clone())),

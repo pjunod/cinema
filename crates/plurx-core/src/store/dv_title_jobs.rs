@@ -1026,16 +1026,17 @@ RETURNING 'true' AS result_json"#,
 
 /// The complete-title scan recorded that `f` has no full enhancement layer
 /// (a consistent minimal one, or RPUs that disagree): the SQL form of
-/// [`crate::scan::dv_title::title_scan_rules_out_fel`]. An unknown kind or a
-/// document without the record rules nothing out.
+/// [`crate::scan::dv_title::title_scan_rules_out_fel`]. An unknown kind, a
+/// malformed record or a document without one rules nothing out: always 0 or
+/// 1, never NULL, so `NOT` of it keeps such a title.
 macro_rules! title_scan_rules_out_fel {
     () => {
-        "(json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='inconsistent' \
+        "COALESCE(json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='inconsistent' \
 OR (json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='consistent' \
-AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') IS NOT 'fel'))"
+AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') IS NOT 'fel'),0)"
     };
 }
-const TITLE_SCAN_RULES_OUT_FEL: &str = title_scan_rules_out_fel!();
+pub(super) const TITLE_SCAN_RULES_OUT_FEL: &str = title_scan_rules_out_fel!();
 
 /// Profile 7 enhancement-layer titles holding FEL state no lookup reads: any
 /// FEL key on a title whose scan rules out a full layer, else pre-v4 state
