@@ -121,13 +121,20 @@ arch = "X64"
 implicit_labels = false
 labels = ["maintenance-lab1-exclusive"]
 
+# The one `ci-nonvoter-release-amd64` carrier. Every publishing job (the
+# main and release image publishers' AMD legs, the media runtime's AMD leg and
+# the Linux player APT releases) asks for that label and nothing else carries
+# it: a release image must not change build host with queue order. Keep it on
+# exactly one capacity-one runner; moving it is a deliberate re-pin, not a
+# capacity change. The worker also stays in the multi-host heavy test pool
+# (`ci-nonvoter-heavy-amd64`), the compile pool, Store and `incus`.
 [[runners]]
 name = "gha-lab1-plurx-heavy-01"
 host = "lab1"
 os = "Linux"
 arch = "X64"
 implicit_labels = false
-labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"]
+labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus", "ci-nonvoter-release-amd64"]
 
 # Retired from CI eligibility 2026-11-13: Forgejo registration 62 shared
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
@@ -190,12 +197,31 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # pool (`ci-nonvoter-compile-amd64`). That pool runs only the jobs whose
 # container the workflow itself bounds (`--memory 20g --cpus 4
 # --cpuset-cpus 0-3 --pids-limit 4096`, re-checked by each job's first
-# step), so a job gets the same box on lab1 or here. Host-mode jobs, every
-# publishing job and the disk-gated `web_layout`/`vod_web` pair stay on
-# `ci-nonvoter-heavy-amd64`, which only lab1 carries: a release image must not
-# change build host with queue order. Registered 2026-11-11 (Forgejo runner
-# id 61); its worker adds `--oom-score-adj=500` so lab5's `plurxd` outlives a
-# CI container under memory pressure.
+# step), so a job gets the same box on lab1 or here. Registered 2026-11-11
+# (Forgejo runner id 61); its worker adds `--oom-score-adj=500` so lab5's
+# `plurxd` outlives a CI container under memory pressure.
+#
+# Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
+# no-swap box but answer different questions:
+#
+# - `ci-nonvoter-release-amd64` answers "which host built this release?".
+#   Every publishing job asks for it, and exactly one runner carries it
+#   (`gha-lab1-plurx-heavy-01`): a release image must not change build host
+#   with queue order.
+# - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
+#   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
+#   lanes. Any qualified carrier gives them the same reproducible box, so a
+#   held host no longer starves every heavy lane. lab1 is its only carrier
+#   today.
+#
+# How a host joins the heavy pool: a non-voter, Linux X64 runner with
+# `implicit_labels = false`, whose runner service runs inside a systemd slice
+# with exactly the contract bounds (host-mode jobs verify their own cgroup, not
+# a container, so the slice *is* the bound), that also carries
+# `ci-nonvoter-compile-amd64`. Then one green run of each lane class on it
+# (host-mode, bounded-container, disk-gated browser) before its row is added
+# here — the same standing rule as for Store slots above. The release label is
+# never added with a pool carrier.
 [[runners]]
 name = "gha-lab5-plurx-compile-01"
 host = "lab5"
