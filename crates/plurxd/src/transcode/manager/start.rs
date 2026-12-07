@@ -3515,6 +3515,8 @@ impl TranscodeManager {
         let proved_cra_origin = native_cra_resume
             .as_ref()
             .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
+        #[cfg(target_os = "linux")]
+        let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]
         let proved_cra_origin: Option<f64> = None;
         // Freeze the achieved media origin before actor admission. The actor,
@@ -4133,7 +4135,7 @@ impl TranscodeManager {
                                 .and_then(|version| {
                                     let (write, read) =
                                         crate::copyrange::pipes::output_pair().ok()?;
-                                    let args = transcode::copy_pipe_args_with_picture_clock(
+                                    let mut args = transcode::copy_pipe_args_with_picture_clock(
                                         execution_file.as_ref()?,
                                         start_seconds,
                                         audio_index,
@@ -4148,6 +4150,12 @@ impl TranscodeManager {
                                         .expect("nonzero picture cap"),
                                     )
                                     .ok()?;
+                                    if normalize_cra_prefix {
+                                        super::manager_native_cra_resume::normalize_cra_decode_prefix(
+                                            &mut args,
+                                        )
+                                        .ok()?;
+                                    }
                                     Some((version, video_index, write, read, args))
                                 })
                         });
