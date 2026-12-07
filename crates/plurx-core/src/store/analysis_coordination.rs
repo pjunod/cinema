@@ -211,6 +211,14 @@ pub(super) async fn establish<T: QueueSql>(
     Ok(None)
 }
 
+/// Keep a claimed request's newest 64 attempts by claim epoch, as the
+/// capacity claim does; nothing reads further back. One claim deletes at
+/// most 256 older attempts, so a request with a long backlog sheds it over
+/// several claims instead of in one large replicated apply. The DELETE runs
+/// only when this claim took the request, and it reads and deletes only that
+/// request's rows (the `(request_id, claim_epoch)` key).
+pub(super) const COMPACT_ATTEMPTS_SQL: &str = "DELETE FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') AND claim_epoch IN (SELECT claim_epoch FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') ORDER BY claim_epoch DESC LIMIT 256 OFFSET 64) AND EXISTS(SELECT 1 FROM analysis_requests WHERE request_id=json_extract($1,'$.request_id') AND owner_node_id=json_extract($1,'$.node_id') AND fence=json_extract($1,'$.expected_fence')+1 AND state='running')";
+
 /// The permit is installed, consumed by the guarded request CAS, and cleared
 /// in one transaction. This is the existing Analysis fence/lease, not a second
 /// metadata claim service. Metadata claiming reserves zero source readers.
@@ -245,6 +253,7 @@ pub(super) async fn claim<T: QueueSql>(
             (permit, body.clone()),
             (acquire.into(), body.clone()),
             (history.into(), body.clone()),
+            (COMPACT_ATTEMPTS_SQL.into(), body.clone()),
             (clear.into(), body.clone()),
         ])
         .await;
@@ -528,3 +537,7 @@ pub(crate) fn schema_objects() -> Result<Vec<(String, String)>, StoreError> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "analysis_coordination_tests.rs"]
+mod tests;

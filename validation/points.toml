@@ -469,7 +469,7 @@ paths = [
   "crates/plurx-core/src/store/copy_index_v3.rs",
   "crates/plurx-core/src/store/copy_index_v3.sql",
   "crates/plurx-core/src/store/copy_index_v3_tests.rs",
-  "crates/plurx-core/src/store/analysis_coordination.rs",
+  "crates/plurx-core/src/store/analysis_coordination{,_tests}.rs",
   "crates/plurx-core/src/store/analysis_coordination.sql",
   "crates/plurx-core/src/store/subtitle_managed_resources_v5.sql",
   "crates/plurx-core/src/store/subtitle_managed_resources_v6.sql",
