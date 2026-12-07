@@ -1444,3 +1444,75 @@ async fn a_restarted_worker_lists_what_its_predecessor_left_and_keeps_what_it_ta
         .await
         .is_err());
 }
+
+/// A copy index built before Analysis began to drain still publishes: the
+/// publisher job finishes work already accepted, so the worker enqueues it
+/// as a continuation (`enqueue_continuation`), which a drain never declines.
+/// The same job enqueued as new work is declined.
+#[tokio::test]
+async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
+    use super::SettingsStore;
+    let fixture = fixture(true).await;
+    let payload = super::copy_index_v3_publish_payload(
+        &fixture.claim,
+        &fixture.source,
+        &artifact('a', 'b'),
+        fixture.head_epoch,
+    )
+    .expect("payload");
+    let request = || {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dedupe = format!("{:064x}", rand_dedupe("publisher-while-draining"));
+        EnqueueJob {
+            id,
+            payload: payload.clone(),
+            dedupe_key: dedupe.clone(),
+            priority: 1,
+            not_before_ms: NOW,
+            now_ms: NOW,
+            request: JobRequest {
+                scope: "copy-index-v3".into(),
+                request_id: dedupe.clone(),
+                request_digest: dedupe,
+                consumer_kind: "copy_index_v3".into(),
+                consumer_ref: fixture.claim.request_id.clone(),
+                target_node_id: None,
+                deadline_ms: Some(NOW + 600_000),
+                retain_identity: false,
+            },
+        }
+    };
+    for scope in [Some("analysis"), None] {
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "true")
+            .await
+            .expect("drain");
+        assert!(
+            matches!(
+                fixture.store.enqueue_job(request()).await.expect("new work"),
+                EnqueueOutcome::GroupDraining
+            ),
+            "{scope:?}: as new work the publisher is declined"
+        );
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "false")
+            .await
+            .expect("undrain");
+    }
+    fixture
+        .store
+        .put_setting(&job_drain_key(Some("analysis")), "true")
+        .await
+        .expect("drain");
+    let outcome = fixture
+        .store
+        .enqueue_continuation(request(), &fixture.claim.request_id)
+        .await
+        .expect("continuation");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+}

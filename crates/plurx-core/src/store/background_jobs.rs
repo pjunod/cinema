@@ -835,10 +835,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     -- A draining group takes no new work. Joining live work is not new work,
     -- nor is what continues work already accepted: a legacy import, a
     -- delivery of a finished job, the job of an analysis or subtitle request
-    -- already queued, an offline package joining its running job.
+    -- already queued, an offline package joining its running job, the next
+    -- phase of an accepted artifact repair, the repair build of a published
+    -- fragment index no holder can serve, and a follow-on step a running job
+    -- enqueues to finish (`enqueue_continuation`).
     WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
       AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
       AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
+      AND json_type(body, '$.repair_id') IS NULL AND COALESCE(json_extract(body, '$.fragment_repair'), 0) = 0
+      AND json_type(body, '$.continuation_of') IS NULL
       AND "#,
     crate::store::background_jobs_observation::job_draining_sql!(
         "body",
@@ -4172,11 +4177,13 @@ pub trait BackgroundJobStore: Send + Sync {
     /// path); `None` for any other job or when there is none.
     async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
     /// Failed analysis requests that never had a job, last error `code`, with
-    /// no live or succeeded later request: what a cause retry acts on.
-    /// Oldest first, strictly after `after`, at most `limit`.
+    /// no live or superseding later request: what a cause retry acts on.
+    /// With `node_id`, only requests for that target node. Oldest first,
+    /// strictly after `after`, at most `limit`.
     async fn analysis_request_failures(
         &self,
         code: &str,
+        node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
     ) -> Result<Vec<RequestFailure>, StoreError>;
@@ -4198,6 +4205,15 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError>;
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
     async fn enqueue_job(&self, request: EnqueueJob) -> Result<EnqueueOutcome, StoreError>;
+    /// [`Self::enqueue_job`] for a step that finishes work already accepted:
+    /// a follow-on a running job or a claimed request must enqueue to
+    /// complete (`parent` names that work, for the record). A drain never
+    /// declines it; every other admission rule applies.
+    async fn enqueue_continuation(
+        &self,
+        request: EnqueueJob,
+        parent: &str,
+    ) -> Result<EnqueueOutcome, StoreError>;
     /// A fresh administrator interest, never resurrection of old consumers.
     /// Fragment builds use the domain analysis generation path instead.
     /// `target_node_id` pins the new job to that node in the same
@@ -6108,7 +6124,11 @@ LIMIT 1
         }
         let mut rows = self
             .queue_sql(
-                job_list_sql(query.state, front),
+                job_list_sql(
+                    query.state,
+                    front,
+                    query.without_live_retry || query.without_superseded,
+                ),
                 encode(&query)?,
                 false,
                 false,
@@ -6146,15 +6166,21 @@ LIMIT 1
     async fn analysis_request_failures(
         &self,
         code: &str,
+        node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
     ) -> Result<Vec<RequestFailure>, StoreError> {
-        if code.is_empty() || code.len() > 64 || limit == 0 || limit > MAX_PAGE_SIZE {
+        if code.is_empty()
+            || code.len() > 64
+            || node_id.is_some_and(|node| !identifier(node))
+            || limit == 0
+            || limit > MAX_PAGE_SIZE
+        {
             return Err(invalid("invalid analysis failure page"));
         }
         self.queue_sql(
             request_failures_page_sql(),
-            encode(&serde_json::json!({"code": code, "after": after, "limit": limit}))?,
+            encode(&serde_json::json!({"code": code, "node_id": node_id, "after": after, "limit": limit}))?,
             false,
             false,
         )
@@ -6969,6 +6995,26 @@ LIMIT 1
             .first()
             .ok_or_else(|| invalid("background admission returned no verdict"))?;
         decode(row)
+    }
+
+    async fn enqueue_continuation(
+        &self,
+        request: EnqueueJob,
+        parent: &str,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        request.validate()?;
+        if !identifier(parent) {
+            return Err(invalid("invalid continuation parent"));
+        }
+        let mut body = enqueue_body(self, &request).await?;
+        body["continuation_of"] = parent.into();
+        let rows = self
+            .queue_sql(ENQUEUE_SQL.to_owned(), encode(&body)?, true, true)
+            .await?;
+        decode(
+            rows.first()
+                .ok_or_else(|| invalid("continuation admission returned no verdict"))?,
+        )
     }
 
     async fn retry_background_job(

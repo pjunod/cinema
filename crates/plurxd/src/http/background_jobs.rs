@@ -1084,16 +1084,16 @@ pub async fn pause(
         valid_group(group)?;
     }
     let key = job_pause_key(body.group.as_deref());
-    state
-        .store
-        .put_setting(&key, if body.paused { "true" } else { "false" })
-        .await?;
-    // One switch, three states: pausing ends a drain of the same scope.
+    // One switch, three states: pausing ends a drain of the same scope, in
+    // the same write, so a concurrent drain cannot leave both off.
     if body.paused {
+        let drain = job_drain_key(body.group.as_deref());
         state
             .store
-            .put_setting(&job_drain_key(body.group.as_deref()), "false")
+            .put_settings(&[(key.as_str(), "true"), (drain.as_str(), "false")])
             .await?;
+    } else {
+        state.store.put_setting(&key, "false").await?;
     }
     if !body.paused && matches!(body.group.as_deref(), None | Some("analysis")) {
         super::analysis::kick_analysis_queue(&state);
@@ -1130,22 +1130,20 @@ pub async fn drain(
         valid_group(group)?;
     }
     let scope = body.group.as_deref();
-    state
-        .store
-        .put_setting(
-            &job_drain_key(scope),
-            if body.draining { "true" } else { "false" },
-        )
-        .await?;
+    let key = job_drain_key(scope);
     if body.draining {
+        // Draining ends a pause of the same scope in the same write.
+        let pause = job_pause_key(scope);
         state
             .store
-            .put_setting(&job_pause_key(scope), "false")
+            .put_settings(&[(key.as_str(), "true"), (pause.as_str(), "false")])
             .await?;
         // Ending a pause lets the queued work be claimed now.
         if matches!(scope, None | Some("analysis")) {
             super::analysis::kick_analysis_queue(&state);
         }
+    } else {
+        state.store.put_setting(&key, "false").await?;
     }
     tracing::info!(
         user_id = admin.id,
@@ -1183,11 +1181,71 @@ pub struct RetryCauseBody {
     code: String,
     #[serde(default)]
     node_id: Option<String>,
+    /// The `cursor` of the previous reply, to go on where it stopped.
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
-/// At most this many failures are acted on by one request; `more` says
-/// there are others, and the page may call again.
+/// At most this many failures are acted on by one request; past it the
+/// reply carries `more` and a `cursor` to go on from.
 const RETRY_CAUSE_LIMIT: usize = 500;
+
+/// Where a cause retry goes on: the failed-job phase after a keyset row
+/// (newest first), or the request-only analysis phase (oldest first).
+///
+/// On the wire it is opaque: `j`, `j:<updated_at_ms>:<job id>`, `r`, or
+/// `r:<updated_at_ms>:<request id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CauseCursor {
+    Jobs(Option<plurx_core::store::background_jobs::JobListCursor>),
+    Requests(Option<RequestFailure>),
+}
+
+impl CauseCursor {
+    fn parse(cursor: Option<&str>) -> Result<Self, ApiError> {
+        let invalid = || ApiError::BadRequest("invalid retry cursor".into());
+        let Some(cursor) = cursor else {
+            return Ok(Self::Jobs(None));
+        };
+        match cursor {
+            "j" => return Ok(Self::Jobs(None)),
+            "r" => return Ok(Self::Requests(None)),
+            _ => {}
+        }
+        let mut parts = cursor.splitn(3, ':');
+        let (Some(phase), Some(at), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(invalid());
+        };
+        let updated_at_ms = at.parse::<i64>().map_err(|_| invalid())?;
+        if id.is_empty() || id.len() > 128 || updated_at_ms < 0 {
+            return Err(invalid());
+        }
+        match phase {
+            "j" => Ok(Self::Jobs(Some(
+                plurx_core::store::background_jobs::JobListCursor {
+                    updated_at_ms,
+                    id: id.to_owned(),
+                },
+            ))),
+            "r" => Ok(Self::Requests(Some(RequestFailure {
+                request_id: id.to_owned(),
+                updated_at_ms,
+            }))),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Self::Jobs(None) => "j".to_owned(),
+            Self::Jobs(Some(after)) => format!("j:{}:{}", after.updated_at_ms, after.id),
+            Self::Requests(None) => "r".to_owned(),
+            Self::Requests(Some(after)) => {
+                format!("r:{}:{}", after.updated_at_ms, after.request_id)
+            }
+        }
+    }
+}
 
 /// `POST /api/v1/cluster/jobs/retry-cause`: retry every retained failure of
 /// the overview's cause (group and last error code) that the overview counts
@@ -1195,88 +1253,109 @@ const RETRY_CAUSE_LIMIT: usize = 500;
 /// live later run, by the kind's own retry path (`retry_job`), optionally
 /// pinned to one node; and, for analysis, failed analysis requests that never
 /// had a job, each reopened as `retry_analysis_request_admin` does, within
-/// the headroom the bulk reopen keeps for other producers. Each retry is a
-/// live later run of its failure, so a second call right after acts on none.
+/// the headroom the bulk reopen keeps for other producers (with `node_id`,
+/// only those for that target node: a reopen keeps its request's node).
+/// Each retry is a live later run of its failure, so a second call right
+/// after acts on none. At most [`RETRY_CAUSE_LIMIT`] failures per call;
+/// `cursor` goes on past the ones a call already acted on, so failures that
+/// could not be retried never hold back the ones behind them.
 pub async fn retry_cause(
     AdminUser(admin): AdminUser,
     State(state): State<AppState>,
     Json(body): Json<RetryCauseBody>,
 ) -> Result<Json<Value>, ApiError> {
+    retry_cause_up_to(&state, admin.id, &body, RETRY_CAUSE_LIMIT)
+        .await
+        .map(Json)
+}
+
+/// [`retry_cause`] acting on at most `limit` failures.
+pub(crate) async fn retry_cause_up_to(
+    state: &AppState,
+    user_id: i64,
+    body: &RetryCauseBody,
+    limit: usize,
+) -> Result<Value, ApiError> {
     valid_group(&body.group)?;
     valid_error_code(&body.code)?;
     if let Some(node_id) = &body.node_id {
-        eligible_node(&state, node_id, None).await?;
+        eligible_node(state, node_id, None).await?;
     }
-    refuse_while_draining(&state, &body.group).await?;
+    let mut cursor = CauseCursor::parse(body.cursor.as_deref())?;
+    refuse_while_draining(state, &body.group).await?;
     let now_ms = crate::state::clock_ms();
     let (mut retried, mut existing, mut skipped) = (0_usize, 0_usize, 0_usize);
     let acted = |retried: usize, existing: usize, skipped: usize| retried + existing + skipped;
-    let mut more = false;
-    // Keyset over (updated_at_ms, id): a retry can touch the rows behind
-    // it, and an offset would then skip or repeat jobs.
-    let mut after = None;
-    'jobs: loop {
-        let page = state
-            .store
-            .list_job_rows(JobListQuery {
-                state: Some(JobListState::Failed),
-                group: Some(body.group.clone()),
-                error_code: Some(body.code.clone()),
-                // What the overview's `retry_count` counts, and no more.
-                retryable_only: true,
-                without_live_retry: true,
-                without_superseded: true,
-                after: after.clone(),
-                limit: 100,
-                now_ms,
-                ..Default::default()
-            })
-            .await?;
-        for row in &page.rows {
-            if acted(retried, existing, skipped) >= RETRY_CAUSE_LIMIT {
-                more = true;
-                break 'jobs;
-            }
-            let request_id = uuid::Uuid::new_v4().to_string();
-            match retry_job(
-                &state,
-                admin.id,
-                &row.job,
-                &request_id,
-                body.node_id.as_deref(),
-            )
-            .await
-            {
-                Ok(outcome) if outcome["outcome"] == "existing" => existing += 1,
-                Ok(_) => retried += 1,
-                Err(error) => {
-                    tracing::debug!(job_id = row.job.id, ?error, "cause retry skipped a job");
-                    skipped += 1;
+    // Where the next call goes on, set only when a next row exists.
+    let mut next: Option<CauseCursor> = None;
+    if let CauseCursor::Jobs(mut after) = cursor.clone() {
+        // Keyset over (updated_at_ms, id): a retry can touch the rows behind
+        // it, and an offset would then skip or repeat jobs.
+        'jobs: loop {
+            let page = state
+                .store
+                .list_job_rows(JobListQuery {
+                    state: Some(JobListState::Failed),
+                    group: Some(body.group.clone()),
+                    error_code: Some(body.code.clone()),
+                    // What the overview's `retry_count` counts, and no more.
+                    retryable_only: true,
+                    without_live_retry: true,
+                    without_superseded: true,
+                    after: after.clone(),
+                    limit: 100,
+                    now_ms,
+                    ..Default::default()
+                })
+                .await?;
+            for row in &page.rows {
+                if acted(retried, existing, skipped) >= limit {
+                    next = Some(CauseCursor::Jobs(after));
+                    break 'jobs;
                 }
+                let request_id = uuid::Uuid::new_v4().to_string();
+                match retry_job(
+                    state,
+                    user_id,
+                    &row.job,
+                    &request_id,
+                    body.node_id.as_deref(),
+                )
+                .await
+                {
+                    Ok(outcome) if outcome["outcome"] == "existing" => existing += 1,
+                    Ok(_) => retried += 1,
+                    Err(error) => {
+                        tracing::debug!(job_id = row.job.id, ?error, "cause retry skipped a job");
+                        skipped += 1;
+                    }
+                }
+                after = Some(plurx_core::store::background_jobs::JobListCursor {
+                    updated_at_ms: row.job.updated_at_ms,
+                    id: row.job.id.clone(),
+                });
+            }
+            if page.next_offset.is_none() || page.rows.is_empty() {
+                break;
             }
         }
-        after = page
-            .rows
-            .last()
-            .map(|row| plurx_core::store::background_jobs::JobListCursor {
-                updated_at_ms: row.job.updated_at_ms,
-                id: row.job.id.clone(),
-            });
-        if page.next_offset.is_none() || after.is_none() {
-            break;
-        }
+        cursor = CauseCursor::Requests(None);
     }
-    if body.group == "analysis" && !more {
-        let (requests, request_more) = retry_request_failures(
-            &state,
-            &body.code,
-            RETRY_CAUSE_LIMIT - acted(retried, existing, skipped),
-            now_ms,
-        )
-        .await?;
-        retried += requests.0;
-        skipped += requests.1;
-        more = request_more;
+    if let (None, CauseCursor::Requests(after)) = (&next, cursor) {
+        if body.group == "analysis" {
+            let (requests, request_next) = retry_request_failures(
+                state,
+                &body.code,
+                body.node_id.as_deref(),
+                after,
+                limit.saturating_sub(acted(retried, existing, skipped)),
+                now_ms,
+            )
+            .await?;
+            retried += requests.0;
+            skipped += requests.1;
+            next = request_next.map(CauseCursor::Requests);
+        }
     }
     let note = match (retried + existing, skipped) {
         (0, 0) => "No failed jobs match this cause any more.".to_owned(),
@@ -1290,8 +1369,9 @@ pub async fn retry_cause(
             plural(retried)
         ),
     };
+    let more = next.is_some();
     tracing::info!(
-        user_id = admin.id,
+        user_id,
         group = body.group,
         code = body.code,
         retried,
@@ -1300,21 +1380,31 @@ pub async fn retry_cause(
         more,
         "failure cause retried"
     );
-    Ok(Json(
-        json!({"retried": retried, "existing": existing, "skipped": skipped, "more": more, "note": note}),
-    ))
+    Ok(json!({
+        "retried": retried,
+        "existing": existing,
+        "skipped": skipped,
+        "more": more,
+        "cursor": next.map(|next| next.encode()),
+        "note": note,
+    }))
 }
 
 /// Reopen up to `limit` failed analysis requests of `code` that never had a
-/// job, as the bulk reopen does: each gets a forced successor, and the calls
-/// stop short of the active-request headroom the reopen leaves to discovery,
-/// playback and single retries. Answers `((retried, skipped), more)`.
+/// job (with `node_id`, only those for that target node), oldest first after
+/// `after`, as the bulk reopen does: each gets a forced successor, and the
+/// calls stop short of the active-request headroom the reopen leaves to
+/// discovery, playback and single retries. Answers `(retried, skipped)` and,
+/// when a next failure exists that this call did not reach, the keyset to go
+/// on from (`None` inside means from the start).
 async fn retry_request_failures(
     state: &AppState,
     code: &str,
+    node_id: Option<&str>,
+    mut after: Option<RequestFailure>,
     limit: usize,
     now_ms: i64,
-) -> Result<((usize, usize), bool), ApiError> {
+) -> Result<((usize, usize), Option<Option<RequestFailure>>), ApiError> {
     let summary = state.store.analysis_status_summary().await?;
     let headroom = usize::try_from(
         (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
@@ -1324,15 +1414,16 @@ async fn retry_request_failures(
     )
     .unwrap_or(0);
     let (mut retried, mut skipped) = (0_usize, 0_usize);
-    let mut after: Option<RequestFailure> = None;
-    loop {
+    let mut next = None;
+    'pages: loop {
         let page = state
             .store
-            .analysis_request_failures(code, after.clone(), 100)
+            .analysis_request_failures(code, node_id, after.clone(), 100)
             .await?;
         for failure in &page {
             if retried + skipped >= limit || retried >= headroom {
-                return Ok(((retried, skipped), true));
+                next = Some(after);
+                break 'pages;
             }
             let successor_id = uuid::Uuid::new_v4().to_string();
             match state
@@ -1344,16 +1435,16 @@ async fn retry_request_failures(
                 // The source moved, or a successor appeared since the read.
                 None => skipped += 1,
             }
+            after = Some(failure.clone());
         }
         if page.len() < 100 {
             break;
         }
-        after = page.last().cloned();
     }
     if retried > 0 {
         super::analysis::kick_analysis_queue(state);
     }
-    Ok(((retried, skipped), false))
+    Ok(((retried, skipped), next))
 }
 
 fn plural(count: usize) -> &'static str {

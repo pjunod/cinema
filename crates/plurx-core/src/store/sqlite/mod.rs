@@ -1410,6 +1410,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: personal access tokens and API-key end dates.
     super::access_tokens::SCHEMA,
+    // v153: indexes for the Activity view's later-run lookups.
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
