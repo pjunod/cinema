@@ -8931,10 +8931,12 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
 /// bound after its last rewrite and before the activation is built.
 #[test]
 fn a_library_channel_binds_its_sealed_recipe_before_activation() {
-    let body: String = include_str!("../create.rs")
+    let body = include_str!("../create.rs")
         .chars()
         .filter(|c| !c.is_whitespace())
-        .collect();
+        .collect::<String>()
+        // rustfmt adds a trailing comma when it wraps a call; the pin is about order.
+        .replace(",)", ")");
     let bind = |stage: &str| {
         format!("record_channel_session_recipe(&state,user.id,&request_claim_id,&incarnation_id,&recipe_json,RecipeStage::{stage}).await?;")
     };
