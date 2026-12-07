@@ -9293,7 +9293,7 @@ async fn retry_cause_cursor_goes_past_failures_that_cannot_be_retried() {
         calls += 1;
         assert!(calls <= 3, "each call goes on where the last one stopped");
         let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
-            json!({"group": "analysis", "code": "worker_failed", "cursor": cursor}),
+            json!({"group": "analysis", "code": "worker_failed", "cursor": cursor.clone()}),
         )
         .expect("body");
         let reply = super::background_jobs::retry_cause_up_to(&state, 1, &body, 1)
@@ -23895,6 +23895,55 @@ async fn desktop_drain_accounts_internal_proxy_and_post_relay_bodies() {
     drop(read);
     drop(relay);
     assert!(fence.commit_desktop_shutdown(token, 0).await);
+}
+
+/// The forwarded intake change enters maintenance on the node it reaches,
+/// and entry waits for that node's admissions to settle. Counted as one,
+/// the request waited on itself until the preparation expired.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn forwarded_intake_is_not_an_admission_maintenance_waits_on() {
+    use tower::ServiceExt;
+    let state = test_state_without_router();
+    let fence = state.cluster.test_fence().clone();
+    let observed = fence.clone();
+    let app = Router::new()
+        .route(
+            activity_controls::INTAKE_PATH,
+            axum::routing::post(move || {
+                let fence = observed.clone();
+                async move {
+                    fence
+                        .restart_drain_status(0)
+                        .await
+                        .admissions_in_flight
+                        .to_string()
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            desktop_http_admission_gate,
+        ))
+        .with_state(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(activity_controls::INTAKE_PATH)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("forwarded intake");
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = response
+        .into_body()
+        .collect()
+        .await
+        .expect("intake body")
+        .to_bytes();
+    assert_eq!(&seen[..], b"0", "the intake request counted itself");
 }
 
 #[tokio::test]

@@ -3547,7 +3547,10 @@ async fn desktop_http_admission_gate(
     // The legacy prepare/maintenance HTTP request cannot count itself as
     // work it must drain. These read-only observations also keep cluster
     // diagnostics and authenticated clock sampling usable while fenced.
+    // The forwarded intake change is that same maintenance request carried
+    // here by another node: counted, it would wait on itself to settle.
     let control_plane = path.starts_with("/api/v1/cluster/")
+        || path == activity_controls::INTAKE_PATH
         || path == cluster_operations::INTERNAL_PATH
         || path == cluster_features::INTERNAL_PATH
         || path == internal_clock::PATH
