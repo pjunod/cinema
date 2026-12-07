@@ -216,11 +216,14 @@ struct TVReadableButtonStyle: ButtonStyle {
         @Environment(\.isFocused) private var isFocused
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var isEnabled
+        /// Marquee's TV focus is white in both appearances (contract §5).
+        @Environment(\.marqueeTV) private var marqueeTV
 
         var body: some View {
             configuration.label
                 .font(compact ? Font.system(size: 24, weight: .semibold) : nil)
                 .foregroundStyle(
+                    marqueeTV && isFocused ? MarqueeTVFocus.ink :
                     TVReadableButtonStyle.foregroundColor(
                         prominent: prominent,
                         focused: isFocused
@@ -230,6 +233,7 @@ struct TVReadableButtonStyle: ButtonStyle {
                 .padding(.vertical, compact ? 10 : 14)
                 .frame(minHeight: compact ? 56 : 66)
                 .background(
+                    marqueeTV && isFocused ? MarqueeTVFocus.fill :
                     TVReadableButtonStyle.backgroundColor(
                         prominent: prominent,
                         focused: isFocused

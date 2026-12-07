@@ -749,6 +749,10 @@ struct PlayerView: View {
     @StateObject private var pictureInPicture = PictureInPictureController()
     @StateObject private var lifecycle = PlayerLifecycleCoordinator()
     @State private var showStats = false
+    #if os(tvOS)
+    /// Bottom of the Marquee player header, for its scrim. Unused otherwise.
+    @State private var marqueeHeaderBottom: CGFloat = 0
+    #endif
     #if os(iOS)
     /// The pending-enhancement chip's stage popover. Closed with the session
     /// it described.
@@ -880,11 +884,7 @@ struct PlayerView: View {
                         // top-leading, on their own dark scrim.
                         .background(alignment: .top) {
                             if marqueeChrome {
-                                LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
-                                    .frame(height: 340)
-                                    .ignoresSafeArea()
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
+                                MarqueePlayerHeaderScrim(headerBottom: marqueeHeaderBottom)
                             }
                         }
                         // A bottom scrim so white chrome reads over a bright
@@ -2032,6 +2032,8 @@ struct PlayerView: View {
             .padding(.top, 10)
         }
         .frame(maxWidth: 1_400, alignment: .leading)
+        // The scrim's solid band ends just below this edge.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("marquee-player-header")
     }

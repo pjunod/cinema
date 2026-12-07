@@ -565,10 +565,7 @@ struct SwiftUIViewerDestinationHost: View {
 
     @ViewBuilder private var nativeTabs: some View {
         #if os(iOS)
-        // Marquee's selected tab reads in accent-text (contract §4); every
-        // other layout keeps the system tint it has always had.
         tabs.tabViewStyle(.sidebarAdaptable)
-            .tint(layout == .marquee ? Palette.accent : nil)
         #else
         tabs
         #endif
@@ -623,6 +620,57 @@ private final class SwiftUITabChromeState: ObservableObject {
     #if os(iOS)
     private var savedSidebarHidden = true
     private var capturedSidebar = false
+    /// The native bar's tint before Marquee set it, restored when leaving it.
+    private var savedTint: (bar: UIColor?, view: UIColor?)?
+    #endif
+
+    #if os(tvOS)
+    /// Tabs whose tab-bar band this object cancelled, so leaving Marquee
+    /// restores exactly those and touches nothing else.
+    private var cancelledBands: Set<ObjectIdentifier> = []
+
+    /// On tvOS, UITabBarController keeps reserving its tab bar's band (157 pt)
+    /// at the top of every tab's safe area even while the bar is hidden.
+    /// Marquee hides that bar for good, draws its own pill, and already lays
+    /// the tab view out below the pill, so the reserved band is a second top
+    /// inset: rows started 204 pt under the pill instead of `barGap`. For
+    /// Marquee only, cancel exactly the band UIKit reserved; any other layout
+    /// gets its children's insets back untouched.
+    private func cancelReservedTabBarBand(in tabs: UITabBarController, marquee: Bool) {
+        for child in tabs.viewControllers ?? [] {
+            let id = ObjectIdentifier(child)
+            if marquee {
+                guard child.isViewLoaded, child.view.window != nil else { continue }
+                let band = child.view.safeAreaInsets.top - child.additionalSafeAreaInsets.top - tabs.view.safeAreaInsets.top
+                let cancel = -max(0, band)
+                if child.additionalSafeAreaInsets.top != cancel { child.additionalSafeAreaInsets.top = cancel }
+                cancelledBands.insert(id)
+            } else if cancelledBands.remove(id) != nil {
+                child.additionalSafeAreaInsets.top = 0
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
+    /// Marquee's selected tab reads in accent-text (contract §4). The native
+    /// tab bar does not take its colour from SwiftUI's inherited tint in every
+    /// appearance (a dark capture showed system blue), so Marquee sets it on
+    /// the bar itself. Done here in UIKit so no modifier is added to the tab
+    /// view for any other layout; leaving Marquee restores what was there.
+    private func tintSelectedTab(in tabs: UITabBarController, marquee: Bool) {
+        if marquee {
+            guard savedTint == nil else { return }
+            savedTint = (tabs.tabBar.tintColor, tabs.view.tintColor)
+            let accent = UIColor(Palette.accent)
+            tabs.tabBar.tintColor = accent
+            tabs.view.tintColor = accent
+        } else if let saved = savedTint {
+            tabs.tabBar.tintColor = saved.bar
+            tabs.view.tintColor = saved.view
+            savedTint = nil
+        }
+    }
     #endif
 
     func configure(_ value: SwiftUITabChromeConfiguration) {
@@ -639,6 +687,9 @@ private final class SwiftUITabChromeState: ObservableObject {
                     appliedLayout = nil
                     appliedExpanded = nil
                     appliedFocusRequest = nil
+                    #if os(iOS)
+                    savedTint = nil
+                    #endif
                 }
                 scheduleUpdate()
                 return
@@ -675,6 +726,11 @@ private final class SwiftUITabChromeState: ObservableObject {
         if tabs.isTabBarHidden != configuration.hideBar {
             tabs.setTabBarHidden(configuration.hideBar, animated: false)
         }
+        #if os(tvOS)
+        cancelReservedTabBarBand(in: tabs, marquee: configuration.layout == .marquee)
+        #else
+        tintSelectedTab(in: tabs, marquee: configuration.layout == .marquee)
+        #endif
         let changedExpansion = appliedExpanded.map { $0 != configuration.expanded } ?? false
         let changedFocusRequest = appliedFocusRequest.map { $0 != configuration.chromeFocusRequested } ?? false
         if changedExpansion || changedFocusRequest {

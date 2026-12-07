@@ -87,6 +87,113 @@ final class MarqueeTests: XCTestCase {
         return (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 
+    /// The colour as 0xRRGGBB in the given appearance.
+    private func rgb(_ color: Color, dark: Bool) -> UInt32 {
+        let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        let resolved = UIColor(color).resolvedColor(with: traits)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        func byte(_ c: CGFloat) -> UInt32 { UInt32((max(0, min(1, c)) * 255).rounded()) }
+        return byte(r) << 16 | byte(g) << 8 | byte(b)
+    }
+
+    private func hex(_ value: UInt32) -> String { String(format: "#%06X", value) }
+
+    /// Contract §2, exactly: Marquee's neutrals, Cinema's accent trio and the
+    /// shared status colours in both appearances.
+    func testMarqueePaletteIsTheContractsHexValues() {
+        let key = "plurx.theme"
+        let previous = UserDefaults.standard.string(forKey: key)
+        UserDefaults.standard.set(ViewerTheme.marquee.rawValue, forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        let expected: [(String, Color, UInt32, UInt32)] = [
+            ("bg", Palette.bg, 0x0E0F13, 0xF7F8FA),
+            ("surface", Palette.surface, 0x16181D, 0xFFFFFF),
+            ("raised", Palette.surfaceHi, 0x1F2128, 0xECEEF2),
+            ("border", Palette.outline, 0x2D3039, 0xDCDFE5),
+            ("text", Palette.onBg, 0xEEEFF2, 0x1B1D23),
+            ("text-2", Palette.muted, 0xB0B3BC, 0x555A66),
+            ("accent", Palette.accentFill, 0xE8B04A, 0xE0A12E),
+            ("on-accent", Palette.onAccent, 0x16181D, 0x16181D),
+            ("accent-text", Palette.accent, 0xE8B04A, 0x7A4F00),
+            ("ok", StatusPalette.color(.ok), 0x4CC38A, 0x18794E),
+            ("warn", StatusPalette.color(.warn), 0xF0B429, 0x8A5A00),
+            ("danger", StatusPalette.color(.danger), 0xF2766B, 0xC5312A),
+            ("info", StatusPalette.color(.info), 0x6CA8F0, 0x1D5FBF)
+        ]
+        for (name, color, dark, light) in expected {
+            XCTAssertEqual(hex(rgb(color, dark: true)), hex(dark), "dark \(name)")
+            XCTAssertEqual(hex(rgb(color, dark: false)), hex(light), "light \(name)")
+        }
+    }
+
+    /// Contract §5: TV focus is white in both appearances, never amber, and
+    /// the ink drawn on it stays readable.
+    func testMarqueeTVFocusIsWhiteInBothAppearances() {
+        for dark in [true, false] {
+            XCTAssertEqual(hex(rgb(MarqueeTVFocus.fill, dark: dark)), "#FFFFFF")
+            XCTAssertGreaterThanOrEqual(ratio(MarqueeTVFocus.ink, MarqueeTVFocus.fill, dark: dark), 4.5)
+            XCTAssertNotEqual(rgb(MarqueeTVFocus.fill, dark: dark), 0xE8B04A)
+            XCTAssertNotEqual(rgb(MarqueeTVFocus.fill, dark: dark), 0xE0A12E)
+        }
+    }
+
+    /// Reference §3: on a Marquee TV screen nothing is under 23 pt; elsewhere
+    /// a shared component keeps the size it has always had.
+    func testMarqueeTVTextIsNeverUnderTwentyThree() {
+        // Every size the shared TV components ask for today, and a margin.
+        for base in stride(from: CGFloat(10), through: 40, by: 1) {
+            XCTAssertGreaterThanOrEqual(MarqueeTVType.size(base, marquee: true), 23, "Marquee TV text at \(base) pt")
+            XCTAssertEqual(MarqueeTVType.size(base, marquee: false), base, "Other layouts keep \(base) pt")
+        }
+        for size in [MarqueeTVMetrics.title, MarqueeTVMetrics.section, MarqueeTVMetrics.body, MarqueeTVMetrics.secondary] {
+            XCTAssertGreaterThanOrEqual(size, 23)
+        }
+        XCTAssertEqual(MarqueeTVMetrics.secondary, 23)
+        XCTAssertEqual(MarqueeTVMetrics.body, 29)
+        #if os(tvOS)
+        // The fact labels were 19 pt; on Marquee they are raised with the rest.
+        XCTAssertGreaterThanOrEqual(MarqueeTVType.size(FactMetrics.labelSize, marquee: true), 23)
+        XCTAssertEqual(MarqueeTVType.size(FactMetrics.labelSize, marquee: false), 19)
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Contract: player chrome on a dark scrim, nothing translucent, pills
+    /// never on unscrimmed video. Over the worst case, pure white video, the
+    /// band behind the header keeps every text and pill pair at 4.5:1.
+    func testMarqueePlayerHeaderBandHoldsContrastOverWhiteVideo() {
+        func linear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        func over(_ top: (Double, Double, Double), _ alpha: Double, _ under: (Double, Double, Double)) -> (Double, Double, Double) {
+            (top.0 * alpha + under.0 * (1 - alpha), top.1 * alpha + under.1 * (1 - alpha), top.2 * alpha + under.2 * (1 - alpha))
+        }
+        func contrast(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            let la = luminance(a.0, a.1, a.2), lb = luminance(b.0, b.1, b.2)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+        func components(_ color: Color) -> (Double, Double, Double) {
+            let v = rgb(color, dark: true)
+            return (Double(v >> 16 & 0xFF) / 255, Double(v >> 8 & 0xFF) / 255, Double(v & 0xFF) / 255)
+        }
+        let white = (1.0, 1.0, 1.0)
+        let band = over((0, 0, 0), MarqueePlayerScrim.bandOpacity, white)
+        XCTAssertGreaterThanOrEqual(contrast(white, band), 4.5, "title and pills")
+        XCTAssertGreaterThanOrEqual(contrast(over(white, TVPlayerChromeMetrics.subtitleOpacity, band), band), 4.5, "subtitle line")
+        for role in [StatusPalette.Role.ok, .warn, .info, .danger] {
+            let tint = components(StatusPalette.onScrim(role))
+            // The badge draws its label on a 16 % tint of its own colour.
+            let chip = over(tint, 0.16, band)
+            XCTAssertGreaterThanOrEqual(contrast(tint, chip), 4.5, "\(role) badge")
+        }
+    }
+    #endif
+
     func testMarqueeTextPairsMeetContrast() {
         let key = "plurx.theme"
         let previous = UserDefaults.standard.string(forKey: key)
@@ -134,8 +241,9 @@ final class MarqueeTests: XCTestCase {
         for theme in ViewerTheme.allCases where theme != .marquee {
             UserDefaults.standard.set(theme.rawValue, forKey: key)
             for dark in [true, false] {
-                XCTAssertEqual(luminance(Palette.accentFill, dark: dark), luminance(Palette.accent, dark: dark), accuracy: 0.0001, theme.rawValue)
-                XCTAssertEqual(luminance(Palette.onAccent, dark: dark), luminance(Palette.buttonInk, dark: dark), accuracy: 0.0001, theme.rawValue)
+                let mode = dark ? "dark" : "light"
+                XCTAssertEqual(rgb(Palette.accentFill, dark: dark), rgb(Palette.accent, dark: dark), "\(theme.rawValue) \(mode) accentFill is accent")
+                XCTAssertEqual(rgb(Palette.onAccent, dark: dark), rgb(Palette.buttonInk, dark: dark), "\(theme.rawValue) \(mode) onAccent is buttonInk")
             }
         }
     }
