@@ -2560,9 +2560,10 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
 }
 
 /// Post one create to `base` and return the budget line of the create that
-/// succeeded. The fixture can see the joined voter's serving fence still
-/// refreshing, which answers 503 and is retried; every attempt logs its own
-/// line, so the successful create's line is the last new one.
+/// succeeded. The joined voter can return `media_owner_transition` while
+/// its serving fence refreshes or if authority is lost during startup.
+/// Retry the typed response within the existing deadline, then read the
+/// successful attempt's budget line.
 async fn create_and_measure(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -2588,7 +2589,8 @@ async fn create_and_measure(
             break serde_json::from_str::<Value>(&text).expect("create response JSON");
         }
         let retryable = status == StatusCode::SERVICE_UNAVAILABLE
-            && text.contains("local media worker has no serving authority");
+            && serde_json::from_str::<Value>(&text)
+                .is_ok_and(|error| error["code"] == "media_owner_transition");
         assert!(
             retryable && Instant::now() < deadline,
             "measured create {body} failed: {status}: {text}\nlog:\n{}",

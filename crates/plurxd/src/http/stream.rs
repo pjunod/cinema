@@ -2915,7 +2915,8 @@ async fn decision_for_file(
             .as_ref()
             .filter(|claim| claim.muxed_copy.is_some())
         {
-            decision.delivered_audio = playback::audio::resolve_audio(
+            decision.delivered_audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected_audio
                     .and_then(|index| {
                         file.audio_streams
@@ -5139,7 +5140,12 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         "-map".to_owned(),
         "0:V:0?".to_owned(),
         "-map".to_owned(),
-        format!("{audio_input}:a:{audio_index}?"),
+        format!(
+            "{audio_input}:a:{}?",
+            audio_delivery
+                .and_then(|audio| audio.source_index)
+                .unwrap_or(audio_index)
+        ),
         "-sn".to_owned(),
     ]);
     args.extend(["-c:v".to_owned(), "copy".to_owned()]);

@@ -7118,6 +7118,7 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
                 sinks: vec![],
             },
             audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                source_index: None,
                 action: plurx_core::playback::audio::AudioAction::None,
                 downmix: None,
                 reason: "no_audio".into(),

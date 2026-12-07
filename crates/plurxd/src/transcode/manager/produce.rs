@@ -823,13 +823,13 @@ impl TranscodeManager {
         );
         let claim = request.audio_claim.as_ref().expect("checked audio claim");
         if !claim.valid_snapshot()
-            || audio_delivery
-                != plurx_core::playback::audio::resolve_audio(
-                    selected_audio,
-                    &claim.profile(),
-                    claim.muxed_copy_route(),
-                    file.audio_offset_ms,
-                )
+            || !audio_delivery.same_bytes(&plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
+                selected_audio,
+                &claim.profile(),
+                claim.muxed_copy_route(),
+                file.audio_offset_ms,
+            ))
         {
             return Ok(None);
         }
@@ -1044,13 +1044,14 @@ impl TranscodeManager {
             .audio_claim
             .as_ref()
             .ok_or(PreparationError::Fail("copy_audio_claim_unavailable"))?;
-        let audio = plurx_core::playback::audio::resolve_audio(
+        let audio = plurx_core::playback::audio::resolve_program_audio(
+            &file.audio_streams,
             selected_audio,
             &claim.profile(),
             claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );
-        if audio != intent.audio_delivery {
+        if !audio.same_bytes(&intent.audio_delivery) {
             if !manual {
                 return Ok(Self::stop_unverifiable_candidate(&fence).await?);
             }

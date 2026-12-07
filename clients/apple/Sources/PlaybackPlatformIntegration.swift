@@ -129,6 +129,19 @@ final class PlaybackAudioSessionObserver {
                 receive(.routeChange(revokesIntent: Self.routeChangeRevokesIntent(reason: reason)))
             }
         })
+        // Spatial rendering can switch on or off without the route's ports
+        // changing (a receiver's Atmos mode, a headphone toggle); it is part
+        // of the route's audio claim, so it is a route change that never
+        // revokes intent.
+        tokens.append(center.addObserver(
+            forName: AVAudioSession.spatialPlaybackCapabilitiesChangedNotification,
+            object: session,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                receive(.routeChange(revokesIntent: false))
+            }
+        })
     }
 
     func stop() {

@@ -1396,7 +1396,7 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioRoute};
     // Preserve the negotiated transport across a finite VOD successor.
     candidate.split_audio = predecessor.split_audio;
     candidate.prepare_vod_copy_layout();
@@ -1432,7 +1432,8 @@ pub(super) fn preserve_prepared_audio(
                     .find(|track| track.index == index)
             })
             .or_else(|| source.audio_streams.first());
-        candidate.audio_delivery = Some(resolve_audio(
+        candidate.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+            &source.audio_streams,
             selected,
             &claim.profile(),
             if full_encode {
@@ -1641,7 +1642,10 @@ pub(super) async fn replan_qualified_upgrade(
         || fresh.kind.copy_contract() != recipe.request.kind.copy_contract()
         || fresh.audio_index != recipe.request.audio_index
         || fresh.audio_offset_ms != recipe.request.audio_offset_ms
-        || fresh.audio_delivery != recipe.request.audio_delivery
+        || !plurx_core::playback::audio::AudioDelivery::same_bytes_opt(
+            fresh.audio_delivery.as_ref(),
+            recipe.request.audio_delivery.as_ref(),
+        )
         || fresh.subtitle_burn != recipe.request.subtitle_burn
         || fresh.hdr10 != recipe.request.hdr10
         || target != Some(previous_target_height)

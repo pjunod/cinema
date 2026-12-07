@@ -1684,6 +1684,7 @@ mod tests {
         .expect("create request")
         .into_request(1, 720);
         let audio = |codec: &str| AudioDelivery {
+            source_index: None,
             action: AudioAction::Copy {
                 codec: codec.into(),
                 channels: 2,

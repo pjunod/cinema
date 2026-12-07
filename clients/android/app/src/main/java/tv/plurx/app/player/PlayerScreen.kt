@@ -2567,6 +2567,8 @@ private fun PlayerInfo(
                 ?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
                 ?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
             playingAudio = selectedAudio,
+            deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
+            deliveredAudio = controller.deliveredAudio,
             dynamicRange = dynamicRangeSummary(
                 source = sourceDynamicRange(plan.source),
                 delivered = controller.deliveredRange,
@@ -2676,6 +2678,9 @@ internal data class PlaybackInfoDetails(
     val streamFrame: String? = null,
     val streamPixelAspect: String? = null,
     val playingAudio: String? = null,
+    /** The snapshotted output route as "HDMI · 8 ch"; null when no route is known. */
+    val deviceAudio: String? = null,
+    val deliveredAudio: tv.plurx.app.data.DeliveredAudio? = null,
     val dynamicRange: String? = null,
     /** Active enhancement badges ("FEL · RPU"), or "None active"; null hides the row. */
     val enhancementSummary: String? = null,
@@ -2854,7 +2859,16 @@ internal fun playbackInfoRows(
         InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
         InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Not verified"),
         InfoRow("stream_format", "Stream format", "NOW DECODING", StandardAndDebug, details.playingVideo ?: "Not reported"),
-        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, "Not reported"),
+        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, details.deviceAudio ?: "Not reported"),
+        InfoRow(
+            "delivered_audio",
+            "Delivered audio",
+            "NOW DECODING",
+            StandardAndDebug,
+            details.deliveredAudio?.summary ?: "Unavailable",
+            note = details.deliveredAudio?.reason,
+            placement = "notes",
+        ),
         InfoRow(
             "dynamic_range",
             "Dynamic range",

@@ -132,6 +132,8 @@ struct AudioDelivery {
     pub action: AudioAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downmix: Option<DownmixMatrix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_index: Option<i64>,
     pub reason: String,
 }
 
@@ -343,6 +345,29 @@ mod tests {
     struct Envelope {
         #[serde(deserialize_with = "bounded_decision_value")]
         decision: Value,
+    }
+    #[test]
+    fn a_companion_audio_delivery_survives_the_closed_peer_decoder() {
+        use plurx_core::playback::audio as core;
+        for source_index in [None, Some(2)] {
+            let delivery = core::AudioDelivery {
+                action: core::AudioAction::Copy {
+                    codec: "ac3".to_owned(),
+                    channels: 6,
+                },
+                downmix: None,
+                source_index,
+                reason: "same-program companion".to_owned(),
+            };
+            let wire = serde_json::to_value(&delivery).expect("core delivery serializes");
+            let mirrored: AudioDelivery =
+                serde_json::from_value(wire.clone()).expect("the peer mirror accepts every field");
+            assert_eq!(
+                serde_json::to_value(&mirrored).expect("mirror serializes"),
+                wire,
+                "the mirror must reproduce the core delivery byte for byte"
+            );
+        }
     }
     #[test]
     fn sharing_decision_json_budget_refuses_duplicate_keys_depth_and_heap_amplification() {
