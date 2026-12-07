@@ -14728,6 +14728,7 @@ async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)> {
+    rewind_apply_path_extensions(client).await;
     // Capture the current oracle before removing managed triggers: ordinary
     // reopen must restore those exact definitions along with the old queue.
     let mut trigger_rows = client
@@ -14835,7 +14836,6 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
-    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
