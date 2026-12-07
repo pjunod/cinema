@@ -996,7 +996,7 @@ fn rgb48_args(input: &str, nut: bool) -> Vec<String> {
 }
 
 async fn lattices(
-    mut stdout: tokio::process::ChildStdout,
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
     raster: (u32, u32),
 ) -> Result<Vec<Lattice>, String> {
     let (width, height) = (raster.0 as usize, raster.1 as usize);
@@ -1525,18 +1525,10 @@ mod tests {
     #[tokio::test]
     async fn a_short_window_reports_its_count_and_the_childrens_evidence() {
         use std::os::unix::process::ExitStatusExt;
-        let raster = (64_u32, 64_u32);
-        let picture = 64 * 64 * 6;
-        let mut child = tokio::process::Command::new("head")
-            .args(["-c", &(picture * 3 + 7).to_string(), "/dev/zero"])
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("short picture source");
-        let short = lattices(child.stdout.take().expect("pictures"), raster)
+        let pictures = vec![0_u8; 64 * 64 * 6 * 3 + 7];
+        let short = lattices(pictures.as_slice(), (64, 64))
             .await
             .expect_err("three pictures are not a window");
-        child.wait().await.expect("reaped");
         assert!(
             short.starts_with(&format!(
                 "the window ended early after 3 of {} 64x64 pictures",
