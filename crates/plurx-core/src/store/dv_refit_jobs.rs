@@ -29,10 +29,16 @@ use crate::error::StoreError;
 use crate::transcode::dv_refit::{QuantisedCurves, ServableCurves};
 
 pub(crate) const SCHEMA: &str = include_str!("dv_refit_jobs.sql");
+/// Version 2: publication and prune reach expired scenes from their tables
+/// by key (SQLite v156).
+pub(crate) const MIGRATION_V2: &str = include_str!("dv_refit_jobs_v2.sql");
 pub const SQLITE_INTRODUCED_SCHEMA: i64 = 134;
+/// The extension generation this binary installs.
+pub(crate) const VERSION: i64 = 2;
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'background_dv_refit_*' AND sql IS NOT NULL ORDER BY name";
+/// The marker's generation, which must match the shape's.
 pub(crate) const MARKER_SQL: &str =
-    "SELECT count(*) AS count FROM background_dv_refit_schema WHERE singleton=1 AND version=1";
+    "SELECT version AS count FROM background_dv_refit_schema WHERE singleton=1";
 /// The objects the extension's triggers reference.
 const DEPENDENCIES: &str = "CREATE TABLE files(id INTEGER PRIMARY KEY,path TEXT,size INTEGER,mtime INTEGER); \
      CREATE TABLE background_jobs(id TEXT,kind TEXT,state TEXT,dedupe_key TEXT,payload_json TEXT,last_error_code TEXT,claim_id TEXT,result_ref TEXT,owner_node_id TEXT,owner_boot_id TEXT,lease_expires_ms INTEGER,revision INTEGER,updated_at_ms INTEGER); \
@@ -701,10 +707,17 @@ ORDER BY s.scene_index
     Ok(table)
 }
 
+/// The statements that bring a catalogue at `version` to [`VERSION`].
 #[cfg(feature = "hiqlite-store")]
-pub(crate) fn statements() -> Vec<String> {
-    SCHEMA
-        .split("-- next statement")
+pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
+    let migrations: &[&str] = match version {
+        None => &[SCHEMA, MIGRATION_V2],
+        Some(1) => &[MIGRATION_V2],
+        _ => unreachable!("validated F+ curve schema version"),
+    };
+    migrations
+        .iter()
+        .flat_map(|migration| migration.split("-- next statement"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -718,16 +731,22 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
         .map_err(StoreError::from)
 }
 
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+fn shape_of(migrations: &[&str]) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open_in_memory().expect("F+ schema fixture");
     conn.execute_batch(DEPENDENCIES)
         .expect("F+ schema dependencies");
-    conn.execute_batch(SCHEMA).expect("F+ schema");
+    for migration in migrations {
+        conn.execute_batch(migration).expect("F+ schema");
+    }
     rows(&conn).expect("F+ schema shape")
-});
+}
 
-/// `None` when nothing of the extension exists, `Some(1)` when its exact shape
-/// does; anything in between is refused rather than repaired.
+static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
+static V1_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA]));
+
+/// `None` when nothing of the extension exists, `Some(n)` when the exact
+/// shape of generation `n` does; anything in between is refused rather than
+/// repaired.
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     let canonical = |rows: &[(String, String)]| {
         rows.iter()
@@ -742,6 +761,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     if shape.is_empty() {
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
+        Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V1_SHAPE) {
         Ok(Some(1))
     } else {
         Err(StoreError::Migration(
@@ -751,11 +772,11 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(1) {
+    if version(&rows(conn)?)? != Some(VERSION) {
         return Err(StoreError::Migration("F+ curve schema missing".into()));
     }
-    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != 1 {
+    let marker: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
+    if marker != VERSION {
         return Err(StoreError::Migration(
             "F+ curve schema marker missing".into(),
         ));
