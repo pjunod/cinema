@@ -98,8 +98,15 @@ The current nonvoter capacity and voter bounds below supersede this earlier reci
 
 ### Dedicated nonvoter compiler capacity
 
-Heavy host-mode jobs and AMD package and release builds use the
-repository-only `gha-lab1-plurx-heavy-01` worker with `ci-nonvoter-heavy-amd64`.
+Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
+no-swap box. `ci-nonvoter-release-amd64` pins the publishing jobs that ran on heavy (the AMD
+legs of `publish_main`, the release image and the media runtime, and the Linux
+player APT releases) to one fixed build host: the repository-only
+`gha-lab1-plurx-heavy-01` worker, its only carrier. `ci-nonvoter-heavy-amd64`
+is the multi-host heavy test pool for host-mode jobs, `package_smoke` and the
+other heavy test lanes; that same lab1 worker is its only carrier until
+another host qualifies (see `validation/runner-fleet.toml` for how a carrier
+joins).
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
@@ -115,11 +122,11 @@ those registrations and their private rollback backups.
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
 4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
 labels) and the capacity-one `gha-lab5-plurx-compile-01` (lab5 is a
-nonvoter). Host-mode, package, publish and release-image jobs, the
-receipt-pinned unit suite `check` (its job block digest is
-`validation/workspace_rust_continuation.py` `CURRENT_JOB`) and the disk-gated
-`web_layout`/`vod_web` pair stay on lab1-only
-`ci-nonvoter-heavy-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
+nonvoter). Host-mode and package jobs, the receipt-pinned unit suite
+`check` (its job block digest is `validation/workspace_rust_continuation.py`
+`CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
+heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
+the single-carrier `ci-nonvoter-release-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.
 
