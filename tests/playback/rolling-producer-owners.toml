@@ -255,6 +255,7 @@ replacement = "typed producer facts entering the actor; only prepublication and 
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/control.rs" = 2
 "crates/plurxd/src/transcode/manager/publication.rs" = 1
+"crates/plurxd/src/transcode/manager/start.rs" = 1
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 4
 "crates/plurxd/src/transcode/rolling/session.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_04.rs" = 3
@@ -845,7 +846,7 @@ pattern = "PrepublicationStartSettlement"
 kind = "resource_owner"
 replacement = "retained until manager publication so cancellation reaps the child, clears scratch, ends the actor, and releases admissions"
 [symbols.occurrences]
-"crates/plurxd/src/transcode/manager/start.rs" = 4
+"crates/plurxd/src/transcode/manager/start.rs" = 5
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 3
 
 [[symbols]]
@@ -1368,8 +1369,9 @@ pattern = "CommitGenerationMetadata"
 id = "m4-start-cancellation-settlement"
 pattern = "PrepublicationStartSettlement"
 [module_symbols.occurrences]
-"crates/plurxd/src/transcode/manager/start.rs" = 4
+"crates/plurxd/src/transcode/manager/start.rs" = 5
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 3
+"crates/plurxd/src/transcode/tests/chunk_06.rs" = 1
 
 [[module_symbols]]
 id = "removed-published-lifetime-watchdog-handoff"
@@ -2614,7 +2616,7 @@ pattern = "retire_session_until_with_cause"
 [module_symbols.occurrences]
 "crates/plurxd/src/transcode/manager/control.rs" = 6
 "crates/plurxd/src/transcode/manager/maintenance.rs" = 1
-"crates/plurxd/src/transcode/manager/start.rs" = 2
+"crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_06.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_09.rs" = 3
 
@@ -5376,7 +5378,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # This is the same bounded return-segment poll counted under all-async-sleeps.
 # The owned Profile 8.1 candidate has one fixed producer budget.
 "crates/plurxd/src/transcode/manager/publication.rs" = 40
-"crates/plurxd/src/transcode/manager/start.rs" = 11
+"crates/plurxd/src/transcode/manager/start.rs" = 12
 "crates/plurxd/src/transcode/media_origin.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 5

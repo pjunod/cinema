@@ -4443,6 +4443,12 @@ async function main() {
         shippedSource("adoptPlaybackMediaElement"), shippedSource("disposeRetiredMediaElement"),
         shippedSource("preparedFirstFrame"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("failPreparedReplacement"),
+        shippedSource("playbackControlHlsFatal"),
+        shippedConst("PREPARED_ENHANCEMENT_FAILURES"),
+        shippedConst("ENHANCEMENT_STAGE_WORDS"),
+        "let ENHANCEMENT_STAGES_OPEN=false; function esc(s){return String(s);}",
+        shippedSource("setPlayerEnhancementStatus"), shippedSource("declinePreparedEnhancement"),
+        shippedSource("nextEnhancementStatus"), shippedSource("playerEnhancementChip"),
         shippedSource("abandonPreparedReplacement"), shippedSource("freePreparedReplacement"),
         shippedSource("destroyHlsInstance"),
         shippedSource("resetPlaybackTransportEvents"), shippedSource("playbackTransportEvents"),
@@ -4491,6 +4497,8 @@ async function main() {
         " handle(action){return handlePreparedReplacementAction(PLAYER,action);},",
         " abandon(state,reason){return abandonPreparedReplacement(PLAYER,state,reason);},",
         " failPrepared(detail){return failPreparedReplacement(PLAYER,preparedState(PLAYER),detail);},",
+        " chip(){return playerEnhancementChip(PLAYER);},",
+        " nextEnhancement(received){return nextEnhancementStatus(PLAYER.enhancementStatus,received,null,true,true);},",
         " teardown(){return teardownHls();},",
         " cancelFrame(){return cancelPreparedFirstFrame(PLAYER);},",
         " pending(demand){return pendingPlaybackControlAcknowledgement(PLAYER,demand);},",
@@ -6496,7 +6504,84 @@ async function main() {
       "three stated, unmet conditions and no switch among them");
   }
 
+  for (const [type, details, code, message] of [
+    ["networkError", "manifestLoadError", "manifest_error", /could not load the enhanced stream’s playlist/],
+    ["networkError", "manifestParsingError", "playlist_parse_error", /could not read the enhanced stream’s playlist/],
+    ["networkError", "fragLoadError", "network_error", /could not load part of the enhanced stream/],
+    ["mediaError", "bufferAppendError", "media_error", /could not process the enhanced media/],
+  ]) {
+    const h = preparedHarness();
+    const p = h.set(preparedPlayer());
+    h.handle(prepareAction());
+    p.prepared.enhancementStatus = { stage: "preparing" };
+    p.prepared.enhancementIntent = p.controlIntentGeneration || 0;
+    h.instances[0].events.error(null, { fatal: true, type, details });
+    assert.equal(p.enhancementStatus.reason_code, code);
+    assert.match(h.chip(), message);
+    assert.ok(!h.chip().includes(details), "the library diagnostic belongs in the log");
+    assert.ok(h.logs.some(row => row.message?.includes(details) && row.message.includes(`reason_code=${code}`)));
+  }
+
+  {
+    const h = preparedHarness();
+    const p = h.set(preparedPlayer({ vod: false, offset: 600,
+      hls: { bandwidthEstimate: 1, destroy() {} } }));
+    h.live.currentTime = 300;
+    h.live.playbackRate = 1.5;
+    h.live.muted = false;
+    h.handle(prepareAction({ media_origin_ms: PREPARE_ORIGIN_MS }));
+    p.prepared.enhancementStatus = { stage: "preparing" };
+    p.prepared.enhancementIntent = p.controlIntentGeneration || 0;
+    h.instances[0].events.manifest();
+    h.spare.currentTime = 300;
+    h.spare.ranges = [[299, 330]];
+    Object.defineProperty(h.spare, "playbackRate", {
+      get() { return 1; },
+      set(rate) { if (rate !== 1) throw new Error("unsupported playback speed"); },
+    });
+    h.instances[0].events.append();
+    await flush();
+    assert.equal(p.enhancementStatus.reason_code, "playback_rate_failed");
+    assert.match(h.chip(), /at your current playback speed/);
+    assert.equal(h.live.id, "video");
+    assert.equal(h.live.muted, false);
+  }
+
   // ---- §7.3: alignment finishes before the successor is exposed ------------
+  for (const [outcome, code, message] of [
+    ["timeout", "alignment_seek", /could not seek to the switch position in time/],
+    ["unbuffered", "alignment_buffer", /did not have enough video buffered at the switch position/],
+    ["drift", "alignment_drift", /48 ms behind the original picture/],
+  ]) {
+    const h = preparedHarness();
+    const p = h.set(preparedPlayer({ vod: false, offset: 600,
+      hitches: { fps: 24 }, hls: { bandwidthEstimate: 1, destroy() {} } }));
+    h.live.currentTime = 300;
+    h.handle(prepareAction({ media_origin_ms: PREPARE_ORIGIN_MS }));
+    p.prepared.enhancementStatus = { stage: "preparing" };
+    p.prepared.enhancementIntent = p.controlIntentGeneration || 0;
+    h.instances[0].events.manifest();
+    h.spare.currentTime = 306;
+    h.spare.ranges = [[299, 330]];
+    h.spare.readyState = 4;
+    h.instances[0].events.append();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (outcome === "timeout") h.fireAll();
+      else {
+        if (outcome === "unbuffered") h.spare.ranges = [[320, 330]];
+        else h.live.currentTime += 0.048;
+        h.spare.emit("seeked");
+      }
+      await flush(); await flush();
+    }
+    assert.equal(p.enhancementStatus.reason_code, code, outcome);
+    assert.match(h.chip(), message);
+    assert.match(h.chip(), /Playback continued on the original picture/);
+    assert.doesNotMatch(h.chip(), /wanted_ms|ranges_ms|ready_state/);
+    assert.strictEqual(h.nextEnhancement({stage:"preparing"}), p.enhancementStatus);
+    assert.equal(h.live.id, "video");
+  }
+
   {
     // A corrective seek whose `seeked` is delayed. The incumbent keeps the
     // picture AND the sound for the whole of it — this is the defect: the old

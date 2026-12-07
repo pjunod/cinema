@@ -57,6 +57,16 @@ pub(crate) fn linux_picture_splice_admitted(
         })
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn hdr10_picture_splice_route_admitted(
+    android_vod: bool,
+    linux_vod: bool,
+    capable_web: bool,
+    confirmed_fel: bool,
+) -> bool {
+    android_vod || linux_vod || (capable_web && confirmed_fel)
+}
+
 /// The signed START body for a worker that advertises owner-side upgrades.
 /// The extra context is dispatch-only and never becomes a durable route recipe.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1317,6 +1327,17 @@ where
         .native_split_owns_fel(&intent.session_id)
         .await;
     #[cfg(target_os = "linux")]
+    let web_hdr10 = platform == Some(crate::playback_control::ClientPlatform::Web)
+        && intent.request.hlsjs_hdr10_split_capable();
+    #[cfg(not(target_os = "linux"))]
+    let web_hdr10 = false;
+    let known_fel = (android_vod || web_hdr10)
+        && super::create::session_title_scan(state, Some(&source))
+            .await
+            .is_some_and(|title| {
+                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
+            });
+    #[cfg(target_os = "linux")]
     let linux_player = platform == Some(crate::playback_control::ClientPlatform::Linux);
     #[cfg(target_os = "linux")]
     let linux_vod = linux_player
@@ -1330,11 +1351,12 @@ where
                 .and_then(|ask| ask.canonical_caps.as_ref()),
         );
     #[cfg(target_os = "linux")]
-    let hdr10_pictures_only = (android_vod || linux_vod)
-        && state
-            .transcode
-            .rolling_supports_hdr10_picture_upgrade(&intent.session_id, linux_player)
-            .await;
+    let hdr10_pictures_only =
+        hdr10_picture_splice_route_admitted(android_vod, linux_vod, web_hdr10, known_fel)
+            && state
+                .transcode
+                .rolling_supports_hdr10_picture_upgrade(&intent.session_id, linux_player)
+                .await;
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
     #[cfg(target_os = "linux")]
@@ -1372,13 +1394,7 @@ where
             .unwrap_or(i64::MAX);
     // The Android client starts its decoder overlap on the offer. Start
     // rendering a future entry early, while it is still ineligible to offer.
-    let known_fel = android_vod
-        && super::create::session_title_scan(state, Some(&source))
-            .await
-            .is_some_and(|title| {
-                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
-            });
-    let prime_lead = if known_fel {
+    let prime_lead = if android_vod && known_fel {
         SUCCESSOR_MAX_HEAD_START_MS
     } else {
         0

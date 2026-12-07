@@ -1216,6 +1216,38 @@ impl SessionRequest {
                 })
     }
 
+    /// The browser's HLS decoder and display capabilities for a PQ video
+    /// replacement. The caller checks the requested or issued split layout.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hlsjs_hdr10_split_capable(&self) -> bool {
+        use plurx_core::playback::Transfer;
+
+        let caps = self
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .or_else(|| {
+                self.accepted_processed_ask
+                    .as_ref()
+                    .and_then(|ask| ask.canonical_caps.as_ref())
+            });
+        self.transport.as_deref() == Some("hlsjs")
+            && caps.is_some_and(|caps| {
+                caps.plays_split_av()
+                    && caps.display.as_ref().is_some_and(|display| display.hdr)
+                    && caps.audio.iter().any(|codec| codec == "aac")
+                    && caps
+                        .hls_hevc_sample_entries
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+                    && caps.video.iter().any(|video| {
+                        video.codec == "hevc"
+                            && video.profiles.iter().any(|profile| profile == "main10")
+                            && video.present.contains(&Transfer::Pq)
+                    })
+            })
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio
