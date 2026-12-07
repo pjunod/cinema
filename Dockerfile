@@ -22,7 +22,8 @@ WORKDIR /src
 # It comes before every ARG and ENV below: those carry the commit (its SHA,
 # ref and time), and an instruction after a changed one misses the cache.
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install --profile minimal \
+# Keep the manager provided by the pinned image while installing the toolchain.
+RUN rustup toolchain install --profile minimal --no-self-update \
     && rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) "
 # From here a missing toolchain or component is a build error, not a silent
 # download (rustup 1.28+). `COPY . .` re-copies the identical file, so the
@@ -81,17 +82,18 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # The line below identifies the dependency stage of Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
-# dv-dependency-recipe-sha256: a96a1717d7c66025e783e12e1e8c384d954d77a3fe4bdbb6352f93d8ff04bb4c
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066 AS dv-processing-dependencies
+# dv-dependency-recipe-sha256: 05da081f7b7fcb63fa2065dea03b2ab9586677a31a8415f519f09ee7dc410c1c
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d7fb5c7db1cb66ada62f23406a9c270c4bef52c92f606dd10eddf73b50e67a41 AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:9c76fad57add425e5f0311165f8378dba071e8a79df361a8f6016a2f3476c102"
-COPY tools/dv_quality/backends/parsed-rpu/fetch_parser.py tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock /build-inputs/parsed-rpu/
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:181d53e0ec1c157b00a295357fa2154b7cfffeebb633b02f5947eaf7aac75f7f"
+COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
+COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
 COPY LICENSE NOTICE /build-inputs/project-notices/
-ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices
+ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices PLURX_DV_VENDOR=/build-inputs/vendor
 # The published prefix records the files it was built from. Refuse it when
 # this tree's decoder patch, source pins or dependency recipe differ: the
 # answer is a new dependency publication, never a bundle that claims sources
@@ -113,6 +115,22 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm \
         -o /build-inputs/test_dm_active_area \
     && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dm_active_area
+# libdovi.a is built from plurx's patched parser (vendor/dolby_vision), so
+# every RPU of the SYNTHETIC CM4+ vectors parses and writes back byte for
+# byte, and keeps its unknown extension levels through the conversion
+# author_p81 runs; check_unknown_levels.py judges the result independently.
+COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
+        /build-inputs/dv_processing/controls/test_libdovi_unknown_levels.c /opt/dv-dependencies/lib/libdovi.a \
+        -lm -lpthread -ldl -o /build-inputs/test_libdovi_unknown_levels \
+    && for name in p81 p7-fel; do \
+        /build-inputs/test_libdovi_unknown_levels /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.hevc \
+            /build-inputs/libdovi-$name.hevc \
+        && python3 /build-inputs/dv_processing/controls/check_unknown_levels.py \
+            /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.manifest.json /build-inputs/libdovi-$name.hevc \
+        || exit 1; \
+    done \
+    && rm /build-inputs/test_libdovi_unknown_levels /build-inputs/libdovi-*.hevc
 # The title scanner's untagged-Matroska completeness controls run the scanner
 # just built over byte-edited copies of a committed fixture. Demux only, so
 # CPU only: a failing case fails the image.
@@ -125,6 +143,8 @@ RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
 # flags; the runtime stage below runs it on that image's software device.
 RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplacebo.pc -print)") \
     && mkdir /opt/dv-controls \
+    && sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing /build-inputs/vendor \
+        > /opt/dv-controls/dovi-tool-inputs.sha256 \
     && cc -O2 -fno-math-errno -frounding-math -ffp-contract=off -std=c11 -Wall -Wextra -Werror -Wno-unused-function \
         -I/opt/dv-dependencies/include \
         /build-inputs/dv_processing/controls/test_base_master_black.c /opt/dv-dependencies/lib/libdovi.a \
@@ -132,11 +152,13 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm -lpthread -ldl \
         -o /opt/dv-controls/test_base_master_black
 
-# Published media dependencies are independent of application source.
-# A base published before 2026-11-12 still carries a DV helper bundle of its
-# own. The runtime stage below discards it and installs the one built from
-# this context, so this pin never needs to follow tools/dv_processing.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9 AS runtime-assets
+# Published media dependencies are independent of application source, but
+# for one thing: dovi_tool is built from the parser sources
+# (tools/dv_processing/dovi-tool-inputs.sh), and the runtime stage refuses a
+# pin whose dovi_tool came from others. A base published before 2026-11-12
+# still carries a DV helper bundle of its own. The runtime stage below
+# discards it and installs the one built from this context.
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -156,7 +178,8 @@ ENV CARGO_HOME=/usr/local/cargo \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
     PATH=/usr/local/cargo/bin:/opt/playwright-venv/bin:${PATH} \
     PLURX_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
-    PLURX_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe
+    PLURX_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
+    PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe
 # Copy the pinned rustup launcher, not the source image's default compiler;
 # only the repository-pinned 1.97.1 toolchain belongs in this CI layer.
 COPY --from=ci-rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
@@ -242,7 +265,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
@@ -294,6 +317,15 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
     && test -n "$icd" \
     && VK_ICD_FILENAMES="$icd" LD_LIBRARY_PATH=/usr/lib/plurx/dv-processing/lib \
         /opt/dv-controls/test_base_master_black
+
+# The runtime's dovi_tool must have been built from this tree's parser
+# (tools/dv_processing/dovi-tool-inputs.sh): a stale runtime pin would ship a
+# parser that drops unknown extension levels under the same version string.
+RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=/opt/dv-controls \
+    cmp /opt/dv-controls/dovi-tool-inputs.sha256 /usr/share/doc/dovi_tool/build-inputs.sha256 \
+    || { echo 'FATAL: the pinned media runtime built dovi_tool from another parser than this tree.' >&2; \
+         diff /usr/share/doc/dovi_tool/build-inputs.sha256 /opt/dv-controls/dovi-tool-inputs.sha256 >&2; \
+         echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }
 
 # NVIDIA Container Toolkit must also mount the video encode/decode libraries.
 # This default covers direct Docker users; GPU device access is still runtime

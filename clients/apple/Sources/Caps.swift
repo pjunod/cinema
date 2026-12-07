@@ -15,6 +15,9 @@ struct DeviceCaps: Codable, Equatable {
     /// §3.1). Empty (encoded as `[]`) is the legacy contract: the server
     /// treats an empty list exactly like an absent one.
     var audioSinks: [AudioSinkClaim] = []
+    /// `2` when `audioSinks` carries per-entry `evidence`; nil (omitted) for
+    /// the legacy document, whose fields and bytes stay as they were.
+    var audioSinkVersion: Int? = nil
     let containers: [String]
     let transports: [String]
     var progressiveHevcSampleEntries: [String]? = nil
@@ -32,24 +35,80 @@ struct DeviceCaps: Codable, Equatable {
 struct AudioSinkClaim: Codable, Equatable {
     let codec: String
     let maxChannels: Int
+    /// The legacy reading of `evidence.passthrough`, kept equal to it so a
+    /// reader that predates the evidence reaches the same answer.
     let passthrough: Bool
     let sampleRatesHz: [Int]
+    /// How this route reproduces `codec` (AUDIO-TRANSPORT-PARITY-PLAN.md §3.3).
+    /// Present on every entry exactly when the document carries
+    /// `audio_sink_version`; an older document omits it.
+    var evidence: AudioSinkEvidence? = nil
+}
+
+/// The versioned audio-sink evidence. The server requires at least one of
+/// `decode`, `offload` or `passthrough`, and `objects` only for a codec that
+/// can carry object audio (TrueHD, E-AC-3 JOC, DTS:X).
+struct AudioSinkEvidence: Codable, Equatable {
+    let decode: Bool
+    let offload: Bool
+    let passthrough: Bool
+    let objects: Bool
 }
 
 /// What the active audio route can reproduce, read once per capability
 /// snapshot so the claim and every session derived from it describe one route.
+///
+/// Every field is a property of the route, never of what is playing on it:
+/// `AVAudioSession.renderingMode` would say Atmos only while Atmos content
+/// plays, and a claim that followed it would reopen the session it caused.
 struct AudioRouteFacts: Equatable {
     /// `AVAudioSession.maximumOutputNumberOfChannels`.
     let outputChannels: Int
-    /// Any current output is HDMI, where a receiver may take a bitstream.
-    let hdmi: Bool
+    /// The first current output's `AVAudioSession.Port` raw value
+    /// (`"HDMIOutput"`, `"Speaker"`, …), for diagnostics only; nil when the
+    /// route has no output.
+    var port: String? = nil
+    /// Any current output reports `isSpatialAudioEnabled`: the renderer at the
+    /// end of the route spatialises multichannel and object audio (an Atmos
+    /// sound bar or receiver, spatial headphones).
+    var spatial: Bool = false
 
     static func current() -> AudioRouteFacts {
         let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
         return AudioRouteFacts(
             outputChannels: session.maximumOutputNumberOfChannels,
-            hdmi: session.currentRoute.outputs.contains { $0.portType == .HDMI }
+            port: outputs.first?.portType.rawValue,
+            spatial: outputs.contains { $0.isSpatialAudioEnabled }
         )
+    }
+
+    /// The panel's "Device audio output" value: port, channels, and Spatial
+    /// only when the route reports it (`"HDMI · 8 ch · Spatial"`).
+    var displayText: String {
+        let name = port.map(Self.portName) ?? "No output"
+        var parts = [name, "\(max(0, outputChannels)) ch"]
+        if spatial { parts.append("Spatial") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func portName(_ raw: String) -> String {
+        switch raw {
+        case AVAudioSession.Port.HDMI.rawValue: return "HDMI"
+        case AVAudioSession.Port.builtInSpeaker.rawValue: return "Built-in speaker"
+        case AVAudioSession.Port.builtInReceiver.rawValue: return "Built-in receiver"
+        case AVAudioSession.Port.headphones.rawValue: return "Headphones"
+        case AVAudioSession.Port.bluetoothA2DP.rawValue: return "Bluetooth"
+        case AVAudioSession.Port.bluetoothLE.rawValue: return "Bluetooth LE"
+        case AVAudioSession.Port.bluetoothHFP.rawValue: return "Bluetooth HFP"
+        case AVAudioSession.Port.airPlay.rawValue: return "AirPlay"
+        case AVAudioSession.Port.usbAudio.rawValue: return "USB audio"
+        case AVAudioSession.Port.lineOut.rawValue: return "Line out"
+        case AVAudioSession.Port.carAudio.rawValue: return "CarPlay"
+        case AVAudioSession.Port.displayPort.rawValue: return "DisplayPort"
+        case AVAudioSession.Port.thunderbolt.rawValue: return "Thunderbolt"
+        default: return raw
+        }
     }
 }
 
@@ -80,10 +139,34 @@ struct PresentationTarget: Codable, Equatable, Sendable {
     let revision: UInt64
 }
 
+/// Where a peak came from. Apple only ever produces `.viewer`: the platform
+/// reports EDR headroom, not a nit value, so there is nothing to derive.
+/// `.platform` exists so the wire vocabulary matches the server's.
+enum DisplayPeakSource: String, Codable, Equatable {
+    case platform
+    case viewer
+}
+
 struct DisplayCaps: Codable, Equatable {
     let hdr: Bool
     let dolbyVision: Bool
     var presentationTarget: PresentationTarget? = nil
+    /// The display's peak luminance, `display.max_nits`. Both peak fields are
+    /// nil (and so absent from the document) when the viewer chose Auto.
+    var maxNits: Int? = nil
+    var peakSource: DisplayPeakSource? = nil
+
+    /// A live playback keeps the peak admitted at its first decision, even an
+    /// unknown one, while other display facts refresh (Android's
+    /// `DisplayCaps.withPeakFrom`). With nothing retained yet this playback
+    /// has no admitted peak, so the current document stands.
+    func withPeak(from retained: DisplayCaps?) -> DisplayCaps {
+        guard let retained else { return self }
+        var copy = self
+        copy.maxNits = retained.maxNits
+        copy.peakSource = retained.peakSource
+        return copy
+    }
 }
 
 /// Native learned limits are M6 work. The type mirrors the accepted document
@@ -114,16 +197,24 @@ enum Caps {
     // Request-local geometry survives suspension without a global "latest player".
     enum PresentationContext {
         @TaskLocal static var target: PresentationTarget?
+        /// The display of this playback's first admitted decision. A later
+        /// decision for the same playback takes its peak from here instead of
+        /// Settings, so a changed setting applies to the next playback only.
+        @TaskLocal static var admittedDisplay: DisplayCaps?
     }
     private static let logger = Logger(subsystem: "tv.plurx.app", category: "capabilities")
 
-    static func capsDocument() -> DeviceCaps {
-        snapshot().document
+    static func capsDocument(displayPeak: HDRDisplayPeak) -> DeviceCaps {
+        snapshot(displayPeak: displayPeak).document
     }
 
     /// Capture the four live probes once, then spell that exact state in both
-    /// protocols. Output format can change while a POST is in flight on tvOS.
-    static func snapshot() -> CapabilitySnapshot {
+    /// protocols (the legacy query has no peak). Output format can change while a POST is in flight on tvOS.
+    ///
+    /// `displayPeak` is the viewer's setting, passed by whoever owns the
+    /// `SettingsStore` this client was built with, so an injected store is the
+    /// one that is read.
+    static func snapshot(displayPeak: HDRDisplayPeak) -> CapabilitySnapshot {
         let audioRoute = AudioRouteFacts.current()
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         let av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
@@ -139,7 +230,7 @@ enum Caps {
         legacyQuery.append(URLQueryItem(name: "client", value: "apple"))
         legacyQuery.append(URLQueryItem(name: "device", value: device))
         let snapshot = legacyQuery.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: " ")
-        logger.info("runtime playback capabilities: \(snapshot, privacy: .public) audio route channels=\(audioRoute.outputChannels, privacy: .public) hdmi=\(audioRoute.hdmi, privacy: .public)")
+        logger.info("runtime playback capabilities: \(snapshot, privacy: .public) audio route channels=\(audioRoute.outputChannels, privacy: .public) port=\(audioRoute.port ?? "none", privacy: .public) spatial=\(audioRoute.spatial, privacy: .public)")
         return CapabilitySnapshot(
             document: capsDocument(
                 hevc: hevc,
@@ -147,7 +238,8 @@ enum Caps {
                 displayHDR: displayHDR,
                 dolbyVision: dolbyVision,
                 audioRoute: audioRoute,
-                hlsHevcSampleEntries: hlsHevcSampleEntries()
+                hlsHevcSampleEntries: hlsHevcSampleEntries(),
+                displayPeak: displayPeak
             ),
             legacyQuery: legacyQuery
         )
@@ -161,7 +253,8 @@ enum Caps {
         displayHDR: Bool,
         dolbyVision: Bool,
         audioRoute: AudioRouteFacts? = nil,
-        hlsHevcSampleEntries: [String]? = nil
+        hlsHevcSampleEntries: [String]? = nil,
+        displayPeak: HDRDisplayPeak? = nil
     ) -> DeviceCaps {
         let supportsDolbyVision = hevc && displayHDR && dolbyVision
         let present = displayHDR ? ["sdr", "pq", "hlg"] : ["sdr"]
@@ -198,11 +291,12 @@ enum Caps {
             // deliberately out.
             audio: ["aac", "ac3", "eac3", "alac", "mp3"],
             audioSinks: audioRoute.map(audioSinks(route:)) ?? [],
+            audioSinkVersion: audioRoute == nil ? nil : audioSinkVersion,
             // Audio containers belong here too: omitting M4B made a playable
             // audiobook enter the video HLS copy path and fail before its
             // first frame-equivalent audio sample on physical devices.
             containers: ["mp4", "mov", "m4v", "m4a", "m4b", "mp3", "aac", "flac", "wav"],
-            transports: ["progressive", "hls", SharedPlaybackTimeline.capability],
+            transports: ["progressive", "hls", SharedPlaybackTimeline.capability, SplitHLSAudio.capability],
             // AVPlayer's progressive HEVC path is conservatively admitted
             // only for the hvc1 sample entry. HLS remains available for a
             // server-normalized copy whose progressive output uses another
@@ -213,44 +307,66 @@ enum Caps {
             // with audio and report DV while rendering black. Preserved DV
             // therefore always rides the normalized copy-video HLS envelope.
             dvTransport: "hls",
-            display: DisplayCaps(hdr: displayHDR, dolbyVision: supportsDolbyVision)
+            display: DisplayCaps(
+                hdr: displayHDR,
+                dolbyVision: supportsDolbyVision,
+                // Only a viewer-chosen peak is ever sent; Auto sends neither key.
+                maxNits: displayPeak?.nits,
+                peakSource: displayPeak?.nits == nil ? nil : .viewer
+            )
         )
     }
 
-    // AVPlayer's HLS backend asks AVFoundation about the actual container and
-    // codec combination independently of the VideoToolbox registry. A missing
-    // answer leaves the new delivery off; it does not erase the saved choice.
-    static func hlsHevcSampleEntries() -> [String] {
+    // HLS supplies the playlist and fMP4 supplies the HEVC/AAC sample entries.
+    // AVFoundation accepts the playlist MIME type alone. A codecs parameter
+    // there makes the probe refuse combinations it accepts in the media type.
+    static func hlsHevcSampleEntries(
+        isPlayable: (String) -> Bool = AVURLAsset.isPlayableExtendedMIMEType
+    ) -> [String] {
+        guard isPlayable("application/vnd.apple.mpegurl") else { return [] }
         let codecs = ["hvc1.1.6.L93.B0", "hvc1.1.6.L120.B0", "hvc1.1.6.L153.B0",
                       "hvc1.2.4.L120.B0", "hvc1.2.4.L153.B0"]
         let supported = codecs.allSatisfy { codec in
-            AVURLAsset.isPlayableExtendedMIMEType(
-                "application/vnd.apple.mpegurl; codecs=\"\(codec),mp4a.40.2\""
-            )
+            isPlayable("video/mp4; codecs=\"\(codec),mp4a.40.2\"")
         }
         return supported ? ["hvc1"] : []
     }
 
+    /// The legacy query carries no display peak, so the setting is irrelevant here.
     static func query() -> [URLQueryItem] {
-        snapshot().legacyQuery
+        snapshot(displayPeak: .auto).legacyQuery
     }
 
-    /// Pure spelling of the route claim. AVPlayer decodes every listed codec
-    /// itself and resamples what it decodes, so each one reaches the route's
-    /// channel count (floored at stereo, capped at 7.1). AC-3/E-AC-3 are
-    /// marked passthrough only on a multichannel HDMI route, where a receiver
-    /// can take the bitstream — the plan's rule for the Apple claim.
+    /// The `audio_sink_version` this client speaks.
+    static let audioSinkVersion = 2
+
+    /// Pure, canonical spelling of the route claim: equal route facts give
+    /// equal claims, and facts that differ only in what the claim does not
+    /// say (the port's name, a stereo route read as 0 or 1 channel) give equal
+    /// claims too, so comparing claims is how a route change is judged.
+    ///
+    /// AVPlayer decodes every listed codec itself and resamples what it
+    /// decodes, so each one reaches the route's channel count (floored at
+    /// stereo, capped at 7.1). tvOS and iOS never pass a bitstream through:
+    /// AC-3/E-AC-3 leave the device as LPCM or Dolby MAT, so `passthrough` is
+    /// false everywhere and `decode` true. Object audio is claimed for E-AC-3
+    /// (JOC) only when the route reports spatial rendering.
     static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim] {
         let channels = min(8, max(2, route.outputChannels))
-        let receiver = route.hdmi && channels > 2
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
+        func sink(_ codec: String, _ maxChannels: Int, _ rates: [Int], objects: Bool = false) -> AudioSinkClaim {
+            AudioSinkClaim(
+                codec: codec, maxChannels: maxChannels, passthrough: false, sampleRatesHz: rates,
+                evidence: AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: objects)
+            )
+        }
         return [
-            AudioSinkClaim(codec: "aac", maxChannels: channels, passthrough: false, sampleRatesHz: decoded),
-            AudioSinkClaim(codec: "ac3", maxChannels: min(6, channels), passthrough: receiver, sampleRatesHz: dolby),
-            AudioSinkClaim(codec: "eac3", maxChannels: channels, passthrough: receiver, sampleRatesHz: dolby),
-            AudioSinkClaim(codec: "alac", maxChannels: channels, passthrough: false, sampleRatesHz: decoded),
-            AudioSinkClaim(codec: "mp3", maxChannels: min(2, channels), passthrough: false, sampleRatesHz: [32_000, 44_100, 48_000]),
+            sink("aac", channels, decoded),
+            sink("ac3", min(6, channels), dolby),
+            sink("eac3", channels, dolby, objects: route.spatial),
+            sink("alac", channels, decoded),
+            sink("mp3", min(2, channels), [32_000, 44_100, 48_000]),
         ]
     }
 

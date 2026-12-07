@@ -1877,6 +1877,7 @@ printf '%s\n' '{}'
     .expect("checked control receipt");
     let payloads = vec![digest(&bytes)];
     let runtime = Arc::new(crate::vodencode::dv_runtime::RuntimeRecipe {
+        adaptive_terminal: std::sync::OnceLock::new(),
         tools: Arc::new(crate::vodencode::dv_runtime::ToolSet::lifecycle_fixture(
             backend,
         )),
@@ -1896,6 +1897,7 @@ printf '%s\n' '{}'
         source_frame_probe: None,
         preferences,
         destination,
+        hdr10_splice_video: false,
         mode: DvProcessingMode::Fel,
         decode: crate::dv_segment::RendererDecode::Software,
         reconstruction_slot: None,
@@ -1904,9 +1906,11 @@ printf '%s\n' '{}'
         runtime_cache: root.path().join("runtime"),
         shader_cache: Arc::new(crate::test_tempdir().expect("shader cache")),
         prepared: std::sync::Mutex::new(None),
+        verified_output_grid: None,
         window_run: Default::default(),
         failure_episode: digest(b"lifecycle failure"),
         preparation_budget: Duration::from_secs(5),
+        materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
     });
@@ -1914,9 +1918,17 @@ printf '%s\n' '{}'
     resources.hardware_slot = true;
     resources.cpu_threads = 15;
     let mut encoding = crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
+        #[cfg(target_os = "linux")]
+        planning_metadata: None,
+        #[cfg(target_os = "linux")]
+        placement_request_digest: None,
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         dv_processing: DvSelection::Selected(Box::new(selected_plan)),
         dv_runtime: Some(runtime),
         plan,
@@ -1999,6 +2011,7 @@ printf '%s\n' '{}'
         continuous_media: None,
         quality_catalog: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         candidate_context: Some(Box::new(context)),
         retain_output: None,
         dv_refit_digest: None,

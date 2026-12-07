@@ -1,6 +1,94 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+struct SelectedCopyTicketAttempt {
+    registry:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, SelectedCopyTerminalTicket>>>,
+    identity: uuid::Uuid,
+    ticket: Option<SelectedCopyTerminalTicket>,
+}
+#[cfg(target_os = "linux")]
+impl Drop for SelectedCopyTicketAttempt {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            debug_assert!(!registry.contains_key(&self.identity));
+            registry.insert(self.identity, ticket);
+        }
+    }
+}
+
 impl TranscodeManager {
+    #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+    pub(super) async fn reconcile_selected_copy_tickets_for_test(&self) {
+        self.reconcile_selected_copy_tickets().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reconcile_selected_copy_tickets(&self) {
+        let next = {
+            let mut cursor = self
+                .retired_copy_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut registry = self
+                .retired_copy_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = registry
+                .keys()
+                .copied()
+                .find(|id| Some(*id) > *cursor)
+                .or_else(|| registry.keys().next().copied());
+            next.and_then(|id| {
+                *cursor = Some(id);
+                registry
+                    .remove(&id)
+                    .map(|ticket| SelectedCopyTicketAttempt {
+                        registry: Arc::clone(&self.retired_copy_tickets),
+                        identity: id,
+                        ticket: Some(ticket),
+                    })
+            })
+        };
+        let Some(mut attempt) = next else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let ticket = attempt
+            .ticket
+            .as_mut()
+            .expect("registered selected copy ticket");
+        if let Some(actor) = ticket.actor.as_mut() {
+            if actor.join(deadline).await.is_err() {
+                tracing::debug!(target: "plurxd::transcode",
+                    "selected copy original control actor remains held for next reap pass");
+                return;
+            }
+            // The completed task's Arc payload is application memory, so
+            // destroy its final selector before native credit can return.
+            ticket.actor.take();
+        }
+        match ticket.native.finish_retirement(deadline).await {
+            Ok(()) => {
+                // Actor join and actual selector destruction above are only
+                // application barriers. This SAME native ticket's known
+                // completion is the quota release event; copy has no R-to-S.
+                if let Some(quota) = ticket.quota.take() {
+                    quota.known_closed();
+                }
+                if let Some(lane) = ticket.playback_lane.take() {
+                    lane.known_finished();
+                }
+                attempt.ticket.take();
+            }
+            Err(error) => tracing::debug!(target: "plurxd::transcode", %error,
+                "selected copy original retirement remains held for next reap pass"),
+        }
+    }
     /// Hold a session that has run far enough ahead of the client, and let it
     /// go again once the client has caught up.
     ///
@@ -59,10 +147,14 @@ impl TranscodeManager {
         let staged_publication_seconds = session
             .staged_publication_seconds(lease.delivery.producer_attempt)
             .await;
+        let needs_native_fel_return = session
+            .needs_native_fel_return(lease.delivery.producer_attempt)
+            .await;
         let evaluation = evaluate_flow(FlowInputs {
             physical_ahead: ahead,
             produced_end_ms,
             staged_publication_seconds,
+            needs_native_fel_return,
             startup_protected: lease.startup.protects_from_time_hold(),
             media_origin_ms: (session.media_origin_seconds * 1_000.0).round() as i64,
             lease_mode: lease.mode,
@@ -224,6 +316,19 @@ impl TranscodeManager {
                 let held = held && crate::source_custody::stopped_group(child.id()).await;
                 let _ = observer.rolling(lead, low, high, held, fresh).await;
             }
+        }
+        if session.observes_rolling_encoder() {
+            use plurx_core::resource_observation::WorkPhase;
+            let phase = want_suspend.then(|| {
+                if hold.is_some_and(|hold| hold.reason == AheadHoldReason::Demand) {
+                    WorkPhase::Paused
+                } else {
+                    WorkPhase::BufferPaced
+                }
+            });
+            session
+                .progress
+                .note_rolling_flow(producer_attempt, phase, Instant::now());
         }
         if !want_suspend {
             // Before the flag flips, so the actor can never observe
@@ -723,6 +828,14 @@ impl TranscodeManager {
     /// prune played-past segments, and hold sessions that have run ahead.
     pub async fn reap_loop(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(FLOW_CONTROL_REPAIR_INTERVAL);
+        #[cfg(target_os = "linux")]
+        let application_release = self.vod.finite_close_progress_signal();
+        #[cfg(not(target_os = "linux"))]
+        let application_release = Arc::new(tokio::sync::Notify::new());
+        #[cfg(target_os = "linux")]
+        let attempt_returned = self.adaptive_attempts.task_returned_signal();
+        #[cfg(not(target_os = "linux"))]
+        let attempt_returned = Arc::new(tokio::sync::Notify::new());
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -730,7 +843,29 @@ impl TranscodeManager {
                     self.evaluate_starved_sessions().await;
                     continue;
                 }
+                () = application_release.notified() => {
+                    #[cfg(target_os = "linux")]
+                    self.reconcile_adaptive_attempt_tasks().await;
+                    continue;
+                }
+                () = attempt_returned.notified() => {
+                    #[cfg(target_os = "linux")]
+                    self.reconcile_adaptive_attempt_tasks().await;
+                    continue;
+                }
             }
+            #[cfg(target_os = "linux")]
+            self.reconcile_local_direct_owners();
+            #[cfg(target_os = "linux")]
+            self.reconcile_source_direct_tasks();
+            #[cfg(target_os = "linux")]
+            self.reconcile_adaptive_attempt_tasks().await;
+            #[cfg(target_os = "linux")]
+            self.reconcile_selected_copy_tickets().await;
+            #[cfg(target_os = "linux")]
+            self.reconcile_static_artifact_run().await;
+            #[cfg(target_os = "linux")]
+            reconcile_expired_selected_copy_presentation(&self.retired_presentations).await;
             let now_unix_ms = crate::media_sessions::unix_ms();
             self.terminal_controls
                 .lock()

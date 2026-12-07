@@ -188,7 +188,7 @@ pub(super) async fn activate(
         .map_err(|_| ApiError::Conflict("play selection changed; renegotiate".into()))?;
     if let Some(vod) = selection.get("vod").filter(|v| !v.is_null()) {
         let started = Box::pin(super::startup::create(state, &play, vod)).await?;
-        let outcome = bind_native_start(state, &play, &started.session_id).await;
+        let outcome = bind_native_start(state, &play, started.session_id()).await;
         if let Ok(Some(bound)) = outcome {
             release_superseded(state, &bound).await;
             return Ok(bound);
@@ -197,12 +197,12 @@ pub(super) async fn activate(
         // this waiter releases the start only when no binding claims it, and
         // leaves it to native idle expiry when that cannot be established.
         if matches!(
-            unclaimed_native_start(state, &play, &started.session_id).await,
+            unclaimed_native_start(state, &play, started.session_id()).await,
             Ok(true)
         ) {
             super::super::hls::release_with_terminal(
                 state.clone(),
-                started.session_id,
+                started.session_id().to_owned(),
                 crate::vodserve::Terminal::Deleted,
                 "compatibility activation refused",
             )
@@ -424,7 +424,7 @@ fn wire_track(stream: &wire::MediaStream) -> TrackFacts<'_> {
     TrackFacts {
         codec: &stream.codec,
         language: stream.language.as_deref(),
-        text: !plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+        text: plurx_core::tracks::is_text_subtitle(&stream.codec),
     }
 }
 fn profiles(
@@ -1344,7 +1344,7 @@ pub(super) async fn progress(
         )
         .await?;
     } else if play.native_incarnation_id.is_none() {
-        state.direct_plays.touch_key(&direct_key(&play));
+        state.direct_plays.touch_key(&direct_key(&play), None);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1800,7 +1800,7 @@ pub(super) async fn ping(
         let session = super::transport::route(&state, &play).await?;
         renew_passive_presence(&state, &session, &play).await;
     } else {
-        state.direct_plays.touch_key(&direct_key(&play));
+        state.direct_plays.touch_key(&direct_key(&play), None);
     }
     Ok(StatusCode::NO_CONTENT)
 }

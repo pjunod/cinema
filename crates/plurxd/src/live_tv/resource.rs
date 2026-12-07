@@ -89,27 +89,86 @@ impl LiveTvManager {
         }
     }
 
+    fn prepare_viewer_reserve(
+        &self,
+        request: &LiveTvStartRequest,
+        device_id: &str,
+        limit: u8,
+    ) -> Result<ledger::Reserve, LiveTvError> {
+        Ok(ledger::Reserve {
+            start: start_record(request, device_id, now_ms())?,
+            worker: self.resource_worker(),
+            ingest_id: uuid::Uuid::new_v4().simple().to_string(),
+            limit,
+        })
+    }
+
+    pub(super) async fn resource_start_original(
+        &self,
+        request: &LiveTvStartRequest,
+        device_id: &str,
+        limit: u8,
+        deadline: tokio::time::Instant,
+    ) -> Result<
+        (
+            dvr::capture_owner::TransportAdmission,
+            tokio_util::sync::DropGuard,
+            String,
+            i64,
+        ),
+        LiveTvError,
+    > {
+        let admission = self
+            .capture_owners
+            .transport_admission(&request.channel_id)
+            .await;
+        let reserve = self.prepare_viewer_reserve(request, device_id, limit)?;
+        let authority = CaptureAuthority {
+            store: Arc::clone(&self.store),
+            worker: reserve.worker.clone(),
+            #[cfg(test)]
+            at_ms: None,
+        };
+        let (observe, lease) = self
+            .capture_owners
+            .reserve_viewer_opening(authority, reserve, &admission, deadline)?;
+        let outcome = observe
+            .await
+            .map_err(|_| {
+                LiveTvError::OwnerUnavailable("original viewer reservation is unresolved".into())
+            })?
+            .map_err(store_error)?;
+        let start = self.finish_viewer_reserve(request, outcome).await?;
+        Ok((
+            admission,
+            lease,
+            start.ingest_id.ok_or_else(fenced)?,
+            start.epoch,
+        ))
+    }
+
+    // These tests seed already-authorized sessions with synthetic workers.
+    #[cfg(test)]
     pub(crate) async fn resource_start(
         &self,
         request: &LiveTvStartRequest,
         device_id: &str,
         limit: u8,
     ) -> Result<Start, LiveTvError> {
-        let now = now_ms();
-        let start = start_record(request, device_id, now)?;
+        let reserve = self.prepare_viewer_reserve(request, device_id, limit)?;
         let outcome = self
             .store
-            .live_tv_resource_command(
-                Command::Reserve(ledger::Reserve {
-                    start,
-                    worker: self.resource_worker(),
-                    ingest_id: uuid::Uuid::new_v4().simple().to_string(),
-                    limit,
-                }),
-                now,
-            )
+            .live_tv_resource_command(Command::Reserve(reserve), now_ms())
             .await
             .map_err(store_error)?;
+        self.finish_viewer_reserve(request, outcome).await
+    }
+
+    async fn finish_viewer_reserve(
+        &self,
+        request: &LiveTvStartRequest,
+        outcome: Outcome,
+    ) -> Result<Start, LiveTvError> {
         match outcome {
             Outcome::Record(Record::Start(start)) if !start.phase.terminal() => {
                 if start.worker.as_ref() != Some(&self.resource_worker()) {
@@ -271,55 +330,80 @@ impl LiveTvManager {
         Ok(())
     }
 
-    pub(super) async fn resource_transport_release(
-        &self,
-        ingest: &ledger::Ingest,
-    ) -> Result<(), LiveTvError> {
-        self.store
-            .live_tv_resource_command(
-                Command::Release {
-                    ingest_id: ingest.id.clone(),
-                    epoch: ingest.epoch,
-                    worker: self.resource_worker(),
-                },
-                now_ms(),
-            )
-            .await
-            .map_err(store_error)?;
-        Ok(())
+    pub(super) fn transport_authority(&self) -> TransportAuthority {
+        TransportAuthority {
+            store: Arc::clone(&self.store),
+            worker: self.resource_worker(),
+            serving: self.serving.clone(),
+        }
+    }
+}
+
+/// Only these authority objects are needed by a tuner worker. In particular,
+/// retaining them never retains LiveTvManager or its original capture root.
+pub(super) struct TransportAuthority {
+    store: Arc<dyn Store>,
+    worker: Worker,
+    serving: LiveTvAuthority,
+}
+impl TransportAuthority {
+    pub(super) async fn resource_transport_release(&self, ingest: &ledger::Ingest) {
+        settle_transport(
+            self.store.as_ref(),
+            &ingest.id,
+            Some(ingest.epoch),
+            &ingest.worker,
+        )
+        .await;
     }
 
-    pub(super) async fn resource_transport_admit(
+    pub(super) async fn resource_transport_ingest(
         &self,
         transport: &dvr::DvrTransport,
+        ingest_id: &str,
+        epoch: i64,
     ) -> Result<(tokio::time::Instant, ledger::Ingest), LiveTvError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ledger::LEASE_MS as u64);
-        let snapshot = tokio::time::timeout_at(deadline, self.resource_snapshot(0, ""))
-            .await
-            .map_err(|_| fenced())??;
+        let snapshot = tokio::time::timeout_at(
+            deadline,
+            self.store.live_tv_resource_snapshot(0, "", now_ms()),
+        )
+        .await
+        .map_err(|_| fenced())?
+        .map_err(store_error)?;
         let ingest = snapshot
             .records
             .into_iter()
             .find_map(|r| match r {
                 Record::Ingest(i)
-                    if i.device_id == transport.device_id
+                    if i.id == ingest_id
+                        && i.epoch == epoch
+                        && i.device_id == transport.device_id
                         && i.channel_id == transport.channel.id
                         && i.generation == transport.generation
-                        && i.worker == self.resource_worker() =>
+                        && i.worker == self.worker =>
                 {
                     Some(i)
                 }
                 _ => None,
             })
             .ok_or_else(fenced)?;
+        Ok((deadline, ingest))
+    }
+
+    pub(super) async fn resource_transport_admit(
+        &self,
+        deadline: tokio::time::Instant,
+        ingest: &ledger::Ingest,
+    ) -> Result<ledger::Ingest, LiveTvError> {
         let result = tokio::time::timeout_at(
             deadline,
             self.store.live_tv_resource_command(
                 Command::Renew {
-                    ingest_id: ingest.id,
+                    ingest_id: ingest.id.clone(),
                     epoch: ingest.epoch,
                     revision: ingest.revision,
-                    worker: self.resource_worker(),
+                    worker: self.worker.clone(),
                 },
                 now_ms(),
             ),
@@ -335,7 +419,7 @@ impl LiveTvManager {
             }
             _ => return Err(fenced()),
         };
-        Ok((deadline, next))
+        Ok(next)
     }
 
     /// The lease RPC starts the monotonic deadline. Neither a late reply nor a
@@ -346,7 +430,7 @@ impl LiveTvManager {
         mut valid_until: tokio::time::Instant,
         mut ingest: ledger::Ingest,
     ) -> Result<(), LiveTvError> {
-        let worker = self.resource_worker();
+        let worker = self.worker.clone();
         loop {
             let began = tokio::time::Instant::now();
             let deadline = valid_until.min(began + Duration::from_millis(ledger::LEASE_MS as u64));
@@ -383,46 +467,48 @@ impl LiveTvManager {
     }
 }
 
-/// The marker names a filesystem namespace, not a pathname that happens to
-/// look identical on two nodes. Creation is exclusive; a concurrent creator
-/// reads the winner's stable identity.
-pub(super) async fn storage_identity(root: &str) -> Result<String, LiveTvError> {
-    use tokio::io::AsyncWriteExt;
-    tokio::fs::create_dir_all(root)
-        .await
-        .map_err(|e| LiveTvError::InvalidConfig(e.to_string()))?;
-    let marker = Path::new(root).join(".plurx-storage-id");
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-        .await
-    {
-        Ok(mut file) => {
-            file.write_all(id.as_bytes())
-                .await
-                .map_err(|e| LiveTvError::InvalidConfig(e.to_string()))?;
-            file.sync_all()
-                .await
-                .map_err(|e| LiveTvError::InvalidConfig(e.to_string()))?;
+/// A local owner calls this after it has proved that the original tuner body
+/// never opened or has closed. The receipt has no lease deadline. Applied,
+/// Absent and Fenced all commit deletion of this exact physical receipt.
+async fn settle_transport(
+    store: &dyn ledger::LiveTvResourceStore,
+    ingest_id: &str,
+    epoch: Option<i64>,
+    worker: &Worker,
+) {
+    let command = match epoch {
+        Some(epoch) => Command::Release {
+            ingest_id: ingest_id.to_owned(),
+            epoch,
+            worker: worker.clone(),
+        },
+        None => Command::ReconcileUnopenedViewer {
+            ingest_id: ingest_id.to_owned(),
+            worker: worker.clone(),
+        },
+    };
+    let mut log_retry = true;
+    loop {
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                store.live_tv_resource_command(command.clone(), now_ms()),
+            )
+            .await,
+            Ok(Ok(Outcome::Applied | Outcome::Absent | Outcome::Fenced))
+        ) {
+            return;
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => {
-            return Err(LiveTvError::InvalidConfig(format!(
-                "DVR storage identity: {e}"
-            )))
+        if log_retry {
+            tracing::warn!(
+                ingest_id,
+                ?epoch,
+                "retrying closed tuner custody settlement"
+            );
+            log_retry = false;
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let value = tokio::fs::read_to_string(&marker)
-        .await
-        .map_err(|e| LiveTvError::InvalidConfig(e.to_string()))?;
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(LiveTvError::InvalidConfig(
-            "DVR storage identity is incomplete or invalid".into(),
-        ));
-    }
-    Ok(value)
 }
 
 impl LiveTvManager {
@@ -442,21 +528,22 @@ impl LiveTvManager {
             },
         )
     }
-    pub(super) async fn resource_capture_claim(
+    pub(super) fn prepare_capture_claim(
         &self,
         live: &LiveTvConfig,
         dvr: &DvrConfig,
         row: &plurx_core::dvr::DvrRecording,
         device: &str,
         base: &Path,
-    ) -> Result<ledger::Capture, LiveTvError> {
+        storage_id: String,
+    ) -> (CaptureAuthority, Command) {
         let capture = ledger::Capture {
             recording_id: row.id.clone(),
             epoch: 0,
             worker: self.resource_worker(),
             ingest_id: String::new(),
             ingest_epoch: 0,
-            storage_id: storage_identity(&dvr.root).await?,
+            storage_id,
             base_path: base.to_string_lossy().into_owned(),
             generation: live.generation,
             expires_at_ms: 0,
@@ -466,53 +553,37 @@ impl LiveTvManager {
             finalizer_epoch: 0,
             published_path: None,
         };
-        match self
-            .store
-            .live_tv_resource_command(
-                Command::ClaimCapture {
-                    capture,
-                    ingest_id: uuid::Uuid::new_v4().simple().to_string(),
-                    limit: live.max_sessions,
-                    reserve: dvr.tuner_reserve,
-                    device_id: device.into(),
-                    channel_id: row.channel_id.clone(),
-                },
-                now_ms(),
-            )
-            .await
-            .map_err(store_error)?
-        {
-            Outcome::Record(Record::Capture(c)) if c.worker == self.resource_worker() => Ok(c),
-            Outcome::Capacity => Err(LiveTvError::Capacity(
-                "the cluster's recording capacity is occupied".into(),
-            )),
-            _ => Err(fenced()),
-        }
+        (
+            CaptureAuthority {
+                store: Arc::clone(&self.store),
+                worker: capture.worker.clone(),
+                #[cfg(test)]
+                at_ms: None,
+            },
+            Command::ClaimCapture {
+                capture,
+                ingest_id: uuid::Uuid::new_v4().simple().to_string(),
+                limit: live.max_sessions,
+                reserve: dvr.tuner_reserve,
+                device_id: device.into(),
+                channel_id: row.channel_id.clone(),
+            },
+        )
     }
-    pub(super) async fn resource_capture_detach(
+    pub(super) fn validate_capture_claim(
         &self,
-        id: &str,
-        epoch: i64,
+        claim: &ledger::Capture,
     ) -> Result<(), LiveTvError> {
-        self.store
-            .live_tv_resource_command(
-                Command::DetachCapture {
-                    recording_id: id.into(),
-                    epoch,
-                    worker: self.resource_worker(),
-                },
-                now_ms(),
-            )
-            .await
-            .map_err(store_error)?;
+        if claim.worker != self.resource_worker() {
+            return Err(fenced());
+        }
         Ok(())
     }
     pub(super) async fn resource_finalize(
         &self,
         id: &str,
-        root: &str,
+        storage_id: String,
     ) -> Result<ledger::Capture, LiveTvError> {
-        let storage_id = storage_identity(root).await?;
         let legacy = self
             .store
             .get_dvr_recording(id)
@@ -613,6 +684,99 @@ impl LiveTvManager {
         {
             Outcome::Applied => Ok(()),
             _ => Err(fenced()),
+        }
+    }
+}
+
+// Original SQL work holds only Store and its exact worker incarnation; it
+// cannot retain LiveTvManager -> CaptureOwners -> original task backedges.
+#[derive(Clone)]
+pub(super) struct CaptureAuthority {
+    store: Arc<dyn Store>,
+    pub(super) worker: Worker,
+    #[cfg(test)]
+    pub(super) at_ms: Option<i64>,
+}
+impl CaptureAuthority {
+    pub(super) async fn settle_unopened_transport(&self, ingest_id: &str, epoch: Option<i64>) {
+        settle_transport(self.store.as_ref(), ingest_id, epoch, &self.worker).await;
+    }
+
+    pub(super) async fn execute(
+        &self,
+        command: Command,
+    ) -> Result<Outcome, plurx_core::error::StoreError> {
+        let at_ms = now_ms();
+        #[cfg(test)]
+        let at_ms = self.at_ms.unwrap_or(at_ms);
+        self.store.live_tv_resource_command(command, at_ms).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ReleaseStore(std::sync::Mutex<Vec<Command>>);
+
+    #[async_trait::async_trait]
+    impl ledger::LiveTvResourceStore for ReleaseStore {
+        async fn live_tv_resource_command(
+            &self,
+            command: Command,
+            _now_ms: i64,
+        ) -> Result<Outcome, plurx_core::error::StoreError> {
+            let attempt = {
+                let mut commands = self.0.lock().expect("observed Release commands");
+                commands.push(command);
+                commands.len()
+            };
+            match attempt {
+                1 => std::future::pending().await,
+                2 => Err(plurx_core::error::StoreError::Task(
+                    "response lost after Release".into(),
+                )),
+                _ => Ok(Outcome::Absent),
+            }
+        }
+
+        async fn live_tv_resource_lookup(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+        ) -> Result<Option<Record>, plurx_core::error::StoreError> {
+            unreachable!("exact settlement only uses the original Release command")
+        }
+
+        async fn live_tv_resource_snapshot(
+            &self,
+            _user_id: i64,
+            _request_id: &str,
+            _now_ms: i64,
+        ) -> Result<ledger::Snapshot, plurx_core::error::StoreError> {
+            unreachable!("exact settlement only uses the original Release command")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_transport_retries_the_exact_release_after_timeout_and_store_error() {
+        let store = ReleaseStore::default();
+        let ingest_id = "original-ingest";
+        let worker = Worker {
+            node_id: "original-node".into(),
+            boot_id: "original-boot".into(),
+        };
+        settle_transport(&store, ingest_id, Some(3), &worker).await;
+
+        let commands = store.0.lock().expect("observed original Release retries");
+        assert_eq!(commands.len(), 3);
+        for command in commands.iter() {
+            assert!(matches!(command, Command::Release {
+                ingest_id: id,
+                epoch: 3,
+                worker: original_worker,
+            } if id == ingest_id && original_worker == &worker));
         }
     }
 }

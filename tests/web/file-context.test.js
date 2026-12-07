@@ -185,7 +185,6 @@ test("shared progress and continuation cannot reach local item routes before adm
 test("file route census allows only explicit local administration and reader exceptions",async()=>{
   const exceptions={
     "pages/reader.js":["`/files/${routeFileId}/publication`"],
-    "pages/analysis.js":["`/files/${row.file_id}/analysis`"],
     "detail/track-facts.js":["`/files/${fileId}/analysis`","`/files/${id}/preparation`"],
     // Caption generation is a Local-only administrative job, never a shared Source action.
     "detail/preplay-selection.js":["`/files/${encodeURIComponent(fileId)}/subtitles/transcribe`","`/files/${fileId}/subtitles/search?language=${encodeURIComponent(language)}`","`/files/${fileId}/subtitles/download`","`/api/v1/files/${exactWireId(file)}/content`","`/files/${id}/dv-conversion`"],
@@ -512,6 +511,28 @@ test("text translation file work requires an exact Local context and never borro
     assert.throws(()=>h.playbackFileUrl(local,suffix));
     assert.throws(()=>h.playbackFileUrl(shared,suffix));
   }
+});
+
+test("unified subtitle work uses exact local file paths without a playback session",()=>{
+  const h=harness(),local=h.localPlaybackFileContext("9007199254740993");
+  const shared=h.sharedPlaybackFileContextFromDetail(reference,detail());
+  const bound=h.withPlaybackFileSession(local,"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const track_id="a".repeat(64);
+  for(const [suffix,query,wire] of [
+    ["ai-subtitles",{target:"en",audio_index:0},"target=en&audio_index=0"],
+    ["subtitles/search",{language:"pt-BR"},"language=pt-BR"],
+    ["subtitles/2/timing",{track_id},`track_id=${track_id}`],
+    ["subtitles/2",{track_id},`track_id=${track_id}`],
+    ["subs/stored.vtt",{track_id},`track_id=${track_id}`],
+    ["subs/stored.vtt",{track_id:"provider:27"},"track_id=provider%3A27"],
+  ]){
+    assert.equal(h.playbackFileApiPath(bound,suffix,query),`/files/9007199254740993/${suffix}?${wire}`);
+    assert.throws(()=>h.playbackFileUrl(shared,suffix,query));
+  }
+  assert.throws(()=>h.playbackFileUrl(local,"ai-subtitles",{target:"en&token=other"}));
+  assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{track_id:"different-track"}));
+  assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt"));
+  assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt",{track_id:"different-track"}));
 });
 
 test("published captions stay inside opaque read grammar and cannot acquire work authority",()=>{

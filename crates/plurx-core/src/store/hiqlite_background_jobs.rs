@@ -356,6 +356,10 @@ pub(super) async fn seal_legacy(client: &super::hiqlite::TimedClient) -> Result<
 
 #[async_trait]
 impl QueueSql for HiqliteAuthStore {
+    async fn enhancement_admin_priority_schema_ready(&self) -> Result<bool, StoreError> {
+        self.enhancement_admin_priority_available().await
+    }
+
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError> {
         let statements: Vec<(String, hiqlite::Params)> = statements
             .into_iter()

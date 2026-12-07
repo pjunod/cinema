@@ -30,9 +30,20 @@
 //! session whose viewer already owns its slot. The two uses share a syscall and
 //! nothing else.)
 
+#[cfg(target_os = "linux")]
+mod playback_trial;
+#[cfg(target_os = "linux")]
+use playback_trial::PlaybackTrialRegistration;
+#[cfg(target_os = "linux")]
+pub(crate) use playback_trial::{
+    CaptureTrialProof, PlaybackTrialLane, PlaybackTrialStop, ProtectedPlaybackLane,
+    CONSIDER_LOCAL_PLAYBACK_TRIAL,
+};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use tokio_util::sync::CancellationToken;
 
 use plurx_core::domain::MediaFile;
 use plurx_core::transcode::{DecodeBackend, Encoder, ResolvedTranscode};
@@ -67,8 +78,11 @@ pub enum Priority {
     /// committing the successor therefore needs no unsafe permit swap.
     Speculative,
     /// Bounded companion work for the current presentation. It may use spare
-    /// capacity beside live permits, but is accounted as background so a
-    /// foreground start waits for its worker to release it.
+    /// capacity beside live permits and counts in the background totals, but
+    /// it does not preempt a live start that fits beside it: only a start
+    /// that cannot get capacity waits (and marks itself blocked) for its
+    /// worker to release it. A start that fits proceeds, so a second viewer
+    /// starting does not cancel work a first viewer is waiting on.
     Companion,
     /// The pre-transcode producer. Takes what is spare, gives it back the
     /// moment a live start wants it, and does not take it again until every
@@ -80,13 +94,16 @@ pub enum Priority {
 enum PermitOwner {
     Live,
     Background,
+    /// Counted in the background totals too; see [`Priority::Companion`].
+    Companion,
 }
 
 impl From<Priority> for PermitOwner {
     fn from(priority: Priority) -> Self {
         match priority {
             Priority::Live | Priority::Speculative => PermitOwner::Live,
-            Priority::Background | Priority::Companion => PermitOwner::Background,
+            Priority::Background => PermitOwner::Background,
+            Priority::Companion => PermitOwner::Companion,
         }
     }
 }
@@ -128,12 +145,20 @@ fn fits_after_release(
 struct PermitState {
     live_waiting: usize,
     live_capacity_waiting: usize,
+    background_pauses: usize,
     hardware_live: usize,
     hardware_background: usize,
     software_live_permits: usize,
     software_background_permits: usize,
     software_live_used: usize,
     software_background_used: usize,
+    /// The companion share of `hardware_background`.
+    hardware_companion: usize,
+    /// The companion share of `software_background_permits`.
+    software_companion_permits: usize,
+    /// The current disposable read's yield request. Its original permit still
+    /// owns the capacity; waiting starts hold only a weak reference here.
+    disposable_background: Weak<DisposableBackground>,
     /// Capacity a predecessor handed to its own viewer's prepared successor.
     /// Created before the predecessor's permit is released, so between that
     /// reap and the successor's retry no other start can take it; only the
@@ -143,6 +168,12 @@ struct PermitState {
     /// Actual role guards own membership until the final worker is reaped.
     families: HashMap<u64, FamilyUsage>,
     next_family: u64,
+    #[cfg(target_os = "linux")]
+    protected_playback: usize,
+    #[cfg(target_os = "linux")]
+    playback_epoch: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    playback_trial: Option<PlaybackTrialRegistration>,
 }
 
 #[derive(Debug, Default)]
@@ -189,6 +220,40 @@ impl PermitState {
 
     fn background_active(&self) -> bool {
         self.hardware_background > 0 || self.software_background_permits > 0
+    }
+
+    /// Background work a live start must wait out even when it fits: every
+    /// background permit but a companion's.
+    fn preempting_background_active(&self) -> bool {
+        self.hardware_background > self.hardware_companion
+            || self.software_background_permits > self.software_companion_permits
+    }
+
+    fn take_hardware(&mut self, priority: Priority) {
+        match priority {
+            Priority::Live | Priority::Speculative => self.hardware_live += 1,
+            Priority::Background => self.hardware_background += 1,
+            Priority::Companion => {
+                self.hardware_background += 1;
+                self.hardware_companion += 1;
+            }
+        }
+    }
+
+    fn take_software(&mut self, priority: Priority, weight: usize) {
+        match priority {
+            Priority::Live | Priority::Speculative => {
+                self.software_live_permits += 1;
+                self.software_live_used += weight;
+            }
+            Priority::Background | Priority::Companion => {
+                self.software_background_permits += 1;
+                self.software_background_used += weight;
+                if priority == Priority::Companion {
+                    self.software_companion_permits += 1;
+                }
+            }
+        }
     }
 
     fn live_reservations(&self, except: Option<u64>) -> impl Iterator<Item = &Reservation> {
@@ -240,10 +305,21 @@ impl PermitState {
                 .sum::<usize>()
     }
 
-    /// Background work stays parked while any live permit, live waiter or
-    /// handoff reservation exists.
+    fn background_paused(&self) -> bool {
+        self.background_pauses != 0
+    }
+
+    /// Background work stays parked during upgrade preparation and while any
+    /// live permit, live waiter or handoff reservation exists.
     fn background_blocked(&self) -> bool {
-        self.live_waiting > 0 || self.live_active() || self.has_reservation()
+        self.background_paused()
+            || self.live_waiting > 0
+            || self.live_active()
+            || self.has_reservation()
+    }
+
+    fn companion_blocked(&self) -> bool {
+        self.background_paused() || self.live_waiting > 0
     }
 }
 
@@ -288,9 +364,13 @@ impl Drop for HwSlot {
                 debug_assert!(permits.hardware_live > 0);
                 permits.hardware_live = permits.hardware_live.saturating_sub(1);
             }
-            PermitOwner::Background => {
+            PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.hardware_background > 0);
                 permits.hardware_background = permits.hardware_background.saturating_sub(1);
+                if self.owner == PermitOwner::Companion {
+                    debug_assert!(permits.hardware_companion > 0);
+                    permits.hardware_companion = permits.hardware_companion.saturating_sub(1);
+                }
             }
         }
     }
@@ -333,13 +413,18 @@ impl Drop for SwPermit {
                 permits.software_live_permits = permits.software_live_permits.saturating_sub(1);
                 permits.software_live_used = permits.software_live_used.saturating_sub(self.weight);
             }
-            PermitOwner::Background => {
+            PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.software_background_permits > 0);
                 debug_assert!(permits.software_background_used >= self.weight);
                 permits.software_background_permits =
                     permits.software_background_permits.saturating_sub(1);
                 permits.software_background_used =
                     permits.software_background_used.saturating_sub(self.weight);
+                if self.owner == PermitOwner::Companion {
+                    debug_assert!(permits.software_companion_permits > 0);
+                    permits.software_companion_permits =
+                        permits.software_companion_permits.saturating_sub(1);
+                }
             }
         }
     }
@@ -363,15 +448,19 @@ impl SwPool {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(priority == Priority::Live) {
+            return None;
+        }
         if permits.family_blocked(None) {
             return None;
         }
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
                 return None;
             }
@@ -388,16 +477,7 @@ impl SwPool {
         if priority != Priority::Companion && used > 0 && used + weight > budget {
             return None;
         }
-        match priority {
-            Priority::Live | Priority::Speculative => {
-                permits.software_live_permits += 1;
-                permits.software_live_used += weight;
-            }
-            Priority::Background | Priority::Companion => {
-                permits.software_background_permits += 1;
-                permits.software_background_used += weight;
-            }
-        }
+        permits.take_software(priority, weight);
         drop(permits);
         Some(SwPermit {
             permits: Arc::clone(&self.permits),
@@ -421,6 +501,8 @@ impl SwPool {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        permits.blocks_playback_trial(true);
         permits.live_waiting += 1;
         drop(permits);
         LiveWait {
@@ -456,6 +538,10 @@ impl SwPool {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(true) {
+            return None;
+        }
         if permits.family_blocked(None) {
             return None;
         }
@@ -486,6 +572,8 @@ impl SwPool {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        permits.blocks_playback_trial(true);
         permits.software_live_permits += 1;
         permits.software_live_used += weight;
         drop(permits);
@@ -566,7 +654,71 @@ pub struct TranscodePermit {
     software: Option<SwPermit>,
 }
 
+/// Owns one reversible pause of discretionary background work.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) struct BackgroundPause {
+    permits: Arc<Mutex<PermitState>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl Drop for BackgroundPause {
+    fn drop(&mut self) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .background_pauses -= 1;
+    }
+}
+
+/// A cooperatively interruptible read enrolled by its original owner.
+#[derive(Debug, Default)]
+pub(crate) struct DisposableBackground {
+    pub(crate) cancel: CancellationToken,
+    cleanup_unknown: std::sync::atomic::AtomicBool,
+}
+
+impl DisposableBackground {
+    /// Returns true once so the read's exact permit can be retained.
+    pub(crate) fn mark_cleanup_unknown(&self) -> bool {
+        !self.cleanup_unknown.swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn cleanup_unknown(&self) -> bool {
+        self.cleanup_unknown.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum BackgroundYield {
+    None,
+    Requested,
+    CleanupUnknown,
+}
+
 impl TranscodePermit {
+    pub(crate) fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
+        let software = self.software.as_ref()?;
+        if software.owner == PermitOwner::Live {
+            return None;
+        }
+        let mut permits = software
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if permits.disposable_background.strong_count() > 0 {
+            return None;
+        }
+        let original = Arc::new(DisposableBackground::default());
+        permits.disposable_background = Arc::downgrade(&original);
+        let must_yield = permits.background_paused() || permits.live_capacity_waiting > 0;
+        drop(permits);
+        if must_yield {
+            original.cancel.cancel();
+        }
+        Some(original)
+    }
+
     /// Inspect this exact held bundle without acquiring or cloning capacity.
     pub(crate) fn retained_resources(&self) -> RetainedTranscodePermit<'_> {
         RetainedTranscodePermit {
@@ -629,6 +781,24 @@ impl LiveWait {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         permits.live_capacity_waiting += 1;
         self.capacity_blocked = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_disposable_background_yield(&self) -> BackgroundYield {
+        let original = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disposable_background
+            .upgrade();
+        match original {
+            Some(original) if original.cleanup_unknown() => BackgroundYield::CleanupUnknown,
+            Some(original) => {
+                original.cancel.cancel();
+                BackgroundYield::Requested
+            }
+            None => BackgroundYield::None,
+        }
     }
 }
 
@@ -836,6 +1006,10 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(priority == Priority::Live) {
+            return None;
+        }
         if permits.family_blocked(None) {
             return None;
         }
@@ -845,9 +1019,9 @@ impl Admissions {
                 && permits.holds_reservation(*token)
         });
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => return None,
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
                 if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
             {
@@ -880,22 +1054,10 @@ impl Admissions {
         // either the whole group or none of it, including mixed CPU/GPU roles.
         for estimate in estimates {
             if estimate.hardware_slot {
-                match priority {
-                    Priority::Live | Priority::Speculative => permits.hardware_live += 1,
-                    Priority::Background | Priority::Companion => permits.hardware_background += 1,
-                }
+                permits.take_hardware(priority);
             }
             if estimate.cpu_threads > 0 {
-                match priority {
-                    Priority::Live | Priority::Speculative => {
-                        permits.software_live_permits += 1;
-                        permits.software_live_used += estimate.cpu_threads;
-                    }
-                    Priority::Background | Priority::Companion => {
-                        permits.software_background_permits += 1;
-                        permits.software_background_used += estimate.cpu_threads;
-                    }
-                }
+                permits.take_software(priority, estimate.cpu_threads);
             }
         }
         drop(permits);
@@ -951,8 +1113,17 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(priority == Priority::Live) {
+            return None;
+        }
         permits.prune();
-        if permits.background_active() {
+        // A live family fits beside companion work; see `Priority::Companion`.
+        if if priority == Priority::Live {
+            permits.preempting_background_active()
+        } else {
+            permits.background_active()
+        } {
             return None;
         }
         let mut family_id = None;
@@ -1145,6 +1316,8 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        permits.blocks_playback_trial(true);
         permits.live_waiting += 1;
         drop(permits);
         LiveWait {
@@ -1176,8 +1349,33 @@ impl Admissions {
             > 0
     }
 
-    /// Whether an admitted background worker must yield to foreground demand.
-    /// Its own background reservation is not competing work.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub(crate) fn pause_background_for_upgrade(&self) -> BackgroundPause {
+        let read = {
+            let mut permits = self
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            permits.background_pauses += 1;
+            permits.disposable_background.upgrade()
+        };
+        if let Some(read) = read {
+            read.cancel.cancel();
+        }
+        BackgroundPause {
+            permits: Arc::clone(&self.permits),
+        }
+    }
+
+    pub(crate) fn background_paused(&self) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .background_paused()
+    }
+
+    /// Whether an admitted background worker must yield to an upgrade or
+    /// foreground demand. Its own background reservation is not competing work.
     pub fn background_must_yield(&self) -> bool {
         self.permits
             .lock()
@@ -1209,6 +1407,8 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        permits.blocks_playback_trial(true);
         permits.prune();
         permits.next_reservation += 1;
         let token = permits.next_reservation;
@@ -1309,6 +1509,10 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(true) {
+            return None;
+        }
         if permits.family_blocked(None) {
             return None;
         }
@@ -1349,15 +1553,19 @@ impl Admissions {
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(priority == Priority::Live) {
+            return None;
+        }
         if permits.family_blocked(None) {
             return None;
         }
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
                 return None;
             }
@@ -1366,10 +1574,7 @@ impl Admissions {
         if permits.hardware_used() >= max {
             return None;
         }
-        match priority {
-            Priority::Live | Priority::Speculative => permits.hardware_live += 1,
-            Priority::Background | Priority::Companion => permits.hardware_background += 1,
-        }
+        permits.take_hardware(priority);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -1821,7 +2026,7 @@ pub fn copy_memory_budget() -> (u64, &'static str) {
             ),
         }
     }
-    match crate::node_memory::node_memory_bytes() {
+    match plurx_core::resource_limits::node_memory_bytes() {
         Some(bytes) => (bytes / NODE_SHARE, "node_memory/8"),
         None => (DEFAULT_COPY_MEMORY_BUDGET, "default"),
     }
@@ -1868,7 +2073,7 @@ impl CopyMemoryPool {
     /// A pool of `budget` bytes on this node, whose own memory bounds every
     /// charge.
     pub fn new(budget: u64) -> Arc<Self> {
-        Self::on_node(budget, crate::node_memory::node_memory_bytes())
+        Self::on_node(budget, plurx_core::resource_limits::node_memory_bytes())
     }
 
     /// A pool of `budget` bytes on a node of `node_memory` bytes, if known.
@@ -1975,6 +2180,54 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_pause_interrupts_background_work_and_reopens_on_drop() {
+        let admissions = Admissions::new();
+        let estimate = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 1,
+            decoder_threads: None,
+        };
+        let worker = admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Background)
+            .expect("admitted background work");
+        let read = worker
+            .register_disposable_background()
+            .expect("disposable read");
+        assert!(!read.cancel.is_cancelled());
+
+        let pause = admissions.pause_background_for_upgrade();
+        let overlapping_pause = admissions.pause_background_for_upgrade();
+        assert!(read.cancel.is_cancelled());
+        assert!(admissions.background_must_yield());
+        assert!(admissions.snapshot().background_active);
+        assert_eq!(admissions.snapshot().live_waiting, 0);
+        drop(read);
+        let late_read = worker
+            .register_disposable_background()
+            .expect("read registration races pause");
+        assert!(late_read.cancel.is_cancelled());
+        drop(late_read);
+        drop(worker);
+        assert!(!admissions.snapshot().background_active);
+
+        drop(pause);
+        assert!(admissions.try_acquire(1, Priority::Background).is_none());
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_none());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Companion)
+            .is_none());
+        assert!(admissions.try_acquire(1, Priority::Live).is_some());
+
+        drop(overlapping_pause);
+        assert!(!admissions.background_must_yield());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Background)
+            .is_some());
+    }
 
     #[test]
     fn a_free_live_admission_preserves_preparation_without_losing_fairness() {
@@ -2968,6 +3221,83 @@ mod tests {
         drop(viewer);
         assert_eq!(admissions.in_use(), 0);
         assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    /// A second viewer whose start fits beside a running companion proceeds
+    /// and leaves the companion running; one that does not fit waits for it.
+    /// Real background work still holds every live start off.
+    #[test]
+    fn live_start_that_fits_runs_beside_companion_work() {
+        let admissions = Admissions::new();
+        let resources = TranscodeResourceEstimate {
+            hardware_slot: true,
+            cpu_threads: 2,
+            decoder_threads: None,
+        };
+        let companion = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Companion)
+            .expect("companion on an idle pool");
+        let viewer = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Live)
+            .expect("a live bundle that fits does not wait for the companion");
+        let hardware = admissions
+            .try_acquire(3, Priority::Live)
+            .expect("a live hardware slot that fits does not wait either");
+        assert!(
+            admissions
+                .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+                .is_none(),
+            "the pool is full now"
+        );
+        drop(hardware);
+        let software = admissions
+            .try_admit_software(6, 2, Priority::Live)
+            .expect("a live software permit that fits does not wait");
+        drop(software);
+        let (_, family) = admissions
+            .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+            .expect("a live family that fits does not wait");
+        assert!(
+            admissions.background_is_active(),
+            "the companion still runs and is still reported"
+        );
+        assert_eq!(
+            admissions.admit(3, work(1080, "h264", None, 720)),
+            Admission::WaitingForBackground,
+            "a start that does not fit waits for the companion to yield"
+        );
+        drop(family);
+        drop(viewer);
+        drop(companion);
+        assert_eq!(admissions.in_use(), 0);
+        assert_eq!(admissions.software_in_use(), 0);
+        assert!(!admissions.background_is_active());
+
+        let producer = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Background)
+            .expect("producer on an idle pool");
+        assert!(
+            admissions
+                .try_admit_bundle(3, 6, &resources, Priority::Live)
+                .is_none(),
+            "real background work still yields before any live start"
+        );
+        assert!(admissions.try_acquire(3, Priority::Live).is_none());
+        assert!(admissions
+            .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+            .is_none());
+        let companion = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Companion)
+            .expect("companion beside the producer");
+        drop(producer);
+        assert!(
+            admissions
+                .try_admit_bundle(3, 6, &resources, Priority::Live)
+                .is_some(),
+            "once only the companion remains, a fitting start proceeds"
+        );
+        drop(companion);
+        assert!(!admissions.background_is_active());
     }
 
     #[test]

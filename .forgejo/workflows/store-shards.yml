@@ -1,0 +1,363 @@
+name: replicated Store shards
+
+# Both triggers populate the `inputs` context and both declare
+# `execution-mode`, so every expression below reads that one resolved value.
+# `github.event.inputs` is deliberately never used: it is populated only for
+# `workflow_dispatch` and would be silently empty on every `workflow_call`,
+# which is how a rollout switch turns into a no-op nobody notices.
+on:
+  workflow_call:
+    inputs:
+      execution-mode:
+        description: Validated rollout mode selected by the caller.
+        required: true
+        type: string
+      shard-timeout-minutes:
+        type: number
+        default: '40'
+      measure-coverage:
+        description: Collect line data from the existing Store and lineage test executions.
+        type: boolean
+        default: false
+    outputs:
+      tested_sha:
+        description: Commit whose complete Store inventory passed the shard union check.
+        value: ${{ jobs.aggregate.outputs.tested_sha }}
+      official_verified:
+        description: Complete Store union and schema lineage passed for the official image.
+        value: ${{ jobs.aggregate.outputs.official_verified }}
+  # Proving the sharded path must not cost pull-request traffic. A manual run
+  # exercises these exact jobs on the real fleet and defaults to `shadow`, so
+  # the rehearsal stays advisory until someone deliberately asks for the
+  # required shape. Run this before `scripts/ci-execution-mode accelerated`,
+  # not after.
+  workflow_dispatch:
+    inputs:
+      execution-mode:
+        description: Rollout mode to rehearse. `shadow` keeps the run advisory.
+        required: false
+        default: shadow
+        type: choice
+        options:
+          - shadow
+          - accelerated
+      shard-timeout-minutes:
+        type: number
+        default: '40'
+
+jobs:
+  shard:
+    if: github.server_url != 'https://github.com'
+    name: replicated Store shard ${{ matrix.shard_index }}
+    # Every shard selects the same label set, so a shard cannot be pinned to a
+    # runner class of its own — which is precisely how shard 1 came to ask for
+    # `ci-store-shard-1`, a label no runner has ever carried, and would have
+    # queued every pull request forever the moment this path became required.
+    # `validation/runner-fleet.toml` now says what the fleet carries and
+    # `make operations-check` rejects a label no rostered runner answers to.
+    runs-on: [ci-nonvoter-store]
+    # Each full partition gets a cold-build budget below the runner's 3h cap.
+    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
+    continue-on-error: ${{ inputs.execution-mode == 'shadow' }}
+    env:
+      # The shard count lives here once and both `validation.store_shard`
+      # invocations read it. The matrix below is the only other place the
+      # number appears, because a matrix cannot be built from `env` — and a
+      # mismatch between the two still fails closed rather than silently
+      # dropping tests: `validation/store_shard.py` rejects a receipt set whose
+      # size or index set disagrees with the count the receipts declare.
+      #
+      # Two, because the qualified Store alias has two physical nonvoter slots.
+      # One physical
+      # host may hold only one — so this number is bounded by eligible hosts
+      # rather than chosen, and `make operations-check` fails when it exceeds
+      # the slots `validation/runner-fleet.toml` records. The floor is two,
+      # enforced by `validation/store_shard.py` in `assigned_tests` and again
+      # in the aggregate validator, so the count can track the fleet up and
+      # down without ever collapsing into a single unsharded job wearing the
+      # sharded lane's name.
+      SHARD_COUNT: "2"
+    strategy:
+      fail-fast: false
+      matrix:
+        # One shard per `ci-nonvoter-store` slot: `lab1` and `lab2`, one per
+        # physical non-voter host. Keep this list and SHARD_COUNT in step —
+        # `make operations-check` fails when they disagree, and when the count
+        # exceeds the number of slots the fleet actually carries.
+        shard_index: [0, 1]
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: buildx-cache
+        uses: ./.github/actions/buildx-cache
+        with:
+          lane: cluster-store-shard-${{ matrix.shard_index }}
+      - name: Build the exact Store test binary
+        id: build_store_binary
+        continue-on-error: true
+        uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.store-shard
+          target: store-contract-binary
+          platforms: linux/amd64
+          outputs: type=local,dest=store-contract-export
+          build-args: |
+            PLURX_BUILD_REF=${{ github.sha }}
+            PLURX_BUILD_SHA=${{ github.sha }}
+            PLURX_MEASURE_COVERAGE=${{ inputs.measure-coverage }}
+          cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
+          cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,mode=max,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
+      - name: Install matching LLVM report tools
+        if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
+        uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: llvm-tools-preview
+      - name: Prepare a fresh Store profile directory
+        if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile_dir="$(mktemp -d "$RUNNER_TEMP/store-coverage.XXXXXX")"
+          printf 'STORE_COVERAGE_WORK=%s\nLLVM_PROFILE_FILE=%s/%%p-%%m.profraw\n' "$profile_dir" "$profile_dir" >> "$GITHUB_ENV"
+      # `validation.store_shard run` launches the binary with RUST_MIN_STACK
+      # raised to 8 MiB (TEST_THREAD_STACK_BYTES): this is a debug build, and
+      # the replicated migration tests from old markers overflow libtest's
+      # 2 MiB default and abort the whole shard.
+      #
+      # The separate schema-lineage binary runs in the full lineage
+      # job, the legacy Store lane and the cluster-store backstop.
+      - name: Run the assigned Store tests once
+        id: store_shard
+        if: steps.build_store_binary.outcome == 'success'
+        continue-on-error: true
+        run: >-
+          python3 -m validation.store_shard run
+          --binary store-contract-export/store_contract
+          --rustc-vv store-contract-export/rustc-vv.txt
+          --receipt target/validation/cluster-store-shard-${{ matrix.shard_index }}-receipt.json
+          --log target/validation/cluster-store-shard-${{ matrix.shard_index }}.log
+          --shard-count "$SHARD_COUNT"
+          --shard-index ${{ matrix.shard_index }}
+      - name: Record a Store binary build failure
+        if: always() && steps.build_store_binary.outcome != 'success'
+        run: >-
+          python3 -m validation.store_shard record-failure
+          --receipt target/validation/cluster-store-shard-${{ matrix.shard_index }}-receipt.json
+          --log target/validation/cluster-store-shard-${{ matrix.shard_index }}.log
+          --shard-count "$SHARD_COUNT"
+          --shard-index ${{ matrix.shard_index }}
+          --error "Store test binary build failed"
+      - name: Retain the Store shard log and receipt
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-store-shard-${{ matrix.shard_index }}
+          path: |
+            target/validation/cluster-store-shard-${{ matrix.shard_index }}.log
+            target/validation/cluster-store-shard-${{ matrix.shard_index }}-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Export the Store shard's exact line data
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        run: >-
+          python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
+          --object store-contract-export/store_contract --rustc-vv store-contract-export/rustc-vv.txt
+          --source-root /src --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the Store profile to this run and source
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        env:
+          COVERAGE_SHARD: ${{ matrix.shard_index }}
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" "store-$COVERAGE_SHARD"
+      - name: Retain the Store shard coverage
+        if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-store-${{ matrix.shard_index }}
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Remove the Store shard profile scratch directory
+        if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
+        run: rm -rf -- "$STORE_COVERAGE_WORK"
+      - name: Bound persistent BuildKit state
+        if: always() && steps.buildx-cache.outputs.local == 'true'
+        env:
+          BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+      - name: Propagate the Store shard result
+        if: >-
+          always() &&
+          (steps.build_store_binary.outcome != 'success' ||
+          steps.store_shard.outcome != 'success')
+        run: exit 1
+
+  lineage:
+    name: replicated Store schema lineage
+    needs: shard
+    if: github.server_url != 'https://github.com' && (inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion')
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 90
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-store-legacy
+      - name: Prepare schema-lineage profile capture
+        if: inputs.measure-coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools-preview --toolchain 1.97.1
+          profile_dir="$(mktemp -d "$RUNNER_TEMP/lineage-coverage.XXXXXX")"
+          echo "STORE_COVERAGE_WORK=$profile_dir" >> "$GITHUB_ENV"
+      - name: Verify the full schema-lineage bridge
+        if: '!inputs.measure-coverage'
+        shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
+          PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          scripts/require-test-count cargo test --locked -p plurx-core \
+            --features cluster-read-cost-validation,hiqlite-contract-tests \
+            --test schema_lineage_upgrade -- --test-threads=1 \
+            2>&1 | tee target/validation/cluster-store-lineage.log
+      - name: Verify the full schema-lineage bridge and record its profiles
+        if: inputs.measure-coverage
+        shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
+          PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          scripts/require-test-count python3 -m validation.coverage_profiles capture \
+            --work "$STORE_COVERAGE_WORK" -- test --locked -p plurx-core \
+            --features cluster-read-cost-validation,hiqlite-contract-tests \
+            --test schema_lineage_upgrade -- --test-threads=1 \
+            2>&1 | tee target/validation/cluster-store-lineage.log
+      - name: Retain the schema-lineage log
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-store-lineage
+          path: target/validation/cluster-store-lineage.log
+          if-no-files-found: error
+          retention-days: 14
+      - name: Export schema-lineage coverage
+        if: inputs.measure-coverage
+        run: >-
+          python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
+          --output "$STORE_COVERAGE_WORK/coverage.lcov"
+      - name: Bind the lineage profile to this run and source
+        if: inputs.measure-coverage
+        run: python3 -m validation.coverage_report stamp "$STORE_COVERAGE_WORK/coverage.lcov" lineage
+      - name: Retain schema-lineage coverage
+        if: inputs.measure-coverage
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-lineage
+          path: |
+            ${{ env.STORE_COVERAGE_WORK }}/coverage.lcov
+            ${{ env.STORE_COVERAGE_WORK }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Remove schema-lineage profile scratch directory
+        if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
+        run: rm -rf -- "$STORE_COVERAGE_WORK"
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+  aggregate:
+    name: replicated Store shard union
+    needs: [shard, lineage]
+    outputs:
+      official_verified: ${{ steps.official.outputs.verified }}
+      tested_sha: ${{ steps.validate_store_shards.outputs.tested_sha }}
+    if: github.server_url != 'https://github.com' && (always())
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    continue-on-error: ${{ inputs.execution-mode == 'shadow' }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Download every Store shard receipt
+        id: download_store_shards
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: cluster-store-shard-*
+          path: target/validation/store-shards
+          merge-multiple: true
+      - name: Prove Store shard union and disjointness
+        id: validate_store_shards
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          python3 -m validation.store_shard validate \
+            --receipts-directory target/validation/store-shards \
+            --output target/validation/cluster-store-shard-aggregate.json \
+            2>&1 | tee target/validation/cluster-store-shard-aggregate.log
+          echo "tested_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Retain the Store shard aggregate
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-store-shard-aggregate
+          path: |
+            target/validation/cluster-store-shard-aggregate.log
+            target/validation/cluster-store-shard-aggregate.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Propagate the Store shard aggregate result
+        if: >-
+          always() &&
+          (needs.shard.result != 'success' ||
+          steps.download_store_shards.outcome != 'success' ||
+          steps.validate_store_shards.outcome != 'success')
+        run: exit 1
+      - name: Require and record the official Store evidence
+        id: official
+        if: inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion'
+        env:
+          LINEAGE_RESULT: ${{ needs.lineage.result }}
+        run: |
+          set -e
+          test "$LINEAGE_RESULT" = success
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"

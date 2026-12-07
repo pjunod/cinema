@@ -214,6 +214,10 @@ internal fun MainNav(
     val features by vm.features.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
+    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
+    // Both alternative layouts own primary destinations through selectPrimary;
+    // Standard keeps its original Home navigation.
+    val primaryShell = meridian || marquee
     var selectedPrimary by rememberSaveable { mutableStateOf("home") }
     var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceNotice by rememberSaveable { mutableStateOf<String?>(null) }
@@ -264,7 +268,7 @@ internal fun MainNav(
     val route = currentEntry?.destination?.route.orEmpty()
     val category = tv.plurx.app.remote.RemoteRoutes.category(route)
     val selectHome by androidx.compose.runtime.rememberUpdatedState({
-        if (meridian) selectPrimary(MeridianDestination("home", "Home", "home"))
+        if (primaryShell) selectPrimary(MeridianDestination("home", "Home", "home"))
         else nav.navigate("home") { popUpTo("home") { inclusive = true }; launchSingleTop = true }
     })
     val profileIdentity = Triple(vm.origin, vm.currentUserId, vm.serverInstanceId)
@@ -322,8 +326,12 @@ internal fun MainNav(
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope) {
-    val chromeVisible = meridian && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
-    NavHost(navController = nav, startDestination = "viewer", modifier = Modifier.padding(
+    val chromeVisible = primaryShell && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
+    val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
+    CompositionLocalProvider(tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard) {
+    NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(
+        start = marqueeInsets.start, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
+    ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
         start = if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp,
         top = if (chromeVisible) 88.dp else 0.dp,
         bottom = if (chromeVisible && formFactor == FormFactor.Compact) 88.dp else 0.dp,
@@ -338,7 +346,7 @@ internal fun MainNav(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenCollection = { title, libraries ->
-                    if (meridian) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
+                    if (primaryShell) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
                 },
                 onOpenRow = { id, title -> nav.navigate("row/$id/${Uri.encode(title)}") },
                 onSearch = { nav.navigate("search") },
@@ -609,7 +617,7 @@ internal fun MainNav(
             // optional: an ordinary Play navigates to exactly the route it
             // always did, and the next episode below carries neither — the
             // choice belongs to one playback, not to the queue.
-            "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&returnChannel={returnChannel}",
+            "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&subtitleId={subtitleId}&returnChannel={returnChannel}",
             arguments = listOf(
                 navArgument("itemId") { type = NavType.LongType },
                 navArgument("fileId") { type = NavType.LongType },
@@ -629,6 +637,11 @@ internal fun MainNav(
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("subtitleId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
             ),
         ) { entry ->
             CompositionLocalProvider(LocalRemoteScope provides entry.id) {
@@ -641,6 +654,7 @@ internal fun MainNav(
                 preplayTracks = preplayTracksFromRoute(
                     audio = a.getString("audio"),
                     subtitle = a.getString("subtitle"),
+                    subtitleId = a.getString("subtitleId"),
                 ),
                 returnChannelId = a.getString("returnChannel"),
                 onReturnToChannel = {
@@ -659,8 +673,10 @@ internal fun MainNav(
         }
     }
     }
-    MeridianChrome(chromeVisible, formFactor, selectedPrimary, destinations, home.libraries,
+    MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
         onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) })
+    MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary)
+    }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
         AlertDialog(onDismissRequest = onInvitationUsed, title = { Text("Open invited screen?") },

@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        reason = "Parser fixture setup and expected-refusal assertions deliberately fail the test on the opposite result; production is checked separately."
+    )
+)]
 //! Fragmented-MP4 surgery for the copy path: read ffmpeg's continuous
 //! fragment stream, classify each fragment's opening keyframe, and merge runs
 //! of fragments back into single HLS segments.
@@ -269,6 +276,39 @@ fn only_audio_box(
     Ok(at.start + header.header_len..at.start + header.size)
 }
 
+/// The fixed-width decoder configuration carried by a 48 kHz TrueHD init.
+pub(crate) fn truehd_sample_entry_config(init: &Init) -> Result<&[u8], Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    // The mlpa entry stores its sampling rate as an integer.
+    if kind != *b"mlpa"
+        || sample_rate != 48_000
+        || init.tracks[0].timescale != 48_000
+        || init.tracks[0].has_edit_list
+    {
+        return malformed("split TrueHD requires one 48 kHz mlpa track without edits");
+    }
+    let dmlp = only_audio_box(&init.bytes, config, b"dmlp")?;
+    let record = &init.bytes[dmlp];
+    if record.len() != 10 || record[0] >> 4 != 0 || record[6..] != [0; 4] {
+        return malformed("invalid 48 kHz TrueHD decoder configuration");
+    }
+    Ok(record)
+}
+
+pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    truehd_sample_entry_config(init)?;
+    let (_, _, boxes) = audio_sample_entry(init)?;
+    let channels = u16::from_be_bytes(
+        init.bytes[boxes.start - 12..boxes.start - 10]
+            .try_into()
+            .expect("sample entry channel field"),
+    );
+    if !(1..=16).contains(&channels) {
+        return malformed("invalid TrueHD sample entry channel count");
+    }
+    Ok(channels)
+}
+
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
     if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
@@ -349,6 +389,19 @@ pub fn dolby_audio_sample_entry_facts(
 fn dolby_base_channels(mode_and_lfe: u8) -> u16 {
     let mode = usize::from((mode_and_lfe >> 1) & 7);
     [2, 1, 2, 3, 3, 4, 4, 5][mode] + u16::from(mode_and_lfe & 1)
+}
+
+fn eac3_48khz_sample_entry_facts(init: &Init) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ec-3" || sample_rate != (48_000 << 16) {
+        return malformed("split E-AC-3 needs a 48 kHz sample entry");
+    }
+    let dec3 = &init.bytes[only_audio_box(&init.bytes, config, b"dec3")?];
+    let facts = ec3_config_facts(dec3)?;
+    if dec3[2] >> 6 != 0 {
+        return malformed("split E-AC-3 decoder configuration is not 48 kHz");
+    }
+    Ok(facts)
 }
 
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
@@ -468,13 +521,20 @@ pub enum HevcSampleEntryLayout {
 /// stricter than finding an `avcC` byte sequence: payloads in unrelated boxes
 /// and ambiguous alternate descriptions must not become playlist identity.
 pub fn avc_rfc6381_codec(init: &Init) -> Result<Option<String>, Fmp4Error> {
-    let Some(video) = init.video() else {
+    avc_rfc6381_codec_bytes(&init.bytes, init.video())
+}
+
+fn avc_rfc6381_codec_bytes(
+    bytes: &[u8],
+    video: Option<&Track>,
+) -> Result<Option<String>, Fmp4Error> {
+    let Some(video) = video else {
         return Ok(None);
     };
     if video.codec != Some(VideoCodec::H264) {
         return Ok(None);
     }
-    let (description_count, locations) = locate_avc_sample_entries(&init.bytes, video.id)?;
+    let (description_count, locations) = locate_avc_sample_entries(bytes, video.id)?;
     if locations.is_empty() || locations.len() != description_count {
         return Err(Fmp4Error::Unsupported(
             "the H.264 video track has a missing or non-AVC sample description".into(),
@@ -483,7 +543,7 @@ pub fn avc_rfc6381_codec(init: &Init) -> Result<Option<String>, Fmp4Error> {
 
     let mut codec = None;
     for location in locations {
-        let record = &init.bytes[location.payload];
+        let record = &bytes[location.payload];
         let [1, profile, compatibility, level, ..] = record else {
             return malformed("avcC has no complete profile/compatibility/level header");
         };
@@ -1125,6 +1185,14 @@ pub struct FragmentReader {
     reject_reinitialization: bool,
 }
 
+mod bounded_reader;
+mod child_iter;
+mod init_view;
+mod memory;
+pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
+use child_iter::iter_children;
+pub use init_view::BorrowedInit;
+
 impl FragmentReader {
     pub fn new() -> FragmentReader {
         FragmentReader::default()
@@ -1140,6 +1208,58 @@ impl FragmentReader {
         self.buf.extend_from_slice(data);
     }
 
+    /// Input bytes that can be appended after reclaiming discarded padding.
+    pub(crate) fn remaining_input_capacity(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.buf.len() - self.reclaimable_input())
+    }
+
+    /// Bytes no future unit can reference: everything already consumed, or,
+    /// while the init is pending, the padding ahead of its `ftyp`.
+    fn reclaimable_input(&self) -> usize {
+        self.init_start.unwrap_or(self.pos)
+    }
+
+    /// Drop [`Self::reclaimable_input`] while keeping a pending init intact.
+    fn reclaim_input(&mut self) {
+        let reclaimable = self.reclaimable_input();
+        if reclaimable > 0 {
+            self.buf.drain(..reclaimable);
+            self.pos -= reclaimable;
+            self.init_start = self.init_start.map(|start| start - reclaimable);
+        }
+    }
+
+    /// Grow a legacy parser's buffer only when needed and cap its capacity.
+    pub(crate) fn try_push_with_input_limit(
+        &mut self,
+        data: &[u8],
+        limit: usize,
+    ) -> Result<(), Fmp4Error> {
+        if data.len() > self.remaining_input_capacity(limit) {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input partition exhausted".into(),
+            ));
+        }
+        self.reclaim_input();
+        let required = self.buf.len() + data.len();
+        let capacity = self.buf.capacity();
+        if required > capacity {
+            let next_capacity = capacity.saturating_mul(2).max(required).min(limit);
+            self.buf
+                .try_reserve_exact(next_capacity - self.buf.len())
+                .map_err(|_| {
+                    Fmp4Error::Unsupported("legacy fMP4 input reservation failed".into())
+                })?;
+        }
+        if self.buf.capacity() > limit {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input capacity exceeded its limit".into(),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Bytes held but not yet formed into a unit. The session watches this:
     /// the byte ceiling bounds a segment, so a reader holding far more than
     /// one segment's worth is a bug, not a busy moment.
@@ -1153,10 +1273,45 @@ impl FragmentReader {
     /// session's last partial fragment is not an error to report, it is a
     /// fragment that will never finish.
     pub fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
+        self.next_unit_with_bounds(None, None)
+    }
+
+    pub(crate) fn next_unit_with_input_limit(
+        &mut self,
+        limit: usize,
+    ) -> Result<Option<Unit>, Fmp4Error> {
+        self.next_unit_with_bounds(None, Some(limit))
+    }
+
+    fn check_legacy_input_extent(&self, unit_bytes: usize, limit: usize) -> Result<(), Fmp4Error> {
+        let pending_prefix = self.init_start.map_or(0, |start| self.pos - start);
+        if unit_bytes > limit.saturating_sub(pending_prefix) {
+            return Err(Fmp4Error::Unsupported(
+                "declared legacy fMP4 unit exceeds input partition".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn next_unit_with_bounds(
+        &mut self,
+        bounds: Option<&FragmentReaderBounds>,
+        legacy_input_limit: Option<usize>,
+    ) -> Result<Option<Unit>, Fmp4Error> {
         loop {
             let Some(hdr) = peek_box(&self.buf, self.pos)? else {
                 return Ok(None);
             };
+            if let Some(bounds) = bounds {
+                bounded_reader::check_box_size(&hdr, bounds)?;
+                if !self.init_done && hdr.kind() == b"moov" {
+                    let start = self.init_start.unwrap_or(self.pos);
+                    bounded_reader::check_unit_size(self.pos - start, hdr.size, bounds)?;
+                }
+            }
+            if let Some(limit) = legacy_input_limit {
+                self.check_legacy_input_extent(hdr.size, limit)?;
+            }
             if !self.have(&hdr) {
                 return Ok(None);
             }
@@ -1172,6 +1327,12 @@ impl FragmentReader {
                     b"moov" => {
                         let start = self.init_start.unwrap_or(self.pos);
                         let end = self.pos + hdr.size;
+                        if let Some(bounds) = bounds {
+                            bounded_reader::preflight_moov(
+                                &self.buf[self.pos + hdr.header_len..end],
+                                bounds,
+                            )?;
+                        }
                         let tracks = parse_moov(&self.buf[self.pos + hdr.header_len..end])?;
                         let bytes = self.buf[start..end].to_vec();
                         self.pos = end;
@@ -1193,10 +1354,23 @@ impl FragmentReader {
                     return Err(Fmp4Error::Unsupported(INIT_CONTRACT_CHANGED.into()));
                 }
                 b"moof" => {
+                    if let Some(bounds) = bounds {
+                        bounded_reader::preflight_moof(
+                            &self.buf[self.pos + hdr.header_len..self.pos + hdr.size],
+                            bounds,
+                        )?;
+                    }
                     let mdat_pos = self.pos + hdr.size;
                     let Some(mdat) = peek_box(&self.buf, mdat_pos)? else {
                         return Ok(None);
                     };
+                    if let Some(bounds) = bounds {
+                        bounded_reader::check_box_size(&mdat, bounds)?;
+                        bounded_reader::check_unit_size(hdr.size, mdat.size, bounds)?;
+                    }
+                    if let Some(limit) = legacy_input_limit {
+                        self.check_legacy_input_extent(hdr.size.saturating_add(mdat.size), limit)?;
+                    }
                     if mdat.kind() != b"mdat" {
                         return malformed(format!(
                             "expected mdat after moof, found {}",
@@ -1352,21 +1526,31 @@ fn peek_box_before(
 type Child = (BoxHeader, usize, usize);
 
 /// Iterate the child boxes of a payload slice.
-fn children(payload: &[u8]) -> Result<Vec<Child>, Fmp4Error> {
+fn metadata_vec<T>(count: usize) -> Result<Vec<T>, Fmp4Error> {
     let mut out = Vec::new();
-    let mut p = 0usize;
-    while p + 8 <= payload.len() {
-        let Some(hdr) = peek_box_before(payload, p, Some(payload.len()))? else {
-            break;
-        };
-        let Some(end) = p.checked_add(hdr.size) else {
-            return malformed("box size overflows");
-        };
-        if end > payload.len() {
-            return malformed(format!("box {} runs past its parent", fourcc(hdr.kind())));
-        }
-        out.push((hdr, p + hdr.header_len, end));
-        p = end;
+    out.try_reserve_exact(count)
+        .map_err(|_| Fmp4Error::Unsupported("fMP4 metadata allocation unavailable".into()))?;
+    if out.capacity() > count {
+        return Err(Fmp4Error::Unsupported(
+            "fMP4 metadata allocation exceeded requested bound".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Materialize only callers that need random access. Streaming parser callers
+/// use the same iterator directly. Precounting makes the requested allocation
+/// exact and fallible, without a transient chain of geometrically grown Vecs.
+fn children(payload: &[u8]) -> Result<Vec<Child>, Fmp4Error> {
+    let count = child_iter::iter_children(payload).try_fold(0usize, |count, child| {
+        child?;
+        count
+            .checked_add(1)
+            .ok_or_else(|| Fmp4Error::Malformed("child count overflow".into()))
+    })?;
+    let mut out = metadata_vec(count)?;
+    for child in child_iter::iter_children(payload) {
+        out.push(child?);
     }
     Ok(out)
 }
@@ -1387,14 +1571,36 @@ fn be_u64(b: &[u8], p: usize) -> u64 {
 
 /// Parse the track table out of a `moov` payload.
 fn parse_moov(payload: &[u8]) -> Result<Vec<Track>, Fmp4Error> {
-    let mut tracks = Vec::new();
-    let mut trex: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for (hdr, start, end) in children(payload)? {
+    let mut track_count = 0usize;
+    let mut trex_count = 0usize;
+    for child in child_iter::iter_children(payload) {
+        let (header, start, end) = child?;
+        if header.kind() == b"trak" {
+            track_count = track_count
+                .checked_add(1)
+                .ok_or_else(|| Fmp4Error::Malformed("track count overflow".into()))?;
+        }
+        if header.kind() == b"mvex" {
+            for nested in child_iter::iter_children(&payload[start..end]) {
+                let (header, _, _) = nested?;
+                if header.kind() == b"trex" {
+                    trex_count = trex_count
+                        .checked_add(1)
+                        .ok_or_else(|| Fmp4Error::Malformed("trex count overflow".into()))?;
+                }
+            }
+        }
+    }
+    let mut tracks = metadata_vec(track_count)?;
+    let mut trex: Vec<(u32, u32, u32, u32)> = metadata_vec(trex_count)?;
+    for child in iter_children(payload) {
+        let (hdr, start, end) = child?;
         match hdr.kind() {
             b"trak" => tracks.push(parse_trak(&payload[start..end])?),
             b"mvex" => {
                 let mvex = &payload[start..end];
-                for (h2, s2, e2) in children(mvex)? {
+                for child in iter_children(mvex) {
+                    let (h2, s2, e2) = child?;
                     if h2.kind() != b"trex" {
                         continue;
                     }
@@ -1434,7 +1640,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         default_sample_size: 0,
         default_sample_flags: 0,
     };
-    for (hdr, start, end) in children(payload)? {
+    for child in iter_children(payload) {
+        let (hdr, start, end) = child?;
         let b = &payload[start..end];
         match hdr.kind() {
             b"tkhd" => {
@@ -1462,7 +1669,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
 }
 
 fn parse_mdia(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
-    for (hdr, start, end) in children(payload)? {
+    for child in iter_children(payload) {
+        let (hdr, start, end) = child?;
         let b = &payload[start..end];
         match hdr.kind() {
             b"mdhd" => {
@@ -1486,7 +1694,8 @@ fn parse_mdia(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                 };
             }
             b"minf" => {
-                for (h2, s2, e2) in children(b)? {
+                for child in iter_children(b) {
+                    let (h2, s2, e2) = child?;
                     if h2.kind() == b"stbl" {
                         parse_stbl(&b[s2..e2], track)?;
                     }
@@ -1499,7 +1708,8 @@ fn parse_mdia(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
 }
 
 fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
-    for (hdr, start, end) in children(payload)? {
+    for child in iter_children(payload) {
+        let (hdr, start, end) = child?;
         if hdr.kind() != b"stsd" {
             continue;
         }
@@ -1509,7 +1719,8 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
             return malformed("stsd too short");
         }
         let entries = &b[8..];
-        for (entry, estart, eend) in children(entries)? {
+        for child in iter_children(entries) {
+            let (entry, estart, eend) = child?;
             let codec = match entry.kind() {
                 b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Some(VideoCodec::Hevc),
                 b"avc1" | b"avc3" | b"dva1" | b"dvav" => Some(VideoCodec::H264),
@@ -1525,7 +1736,8 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                 return malformed("visual sample entry too short");
             }
             let extra = &body[78..];
-            for (h2, s2, e2) in children(extra)? {
+            for child in iter_children(extra) {
+                let (h2, s2, e2) = child?;
                 let rec = &extra[s2..e2];
                 match (h2.kind(), codec) {
                     (b"dvcC" | b"dvvC", _) => {
@@ -1614,6 +1826,10 @@ pub struct PromotionInputs {
     /// Malformed opening evidence must not become an absent later repetition.
     #[serde(default)]
     pub dvh1_parameter_sets_malformed: bool,
+    /// The exact opening init needed its stale Main 10 depth corrected.
+    /// Older observations and unrelated inits keep their established bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_dvh1_depth: bool,
     /// Prefix-SEI NAL units carrying HDR10 static metadata.
     pub hdr10_sei: Vec<Vec<u8>>,
     /// The Dolby Vision configuration record to write into the served init.
@@ -1666,6 +1882,30 @@ pub struct PromotionInputs {
 }
 
 impl PromotionInputs {
+    /// Requested heap capacity retained by promotion facts, excluding the
+    /// inline value and including each nested parameter-set byte vector.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = vec_storage::<Vec<u8>>(self.parameter_sets.capacity())?
+            .checked_add(vec_storage::<Vec<u8>>(self.dvh1_parameter_sets.capacity())?)?
+            .checked_add(vec_storage::<Vec<u8>>(self.hdr10_sei.capacity())?)?;
+        for values in [
+            &self.parameter_sets,
+            &self.dvh1_parameter_sets,
+            &self.hdr10_sei,
+        ] {
+            for value in values {
+                bytes = bytes.checked_add(value.capacity())?;
+            }
+        }
+        if let Some(proof) = &self.hevc_configuration {
+            bytes = bytes.checked_add(proof.requested_heap_bytes()?)?;
+        }
+        if let Some(record) = &self.dolby_vision {
+            bytes = bytes.checked_add(record.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
     /// What promotion would copy out of this fragment.
     ///
     /// Answers empty for every source promotion no-ops on, which is most of
@@ -1703,6 +1943,7 @@ impl PromotionInputs {
             strip_dolby_vision: false,
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
+            repair_dvh1_depth: false,
             parameter_sets: hevc_parameter_set_nals(sample, video.nal_length_size)
                 .into_iter()
                 .filter(|nal| hevc_nal_type(nal).is_some_and(|kind| !configured.contains(&kind)))
@@ -1713,6 +1954,21 @@ impl PromotionInputs {
                 .map(<[u8]>::to_vec)
                 .collect(),
         }
+    }
+
+    /// Opt this observed copy contract into depth repair only when its
+    /// configured and opening parameter sets establish the actual change.
+    pub fn prove_dvh1_depth_repair(&mut self, init: &Init) -> Result<(), Fmp4Error> {
+        self.repair_dvh1_depth = false;
+        if self.dvh1_parameter_sets.is_empty() {
+            return Ok(());
+        }
+        let mut trial = init.clone();
+        collapse_equivalent_hevc_sample_entries(&mut trial)?;
+        let (_, depth_changed) =
+            dvh1::complete_with_depth(&mut trial, &self.dvh1_parameter_sets, true)?;
+        self.repair_dvh1_depth = depth_changed;
+        Ok(())
     }
 
     /// An absent later tuple is ordinary; a present conflicting tuple is not.
@@ -1736,6 +1992,10 @@ impl PromotionInputs {
             && self.dolby_vision.is_none()
             && !self.strip_dolby_vision
     }
+}
+
+fn vec_storage<T>(capacity: usize) -> Option<usize> {
+    capacity.checked_mul(std::mem::size_of::<T>())
 }
 
 /// Rewrite every video sample in a fragment, correcting every size the
@@ -2378,6 +2638,13 @@ fn write_be_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Fmp4Error
 mod dvh1;
 pub use dvh1::validate_rolling_dvh1_fragment;
 
+#[path = "fmp4/hdr10plus.rs"]
+mod hdr10plus;
+pub use hdr10plus::{
+    annexb_nals, annexb_st2094_40, av1_st2094_40, is_st2094_40, sample_st2094_40,
+    write_st2094_40_fragment, Hdr10PlusFrames, Hdr10PlusTimeline, Hdr10PlusWritten,
+};
+
 #[path = "fmp4/hdr10_index.rs"]
 mod hdr10_index;
 pub use hdr10_index::{
@@ -2411,7 +2678,8 @@ pub fn promote_from(init: &mut Init, inputs: &PromotionInputs) -> Result<bool, F
     // Before the first mutator: each one refuses an init with two
     // descriptions, and this removes the repeated one ffmpeg 8 writes.
     let collapsed = collapse_equivalent_hevc_sample_entries(init)? > 0;
-    let dvh1 = dvh1::complete(init, &inputs.dvh1_parameter_sets)?;
+    let (dvh1, _) =
+        dvh1::complete_with_depth(init, &inputs.dvh1_parameter_sets, inputs.repair_dvh1_depth)?;
     let hevc = promote_hevc_parameter_sets_from(init, &inputs.parameter_sets)?;
     // The removal goes FIRST, and the rewrite below goes last, for the same
     // reason pointing opposite ways: `promote_hdr10_static_metadata_from`
@@ -2633,6 +2901,11 @@ fn out_of_range<T>(field: &str, value: u8, max: u8) -> Result<T, Fmp4Error> {
 }
 
 impl DolbyVisionRecord {
+    /// Requested heap capacity retained by the original record bytes.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        Some(self.raw.capacity())
+    }
+
     /// Build a record from scratch — the conversion's case.
     ///
     /// Refuses rather than truncates. A writer whose output is the contract
@@ -3012,13 +3285,20 @@ pub fn replace_dolby_file_type_brand(bytes: &mut [u8]) -> bool {
 /// satisfy an `hvc1`/`dvh1` sample entry until promotion supplies all three,
 /// each with its mandatory `array_completeness` flag.
 pub fn hevc_parameter_sets_complete(init: &Init) -> Result<bool, Fmp4Error> {
-    let Some(video) = init.video() else {
+    hevc_parameter_sets_complete_bytes(&init.bytes, init.video())
+}
+
+fn hevc_parameter_sets_complete_bytes(
+    bytes: &[u8],
+    video: Option<&Track>,
+) -> Result<bool, Fmp4Error> {
+    let Some(video) = video else {
         return Ok(false);
     };
     if video.codec != Some(VideoCodec::Hevc) {
         return Ok(false);
     }
-    let locations = locate_hevc_sample_entries(&init.bytes)?;
+    let locations = locate_hevc_sample_entries(bytes)?;
     if locations.is_empty() {
         return Ok(false);
     }
@@ -3026,7 +3306,7 @@ pub fn hevc_parameter_sets_complete(init: &Init) -> Result<bool, Fmp4Error> {
         let Some(location) = location else {
             return Ok(false);
         };
-        if !hvcc_parameter_set_arrays_complete(&init.bytes[location.payload])? {
+        if !hvcc_parameter_set_arrays_complete(&bytes[location.payload])? {
             return Ok(false);
         }
     }
@@ -3043,13 +3323,20 @@ pub fn hevc_parameter_sets_complete(init: &Init) -> Result<bool, Fmp4Error> {
 /// comes from the emitted init itself rather than probe metadata, which may be
 /// absent or stale.
 pub fn validate_hevc_sample_entries(init: &Init) -> Result<HevcSampleEntryLayout, Fmp4Error> {
-    let Some(video) = init.video() else {
+    validate_hevc_sample_entries_bytes(&init.bytes, init.video())
+}
+
+fn validate_hevc_sample_entries_bytes(
+    bytes: &[u8],
+    video: Option<&Track>,
+) -> Result<HevcSampleEntryLayout, Fmp4Error> {
+    let Some(video) = video else {
         return Ok(HevcSampleEntryLayout::NotHevc);
     };
     if video.codec != Some(VideoCodec::Hevc) {
         return Ok(HevcSampleEntryLayout::NotHevc);
     }
-    let locations = locate_hevc_sample_entries(&init.bytes)?;
+    let locations = locate_hevc_sample_entries(bytes)?;
     if locations.is_empty() {
         return Err(Fmp4Error::Unsupported(
             "the HEVC video sample entry has no hvcC box".into(),
@@ -3065,7 +3352,7 @@ pub fn validate_hevc_sample_entries(init: &Init) -> Result<HevcSampleEntryLayout
         if location.parameter_sets_in_band {
             continue;
         }
-        if !hvcc_parameter_set_arrays_complete(&init.bytes[location.payload])? {
+        if !hvcc_parameter_set_arrays_complete(&bytes[location.payload])? {
             return Err(Fmp4Error::Unsupported(
                 "an out-of-band HEVC decoder configuration has no complete VPS/SPS/PPS set".into(),
             ));
@@ -3998,7 +4285,7 @@ struct HvcCLocation {
     /// rather than assumed.
     dolby_vision: Option<DolbyVisionAt>,
     /// hvcC first, then every enclosing box through moov.
-    ancestors: Vec<BoxAt>,
+    ancestors: [BoxAt; 8],
 }
 
 #[derive(Clone)]
@@ -4007,8 +4294,8 @@ struct AvcCLocation {
     payload: Range<usize>,
     /// Structural visual header used by actual raster/color facts and fixtures.
     entry: BoxAt,
-    /// `stsd` first, then every enclosing box through `moov`.
-    ancestors: Vec<BoxAt>,
+    /// stsd first, then every enclosing box through moov.
+    ancestors: [BoxAt; 6],
 }
 
 fn track_id_in_trak(bytes: &[u8], trak_body: Range<usize>) -> Result<Option<u32>, Fmp4Error> {
@@ -4070,7 +4357,7 @@ fn locate_avc_sample_entries(
         if entries.len() != declared {
             return malformed("stsd entry_count does not match its sample entries");
         }
-        let mut locations = Vec::new();
+        let mut locations = metadata_vec(entries.len())?;
         for (entry, payload_start, entry_end) in entries {
             if !matches!(entry.kind(), b"avc1" | b"avc3" | b"dva1" | b"dvav") {
                 continue;
@@ -4096,7 +4383,7 @@ fn locate_avc_sample_entries(
                 sample_entry: *entry.kind(),
                 payload,
                 entry: entry_at,
-                ancestors: vec![stsd_at, stbl_at, minf_at, mdia_at, trak_at, moov_at],
+                ancestors: [stsd_at, stbl_at, minf_at, mdia_at, trak_at, moov_at],
             });
         }
         result = Some((declared, locations));
@@ -4135,12 +4422,35 @@ fn locate_hevc_sample_entries(bytes: &[u8]) -> Result<Vec<Option<HvcCLocation>>,
         // Keep every HEVC description. Mutators deliberately reject more than
         // one below; validation must inspect every description before the
         // multi-entry shape may authorize a non-mutating fallback.
-        let hevc_entries: Vec<_> = find_children(bytes, entries_start..entries_end, b"hvc1")?
-            .into_iter()
-            .chain(find_children(bytes, entries_start..entries_end, b"hev1")?)
-            .chain(find_children(bytes, entries_start..entries_end, b"dvh1")?)
-            .chain(find_children(bytes, entries_start..entries_end, b"dvhe")?)
-            .collect();
+        let entry_count = child_iter::iter_children(&bytes[entries_start..entries_end]).try_fold(
+            0usize,
+            |count, child| {
+                let (header, _, _) = child?;
+                if matches!(header.kind(), b"hvc1" | b"hev1" | b"dvh1" | b"dvhe") {
+                    count
+                        .checked_add(1)
+                        .ok_or_else(|| Fmp4Error::Malformed("HEVC entry count overflow".into()))
+                } else {
+                    Ok(count)
+                }
+            },
+        )?;
+        let mut hevc_entries = metadata_vec(entry_count)?;
+        for kind in [b"hvc1", b"hev1", b"dvh1", b"dvhe"] {
+            hevc_entries.extend(find_children(bytes, entries_start..entries_end, kind)?);
+        }
+        let capacity = locations
+            .len()
+            .checked_add(entry_count)
+            .ok_or_else(|| Fmp4Error::Malformed("HEVC location count overflow".into()))?;
+        locations
+            .try_reserve_exact(entry_count)
+            .map_err(|_| Fmp4Error::Unsupported("HEVC locations allocation unavailable".into()))?;
+        if locations.capacity() > capacity {
+            return Err(Fmp4Error::Unsupported(
+                "HEVC locations allocation exceeded requested bound".into(),
+            ));
+        }
         for (entry_at, entry) in hevc_entries {
             let extra_start = entry_at.start + entry.header_len + 78;
             let extra_end = entry_at.start + entry.size;
@@ -4175,7 +4485,7 @@ fn locate_hevc_sample_entries(bytes: &[u8]) -> Result<Vec<Option<HvcCLocation>>,
                     }
                     found
                 },
-                ancestors: vec![
+                ancestors: [
                     hvcc_at, entry_at, stsd_at, stbl_at, minf_at, mdia_at, trak_at, moov_at,
                 ],
             }));
@@ -4578,7 +4888,24 @@ fn find_child(
     range: Range<usize>,
     kind: &[u8; 4],
 ) -> Result<Option<(BoxAt, BoxHeader)>, Fmp4Error> {
-    Ok(find_children(bytes, range, kind)?.into_iter().next())
+    if range.end > bytes.len() || range.start > range.end {
+        return malformed("child-box range runs outside its parent");
+    }
+    let mut first = None;
+    // Validate the whole range as before, including boxes after the first hit.
+    for child in child_iter::iter_children(&bytes[range.clone()]) {
+        let (header, start, _) = child?;
+        if header.kind() == kind && first.is_none() {
+            first = Some((
+                BoxAt {
+                    start: range.start + start - header.header_len,
+                    header_len: header.header_len,
+                },
+                header,
+            ));
+        }
+    }
+    Ok(first)
 }
 
 fn find_children(
@@ -4589,31 +4916,29 @@ fn find_children(
     if range.end > bytes.len() || range.start > range.end {
         return malformed("child-box range runs outside its parent");
     }
-    let mut found = Vec::new();
-    let mut pos = range.start;
-    while pos + 8 <= range.end {
-        let Some(header) = peek_box_before(bytes, pos, Some(range.end))? else {
-            break;
-        };
-        let Some(end) = pos.checked_add(header.size) else {
-            return malformed("box size overflows while locating hvcC");
-        };
-        if end > range.end {
-            return malformed(format!(
-                "box {} runs past its parent while locating hvcC",
-                fourcc(header.kind())
-            ));
+    let payload = &bytes[range.clone()];
+    let count = child_iter::iter_children(payload).try_fold(0usize, |count, child| {
+        let (header, _, _) = child?;
+        if header.kind() == kind {
+            count
+                .checked_add(1)
+                .ok_or_else(|| Fmp4Error::Malformed("matching child count overflow".into()))
+        } else {
+            Ok(count)
         }
+    })?;
+    let mut found = metadata_vec(count)?;
+    for child in child_iter::iter_children(payload) {
+        let (header, start, _) = child?;
         if header.kind() == kind {
             found.push((
                 BoxAt {
-                    start: pos,
+                    start: range.start + start - header.header_len,
                     header_len: header.header_len,
                 },
                 header,
             ));
         }
-        pos = end;
     }
     Ok(found)
 }
@@ -4675,7 +5000,9 @@ fn hvcc_nal_arrays(record: &[u8]) -> Result<(Vec<u8>, bool), Fmp4Error> {
     if record.len() < 23 {
         return malformed("hvcC too short for its NAL arrays");
     }
-    let mut found = Vec::new();
+    // NAL types are six bits. This exact fixed allocation also bounds the
+    // temporary used by borrowed init validation.
+    let mut found = metadata_vec(64)?;
     let mut complete = true;
     let mut pos = 23usize;
     for _ in 0..record[22] {
@@ -5580,11 +5907,16 @@ pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> 
 /// FFmpeg's VCL-only HEVC filter. Compare this with the clock output from
 /// the same copy process before associating its timestamp with a muxed sample.
 pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usize), Fmp4Error> {
+    let (_, hash, len) = hevc_cbs_base_layer_vcl_picture(sample)?;
+    Ok((hash, len))
+}
+
+fn hevc_cbs_base_layer_vcl_picture(sample: &[u8]) -> Result<(u8, [u8; 32], usize), Fmp4Error> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut len = 0;
     let mut invalid = false;
-    visit_base_layer_vcl_picture(sample, |_, nal| {
+    let kind = visit_base_layer_vcl_picture(sample, |_, nal| {
         let start_code: &[u8] = if len == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] };
         invalid |= nal.windows(3).any(|bytes| bytes == [0, 0, 1]);
         hash.update(start_code);
@@ -5596,13 +5928,13 @@ pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usiz
     if invalid {
         return malformed("source witness contains an unescaped Annex-B delimiter");
     }
-    Ok((hash.finalize().into(), len))
+    Ok((kind, hash.finalize().into(), len))
 }
 
 fn visit_base_layer_vcl_picture(
     sample: &[u8],
     mut visit: impl FnMut(&[u8], &[u8]),
-) -> Result<(), Fmp4Error> {
+) -> Result<u8, Fmp4Error> {
     let mut picture = None;
     let mut malformed_header = false;
     visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
@@ -5626,10 +5958,10 @@ fn visit_base_layer_vcl_picture(
             visit(framed, nal);
         }
     })?;
-    if malformed_header || picture.is_none() {
-        return malformed("source witness requires exactly one layer-zero coded picture");
+    match picture {
+        Some((kind, _)) if !malformed_header => Ok(kind),
+        _ => malformed("source witness requires exactly one layer-zero coded picture"),
     }
-    Ok(())
 }
 
 /// Hash HEVC EBSP payloads in FFmpeg CBS Annex-B framing, preserving every
@@ -5769,22 +6101,37 @@ pub fn merge(fragments: &[Fragment], init: &Init, sequence: u32) -> Result<Segme
     merge_retaining(fragments, init, sequence, false)
 }
 
-/// [`merge`], told whether the video samples' in-band HEVC parameter sets must
-/// survive it.
-///
-/// `true` for a source whose in-band sets redefine the sample entry's record
-/// (`CopyVideoOptions::retains_hevc_parameter_sets`): those definitions are
-/// the only correct ones for the pictures that follow them, so the
-/// out-of-band-only normalization above would reintroduce exactly the
-/// corruption the copy's bitstream filter was told to avoid. Every sample is
-/// then copied byte for byte, as it already is for `hev1`/`dvhe`.
+mod merge_budget;
+pub use merge_budget::MergeMemoryLimits;
+
+/// Merge an ordinary AVC run with separately reserved metadata and output
+/// partitions. Original fragment storage remains the caller's responsibility.
+pub fn merge_retaining_bounded(
+    fragments: &[Fragment],
+    init: &Init,
+    sequence: u32,
+    retain_parameter_sets: bool,
+    limits: MergeMemoryLimits,
+) -> Result<Segment, Fmp4Error> {
+    merge_retaining_inner(
+        fragments,
+        init,
+        sequence,
+        retain_parameter_sets,
+        Some(limits),
+        None,
+    )
+}
+
+/// [`merge`], told whether in-band HEVC parameter sets must survive it.
+/// Legacy callers retain the original allocation and byte behavior.
 pub fn merge_retaining(
     fragments: &[Fragment],
     init: &Init,
     sequence: u32,
     retain_parameter_sets: bool,
 ) -> Result<Segment, Fmp4Error> {
-    merge_retaining_inner(fragments, init, sequence, retain_parameter_sets, None)
+    merge_retaining_inner(fragments, init, sequence, retain_parameter_sets, None, None)
 }
 
 /// Exact span from earliest PTS to latest sample end across merged tracks.
@@ -5832,6 +6179,7 @@ pub(crate) fn merge_retaining_measured(
         init,
         sequence,
         retain_parameter_sets,
+        None,
         Some(&mut duration),
     )
     .map_err(MeasuredMergeError::Media)?;
@@ -5933,8 +6281,12 @@ fn merge_retaining_inner(
     init: &Init,
     sequence: u32,
     retain_parameter_sets: bool,
+    limits: Option<MergeMemoryLimits>,
     measured: Option<&mut Result<PresentationDuration, PresentationError>>,
 ) -> Result<Segment, Fmp4Error> {
+    let bounded = limits
+        .map(|limits| merge_budget::preflight(fragments, init, retain_parameter_sets, limits))
+        .transpose()?;
     if fragments.is_empty() {
         return malformed("nothing to merge");
     }
@@ -5965,19 +6317,34 @@ fn merge_retaining_inner(
     // carry audio again — and taking the track list from the first of those
     // published a SILENT segment whose audio bytes were still copied into the
     // mdat, with no error and no counter anywhere. Found by review.
-    let mut track_ids: Vec<u32> = Vec::new();
+    let mut track_ids: Vec<u32> = if let Some(preflight) = &bounded {
+        merge_budget::reserve(preflight.track_slots)?
+    } else {
+        Vec::new()
+    };
     for frag in fragments {
         for t in &frag.tracks {
             if !track_ids.contains(&t.track_id) {
+                if bounded.is_some() && track_ids.len() >= track_ids.capacity() {
+                    return malformed("bounded AVC track inventory exceeds reservation");
+                }
                 track_ids.push(t.track_id);
             }
         }
     }
-    let mut plans: Vec<Plan> = Vec::with_capacity(track_ids.len());
+    let mut plans: Vec<Plan> = if bounded.is_some() {
+        merge_budget::reserve(track_ids.len())?
+    } else {
+        Vec::with_capacity(track_ids.len())
+    };
 
     for &id in &track_ids {
-        let mut samples: Vec<Sample> = Vec::new();
-        let mut slices: Vec<Slice> = Vec::new();
+        let (mut samples, mut slices): (Vec<Sample>, Vec<Slice>) = if bounded.is_some() {
+            let count = merge_budget::samples_for_track(fragments, id)?;
+            (merge_budget::reserve(count)?, merge_budget::reserve(count)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut base: Option<u64> = None;
         let mut expected_next: Option<u64> = None;
         for (fi, frag) in fragments.iter().enumerate() {
@@ -6038,6 +6405,12 @@ fn merge_retaining_inner(
                             "a normalized HEVC sample exceeds the 32-bit MP4 size".into(),
                         )
                     })?;
+                    if bounded.is_some()
+                        && (samples.len() >= samples.capacity()
+                            || slices.len() >= slices.capacity())
+                    {
+                        return malformed("bounded AVC sample inventory exceeds reservation");
+                    }
                     samples.push(sample);
                     slices.push(Slice {
                         fragment: fi,
@@ -6052,6 +6425,9 @@ fn merge_retaining_inner(
             expected_next = Some(tf.base_decode_time + dur);
         }
         if let (Some(base), false) = (base, samples.is_empty()) {
+            if bounded.is_some() && plans.len() >= plans.capacity() {
+                return malformed("bounded AVC plan inventory exceeds reservation");
+            }
             plans.push(Plan {
                 track_id: id,
                 base_decode_time: base,
@@ -6071,8 +6447,16 @@ fn merge_retaining_inner(
     // Build the moof with zeroed data offsets to learn its size. Every field
     // that could change the size is fixed-width, so the patch below only
     // changes values — the layout is already final.
-    let mut offset_slots: Vec<usize> = Vec::new();
-    let mut moof = build_moof(&plans, sequence, &mut offset_slots);
+    let mut offset_slots: Vec<usize> = if let Some(preflight) = &bounded {
+        merge_budget::reserve(preflight.plan_count)?
+    } else {
+        Vec::new()
+    };
+    let mut moof = if let Some(preflight) = &bounded {
+        merge_budget::build_moof_bounded(&plans, sequence, preflight, &mut offset_slots)?
+    } else {
+        build_moof(&plans, sequence, &mut offset_slots)
+    };
     let moof_size = moof.len();
 
     let payload_total: usize = plans.iter().map(|p| p.byte_len()).sum();
@@ -6102,7 +6486,14 @@ fn merge_retaining_inner(
 
     let sidx_total = plans.len() * SIDX_BYTES;
     let referenced_size = moof_size + mdat_size;
-    let mut out = Vec::with_capacity(STYP.len() + sidx_total + referenced_size);
+    let mut out = if let Some(preflight) = &bounded {
+        merge_budget::reserve(preflight.output_bytes)?
+    } else {
+        Vec::with_capacity(STYP.len() + sidx_total + referenced_size)
+    };
+    if bounded.is_some() && STYP.len() > out.capacity() {
+        return malformed("bounded AVC output capacity changed after preflight");
+    }
     out.extend_from_slice(&STYP);
     for (i, plan) in plans.iter().enumerate() {
         let timescale = init
@@ -6114,6 +6505,14 @@ fn merge_retaining_inner(
         // Every sidx after this one sits between it and the material it
         // describes, which is what `first_offset` measures.
         let first_offset = ((plans.len() - 1 - i) * SIDX_BYTES) as u64;
+        if bounded.is_some()
+            && out
+                .len()
+                .checked_add(SIDX_BYTES)
+                .is_none_or(|end| end > out.capacity())
+        {
+            return malformed("bounded AVC sidx exceeds reserved output");
+        }
         write_sidx(
             &mut out,
             plan.track_id,
@@ -6123,6 +6522,14 @@ fn merge_retaining_inner(
             referenced_size as u32,
             duration.min(u32::MAX as u64) as u32,
         );
+    }
+    if bounded.is_some()
+        && out
+            .len()
+            .checked_add(moof.len() + 8)
+            .is_none_or(|end| end > out.capacity())
+    {
+        return malformed("bounded AVC moof exceeds reserved output");
     }
     out.extend_from_slice(&moof);
     out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
@@ -6142,8 +6549,21 @@ fn merge_retaining_inner(
                     return malformed("HEVC sample normalization changed size between passes");
                 }
             } else {
+                if bounded.is_some()
+                    && out
+                        .len()
+                        .checked_add(source.len())
+                        .is_none_or(|end| end > out.capacity())
+                {
+                    return malformed("bounded AVC sample exceeds reserved output");
+                }
                 out.extend_from_slice(source);
             }
+        }
+    }
+    if let Some(preflight) = &bounded {
+        if out.len() != preflight.output_bytes {
+            return malformed("bounded AVC output differs from preflight size");
         }
     }
 
@@ -6676,6 +7096,11 @@ impl PlannedAudioSegmenter {
     }
 }
 
+mod finish_budget;
+mod finite_segmenter;
+mod prefix_budget;
+pub use finite_segmenter::FiniteSegmenterLimits;
+
 /// Existing segment presentation rule, shared without changing legacy EXTINF.
 pub(crate) fn range_seconds(
     fragments: &[Fragment],
@@ -6894,6 +7319,8 @@ pub struct Segmenter {
     policy: CutPolicy,
     video_timescale: u32,
     pending: Vec<Fragment>,
+    finite_limits: Option<FiniteSegmenterLimits>,
+    copy_pending_limit: Option<(usize, usize)>,
     pending_bytes: usize,
     pending_ticks: u64,
     next_index: u64,
@@ -6912,6 +7339,8 @@ impl Segmenter {
             policy,
             video_timescale,
             pending: Vec::new(),
+            finite_limits: None,
+            copy_pending_limit: None,
             pending_bytes: 0,
             pending_ticks: 0,
             next_index: 0,
@@ -6921,6 +7350,26 @@ impl Segmenter {
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
         }
+    }
+
+    /// Use the exact pending-fragment allocation reserved before the selected
+    /// copy root entered. The parser cannot grow this vector or retain more
+    /// media bytes than the admitted copy graph declared.
+    pub fn new_copy_bounded(
+        init: Init,
+        policy: CutPolicy,
+        pending: Vec<Fragment>,
+        max_pending_bytes: usize,
+    ) -> Result<Segmenter, Fmp4Error> {
+        if !pending.is_empty() || pending.capacity() == 0 || max_pending_bytes == 0 {
+            return Err(Fmp4Error::Unsupported(
+                "invalid bounded copy pending reservation".into(),
+            ));
+        }
+        let mut segmenter = Self::new(init, policy);
+        segmenter.copy_pending_limit = Some((pending.capacity(), max_pending_bytes));
+        segmenter.pending = pending;
+        Ok(segmenter)
     }
 
     /// Keep every video sample's in-band HEVC parameter sets when merging.
@@ -7072,6 +7521,32 @@ impl Segmenter {
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
         let mut fragment = fragment;
+        if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
+            if self
+                .pending
+                .len()
+                .checked_add(1)
+                .is_none_or(|count| count > max_fragments)
+                || self
+                    .pending_bytes
+                    .checked_add(fragment.len())
+                    .is_none_or(|bytes| bytes > max_bytes)
+            {
+                return Err(Fmp4Error::Unsupported(
+                    "copy pending fragments exceed admitted reservation".into(),
+                ));
+            }
+        }
+        if let Some(limits) = self.finite_limits {
+            let count = self.pending.len().checked_add(1).ok_or_else(|| {
+                Fmp4Error::Unsupported("finite pending fragment count overflows".into())
+            })?;
+            if count > limits.retained_fragments {
+                return Err(Fmp4Error::Unsupported(
+                    "finite pending fragments exceed their reserved slots".into(),
+                ));
+            }
+        }
         self.on_film_time(&mut fragment)?;
         let class = classify(&fragment, &self.init);
         self.counts.fragments += 1;
@@ -7083,11 +7558,39 @@ impl Segmenter {
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");
                     let boundary = plan.starts[self.entry_after(plan)];
-                    if let Some(prefix) = take_encoded_audio_before(
+                    let prefix_shape = self
+                        .finite_limits
+                        .map(|limits| {
+                            prefix_budget::preflight(
+                                &fragment,
+                                &self.init,
+                                boundary,
+                                self.video_timescale,
+                                limits.prefix_memory_bytes,
+                            )
+                        })
+                        .transpose()?;
+                    if prefix_shape.is_some_and(prefix_budget::PrefixShape::present) {
+                        let count = self.pending.len().checked_add(2).ok_or_else(|| {
+                            Fmp4Error::Unsupported("finite pending fragment count overflows".into())
+                        })?;
+                        if count
+                            > self
+                                .finite_limits
+                                .expect("bounded prefix")
+                                .retained_fragments
+                        {
+                            return Err(Fmp4Error::Unsupported(
+                                "finite audio prefix exceeds reserved pending slots".into(),
+                            ));
+                        }
+                    }
+                    if let Some(prefix) = take_encoded_audio_before_budgeted(
                         &mut fragment,
                         &self.init,
                         boundary,
                         self.video_timescale,
+                        prefix_shape,
                     )? {
                         self.pending_bytes += prefix.len();
                         self.pending.push(prefix);
@@ -7218,6 +7721,9 @@ impl Segmenter {
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
         if self.pending.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(limits) = self.finite_limits {
+            return self.finish_bounded(limits);
         }
         let chunks = self.end_of_stream_chunks()?;
         let mut published = Vec::with_capacity(chunks.len());
@@ -7404,12 +7910,22 @@ impl Segmenter {
     fn flush(&mut self, reason: CutReason) -> Result<Published, Fmp4Error> {
         let index = self.next_index;
         let seconds = self.seconds_for(&self.pending, reason);
-        let segment = merge_retaining(
-            &self.pending,
-            &self.init,
-            index as u32 + 1,
-            self.retain_hevc_parameter_sets,
-        )?;
+        let segment = if let Some(limits) = self.finite_limits {
+            merge_retaining_bounded(
+                &self.pending,
+                &self.init,
+                index as u32 + 1,
+                self.retain_hevc_parameter_sets,
+                limits.merge,
+            )?
+        } else {
+            merge_retaining(
+                &self.pending,
+                &self.init,
+                index as u32 + 1,
+                self.retain_hevc_parameter_sets,
+            )?
+        };
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_ticks = 0;
@@ -7437,14 +7953,33 @@ impl Segmenter {
 /// boundary into the preceding segment. Copy only those packet payloads;
 /// video and the rest of the muxed fragment remain in their existing buffer.
 /// The merger writes fresh moof/data offsets from these resolved track runs.
+#[cfg(test)]
 fn take_encoded_audio_before(
     fragment: &mut Fragment,
     init: &Init,
     boundary: u64,
     video_timescale: u32,
 ) -> Result<Option<Fragment>, Fmp4Error> {
-    let mut bytes = Vec::new();
-    let mut tracks = Vec::new();
+    take_encoded_audio_before_budgeted(fragment, init, boundary, video_timescale, None)
+}
+
+fn take_encoded_audio_before_budgeted(
+    fragment: &mut Fragment,
+    init: &Init,
+    boundary: u64,
+    video_timescale: u32,
+    shape: Option<prefix_budget::PrefixShape>,
+) -> Result<Option<Fragment>, Fmp4Error> {
+    let mut bytes = if let Some(shape) = shape {
+        merge_budget::reserve::<u8>(shape.bytes)?
+    } else {
+        Vec::new()
+    };
+    let mut tracks = if let Some(shape) = shape {
+        merge_budget::reserve::<TrackFragment>(shape.tracks)?
+    } else {
+        Vec::new()
+    };
     for track in &mut fragment.tracks {
         let Some(info) = init
             .tracks
@@ -7456,7 +7991,16 @@ fn take_encoded_audio_before(
         let cutoff = u128::from(boundary) * u128::from(info.timescale);
         let mut time = track.base_decode_time;
         let base_decode_time = time;
-        let mut runs = Vec::new();
+        let mut runs = if shape.is_some() {
+            merge_budget::reserve::<Run>(prefix_budget::selected_runs(
+                track,
+                info,
+                boundary,
+                video_timescale,
+            )?)?
+        } else {
+            Vec::new()
+        };
         for run in &mut track.runs {
             let mut count = 0;
             let mut length = 0usize;
@@ -7484,15 +8028,22 @@ fn take_encoded_audio_before(
                 .get(run.data_offset..end)
                 .ok_or_else(|| Fmp4Error::Malformed("encoded audio leaves its payload".into()))?;
             let data_offset = bytes.len();
+            if shape.is_some() && bytes.capacity().saturating_sub(bytes.len()) < payload.len() {
+                return malformed("encoded audio prefix exceeds reserved bytes");
+            }
+            let mut samples = if shape.is_some() {
+                merge_budget::reserve::<Sample>(count)?
+            } else {
+                Vec::new()
+            };
             bytes.extend_from_slice(payload);
-            let samples = run
-                .samples
-                .drain(..count)
-                .map(|mut sample| {
-                    sample.size_at = None;
-                    sample
-                })
-                .collect();
+            samples.extend(run.samples.drain(..count).map(|mut sample| {
+                sample.size_at = None;
+                sample
+            }));
+            if shape.is_some() && runs.len() >= runs.capacity() {
+                return malformed("encoded audio prefix exceeds reserved runs");
+            }
             runs.push(Run {
                 version: run.version,
                 composition_offsets_present: run.composition_offsets_present,
@@ -7509,11 +8060,19 @@ fn take_encoded_audio_before(
         if !runs.is_empty() {
             track.base_decode_time = time;
             track.runs.retain(|run| !run.samples.is_empty());
+            if shape.is_some() && tracks.len() >= tracks.capacity() {
+                return malformed("encoded audio prefix exceeds reserved tracks");
+            }
             tracks.push(TrackFragment {
                 track_id: track.track_id,
                 base_decode_time,
                 runs,
             });
+        }
+    }
+    if let Some(shape) = shape {
+        if bytes.len() != shape.bytes || tracks.len() != shape.tracks {
+            return malformed("encoded audio prefix changed after preflight");
         }
     }
     fragment.tracks.retain(|track| track.sample_count() > 0);

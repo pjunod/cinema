@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import qualification_unit_continuation as commands
@@ -266,14 +267,112 @@ RETIRED_ROOT_RECOVERY_STEP = (
 # Reviewed check job with three official-only Rust partitions.
 OFFICIAL_RUST_CHECK_SHA256 = 'fec3b7b6826a2eed20fe84a9571db3713b47c59fda7e77d00e203a4e9104e462'
 
+# This exact workflow swaps the independent rust_compile job to the pinned
+# Firecracker image. Its preflight and workspace test jobs are byte-identical
+# to the reviewed continuation workflow.
+FIRECRACKER_RUST_GATE_WORKFLOW_SHA256 = '2e26c8d0a20fa08ed306e4d9c37128d8c0ead22372c112e5f1138abaf5a92788'
+
+# Reviewed recovery recipe after the standard mirror guard projection. The
+# preflight producer, workspace commands and container bounds are unchanged.
+# The workspace check requires the compile runner label for the daemon and
+# unpartitioned paths. The real
+# daemon fixture's separate job checks its private scratch filesystem.
+DAEMON_RECOVERY_WORKFLOW_SHA256 = '096127dbddb832908ef1e86116c22b4f5a627c47384fa4ec7f70b7a03de5cc84'
+DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256 = '12b6286a455dad847a9e26e49a5dd67a2aafe6a4a72315a59a788abc03e2dae0'
+
+# Each exact coverage overlay projects to a verified coverage-off recipe.
+# Its badge variant changes only the final CI badge publisher.
+COVERAGE_WORKFLOW_SHA256 = '909be43410fb057993044306d6a2d9663539823c33ff17d72be98dc0fdb554c1'
+COVERAGE_WORKFLOW_BADGE_SHA256 = 'c49f415e284ee4f0a9e8f5d2956d2772896966d11777fa979a4bde414fcf5714'
+COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256 = '80e1bc8b14852e14904cc573e369b2ae03cd0dedc6b71fd9a5b9a4ec793088cb'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256 = '1b123ba2f9ad94b58fa8dae91303ea74b65e8ce7c5fdadef9694e451bf098578'
+# The badge variant recognizes the dedicated Docker mount root in four
+# pre-checkout ownership guards. Persistent ownership and the execution
+# recipes are unchanged, so the verified coverage-off recipe still applies.
+DOCKER_VOLUME_OWNERSHIP_COVERAGE_WORKFLOW_SHA256 = '2e33d6ea351fe0a67d25e1a4775155fc13e1c698160a971e18a9fc518ad394bb'
+# The post-merge producer enrollment leaves the coverage-off recipe intact.
+MAIN_COVERAGE_WORKFLOW_SHA256 = 'fe5b77ed7d7c4bb3036d682cc6b1448bf6a5112de2d89c693b9f8c6416b890c0'
+# PR #2259 adds only the Activity browser-check step to the web browser job.
+SETTINGS_UI_COVERAGE_WORKFLOW_SHA256 = '386d748df7ce7946d34a6e497fb41f5d6b8168139b38f134ca69aa4f7c273060'
+# PR #2283 adds only the Library channel stage browser-check step to the web browser job.
+LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256 = '744d3b97f2b9b6f83d0a2d687e70eb1bf551289b372ec3d53b45ea97d177d3ae'
+# These reviewed changes affect freshly run package and debug fixture jobs.
+# They preserve the selected Rust and Python producers byte for byte.
+ARM_PACKAGE_WORKFLOW_SHA256 = '51a7916ffe4a9614a43193ff64c30ba2f954ddf0da2540866b9b8ee2dd114f23'
+DEBUG_SMOKE_WORKFLOW_SHA256 = '305feb208ff41b71b2b74306bcdccb0827b06b642ef9f6f3a924ea5990a4f246'
+ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = 'e369bf3cc7dbe540a056548d8402d4dd938d165da049dce8358e23df4f881022'
+# PR #2320 moves only publish_main to the single release carrier
+# (ci-nonvoter-release-amd64). The Rust and Python producers are unchanged.
+RELEASE_CARRIER_WORKFLOW_SHA256 = 'cc261d5c37f741e4b554ae218fd4cf4616e874532dde834fa682ed68f4767ab8'
+DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
+COVERAGE_WORKFLOW_BASES = {
+    # The fresh cluster daemon job uses the pinned static parser. These
+    # variants cover the separate and combined reviewed ARM and debug jobs.
+    '67878a00bea21085e2996bb6f686477d106d7ee268e490905673c8f7d727fcb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'ad614acc8bd95a38eb5a7f80a430a49434b1233a3ceb5593cfe0a70759703eb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'b91fdd96426805c7ace015519f8b0266c8115490918852607f5a0df5b51e20f9': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'fd5e82b0e0de39d4537d14005a14423d191378534a2b93be0669b76cdb4d5083': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    COVERAGE_WORKFLOW_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
+    COVERAGE_WORKFLOW_BADGE_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
+    DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    DOCKER_VOLUME_OWNERSHIP_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    MAIN_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    SETTINGS_UI_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    ARM_PACKAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    DEBUG_SMOKE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+}
+
 
 def continuation_preflight_recipe(raw):
+    raw = mirror_guard.historical_recipe(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
     from validation import source_gate_repair as continuation
-    receipts.require(hashlib.sha256(raw).hexdigest() == continuation.WORKFLOW_SHA256,
-                     'Unreviewed ordinary source-gate continuation workflow')
+    workflow_digest = hashlib.sha256(raw).hexdigest()
+    if workflow_digest in COVERAGE_WORKFLOW_BASES:
+        baseline, baseline_digest = COVERAGE_WORKFLOW_BASES[workflow_digest]
+        raw = retention.git_bytes(baseline, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == baseline_digest,
+                         'Reviewed uninstrumented coverage baseline is missing')
+        workflow_digest = baseline_digest
+    receipts.require(workflow_digest in (
+        continuation.WORKFLOW_SHA256, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256,
+        DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ), 'Unreviewed ordinary source-gate continuation workflow')
     original = retention.git_bytes(continuation.PREDECESSOR['head'], '.github/workflows/ci.yml')
     preflight = job_body(raw, 'preflight', 'rust_compile')
     previous = job_body(original, 'preflight', 'rust_compile')
@@ -283,7 +382,10 @@ def continuation_preflight_recipe(raw):
     check = job_body(raw, 'check', 'cluster_store_legacy')
     expected_check = job_body(original, 'check', 'cluster_store_legacy').replace(RETIRED_ROOT_RECOVERY_STEP, b'')
     if b'Run an official Rust partition' in check:
-        receipts.require(hashlib.sha256(check).hexdigest() == OFFICIAL_RUST_CHECK_SHA256,
+        expected_digest = (DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256
+                           if workflow_digest == DAEMON_RECOVERY_WORKFLOW_SHA256
+                           else OFFICIAL_RUST_CHECK_SHA256)
+        receipts.require(hashlib.sha256(check).hexdigest() == expected_digest,
                          'Unreviewed official Rust partition job')
     else:
         receipts.require(hdr_guard in check and check.replace(hdr_guard, hdr_original) == expected_check,
@@ -312,6 +414,8 @@ def source_gate_workflow_compatible(before, after):
     try:
         import hashlib
         from validation import source_gate_repair as continuation
+        before = mirror_guard.historical_recipe(before)
+        after = mirror_guard.historical_recipe(after)
         if hashlib.sha256(after).hexdigest() == continuation.WORKFLOW_SHA256:
             # This exact reviewed workflow keeps the original Python producer
             # under its ordinary dispatch. Package custody is outside that
@@ -345,6 +449,49 @@ def require_native_inputs(inputs):
         'Historical Rust job may not adopt earlier unit outcomes')
 
 
+def authenticate_native_inputs(api, inputs, binding, repository, prior):
+    receipts.require(inputs.get('measure_coverage') in (None, '', False, 'false'),
+                     'Coverage qualification is not a native workspace-test producer')
+    digest = inputs.get('retained_units_sha256')
+    attachment = inputs.get('retained_units_attachment_id')
+    uuid = inputs.get('retained_units_attachment_uuid')
+    if not any((digest, attachment, uuid)):
+        require_native_inputs(inputs)
+        return
+
+    # Retaining Android-only commands cannot replace the historical Rust
+    # command. Authenticate the producer's actual proof before accepting it.
+    receipts.require(binding.get('schema') == 1
+                     and not inputs.get('workspace_rust_evidence')
+                     and not inputs.get('python_unit_evidence')
+                     and isinstance(digest, str) and retention.DIGEST.fullmatch(digest)
+                     and isinstance(attachment, str) and attachment.isascii()
+                     and attachment.isdecimal() and isinstance(uuid, str),
+                     'Historical Rust job may retain only authenticated Android units')
+    attachment_id = receipts.positive(int(attachment))
+    historical_base = receipts.sha(inputs['promotion_base_sha'])
+    current_base = receipts.sha(binding['base_sha'])
+    if historical_base != current_base:
+        receipts.require(subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', historical_base, current_base],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        ).returncode == 0, 'Historical Android evidence base is not an ancestor of current main')
+
+    pr = binding['pull_request']
+    raw = retention.attachment_bytes(api, pr, attachment_id, uuid, digest)
+    retention.verify_attachment_attestation(api, repository, pr, digest, attachment_id, uuid)
+    document = receipts.bounded_json(raw)
+    lanes = document.get('lanes')
+    receipts.require(document.get('version') == 1 and document.get('source_commit') == prior
+                     and document.get('repository') == repository and document.get('pr') == pr
+                     and document.get('branch') == binding['head_ref']
+                     and document.get('base_sha') == historical_base
+                     and document.get('windows_waiver') is None and isinstance(lanes, dict)
+                     and lanes and set(lanes) <= {'android_device', 'android_jvm'},
+                     'Historical Rust job may retain only authenticated Android units')
+    retention.validate(document, prior)
+
+
 def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     receipts.require(set(descriptor) == {'sha256', 'attachment_id', 'attachment_uuid'},
                      'Unknown workspace continuation descriptor')
@@ -374,7 +521,6 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
-    require_native_inputs(inputs)
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id
@@ -384,13 +530,14 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
     check_workflow_environment(workflow,HISTORICAL_JOBS)
     check_workflow_environment(retention.git_bytes(candidate,'.github/workflows/ci.yml').decode(),CURRENT_JOB)
     commands.authenticate_scope(api, run_id, run, workflow, record, prior, repository)
+    authenticate_native_inputs(api, inputs, binding, repository, prior)
     source = api.bytes(f'/actions/jobs/{job_id}/logs')
     receipts.require(retention.digest(source) == record['log_sha256'], 'Original native Rust log changed')
     lines = native.clean_lines(source)
     for value in ('commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452',
                   'host: x86_64-unknown-linux-gnu', 'release: 1.97.1'):
         receipts.require(value in lines, 'Historical Rust compiler identity is missing')
-    targets = native.workspace_targets(source)
+    targets = native.workspace_targets(source, allow_unfinished_final_target=jobs[0]['status'] == 'failure')
     invalidated = check_changes(record, candidate, targets)
     retained = {target: [name for name, status in row['outcomes'].items()
                          if status == 'pass' and target + '::' + name not in invalidated]

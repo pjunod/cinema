@@ -37,6 +37,7 @@ enum AppBuildInfo {
 /// accessibility identifiers and never changes; `title` is what a viewer reads.
 enum TVSettingsCategory: String, CaseIterable, Identifiable {
     case playback = "Playback"
+    case subtitles = "Subtitles"
     case appearance = "Appearance"
     case liveTv = "Live TV"
     case sharing = "Sharing"
@@ -160,11 +161,6 @@ struct SettingsView: View {
         Binding(get: { model.audioLang },
                 set: { model.setLanguages(audio: $0, sub: model.subLang) })
     }
-    private var subBinding: Binding<String> {
-        Binding(get: { model.subLang },
-                set: { model.setLanguages(audio: model.audioLang, sub: $0) })
-    }
-
     /// Apple TV reads plain section names; iPhone and iPad keep their own.
     private func heading(_ category: TVSettingsCategory, _ other: String) -> String {
         #if os(tvOS)
@@ -198,19 +194,11 @@ struct SettingsView: View {
         #endif
     }
 
-    private var captionsLabel: String {
-        #if os(tvOS)
-        return "Caption tools"
-        #else
-        return "Captions and model setup"
-        #endif
-    }
-
     private var playbackFooter: String {
         #if os(tvOS)
-        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on."
+        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on. HDR display peak applies to HDR10 playback of Dolby Vision titles when this device is not playing Dolby Vision natively, and takes effect on the next playback."
         #else
-        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on. Pause/resume and quality handoff are on by default; their readiness rows are advisory and never change either switch."
+        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on. HDR display peak applies to HDR10 playback of Dolby Vision titles when this device is not playing Dolby Vision natively, and takes effect on the next playback. Pause/resume and quality handoff are on by default; their readiness rows are advisory and never change either switch."
         #endif
     }
 
@@ -289,11 +277,16 @@ struct SettingsView: View {
                     }
                 }
                 .focused($focusedEntry, equals: .playback)
+                SettingsPicker("HDR display peak", value: model.hdrDisplayPeak.label, selection: Binding(
+                    get: { model.hdrDisplayPeak },
+                    set: { model.setHdrDisplayPeak($0) }
+                ), identifier: "settings-hdr-display-peak") {
+                    ForEach(HDRDisplayPeak.allCases) { peak in
+                        Text(peak.label).tag(peak)
+                    }
+                }
                 SettingsPicker("Audio language", value: languages.first { $0.id == model.audioLang }?.name ?? model.audioLang, selection: audioBinding) {
                     ForEach(languages) { Text($0.name).tag($0.id) }
-                }
-                SettingsPicker("Subtitle language", value: subtitleLanguages.first { $0.id == model.subLang }?.name ?? model.subLang, selection: subBinding) {
-                    ForEach(subtitleLanguages) { Text($0.name).tag($0.id) }
                 }
                 SettingsPicker("Subtitle switching", value: model.subtitleReadiness.label, selection: Binding(
                     get: { model.subtitleReadiness },
@@ -312,13 +305,22 @@ struct SettingsView: View {
                     set: { model.setAutoSkip($0) }
                 ))
                 playbackEngineeringRows
-                NavigationLink(captionsLabel) { ProgressiveCaptionSetupView() }
+
             } header: {
                 Text("Playback")
             } footer: {
                 Text(playbackFooter)
             }
             .settingsCategory(.playback, selection: category)
+
+            Section {
+                NavigationLink("Subtitle preferences and AI subtitles") { AISubtitleSettingsView() }
+                    .accessibilityIdentifier("settings-ai-subtitles")
+                    .focused($focusedEntry, equals: .subtitles)
+            } header: {
+                Text("Subtitles")
+            }
+            .settingsCategory(.subtitles, selection: category)
 
             DolbyVisionRefitSettingsSection()
                 .settingsCategory(.playback, selection: category)
@@ -390,7 +392,9 @@ struct SettingsView: View {
                     }
                 }
                 } else {
-                    Text("Meridian provides its own featured Home. Your Standard Home choice is remembered.")
+                    Text(model.layout == .marquee
+                         ? "Marquee provides its own Home. Your Standard Home choice is remembered."
+                         : "Meridian provides its own featured Home. Your Standard Home choice is remembered.")
                         .foregroundStyle(Palette.muted)
                 }
                 #endif

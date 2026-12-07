@@ -1135,6 +1135,49 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
 ];
 
 const ACTIVITY_AUTH_WINDOW_MS: i64 = crate::cluster::timing::proofs::ACTIVITY_AUTH_WINDOW_MS;
+/// Exact existing membership objects needed by the adaptive outage boundary.
+/// Reuse their owning definitions; do not infer this capability from a table
+/// name, session principal layout, clock comparison or membership generation.
+pub(crate) fn adaptive_outage_schema_guard() -> String {
+    const NAMES: &[&str] = &[
+        "cluster_node_maintenance",
+        "cluster_operation_leases",
+        "cluster_operation_lease_releases",
+        "cluster_operation_lease_intents",
+        "cluster_operation_lease_insert_intent_guard",
+        "cluster_operation_lease_update_intent_guard",
+        "cluster_operation_lease_delete_intent_guard",
+        "cluster_operation_lease_heartbeat_expiry",
+    ];
+    let guards = MEMBERSHIP_SCHEMA
+        .iter()
+        .chain(
+            [
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+            ]
+            .iter(),
+        )
+        .filter_map(|sql| {
+            let canonical = sql.replace(" IF NOT EXISTS", "");
+            let words = canonical.split_whitespace().collect::<Vec<_>>();
+            let kind = *words.get(1)?;
+            let name = words.get(2)?.split('(').next()?;
+            NAMES.contains(&name).then(|| {
+                format!(
+            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='{}' AND name='{}' AND sql='{}')",
+            kind.to_ascii_lowercase(), name, canonical.replace('\'', "''")
+        )
+            })
+        })
+        .collect::<Vec<_>>();
+    if guards.len() != NAMES.len() {
+        return "0".into();
+    }
+    guards.join(" AND ")
+}
+
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";
 const INTERNAL_PEER_AUTH_CONTEXT: &[u8] = b"plurx-internal-peer-request-v1";
 /// A committed roster larger than this is not a bounded operations surface.
@@ -2012,7 +2055,7 @@ async fn bootstrap_purpose_admission_schema(
     };
     let now = unix_ms()?;
     let (guard, roster, cutoff, observed) =
-        observation.write_guard_for(SharingMemberFloor::PurposeKeys, now, 1, 2, 3)?;
+        observation.write_guard_for(SharingMemberFloor::PurposeKeys, now, 1, 2, 3, false)?;
     let fingerprint = master.sharing_purpose_master_fingerprint();
     let master_guard = purpose_master_proof_predicate(&fingerprint)?;
     let exact_roster = purpose_roster_predicate(1);
@@ -3768,15 +3811,55 @@ pub struct SourceAdmissionMembers {
     membership_log_json: String,
     query_at_ms: i64,
     completed_at_ms: i64,
+    newest_heartbeat_ms: i64,
     membership_generation: i64,
     purpose_master_fingerprint: Option<String>,
 }
 
 impl SourceAdmissionMembers {
+    /// Dynamic heap capacities retained by this concrete membership snapshot.
+    /// Callers count inline layout and any shared owner separately.
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .members_json
+            .capacity()
+            .checked_add(self.membership_log_json.capacity())?;
+        if let Some(fingerprint) = &self.purpose_master_fingerprint {
+            bytes = bytes.checked_add(fingerprint.capacity())?;
+        }
+        Some(bytes)
+    }
+
     /// Actual identity captured by the production membership observation.
     /// Source assignment still correlates this identity in its committing SQL.
     pub(crate) fn actual_local_raft_id(&self) -> u64 {
         self.local_raft_id
+    }
+
+    pub(crate) fn route_read_heartbeats_current(
+        oldest: i64,
+        newest: i64,
+        completed_at_ms: i64,
+    ) -> bool {
+        oldest >= completed_at_ms.saturating_sub(PROTOCOL_CHANGE_ABSENCE_WINDOW_MS)
+            && oldest <= newest
+            && newest <= completed_at_ms
+    }
+
+    /// A validated observation of the same floor can include a heartbeat
+    /// that had not happened when the previous observation finished.
+    pub(crate) fn refreshed_after_heartbeat(&self, fresh: &Self) -> bool {
+        self.same_preparation_floor(fresh)
+            && fresh.newest_heartbeat_ms > self.completed_at_ms
+            && fresh.newest_heartbeat_ms <= fresh.completed_at_ms
+    }
+
+    pub(crate) fn same_preparation_floor(&self, fresh: &Self) -> bool {
+        self.local_raft_id == fresh.local_raft_id
+            && self.members_json == fresh.members_json
+            && self.membership_log_json == fresh.membership_log_json
+            && self.membership_generation == fresh.membership_generation
+            && self.purpose_master_fingerprint == fresh.purpose_master_fingerprint
     }
 
     /// Return the closed SQL predicate and its three numbered bindings. The
@@ -3789,6 +3872,32 @@ impl SourceAdmissionMembers {
         cutoff_parameter: usize,
         observed_at_parameter: usize,
     ) -> Result<(String, String, i64, i64), MembershipError> {
+        self.admission_guard(
+            now_ms,
+            members_parameter,
+            cutoff_parameter,
+            observed_at_parameter,
+            false,
+        )
+    }
+
+    /// A route read validates its exact heartbeat snapshot after the read
+    /// completes. The write version must keep its bound SQL upper timestamp.
+    pub(crate) fn route_read_guard(
+        &self,
+        now_ms: i64,
+    ) -> Result<(String, String, i64, i64), MembershipError> {
+        self.admission_guard(now_ms, 1, 2, 3, true)
+    }
+
+    fn admission_guard(
+        &self,
+        now_ms: i64,
+        members_parameter: usize,
+        cutoff_parameter: usize,
+        observed_at_parameter: usize,
+        check_heartbeat_after_read: bool,
+    ) -> Result<(String, String, i64, i64), MembershipError> {
         let required = if self.purpose_master_fingerprint.is_some() {
             SharingMemberFloor::AllSharing
         } else {
@@ -3800,6 +3909,7 @@ impl SourceAdmissionMembers {
             members_parameter,
             cutoff_parameter,
             observed_at_parameter,
+            check_heartbeat_after_read,
         )?;
         let purpose = match &self.purpose_master_fingerprint {
             Some(fingerprint) => format!(
@@ -3824,6 +3934,7 @@ impl SourceAdmissionMembers {
         members_parameter: usize,
         cutoff_parameter: usize,
         observed_at_parameter: usize,
+        check_heartbeat_after_read: bool,
     ) -> Result<(String, String, i64, i64), MembershipError> {
         let indices = [members_parameter, cutoff_parameter, observed_at_parameter];
         if self.local_raft_id == 0
@@ -3841,11 +3952,11 @@ impl SourceAdmissionMembers {
         Ok((
             format!(
                 "({}) AND ({}) AND ({}) AND EXISTS(SELECT 1 FROM cluster_sharing_membership_generation WHERE singleton=1 AND generation={})",
-                sharing_member_guard_predicate(
+                sharing_member_guard_with_freshness(
                     required,
                     members_parameter,
                     cutoff_parameter,
-                    observed_at_parameter,
+                    (!check_heartbeat_after_read).then_some(observed_at_parameter),
                 ),
                 sharing_member_transition_absence_predicate(),
                 sharing_membership_generation_shape_predicate(),
@@ -3878,6 +3989,7 @@ impl IngressCustodyMembers {
             members_parameter,
             cutoff_parameter,
             observed_at_parameter,
+            false,
         )
     }
 }
@@ -3911,6 +4023,7 @@ impl PurposeKeyMembers {
             members_parameter,
             cutoff_parameter,
             observed_at_parameter,
+            false,
         )?;
         Ok((
             format!(
@@ -4141,6 +4254,7 @@ async fn sharing_member_floor_observation(
             .map_err(|_| MembershipError::Incompatible)?,
         query_at_ms: now,
         completed_at_ms,
+        newest_heartbeat_ms: row.newest_heartbeat.ok_or(MembershipError::Incompatible)?,
         membership_generation: row.generation.ok_or(MembershipError::Incompatible)?,
         purpose_master_fingerprint: None,
     }))
@@ -4304,6 +4418,7 @@ pub(crate) fn source_admission_members_for_unit_test(
         membership_log_json: "{\"unit_fixture\":true}".into(),
         query_at_ms: now_ms,
         completed_at_ms: now_ms,
+        newest_heartbeat_ms: now_ms,
         membership_generation: 0,
         purpose_master_fingerprint: None,
     })
@@ -4317,6 +4432,27 @@ pub(crate) fn source_admission_members_with_purpose_for_unit_test(
 ) -> Result<SourceAdmissionMembers, MembershipError> {
     let mut observation = source_admission_members_for_unit_test(local_raft_id, members, now_ms)?;
     observation.purpose_master_fingerprint = Some(master.sharing_purpose_master_fingerprint());
+    Ok(observation)
+}
+
+/// Preserve the actual heartbeat timestamp when a SQLite fixture models a
+/// completed membership observation. This cannot construct serving authority.
+#[cfg(test)]
+pub(crate) fn source_preparation_members_for_unit_test(
+    now_ms: i64,
+    newest_heartbeat_ms: i64,
+    master: &crate::secrets::CredentialKey,
+) -> Result<SourceAdmissionMembers, MembershipError> {
+    if newest_heartbeat_ms > now_ms || newest_heartbeat_ms <= 0 {
+        return Err(MembershipError::Incompatible);
+    }
+    let mut observation = source_admission_members_with_purpose_for_unit_test(
+        1,
+        &BTreeSet::from([1]),
+        now_ms,
+        master,
+    )?;
+    observation.newest_heartbeat_ms = newest_heartbeat_ms;
     Ok(observation)
 }
 
@@ -5282,6 +5418,29 @@ pub enum CacheAdminRevocationCleanupOutcome {
 }
 
 impl ClusterOperationLease {
+    /// Trusted Store projection only. The value can be merely prepared: a
+    /// Store snapshot must still prove the exact committed, unreleased row.
+    /// This identity never proves native closure or grants restart permission.
+    pub(crate) fn adaptive_outage_identity(&self) -> (&str, &str, &str, i64) {
+        (
+            &self.node_id,
+            self.operation,
+            &self.claim_id,
+            self.expires_at_unix_ms,
+        )
+    }
+
+    /// Necessary freshness check for a fenced inventory snapshot. This is not
+    /// commit proof: the Store must still compare the exact durable row and
+    /// the daemon must retain/recheck its original local drain token.
+    pub(crate) fn adaptive_inventory_unix_ms(&self) -> Result<i64, MembershipError> {
+        let now = unix_ms()?;
+        if now <= 0 || now >= self.expires_at_unix_ms {
+            return Err(MembershipError::ClusterOperationPending);
+        }
+        Ok(now)
+    }
+
     /// Bound a process-local admission fence by both the requested operator
     /// window and the already-committed replicated expiry. Time spent waiting
     /// for consensus consumes the lease instead of moving this deadline.
@@ -6687,6 +6846,65 @@ impl MembershipManager {
         self.issue_token_for_role(ttl, ClusterRole::Learner).await
     }
 
+    /// Issued join tokens that are neither used nor past their end, newest
+    /// first, for the settings list. Never the token or its full digest: the
+    /// fingerprint is the digest's first eight hex characters.
+    pub async fn outstanding_join_tokens(
+        &self,
+    ) -> Result<Vec<OutstandingJoinToken>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        Ok(inner
+            .client
+            // authority: an outstanding token is listed only while committed state says it can still admit a node.
+            .query_consistent_map::<OutstandingJoinTokenRow, _>(
+                "outstanding_join_tokens",
+                "SELECT substr(token_hash, 1, 8) AS fingerprint, raft_id, created_at, \
+                        expires_at, role \
+                 FROM cluster_join_tokens \
+                 WHERE state = 'issued' AND expires_at > $1 \
+                 ORDER BY created_at DESC LIMIT 100",
+                params!(now),
+            )
+            .await?
+            .into_iter()
+            .map(|row| OutstandingJoinToken {
+                fingerprint: row.fingerprint,
+                raft_id: row.raft_id,
+                role: ClusterRole::from_stored(row.role.as_deref())
+                    .map(|role| role.as_str().to_owned())
+                    // A role this build cannot read is not shown as a guess.
+                    .unwrap_or_else(|_| "unknown".to_owned()),
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+            })
+            .collect())
+    }
+
+    /// Withdraw one issued, unused join token by fingerprint. A token that a
+    /// node is already redeeming, or that has been used, is not touched: a
+    /// node already joining is removed from the cluster, not by its token.
+    /// `Ok(false)` when no single issued token carries the fingerprint.
+    pub async fn revoke_join_token(&self, fingerprint: &str) -> Result<bool, MembershipError> {
+        if fingerprint.len() != 8 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let inner = self.replicated_inner()?;
+        let fingerprint = fingerprint.to_ascii_lowercase();
+        let deleted = inner
+            .client
+            .execute(
+                "revoke_join_token",
+                "DELETE FROM cluster_join_tokens \
+                 WHERE substr(token_hash, 1, 8) = $1 AND state = 'issued' \
+                   AND (SELECT count(*) FROM cluster_join_tokens \
+                        WHERE substr(token_hash, 1, 8) = $1) = 1",
+                params!(fingerprint),
+            )
+            .await?;
+        Ok(deleted == 1)
+    }
+
     /// Mint a join token bound to `role`.
     ///
     /// The role is written into the issued-token record, and redemption reads
@@ -7514,9 +7732,9 @@ impl MembershipManager {
             .map(|_| ())
     }
 
-    /// Submit a heartbeat without the duplicate gate so the separate-process
-    /// fault harness can prove tombstone SQL is actually exercised.
-    #[cfg(feature = "cluster-validation")]
+    /// Submit a real heartbeat without the duplicate gate for tests that
+    /// order its replicated write against another guarded transaction.
+    #[cfg(any(feature = "cluster-validation", feature = "fixtures"))]
     #[doc(hidden)]
     pub async fn validation_force_heartbeat(&self) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
@@ -12646,6 +12864,49 @@ impl MembershipManager {
         Ok(())
     }
 
+    /// Local advisory signal for Source recovery. A boot-set change only
+    /// schedules work; the existing quorum observations and exact Store
+    /// writes still prove the owner boot and every superseded ingress slot.
+    pub async fn observed_local_ingress_boots(
+        &self,
+    ) -> Result<Vec<(String, String)>, MembershipError> {
+        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        struct BootRow {
+            node_id: String,
+            capability: String,
+        }
+        impl From<&mut Row<'_>> for BootRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    node_id: row.get("node_id"),
+                    capability: row.get("capability"),
+                }
+            }
+        }
+
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        let cutoff = now.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+        let rows: Vec<BootRow> = inner
+            .client
+            .query_map(
+                "observed_local_ingress_boots",
+                "SELECT n.node_id,c.capability
+             FROM cluster_nodes n JOIN cluster_node_capabilities c
+               ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at
+             WHERE n.removed_at IS NULL AND n.last_seen_at>0
+               AND n.last_seen_at BETWEEN $1 AND $2
+               AND c.capability GLOB 'sharing_ingress_boot_v1:*'
+             ORDER BY n.node_id,c.capability",
+                params!(cutoff, now),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.node_id, row.capability))
+            .collect())
+    }
+
     pub async fn sharing_member_floor_ready(
         &self,
         required: SharingMemberFloor,
@@ -14767,6 +15028,37 @@ impl From<&mut Row<'_>> for MaxRaftIdRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
             max_raft_id: row.get("max_raft_id"),
+        }
+    }
+}
+
+/// One issued, unused join token as the settings list shows it. Times are
+/// Unix milliseconds, as everywhere in cluster membership.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutstandingJoinToken {
+    pub fingerprint: String,
+    pub raft_id: i64,
+    pub role: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+struct OutstandingJoinTokenRow {
+    fingerprint: String,
+    raft_id: i64,
+    created_at: i64,
+    expires_at: i64,
+    role: Option<String>,
+}
+
+impl From<&mut Row<'_>> for OutstandingJoinTokenRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            fingerprint: row.get("fingerprint"),
+            raft_id: row.get("raft_id"),
+            created_at: row.get("created_at"),
+            expires_at: row.get("expires_at"),
+            role: row.get("role"),
         }
     }
 }

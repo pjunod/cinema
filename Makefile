@@ -254,6 +254,12 @@ hiqlite-baseline: ## Measure the manual M0 one-voter cost gate on a quiet host
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
 cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
+	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
+	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::writer_plan_contracts:: --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -297,6 +303,18 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::raft_client::tests::a_reconnect_renegotiates_pre_vote \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  transport_status::tests::raft_connection_ledger_counts_a_stream_until_its_last_half_drops \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::raft_client::tests::dropped_healthy_client_is_leased_without_a_new_socket \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::raft_client::tests::parked_connection_whose_socket_ends_exits_and_is_not_leased \
 	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=14 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
 	  --features serde engine::tests::pre_vote_test:: --lib
@@ -1237,7 +1255,7 @@ cluster-harness-check: ## Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: ## Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=79 \
+	PLURX_EXPECT_TEST_COUNT=85 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib
@@ -1537,13 +1555,25 @@ cinema-remote-browser-check: ## Run Cinema browser contracts with provisioned Pl
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: ## Test grouped library rows with the provisioned Playwright browser
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/library-rows.browser.cjs
+
+.PHONY: activity-browser-check
+activity-browser-check: ## Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/activity.browser.cjs
+
+.PHONY: library-channel-stage-browser-check
+library-channel-stage-browser-check: ## Test that a Library channel play keeps a page stage that Smaller returns to, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/library-channel-stage.browser.cjs
 
 .PHONY: subtitle-generation-browser-check
 subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
@@ -1615,6 +1645,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js
 	@node --test tests/web/dv-version-facts.test.js
+	@node --test tests/web/enhancement-status.test.js
 	@node --test tests/web/cinema-remote-controller.test.js
 	@node --test tests/web/cinema-remote-guard.test.js
 	@node --test tests/web/cinema-remote-receiver.test.js
@@ -1647,7 +1678,12 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/media-preparation.test.js
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
+	@node tests/web/marquee.test.js
+	@node tests/web/marquee-contrast.test.js
 	@node tests/web/activity-node-names.test.js
+	@node tests/web/activity-controls.test.js
+	# Activity → Watching: viewer's node → via → worker, and who asked whom.
+	@node --test tests/web/activity-cluster-path.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
 	@node tests/web/activity-starts.test.js
 	# Every child process is listed with its priority class and a stop (P-02 §3.2).
@@ -1656,12 +1692,15 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/analysis-reconciliation.test.js
 	@node --test tests/web/analysis-coverage.test.js
 	@node tests/web/settings-sections.test.js
-	@node --test tests/web/subtitle-generation.test.js tests/web/subtitle-translation.test.js
+	@node --test tests/web/settings-maintenance.test.js
+	@node --test tests/web/subtitle-generation.test.js tests/web/subtitle-translation.test.js tests/web/ai-subtitles.test.js
 	@node --test tests/web/subtitle-text-translation.test.js tests/web/shared-subtitle-captions.test.js
 	@node --test tests/web/caption-controls.test.js
 	# HDR10-E appears only for an accepted current-generation processing report.
 	@node --test tests/web/dv-processing-badge.test.js
 	@node --test tests/web/dv-provenance-rows.test.js
+	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
+	@node --test tests/web/hdr10plus-row.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js
@@ -1679,6 +1718,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# the target a web change reaches for, and the Cluster panel is a web
 	# surface like any other here. Two seconds.
 	@node tests/web/cluster-membership.test.js
+	# Cluster features: the banner, the per-node table and the placement evidence.
+	@node --test tests/web/cluster-features.test.js
 	@node --test tests/web/error-reporter.test.js
 	@node --test tests/playback/current-main-effort-quality.test.js
 	@node --test tests/playback/frame-diagnostics.test.js
@@ -2103,6 +2144,11 @@ android-instrumentation-run: ## Install and run instrumented tests (set PLURX_AN
 .PHONY: android-instrumentation
 android-instrumentation: android-instrumentation-build android-instrumentation-run ## Run UI tests on an explicitly selected disposable device
 
+# The debug build also runs the Google TV feature gate: its merged manifest is
+# the release one plus `debugImplementation` test manifests, so a library that
+# would make Play hide the app from Google TVs fails here, in the lane's fast
+# Android compile, before a release build exists. android-release gates the
+# shipped APK again.
 .PHONY: android
 android: android-image ## Build the Android debug APK for local use (NOT what ships)
 	docker run --rm \
@@ -2110,7 +2156,7 @@ android: android-image ## Build the Android debug APK for local use (NOT what sh
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-docker \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) ./gradlew --no-daemon :app:assembleDebug
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleDebug && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/debug/app-debug.apk'
 	@echo "→ clients/android/app/build/outputs/apk/debug/app-debug.apk"
 
 .PHONY: apk
@@ -2163,7 +2209,7 @@ android-release: android-image ## Build the lineage-signed Android release APK (
 	  -v "$$oldkeystore":/signing/old.jks:ro \
 	  -v "$$lineage":/signing/lineage.bin:ro \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release'
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/release/app-release.apk'
 	@echo "→ clients/android/app/build/outputs/apk/release/app-release.apk"
 
 # Publishing keeps the R8 mapping of every build it serves (plan

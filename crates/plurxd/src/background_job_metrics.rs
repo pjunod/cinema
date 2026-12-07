@@ -62,6 +62,8 @@ fn kind_slot(kind: JobKind) -> usize {
         JobKind::SubtitleTextTranslateArtifact => 20,
         JobKind::FragmentIndexPublish => 21,
         JobKind::DvRefit => 22,
+        JobKind::SplitTrueHdPrepare => 23,
+        JobKind::DvLevelsScan => 24,
     }
 }
 
@@ -122,6 +124,23 @@ static EXECUTION: [Histogram; JOB_METRIC_KINDS.len()] =
 
 pub(super) fn event(kind: JobKind, event: Event) {
     COUNTERS[kind_slot(kind)][event as usize].fetch_add(1, Ordering::Relaxed);
+    // Jobs are claimed from the replicated queue by whichever node is free;
+    // what this node finished or failed is its share of the distribution.
+    let outcome = match event {
+        Event::Published => Some((crate::cluster_features::Reason::Done, "")),
+        Event::ChargedFailure => Some((
+            crate::cluster_features::Reason::Failed,
+            "a claimed background job failed on this node",
+        )),
+        _ => None,
+    };
+    if let Some((reason, detail)) = outcome {
+        crate::cluster_features::record(
+            crate::cluster_features::Feature::JobDistribution,
+            reason,
+            detail,
+        );
+    }
 }
 pub(crate) fn claim_skipped(kind: JobKind, block: ClaimBlock) {
     SKIPPED[kind_slot(kind)][block as usize].fetch_add(1, Ordering::Relaxed);

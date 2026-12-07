@@ -736,6 +736,7 @@ struct PlayerView: View {
     /// remote-control quality change against the initial session open.
     var initialHeight: Int? = nil
     var diagnosticProbesEnabled = false
+    var initialCapabilities: CapabilitySnapshot? = nil
     var returnToChannel: (() -> Void)? = nil
     var onPlayNext: ((PlayContext) -> Void)?
     /// Hands the owning detail screen the last on-screen position immediately.
@@ -748,6 +749,16 @@ struct PlayerView: View {
     @StateObject private var pictureInPicture = PictureInPictureController()
     @StateObject private var lifecycle = PlayerLifecycleCoordinator()
     @State private var showStats = false
+    #if os(tvOS)
+    /// Bottom of the Marquee player header, for its scrim. Unused otherwise.
+    @State private var marqueeHeaderBottom: CGFloat = 0
+    #endif
+    #if os(iOS)
+    /// The pending-enhancement chip's stage popover. Closed with the session
+    /// it described.
+    @State private var enhancementStagesOpen = false
+    @State private var enhancementJob: EnhancementJobRef?
+    #endif
     @State private var statsMode = PlaybackStatsMode.persisted
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
@@ -756,6 +767,7 @@ struct PlayerView: View {
     @State private var pendingMs: Int?
     @State private var controlsVisible = true
     @State private var showingCaptionTools = false
+    @State private var choosingAISpokenLanguage = false
     @State private var pendingCaptionTools = false
     @State private var confirmingCaptionPiP = false
     @State private var confirmingLocalCaptionOutput = false
@@ -851,6 +863,8 @@ struct PlayerView: View {
                             HStack(alignment: .top) {
                                 #if os(iOS)
                                 closeButton
+                                #else
+                                if marqueeChrome { marqueePlaybackHeader }
                                 #endif
                                 Spacer()
                             }
@@ -866,6 +880,13 @@ struct PlayerView: View {
                         }
                         .padding(20)
                         #if os(tvOS)
+                        // Marquee puts the title, pills and playback method
+                        // top-leading, on their own dark scrim.
+                        .background(alignment: .top) {
+                            if marqueeChrome {
+                                MarqueePlayerHeaderScrim(headerBottom: marqueeHeaderBottom)
+                            }
+                        }
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
@@ -990,7 +1011,8 @@ struct PlayerView: View {
                 title: title,
                 selection: selection,
                 initialHeight: initialHeight,
-                diagnosticProbesEnabled: diagnosticProbesEnabled
+                diagnosticProbesEnabled: diagnosticProbesEnabled,
+                initialCapabilities: initialCapabilities
             )
             #endif
             #if os(tvOS)
@@ -1083,6 +1105,12 @@ struct PlayerView: View {
         .onChange(of: remoteTrackMenu) { _, _ in remoteNavigation.contextChanged() }
         .onChange(of: fileId) { _, _ in remoteNavigation.contextChanged(); attachRemotePlayback() }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
+        #if os(iOS)
+        .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
+        .sheet(item: $enhancementJob) { job in
+            EnhancementWorkView(jobId: job.id) { enhancementJob = nil }.environmentObject(model)
+        }
+        #endif
         .onChange(of: controller.isChangingStream) { _, _ in revealControls() }
         // PiP declares its own presentation and its own failures. Neither is
         // this controller's to guess at, so the view hands both over and the
@@ -1889,7 +1917,7 @@ struct PlayerView: View {
 
     private var playbackControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            playbackInfoHeader
+            if !marqueeChrome { playbackInfoHeader }
 
             // `offeredMarker`, not `activeMarker`: a marker the Skip preference
             // is about to take gets no button, so nothing flashes before the
@@ -1974,7 +2002,42 @@ struct PlayerView: View {
             #endif
     }
 
+    /// Marquee places the header top-leading (tv-player.html). Placement only:
+    /// the same title, pills and the method label the controller already holds.
+    private var marqueeChrome: Bool {
+        #if os(tvOS)
+        model.layout == .marquee
+        #else
+        false
+        #endif
+    }
+
     #if os(tvOS)
+    private var marqueePlaybackHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                playbackFacts
+                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
+            }
+            .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        // The scrim's solid band ends just below this edge.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+
     /// Ten-foot header: the title, the show / episode line, and the quality
     /// pills. The synopsis and date line live in the Info panel, not over the
     /// picture.
@@ -2066,11 +2129,78 @@ struct PlayerView: View {
             toneMapPeakNits: status?.toneMapPeakNits,
             toneMapPeakSource: status?.toneMapPeakSource
         )
-        return HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
-            ForEach(badges) { badge in
-                PlayerMetadataBadgeView(badge: badge)
+        let pending = Self.pendingEnhancement(
+            controller.enhancementStatus,
+            effectiveProcessing: controller.effectiveProcessing,
+            activeGeneration: controller.effectiveProcessingGeneration
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
+                ForEach(badges) { badge in
+                    PlayerMetadataBadgeView(badge: badge)
+                }
+                if let pending { pendingEnhancementChip(pending) }
             }
+            #if os(tvOS)
+            // The tvOS remote's focus and input tables are closed, so the chip
+            // is not a control there: the stages open with the Info panel
+            // the viewer already reaches with the remote.
+            if showStats, let pending {
+                EnhancementTimelineView(status: pending, onDarkChrome: true)
+                    .frame(maxWidth: 700, alignment: .leading)
+            }
+            #endif
         }
+    }
+
+    /// The one chip shown while an optional upgrade is pending: "Enhancement ·
+    /// starting | qualifying | preparing". It is gone once the upgrade is
+    /// active (a current `effective_processing`), declined, or from another
+    /// generation; nothing about playback depends on it.
+    static func pendingEnhancement(
+        _ status: EnhancementStatus?,
+        effectiveProcessing: EffectiveProcessingReport?,
+        activeGeneration: String?
+    ) -> EnhancementStatus? {
+        guard effectiveProcessing == nil, let status, status.matches(generation: activeGeneration)
+        else { return nil }
+        return status
+    }
+
+    static func pendingEnhancementBadge(_ status: EnhancementStatus) -> PlayerMetadataBadge {
+        let word = status.chipWord ?? "pending"
+        return PlayerMetadataBadge(
+            kind: .enhancement,
+            tone: .enhancement,
+            mark: "Enhancement · \(word)",
+            accessibilityLabel: "Enhancement \(word)"
+        )
+    }
+
+    @ViewBuilder
+    private func pendingEnhancementChip(_ status: EnhancementStatus) -> some View {
+        let badge = Self.pendingEnhancementBadge(status)
+        #if os(iOS)
+        Button {
+            enhancementStagesOpen.toggle()
+            revealControls()
+        } label: {
+            PlayerMetadataBadgeView(badge: badge)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows the enhancement steps")
+        .popover(isPresented: $enhancementStagesOpen, arrowEdge: .bottom) {
+            EnhancementTimelineView(status: status, openJob: { id in
+                enhancementStagesOpen = false
+                enhancementJob = EnhancementJobRef(id: id)
+            })
+                .padding(16)
+                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .presentationCompactAdaptation(.popover)
+        }
+        #else
+        PlayerMetadataBadgeView(badge: badge)
+        #endif
     }
 
     private var runtimeLabel: String? {
@@ -2199,6 +2329,14 @@ struct PlayerView: View {
             ? "None active"
             : shown.active.map(\.rawValue).joined(separator: " · ")
         return (value, shown.detailLines)
+    }
+
+    /// The "Delivered audio" row: the server's `delivered_audio` for the
+    /// installed session, with its reason as the note; "Unavailable" when the
+    /// server sent none (or none this client can spell).
+    static func deliveredAudioRow(_ audio: DeliveredAudio?) -> (value: String, note: String?, available: Bool) {
+        guard let audio, let value = audio.displayValue else { return ("Unavailable", nil, false) }
+        return (value, dvRowText(audio.reason), true)
     }
 
     /// A server-written row text is shown only when it is a non-blank string of
@@ -2986,6 +3124,38 @@ struct PlayerView: View {
     #endif
 
     private var remoteScope: String { "playback:\(itemId):\(fileId)" }
+    private var aiSubtitleRemoteOptions: [RemoteChoice] {
+        guard controller.progressiveCaptions.selected else { return [] }
+        var choices = [
+            RemoteChoice(id: "ai-earlier", label: "Earlier by 250 ms", selected: false) {
+                controller.progressiveCaptions.subtitleOffsetMs = max(-15_000, controller.progressiveCaptions.subtitleOffsetMs - 250)
+            },
+            RemoteChoice(id: "ai-later", label: "Later by 250 ms", selected: false) {
+                controller.progressiveCaptions.subtitleOffsetMs = min(15_000, controller.progressiveCaptions.subtitleOffsetMs + 250)
+            }
+        ]
+        if controller.progressiveCaptions.aiRoute == "text" {
+            choices.insert(RemoteChoice(id: "ai-audio", label: "Use the audio instead", selected: false) {
+                controller.selectAISubtitles(route: "audio")
+            }, at: 0)
+        }
+        return choices
+    }
+
+    private var aiSubtitleRemoteLanguageChoices: [RemoteChoice] {
+        guard controller.progressiveCaptions.selected, controller.progressiveCaptions.aiRoute != "text" else { return [] }
+        let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false) {
+            choosingAISpokenLanguage.toggle()
+        }
+        guard choosingAISpokenLanguage else { return [change] }
+        return [change] + ["en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh", "ar", "tr"].map { language in
+            RemoteChoice(id: "ai-language-\(language)", label: Self.languageName(language) ?? language, selected: false) {
+                choosingAISpokenLanguage = false
+                controller.selectAISubtitles(route: "audio", language: language)
+            }
+        }
+    }
+
     private func remoteChoices(_ kind: CinemaRemoteTrackKind) -> [RemoteChoice] {
         switch kind {
         case .audio:
@@ -2995,13 +3165,12 @@ struct PlayerView: View {
         case .subtitles:
             return [RemoteChoice(id: "off", label: "Off", selected: controller.captionIntent == .off) { controller.selectSubtitle(nil) }] + controller.subtitles.map { track in
                 RemoteChoice(id: String(track.index), label: Self.subtitleLabel(track), selected: controller.selectedSubtitle == track.index) { controller.selectSubtitle(track.index) }
-            } + [RemoteChoice(id: "progressive", label: "Caption generation and translation", selected: controller.progressiveCaptions.selected) {
-                #if os(tvOS)
-                pendingCaptionTools = true
-                #else
-                showingCaptionTools = true
-                #endif
-            }]
+            } + ((controller.progressiveCaptions.selected || controller.progressiveCaptions.aiOptions?.canStart == true) ? [
+                RemoteChoice(id: "progressive", label: controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles",
+                             selected: controller.progressiveCaptions.selected, detail: controller.progressiveCaptions.aiOptions?.label) {
+                    controller.selectAISubtitles()
+                }
+            ] : []) + aiSubtitleRemoteOptions + aiSubtitleRemoteLanguageChoices
         case .quality:
             return [RemoteChoice(id: "auto", label: "Auto", selected: controller.selectedHeight == nil && !controller.selectedQualityIsOriginal) { controller.selectQuality(nil) },
                     RemoteChoice(id: "original", label: "Original", selected: controller.selectedQualityIsOriginal) { controller.selectOriginalQuality() }] + controller.qualityRungs.map { rung in
@@ -3283,13 +3452,36 @@ struct PlayerView: View {
                 )
             }
         }
-        Button("Caption generation and translation") {
-            #if os(iOS)
-            pendingCaptionTools = true
-            dismissOptionMenu()
-            #else
-            showingCaptionTools = true
-            #endif
+        if controller.progressiveCaptions.selected {
+            ForEach(aiSubtitleRemoteOptions) { choice in
+                Button(choice.label, action: choice.choose)
+            }
+            Button("Wrong language?") { choosingAISpokenLanguage.toggle() }
+            if choosingAISpokenLanguage {
+                ForEach(["en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh", "ar", "tr"], id: \.self) { language in
+                    Button(Self.languageName(language) ?? language) {
+                        choosingAISpokenLanguage = false
+                        controller.selectAISubtitles(route: "audio", language: language)
+                        revealControls()
+                    }
+                }
+            }
+        }
+        if controller.progressiveCaptions.selected || controller.progressiveCaptions.aiOptions?.canStart == true {
+            Button {
+                controller.selectAISubtitles()
+                #if os(iOS)
+                dismissOptionMenu()
+                #endif
+                revealControls()
+            } label: {
+                VStack(alignment: .leading) {
+                    Text(controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles")
+                    if let detail = controller.progressiveCaptions.aiOptions?.label {
+                        Text(detail).font(.caption)
+                    }
+                }
+            }
         }
     }
 
@@ -3354,6 +3546,7 @@ struct PlayerView: View {
     }
 
     static func subtitleLabel(_ track: SubtitleTrack) -> String {
+        if track.ai == true { return (languageName(track.language) ?? "English") + " · AI" }
         var parts = [track.title, languageName(track.language), track.codec.uppercased()]
             .compactMap { $0 }
         if track.forced { parts.append("Forced") }
@@ -3549,12 +3742,15 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("aspect_comparison", "Aspect comparison", "NOW DECODING", [.details, .debug]),
     .init("stream_format", "Stream format", "NOW DECODING", [.standard, .details, .debug], always: true),
     .init("device_audio", "Device audio output", "NOW DECODING", [.standard, .details, .debug], always: true),
+    .init("delivered_audio", "Delivered audio", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dynamic_range", "Dynamic range", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("enhancement", "Enhancement", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dv_metadata", "Dolby Vision metadata", "NOW DECODING", [.details, .debug], placement: .notes,
           subRows: ["In the file", "Applied by Cinema", "Left for the display"]),
     .init("display_target", "Display target", "NOW DECODING", [.details, .debug], placement: .notes,
           subRows: ["Reported peak", "Mapped for", "Title peak"]),
+    .init("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", [.details, .debug], placement: .notes,
+          subRows: ["Delivered", "For the display"]),
     .init("dv_refit", "F+ curves", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("decode_audio", "Stream audio track", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("player_state", "Player state", "NOW DECODING", [.mini, .standard, .details, .debug]),
@@ -3741,8 +3937,13 @@ struct PlaybackStatsView: View {
         case "stream_frame":
             return ContractFieldValue(value: "Unavailable", tone: .muted,
                 note: "No verified encoded output dimensions")
-        case "stream_format", "device_audio":
+        case "stream_format":
             return ContractFieldValue(value: "Not reported", tone: .muted)
+        case "device_audio":
+            return ContractFieldValue(value: AudioRouteFacts.current().displayText)
+        case "delivered_audio":
+            let row = PlayerView.deliveredAudioRow(controller.deliveredAudio)
+            return ContractFieldValue(value: row.value, tone: row.available ? .neutral : .muted, note: row.note)
         case "dynamic_range":
             guard let range = PlayerView.dynamicRangeSummary(
                 source: source,
@@ -3769,11 +3970,16 @@ struct PlaybackStatsView: View {
                 delivered: controller.deliveredRange)
             guard let row = id == "dv_metadata" ? rows.metadata : rows.target else { return nil }
             return ContractFieldValue(value: row.value, note: row.note)
+        case "hdr10plus_metadata":
+            guard let rows = controller.hdr10PlusRows,
+                  let row = PlayerView.dvRow("hdr10plus_metadata", value: rows.delivered?.text, texts: rows.texts)
+            else { return nil }
+            return ContractFieldValue(value: row.value, note: row.note)
         case "dv_refit":
             guard let status, status.id == controller.currentSessionId else { return nil }
             return status.dolbyVisionRefit?.label.map { ContractFieldValue(value: $0) }
         case "decode_audio":
-            return nil
+            return controller.selectedSplitAudioRendition.map { ContractFieldValue(value: $0) }
         case "source_read":
             return ContractFieldValue(value: "Unavailable", tone: .muted)
         case "server_ready":

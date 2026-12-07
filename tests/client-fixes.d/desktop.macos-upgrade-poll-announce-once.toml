@@ -1,0 +1,19 @@
+# PR #2239: the upgrade poll announces a failure once instead of re-presenting
+# the window (and taking focus) every cycle, and once more for a new transaction.
+[[fixes]]
+id = "desktop.macos-upgrade-poll-no-repeat-window"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "let changed = snapshot.update?.state != update.state"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testPollingAnUnchangedFailureDoesNotRepresentTheWindow"
+
+[[fixes]]
+id = "desktop.macos-upgrade-poll-announce-per-transaction"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "|| snapshot.update?.transactionId != update.transactionId"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testPolledFailureIsShownOnEachTransitionAndEachTransaction"

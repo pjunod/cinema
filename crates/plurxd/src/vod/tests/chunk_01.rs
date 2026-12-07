@@ -574,6 +574,7 @@ fn request(playback_id: &str, start_seconds: f64) -> SessionRequest {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -689,6 +690,34 @@ fn local_serve(base: PathBuf, store: Arc<dyn Store>) -> Arc<VodServe> {
     VodServe::new_cluster(base, store, "test-local".into(), cache, None, None)
 }
 
+/// [`local_serve`] owning the node resource runtime a production `VodServe`
+/// is built with, and the global playback budget the daemon registers over
+/// its renditions. Finite VOD on Linux builds every rendition through the
+/// runtime and reserves its quota from the budget; keep the returned fixture
+/// alive for as long as the serve is used.
+async fn local_serve_with_runtime(
+    base: PathBuf,
+    store: Arc<dyn Store>,
+) -> (Arc<VodServe>, Option<crate::test_runtime::RealRuntime>) {
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let cache = base.join("cluster-index");
+    let runtime_cache = cache.parent().unwrap_or(cache.as_path()).to_owned();
+    let serve = VodServe::new_cluster_with_runtime(
+        base.clone(),
+        runtime_cache,
+        Arc::clone(&store),
+        "test-local".into(),
+        cache,
+        None,
+        None,
+        runtime.as_ref().map(crate::test_runtime::RealRuntime::handle),
+    );
+    if let Some(runtime) = &runtime {
+        serve.register_playback_cache(&runtime.playback_budget(store, vec![base]));
+    }
+    (serve, runtime)
+}
+
 #[tokio::test]
 async fn hevc_vod_checks_proof_before_reusing_a_cached_rendition() {
     let file = fixture_file();
@@ -777,6 +806,14 @@ async fn serve_on_file(base: &Path, file: MediaFile) -> (Arc<VodServe>, MediaFil
 pub(super) fn bare_serve(base: &Path) -> Arc<VodServe> {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     local_serve(base.to_path_buf(), store)
+}
+
+/// [`bare_serve`] with its node resource runtime; see [`local_serve_with_runtime`].
+pub(super) async fn bare_serve_with_runtime(
+    base: &Path,
+) -> (Arc<VodServe>, Option<crate::test_runtime::RealRuntime>) {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    local_serve_with_runtime(base.to_path_buf(), store).await
 }
 
 async fn activate_control_route(store: &SqliteStore, session_id: &str, generation: &str) {
@@ -887,18 +924,24 @@ async fn insert_control_session(
     serve.shared.sessions.lock().await.insert(
         session_id.to_owned(),
         Session {
+            original_subtitle_catalog: true,
+            adopted_reader: None,
             requested_audio_index: None,
             vod_copy_layout: None,
             encoded_projection: None,
             children: Vec::new(),
-                root_admission: None,
-                processed_reuse_scope: None,
-                processed_reuse_seed: None,
+            parked_children: Vec::new(),
+            #[cfg(target_os = "linux")]
+            succession: None,
+            root_admission: None,
+            processed_reuse_scope: None,
+            processed_reuse_seed: None,
             preferred_start_ms: None,
             passive_grant: None,
             rendition: Some(rendition),
             retained_output: None,
             rendition_key,
+            client: None,
             file,
             playback_id: "vod-control".into(),
             user_name: "paul".into(),
@@ -915,10 +958,15 @@ async fn insert_control_session(
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations: Vec::new(),
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
             prepared_incarnation: None,
+            #[cfg(target_os = "linux")]
+            finite_session_slot: None,
+            #[cfg(target_os = "linux")]
+            finite_control_slot: None,
             terminal_cleanup: None,
             tombstone: None,
         },
@@ -1023,18 +1071,24 @@ async fn insert_terminal_session(
     serve.shared.sessions.lock().await.insert(
         session_id.to_owned(),
         Session {
+            original_subtitle_catalog: true,
+            adopted_reader: None,
             requested_audio_index: None,
             vod_copy_layout: None,
             encoded_projection: None,
             children: Vec::new(),
-                root_admission: None,
-                processed_reuse_scope: None,
-                processed_reuse_seed: None,
+            parked_children: Vec::new(),
+            #[cfg(target_os = "linux")]
+            succession: None,
+            root_admission: None,
+            processed_reuse_scope: None,
+            processed_reuse_seed: None,
             preferred_start_ms: None,
             passive_grant: None,
             rendition: None,
             retained_output: None,
             rendition_key,
+            client: None,
             file,
             playback_id: "vod-terminal".into(),
             user_name: "paul".into(),
@@ -1051,10 +1105,15 @@ async fn insert_terminal_session(
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations: Vec::new(),
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
             prepared_incarnation: None,
+            #[cfg(target_os = "linux")]
+            finite_session_slot: None,
+            #[cfg(target_os = "linux")]
+            finite_control_slot: None,
             terminal_cleanup: Some(cleanup),
             tombstone: Some(Terminal::Deleted),
         },
@@ -1124,6 +1183,7 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
             source_object_version: None,
             cluster_cache_key: None,
             copy_index_init_contract: None,
+            split_video_index_artifact: None,
             encoding: None,
         },
         source: None,
@@ -1138,11 +1198,12 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
         completed_cache_budget: 50 << 30,
         materialize_budget: Duration::from_secs(30),
         source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
+        build_settings: None,
         manifest: Mutex::new(Manifest::new(plan.clone())),
         output_measurement: StdMutex::new(PublishedOutputMeasurement::default()),
         private_storage: None,
-            copy_preparation: StdMutex::new(None),
-            resume_preparation: StdMutex::new(None),
+        copy_preparation: StdMutex::new(None),
+        resume_preparation: StdMutex::new(None),
         preparation_epoch: AtomicU64::new(0),
         retained_offer: StdMutex::new(None),
         cancelled_preparation_epoch: AtomicU64::new(0),
@@ -1151,7 +1212,7 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
         slot: Arc::new(ProducerSlot::new()),
         source_owners: SourceRenditionOwners::default(),
         retained_admission: crate::vodencode::RetainedEncodeAdmission::default(),
-        readers: Mutex::new(HashMap::new()),
+        readers: Mutex::new(ReaderTable::legacy()),
         publication_serial: AtomicU64::new(0),
         publication_versions: StdMutex::new(vec![None; plan_len]),
         marker_prewarm_dispatch: StdMutex::new(None),
@@ -1173,8 +1234,14 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
         permit_wait_logged: AtomicBool::new(false),
         handoff: StdMutex::new(None),
         handoff_expiry_armed: AtomicBool::new(false),
-        demand_since: StdMutex::new(HashMap::new()),
+        demand_since: StdMutex::new(DemandTable::legacy()),
         fragment_received: StdMutex::new(None),
+        #[cfg(target_os = "linux")]
+        finite_metadata_lease: None,
+        #[cfg(target_os = "linux")]
+        finite_client_lease: None,
+        #[cfg(target_os = "linux")]
+        processed_owner_release: std::sync::OnceLock::new(),
     })
 }
 
@@ -2420,9 +2487,12 @@ async fn create(
 }
 
 async fn fetch(serve: &Arc<VodServe>, session: &str, name: &str) -> SegmentReady {
-    // A blocking GET may answer a typed Pending under a slow generation;
-    // that is the protocol working, so retry the way a client would.
-    for _ in 0..20 {
+    // A blocking GET may answer a typed Pending under a slow generation or
+    // while a successor generation replaces its producer; that is the
+    // protocol working, so retry the way a client would, for one producer
+    // deadline.
+    let retry_until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < retry_until {
         match serve.segment(session, name).await {
             Some(VodPublication {
                 result: Ok(Some(ready)),
@@ -2461,11 +2531,16 @@ fn describe(answer: Option<VodPublication<Option<SegmentReady>>>) -> String {
 }
 
 async fn read_ready(ready: SegmentReady) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    let mut file = ready.file;
-    file.read_to_end(&mut bytes).await.expect("read segment");
-    bytes
+    let mut ready = ready;
+    let bytes = ready
+        .file
+        .read_all_bounded(
+            ready.len,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .expect("read segment");
+    bytes.to_vec()
 }
 
 async fn plan_len(serve: &Arc<VodServe>, session: &str) -> usize {
@@ -2789,4 +2864,464 @@ fn a_line_logged_by_a_vod_child_keeps_the_vodserve_target() {
         })
         .expect("the failed discovery is logged");
     assert_eq!(refused.target, "plurxd::vodserve");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ordinary_cold_hardware_admission_is_owned_by_the_first_original_reader() {
+    use plurx_core::store::SettingsStore as _;
+
+    let base = crate::test_tempdir().expect("hardware build fixture");
+    let (file, mut encoding) = encoded_fixture(base.path()).await;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("capacity policy"));
+    store
+        .put_setting(plurx_core::store::keys::MAX_HW_SESSIONS, "1")
+        .await
+        .expect("one hardware slot");
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "64")
+        .await
+        .expect("CPU budget");
+    let hardware = Arc::get_mut(&mut encoding).expect("new frozen recipe");
+    hardware.plan = encoded_plan(
+        &file,
+        &hardware.options,
+        plurx_core::transcode::Encoder::Qsv,
+    );
+    hardware.resources = crate::admission::TranscodeResourceEstimate::of(
+        &hardware.plan,
+        &crate::admission::Workload::of(&file, hardware.options.target_height),
+    );
+    assert!(hardware.resources.hardware_slot);
+    hardware.store = Arc::clone(&store) as Arc<dyn Store>;
+    let serve = local_serve(base.path().join("hardware-start"), store);
+    let _driver_control = serve.control_driver_for_test(&encoding);
+    let active = encoding
+        .admissions
+        .try_admit_bundle(1, 64, &encoding.resources, crate::admission::Priority::Live)
+        .expect("another producer owns the actual hardware slot");
+    let mut recipe = synthetic_rendition(base.path()).await.recipe.clone();
+    recipe.source_object_version = Some(encoding.source_object_version.clone());
+    recipe.file = file.clone();
+    recipe.encoding = Some(Arc::clone(&encoding));
+    let identity = SourceIdentity::new(file.size as u64, file.mtime, "hardware-first-fixture");
+    let settings_value = settings();
+    let clock = Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(false));
+    let build = |key: &'static str, recipe| {
+        let allowance = Duration::from_secs(10);
+        let proof = clock
+            .capture_continuous()
+            .expect("initial local capture")
+            .deadline_after(allowance)
+            .expect("initial continuous allowance");
+        serve.shared.attach_rendition_with_storage(
+            key,
+            &identity,
+            None,
+            recipe,
+            file.duration_ms.expect("fixture duration"),
+            &settings_value,
+            None,
+            None,
+            Some(
+                InitialHardwareStart::with_continuous(
+                    tokio::time::Instant::now() + allowance,
+                    proof,
+                    false,
+                )
+                .expect("initial hardware gate"),
+            ),
+            super::shared::AttachmentPurpose::Playback,
+            crate::vodencode::FiniteAdmissionRequest {
+                priority: crate::admission::Priority::Live,
+                prepared: None,
+                start_seconds: 0.0,
+                #[cfg(target_os = "linux")]
+                successor: None,
+            },
+        )
+    };
+    let refused = match build("busy-cold", recipe.clone()).await {
+        Err(error) => error,
+        Ok(_) => panic!("occupied hardware recipe must refuse before build"),
+    };
+    assert!(crate::transcode::is_initial_hardware_capacity_error(
+        &refused
+    ));
+    assert!(!serve.shared.base.join("busy-cold").exists());
+    assert!(!serve
+        .shared
+        .renditions
+        .lock()
+        .await
+        .contains_key("busy-cold"));
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 1);
+    drop(active);
+
+    let background = encoding
+        .admissions
+        .try_admit_bundle(
+            1,
+            64,
+            &crate::admission::TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: 64,
+                decoder_threads: None,
+            },
+            crate::admission::Priority::Background,
+        )
+        .expect("index work holds the idle CPU budget");
+    let (attachment, ()) = tokio::join!(build("background-yield", recipe.clone()), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !encoding.admissions.live_capacity_is_waiting() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the live wait is visible to index work");
+        assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+        drop(background);
+    });
+    let attachment = attachment
+        .expect("background work yielded")
+        .expect("cold rendition");
+    assert!(attachment.initial_hardware.is_some());
+    assert!(!encoding.admissions.live_is_waiting());
+    drop(attachment);
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+
+    let mut attachment = build("accepted-cold", recipe.clone())
+        .await
+        .expect("actual key owner can admit")
+        .expect("cold rendition plan");
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 1);
+    let mut original = Reader::new(0);
+    original.initial_hardware = Some((
+        0,
+        attachment.initial_hardware.take().expect("original permit"),
+    ));
+    let rendition = Arc::clone(&attachment.rendition);
+    assert!(rendition
+        .readers
+        .lock()
+        .await
+        .insert("reader".to_owned(), original)
+        .is_none());
+    drop(attachment);
+    let existing = build("accepted-cold", recipe.clone())
+        .await
+        .expect("same rendition")
+        .expect("shared attachment");
+    assert!(Arc::ptr_eq(&existing.rendition, &rendition));
+    assert!(
+        existing.initial_hardware.is_none(),
+        "a shared viewer must not readmit"
+    );
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 1);
+    drop(existing);
+    // Replace the actual reader with the same key, without ever kicking the
+    // driver. The new reader must never inherit the original slot.
+    drop(
+        rendition
+            .readers
+            .lock()
+            .await
+            .insert("reader".to_owned(), Reader::new(0)),
+    );
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+    drop(rendition.readers.lock().await.remove("reader"));
+
+    let mut idle = build("idle-cold", recipe.clone())
+        .await
+        .expect("idle fixture build")
+        .expect("cold rendition plan");
+    let mut missed = Reader::new(1);
+    missed.initial_hardware = Some((0, idle.initial_hardware.take().expect("idle permit")));
+    missed.authority_only = true;
+    let rendition = Arc::clone(&idle.rendition);
+    assert!(rendition
+        .readers
+        .lock()
+        .await
+        .insert("paused".to_owned(), missed)
+        .is_none());
+    drop(idle);
+    super::driver::driver_pass(&serve.shared, &rendition).await;
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+
+    let abandoned = build("abandoned-cold", recipe.clone())
+        .await
+        .expect("prepare cancellation fixture")
+        .expect("cold rendition plan");
+    assert!(abandoned.initial_hardware.is_some());
+    drop(abandoned);
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+
+    let mut replaced = build("replaced-after-handoff", recipe.clone())
+        .await
+        .expect("build the original reader's rendition")
+        .expect("cold rendition plan");
+    let rendition = Arc::clone(&replaced.rendition);
+    let mut original = Reader::new(0);
+    original.initial_hardware = Some((0, replaced.initial_hardware.take().expect("first flight")));
+    let (entry, permit) = {
+        let mut readers = rendition.readers.lock().await;
+        assert!(readers
+            .insert("replaced-reader".to_owned(), original)
+            .is_none());
+        let (entry, permit) = readers
+            .take_initial_hardware()
+            .expect("actual driver handoff");
+        assert!(entry.reader_is_current(&readers));
+        assert!(readers
+            .insert("replaced-reader".to_owned(), Reader::new(0))
+            .is_some());
+        assert!(readers
+            .insert("shared-viewer".to_owned(), Reader::new(0))
+            .is_none());
+        assert!(!entry.reader_is_current(&readers));
+        (entry, permit)
+    };
+    drop(replaced);
+    spawn_generation(&serve.shared, &rendition, 0, Some(permit), Some(&entry)).await;
+    assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
+    assert!(
+        rendition.failure().is_none(),
+        "other readers retain ordinary service"
+    );
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+    drop(
+        encoding
+            .try_permit()
+            .await
+            .expect("ordinary admission still available"),
+    );
+
+    let mut expired = build("expired-cold", recipe)
+        .await
+        .expect("build the exact first flight")
+        .expect("cold rendition plan");
+    let mut permit = expired.initial_hardware.take().expect("original permit");
+    // Keep the scheduling instant live while BOOTTIME expires, as it can
+    // when the machine suspends. The real driver must never readmit or spawn.
+    permit.start.continuous = clock
+        .capture_continuous()
+        .expect("entry capture")
+        .deadline_after(Duration::from_millis(50))
+        .expect("entry allowance");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(tokio::time::Instant::now() < permit.start.deadline());
+    assert!(!permit.start.entry_is_live());
+    let mut reader = Reader::new(0);
+    reader.initial_hardware = Some((0, permit));
+    let rendition = Arc::clone(&expired.rendition);
+    assert!(rendition
+        .readers
+        .lock()
+        .await
+        .insert("expired-reader".to_owned(), reader)
+        .is_none());
+    drop(expired);
+    super::driver::driver_pass(&serve.shared, &rendition).await;
+    assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
+    assert_eq!(
+        rendition
+            .failure()
+            .expect("terminal initial start")
+            .decision,
+        crate::playback_control::ProducerDecisionReason::StartupDeadline
+    );
+    assert_eq!(encoding.admissions.snapshot().hardware_used, 0);
+}
+
+/// This is compatibility admission before native entry. A requested hardware
+/// encoder is not evidence of an available device, and no producer is started.
+#[tokio::test]
+async fn continuous_group_automatic_ignores_zero_rollback_cache_but_preserves_zero_limits() {
+    use plurx_core::resource_settings::{CapacityUpdate, LimitChoice, ReadState};
+    use plurx_core::store::SettingsStore as _;
+
+    let base = crate::test_tempdir().expect("continuous settings fixture");
+    let (file, mut encoding) = encoded_fixture(base.path()).await;
+    let sqlite = Arc::new(SqliteStore::open_in_memory().expect("actual capacity Store"));
+    for key in [
+        plurx_core::store::keys::MAX_HW_SESSIONS,
+        plurx_core::store::keys::SW_POOL_THREADS,
+    ] {
+        sqlite
+            .put_setting(key, "0")
+            .await
+            .expect("legacy zero cache");
+    }
+    let frozen = Arc::get_mut(&mut encoding).expect("unshared frozen request");
+    frozen.plan = encoded_plan(&file, &frozen.options, plurx_core::transcode::Encoder::Qsv);
+    frozen.resources = crate::admission::TranscodeResourceEstimate::of(
+        &frozen.plan,
+        &crate::admission::Workload::of(&file, frozen.options.target_height),
+    );
+    assert!(
+        frozen.resources.hardware_slot,
+        "request needs compatibility slot"
+    );
+    frozen.store = Arc::clone(&sqlite) as Arc<dyn Store>;
+    let mut rendition = synthetic_rendition(base.path()).await;
+    let unpublished = Arc::get_mut(&mut rendition).expect("unpublished original rendition");
+    unpublished.recipe.file = file;
+    unpublished.recipe.encoding = Some(Arc::clone(&encoding));
+    let serve = local_serve(
+        base.path().join("continuous-group"),
+        Arc::clone(&sqlite) as Arc<dyn Store>,
+    );
+    let _build_gate = serve
+        .shared
+        .rendition_build_gate(&rendition.key)
+        .expect("running rendition gate directory")
+        .lock_owned()
+        .await;
+    assert!(serve
+        .shared
+        .renditions
+        .lock()
+        .await
+        .insert(rendition.key.clone(), Arc::clone(&rendition))
+        .is_none());
+    let media = [rendition];
+    let baseline = encoding.admissions.snapshot();
+    let snapshot = sqlite
+        .resource_capacity_snapshot()
+        .await
+        .expect("coherent legacy snapshot")
+        .expect("installed capacity schema");
+    assert_eq!(
+        plurx_core::resource_settings::ResourceSettings::from_snapshot(&snapshot.values)
+            .hardware_sessions
+            .state,
+        ReadState::LegacyAmbiguous
+    );
+    assert!(
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+            .await
+            .is_err(),
+        "legacy hardware zero remains disabled"
+    );
+
+    assert!(sqlite
+        .put_resource_capacity(&CapacityUpdate {
+            expected_revision: snapshot.revision,
+            hardware_sessions: Some(LimitChoice::Explicit { value: 0 }),
+            software_pool_threads: Some(LimitChoice::Explicit { value: 0 }),
+        })
+        .await
+        .expect("typed explicit zero"));
+    assert!(
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+            .await
+            .is_err(),
+        "explicit hardware zero remains disabled"
+    );
+
+    let explicit = sqlite
+        .resource_capacity_snapshot()
+        .await
+        .expect("explicit snapshot")
+        .expect("installed capacity schema");
+    assert!(sqlite
+        .put_resource_capacity(&CapacityUpdate {
+            expected_revision: explicit.revision,
+            hardware_sessions: Some(LimitChoice::Automatic),
+            software_pool_threads: Some(LimitChoice::Automatic),
+        })
+        .await
+        .expect("explicit Automatic selection"));
+    let automatic = sqlite
+        .resource_capacity_snapshot()
+        .await
+        .expect("Automatic snapshot")
+        .expect("installed capacity schema");
+    for key in [
+        plurx_core::store::keys::MAX_HW_SESSIONS,
+        plurx_core::store::keys::SW_POOL_THREADS,
+    ] {
+        assert_eq!(
+            automatic.values.get(key).map(String::as_str),
+            Some("0"),
+            "Automatic preserves the original conservative rollback cache"
+        );
+    }
+    assert_eq!(
+        plurx_core::resource_settings::admission_pair(sqlite.as_ref())
+            .await
+            .expect("actual coherent effective Automatic pair"),
+        (None, None),
+        "both Automatic policies ignore their original zero rollback caches"
+    );
+    let permits =
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+            .await
+            .expect("verified Automatic ignores both zero rollback caches");
+    assert_eq!(permits.len(), 1);
+    assert_eq!(
+        encoding.admissions.snapshot().hardware_used,
+        baseline.hardware_used + 1
+    );
+    drop(permits);
+    assert_eq!(
+        encoding.admissions.snapshot().hardware_used,
+        baseline.hardware_used
+    );
+    assert_eq!(
+        encoding.admissions.snapshot().software_used,
+        baseline.software_used
+    );
+
+    let before_zero = sqlite
+        .resource_capacity_snapshot()
+        .await
+        .expect("current revision")
+        .expect("installed capacity schema");
+    assert!(sqlite
+        .put_resource_capacity(&CapacityUpdate {
+            expected_revision: before_zero.revision,
+            hardware_sessions: None,
+            software_pool_threads: Some(LimitChoice::Explicit { value: 0 }),
+        })
+        .await
+        .expect("explicit serialized software policy"));
+    let incumbent_weight = encoding.resources().cpu_threads;
+    assert!(
+        incumbent_weight > 0,
+        "actual resolved software-decode/filter demand"
+    );
+    let incumbent = encoding
+        .admissions
+        .try_admit_software(0, incumbent_weight, crate::admission::Priority::Live)
+        .expect("actual incumbent software permit");
+    assert!(
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+            .await
+            .is_err(),
+        "explicit software zero cannot admit a family beside the incumbent"
+    );
+    drop(incumbent);
+    assert_eq!(encoding.admissions.snapshot(), baseline);
+    let permits =
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+            .await
+            .expect("software zero permits the original idle-pool family");
+    assert!(
+        encoding
+            .admissions
+            .try_admit_software(usize::MAX, 1, crate::admission::Priority::Speculative)
+            .is_none(),
+        "the actual exclusive zero-budget family blocks another software claimant"
+    );
+    drop(permits);
+    assert_eq!(
+        encoding.admissions.snapshot().hardware_used,
+        baseline.hardware_used
+    );
+    assert_eq!(
+        encoding.admissions.snapshot().software_used,
+        baseline.software_used
+    );
 }

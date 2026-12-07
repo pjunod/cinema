@@ -18,6 +18,19 @@ struct Artifact {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct M7EncoderManifest {
+    cli: Artifact,
+    libraries: Vec<Artifact>,
+}
+
+#[derive(Clone)]
+struct M7EncoderArtifacts {
+    cli: (PathBuf, String),
+    libraries: Vec<(PathBuf, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     schema: u32,
     graph: String,
@@ -27,11 +40,14 @@ struct Manifest {
     parser_sha256: String,
     source_sha256: String,
     environment: BTreeMap<String, String>,
+    m7_encoder: Option<M7EncoderManifest>,
 }
 #[derive(Clone)]
 pub(crate) struct ToolSet {
     pub(crate) renderer: PathBuf,
     pub(crate) scanner: PathBuf,
+    muxer: Option<(PathBuf, String)>,
+    m7_encoder: Option<M7EncoderArtifacts>,
     pub(crate) renderer_env: Vec<(String, std::ffi::OsString)>,
     pub(crate) identity: DvBackendIdentity,
     /// The scanner executable's own digest. It is statically linked, so this
@@ -49,19 +65,54 @@ pub(crate) struct ToolSet {
 /// run prints; [`REFIT_MODE_SOURCES`] makes a change to them fail a test
 /// until it is bumped and re-pinned.
 pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
-/// sha256 of `refit_mode.h` followed by `refit_compose.h`, as
-/// [`REFIT_MODE_VERSION`] was last reviewed against. v3: the mapping
-/// cross-check accumulates libdovi's delta-coded pivots (multi-pivot titles
-/// were refused before). The diagnostic-only
-/// TopLeft export addition preserves the v2 statistics, samples and pooling;
-/// its independent representation has its own version in `refit_topleft.h`.
+/// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
+/// `refit_mode.h` followed by `refit_compose.h`. The v3 mapping cross-check
+/// accumulates libdovi's delta-coded pivots so it can handle multi-pivot titles.
+/// The diagnostic TopLeft export and M7 sample modes preserve the v2
+/// statistics and pooling.
+/// Their representations are versioned in `refit_topleft.h` and `m7_sample_v1.h`.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "310e490a68f0c80b3219e3d56a8c3de56b149ebcbc483ac91b88a917e20bc03b";
+    "f18bb061740d61d0c704eb102e70f63b0f7d84baaeb41de08a6ba88b9b40a449";
+
+/// The version of the picture a FEL qualification measures: the
+/// `pq-bilinear` reconstruction `segment_decode_render` exports and the
+/// absolute-light conversion the measurement reads it through. Stored FEL
+/// verdicts are keyed to it (with the recipe and encoder class), not to the
+/// whole helper bundle, so an M7, refit or title-scanner change, or a rebuild
+/// that renders the same bytes, keeps every title's verdict. Bump it only
+/// when what the reconstruction exports changes; [`FEL_RECONSTRUCTION_SOURCES`]
+/// makes any change to its sources fail a test until someone decides which.
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v1";
+
+/// The reviewed FEL reconstruction's identity, whichever bundle carries it:
+/// what a reader with no captured tool set (the Picture row) keys a stored
+/// verdict lookup with.
+pub(crate) fn fel_reconstruction_identity() -> String {
+    hash(
+        format!("plurx-dv-fel-reconstruction-identity-v1\0{FEL_RECONSTRUCTION_VERSION}").as_bytes(),
+    )
+}
+/// Source hash reviewed for [`FEL_RECONSTRUCTION_VERSION`], over
+/// `fel_renderer.h`, `fel_compose.h`, `nlq_clipping.h`, `dv_metadata.h`,
+/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h` and
+/// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
+/// `Dockerfile` (the parser the renderer links) and
+/// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
+/// `pq-bilinear` bytes is re-pinned without a bump.
+#[cfg(test)]
+pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
+    "da03bf112ae68ee8d5b4aeffa65d92a07f0c339d6d1d1e144674e3c96f3ba53a";
 
 /// Advance with each new title scanner release. All eligible workers must
-/// have the store guard before the first advance.
-pub(crate) const TITLE_SCANNER_GENERATION: i64 = 1;
+/// have the store guard before the first advance. At one generation the
+/// store keeps a title on the digest that bound it, so a scanner whose
+/// sources change without an advance strands every title still bound to the
+/// old digest: no current worker may rebind it, and the scan queued for it
+/// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
+/// holds one reviewed source hash per generation, so re-pinning the sources
+/// forces the advance.
+pub(crate) const TITLE_SCANNER_GENERATION: i64 = 3;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -72,23 +123,40 @@ pub(crate) const TITLE_SCANNER_GENERATION: i64 = 1;
 ///
 /// An entry holds only while every title its scanner accepted is accepted
 /// here with the same aggregate.
-/// [`TITLE_SCANNER_SOURCES`] makes any change to the scanner's sources fail
-/// a test until this list is reviewed against it.
+/// [`TITLE_SCANNER_SOURCE_HISTORY`] makes any change to the scanner's
+/// sources fail a test until this list is reviewed against it.
 pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
-    // The scanner on main through d33e7975a (scan_title.c last changed in
-    // 247f43a90). Its successor adds the untagged-Matroska Segment endpoint,
-    // reached only where this one refused "independent complete
-    // selected-video endpoint unavailable"; with a declared endpoint it reads
-    // only the selected video, exactly as before.
-    "5e4c9012fec9fd3087d0cf62ac7819fda7b86f57cb4d21de9f3045c153306953",
+    // Empty from generation 3. Every earlier scanner linked the upstream
+    // libdovi; generation 3 links the vendored parser (PLURX-PATCH 1-6), which
+    // reads RPUs upstream refused (unknown CM4+ levels, out-of-range values)
+    // and refuses some it accepted (patch 5's mixed mapping_idc). Those change
+    // a title's valid and invalid L1 counts, its peak and its mastering
+    // observations, and carry-forward cannot tell which aggregates they
+    // touched, so every title is read once more by the new scanner.
 ];
-/// sha256 of `scan_title.c`, `movie_source_io.h`, `title_constants.h`,
+/// One sha256 per generation, oldest first, of the scanner's whole input:
+/// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
+/// `coded_au.h`, `m7_limits.h`, `movie_source_io.h`, `title_constants.h`),
 /// `build.sh` (its flags) and `build-dependencies.sh` (the FFmpeg and libdovi
-/// it links statically) concatenated, as [`TITLE_SCANNER_PREDECESSORS`] was
-/// last reviewed against.
+/// it links statically), concatenated in that order. From generation 3 the
+/// `PLURX_DV_DEPENDENCY_INPUTS` line of `Dockerfile` follows them: it is the
+/// identity of the vendored parser libdovi is built from, which a contract
+/// keeps in step with `vendor/`, so a parser patch fails this pin too. The last entry is the
+/// current tree, and [`TITLE_SCANNER_PREDECESSORS`] was last reviewed against
+/// it. Append an entry and advance [`TITLE_SCANNER_GENERATION`] together;
+/// never replace one.
 #[cfg(test)]
-pub(crate) const TITLE_SCANNER_SOURCES: &str =
-    "f0ac3422c74a4ef433719d88a046c36d8a71856890afb33085684a66cd2f34fa";
+pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
+    // Generation 1, bound by the scanner guard (#2002), hashed over the
+    // inputs that existed then (no M7 census headers).
+    "f0ac3422c74a4ef433719d88a046c36d8a71856890afb33085684a66cd2f34fa",
+    // Generation 2: #2024's M7 window census, with the two headers it
+    // includes, which the generation-1 pin did not cover.
+    "f366da244b42babce9a9b2d6e7027c0377abc7ef6a5763848c40494d8fb5e6b5",
+    // Generation 3: libdovi built from the vendored, patched parser, whose
+    // identity this generation adds to the hash.
+    "a587821cda2654543483112b5bc0cda52138fe456b46975de9932bba09eec7a8",
+];
 
 #[cfg(test)]
 impl ToolSet {
@@ -112,6 +180,8 @@ impl ToolSet {
         Self {
             renderer: PathBuf::from("/bin/false"),
             scanner: PathBuf::from("/bin/false"),
+            muxer: None,
+            m7_encoder: None,
             renderer_env: Vec::new(),
             identity,
             scanner_sha256: hash(b"/bin/false"),
@@ -153,6 +223,10 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
         ),
         (
+            "coded_au.h",
+            include_bytes!("../../../tools/dv_processing/coded_au.h"),
+        ),
+        (
             "display_target.h",
             include_bytes!("../../../tools/dv_processing/display_target.h"),
         ),
@@ -181,12 +255,32 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/dv_trace.h"),
         ),
         (
+            "fel_compose.h",
+            include_bytes!("../../../tools/dv_processing/fel_compose.h"),
+        ),
+        (
             "fel_renderer.h",
             include_bytes!("../../../tools/dv_processing/fel_renderer.h"),
         ),
         (
             "hevc-rasl-frame-thread.patch",
             include_bytes!("../../../tools/dv_processing/hevc-rasl-frame-thread.patch"),
+        ),
+        (
+            "m7_limits.h",
+            include_bytes!("../../../tools/dv_processing/m7_limits.h"),
+        ),
+        (
+            "m7_np1_encode.h",
+            include_bytes!("../../../tools/dv_processing/m7_np1_encode.h"),
+        ),
+        (
+            "m7_sample_v1.h",
+            include_bytes!("../../../tools/dv_processing/m7_sample_v1.h"),
+        ),
+        (
+            "m7_title_census.h",
+            include_bytes!("../../../tools/dv_processing/m7_title_census.h"),
         ),
         (
             "movie_source_io.h",
@@ -207,6 +301,10 @@ fn renderer_source_identity() -> String {
         (
             "refit_compose.h",
             include_bytes!("../../../tools/dv_processing/refit_compose.h"),
+        ),
+        (
+            "refit_exact.h",
+            include_bytes!("../../../tools/dv_processing/refit_exact.h"),
         ),
         (
             "refit_mode.h",
@@ -294,17 +392,113 @@ fn contained(root: &Path, path: &Path) -> Result<PathBuf, String> {
     }
     Ok(resolved)
 }
+fn capture_m7_encoder(root: &Path, manifest: &M7EncoderManifest) -> Option<M7EncoderArtifacts> {
+    if manifest.cli.path != Path::new("encoder/ffmpeg")
+        || !(1..=32).contains(&manifest.libraries.len())
+        || manifest
+            .libraries
+            .iter()
+            .any(|library| library.path.parent() != Some(Path::new("encoder/lib")))
+    {
+        return None;
+    }
+    let verified = |artifact: &Artifact| {
+        let path = contained(root, &artifact.path).ok()?;
+        let bytes = std::fs::metadata(&path).ok()?.len();
+        if path != root.join(&artifact.path) || !(1..=256 * 1024 * 1024).contains(&bytes) {
+            return None;
+        }
+        let sha = hash_file(&path).ok()?;
+        (sha == artifact.sha256).then_some((path, sha))
+    };
+    let cli = verified(&manifest.cli)?;
+    let mut libraries = manifest
+        .libraries
+        .iter()
+        .map(verified)
+        .collect::<Option<Vec<_>>>()?;
+    libraries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if libraries.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        || ["libavcodec.", "libavformat.", "libavutil.", "libx265."]
+            .iter()
+            .any(|family| {
+                libraries
+                    .iter()
+                    .filter(|(path, _)| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with(*family))
+                    })
+                    .count()
+                    != 1
+            })
+    {
+        return None;
+    }
+    Some(M7EncoderArtifacts { cli, libraries })
+}
+
 impl ToolSet {
     /// Only parents of the canonical executables accepted by bundle validation.
     /// Never infer trust from the configured bundle root before capture succeeds.
     pub(crate) fn executable_directories(&self) -> Vec<PathBuf> {
         let mut directories: Vec<_> = [&self.renderer, &self.scanner]
             .into_iter()
+            .chain(self.muxer.iter().map(|(path, _)| path))
+            .chain(self.m7_encoder.iter().map(|encoder| &encoder.cli.0))
             .filter_map(|path| path.parent().map(Path::to_path_buf))
             .collect();
         directories.sort();
         directories.dedup();
         directories
+    }
+
+    /// The optional, manifest-verified executable for the bounded M7 encoder.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn muxer(&self) -> Option<(&Path, &str)> {
+        self.muxer
+            .as_ref()
+            .map(|(path, sha)| (path.as_path(), sha.as_str()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn muxer_is_current(&self) -> bool {
+        let Some((path, expected)) = self.muxer.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || hash_file(&path).is_ok_and(|actual| actual == expected))
+            .await
+            .unwrap_or(false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn m7_encoder(&self) -> Option<(&Path, &str)> {
+        self.m7_encoder
+            .as_ref()
+            .map(|encoder| (encoder.cli.0.as_path(), encoder.cli.1.as_str()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn m7_encoder_is_current(&self) -> bool {
+        let Some(encoder) = self.m7_encoder.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            std::iter::once(&encoder.cli)
+                .chain(encoder.libraries.iter())
+                .all(|(path, expected)| hash_file(path).is_ok_and(|actual| actual == *expected))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn verified_encoder_library(&self, canonical_path: &Path) -> Option<&str> {
+        self.m7_encoder
+            .as_ref()?
+            .libraries
+            .iter()
+            .find_map(|(path, sha)| (path.as_path() == canonical_path).then_some(sha.as_str()))
     }
 
     /// The whole processing backend: renderer, libraries, parser and helper
@@ -321,6 +515,33 @@ impl ToolSet {
     pub(crate) fn title_scanner_digest(&self) -> String {
         hash(format!("plurx-dv-title-scanner-v1\0{}", self.scanner_sha256).as_bytes())
     }
+    /// Every installed artifact an M7 evaluation runs: the processing
+    /// backend (renderer, libraries, parser, helper sources), the title
+    /// scanner, the muxer and the M7 encoder with its libraries, exactly the
+    /// identities M7's bindings already name. The F+ helper that fits the
+    /// table M7 reads is not here: a new table is its own reopen reason.
+    #[cfg(unix)]
+    pub(crate) fn m7_tools_digest(&self) -> String {
+        let mut parts = vec![
+            "plurx-m7-tools-v1".to_owned(),
+            self.backend_digest(),
+            self.title_scanner_digest(),
+            self.muxer
+                .as_ref()
+                .map(|(_, sha)| sha.clone())
+                .unwrap_or_default(),
+        ];
+        if let Some(encoder) = &self.m7_encoder {
+            parts.push(encoder.cli.1.clone());
+            parts.extend(encoder.libraries.iter().map(|(_, sha)| sha.clone()));
+        }
+        let mut body = Vec::new();
+        for part in parts {
+            body.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            body.extend_from_slice(part.as_bytes());
+        }
+        hash(&body)
+    }
     /// What an F+ fit's statistics depend on (decision G): the refit mode's
     /// version and the decoder ABI it runs on, not the whole backend digest,
     /// so rebuilding the bundle for an unrelated change does not decode every
@@ -334,6 +555,13 @@ impl ToolSet {
             )
             .as_bytes(),
         )
+    }
+    /// What a FEL qualification verdict depends on from this bundle: the
+    /// reviewed version of the reconstruction it measures, not the bundle's
+    /// whole digest (which every M7, refit or scanner change moves). HEVC
+    /// decoding is bit-exact, so the decoder build is not part of it.
+    pub(crate) fn fel_reconstruction_identity(&self) -> String {
+        fel_reconstruction_identity()
     }
     /// The decoder ABI, as the Developer card reports it.
     pub(crate) fn decoder_abi(&self) -> &str {
@@ -351,7 +579,7 @@ impl ToolSet {
     // Keep the manifest-validation boundary identical for production discovery
     // and fixture bundles without mutating process-global configuration.
     async fn capture_at(root: PathBuf) -> Result<Option<Arc<Self>>, String> {
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             let manifest_path = root.join("build-identity.json");
             let bytes = match std::fs::read(&manifest_path) {
                 Ok(bytes) => bytes,
@@ -397,6 +625,17 @@ impl ToolSet {
                 tools.insert(name.clone(), path.clone());
                 artifacts.push((path, actual));
             }
+            // Leave ordinary renderer/scanner eligibility independent of the
+            // optional encoder. Its own caller checks this artifact on use.
+            let muxer = manifest.tools.get("muxer").and_then(|artifact| {
+                let path = contained(&root, &artifact.path).ok()?;
+                let actual = hash_file(&path).ok()?;
+                (actual == artifact.sha256).then_some((path, actual))
+            });
+            let m7_encoder = manifest
+                .m7_encoder
+                .as_ref()
+                .and_then(|encoder| capture_m7_encoder(&root, encoder));
             let mut library_identity = Vec::new();
             for artifact in &manifest.libraries {
                 let path = contained(&root, &artifact.path)?;
@@ -465,6 +704,8 @@ impl ToolSet {
             Ok(Some(Arc::new(Self {
                 renderer: tools.remove("renderer").ok_or("missing renderer")?,
                 scanner: tools.remove("scanner").ok_or("missing scanner")?,
+                muxer,
+                m7_encoder,
                 renderer_env: environment,
                 identity,
                 scanner_sha256,
@@ -477,13 +718,59 @@ impl ToolSet {
     }
     pub(crate) async fn is_current(&self) -> bool {
         let artifacts = self.artifacts.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             artifacts
                 .iter()
                 .all(|(path, expected)| hash_file(path).is_ok_and(|actual| actual == *expected))
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "synthetic bundle fixture and expected artifact lookups"
+)]
+mod m7_encoder_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn encoder_requires_owned_cli_and_exact_critical_library_hashes() {
+        let output = tempfile::tempdir().unwrap();
+        let root = output.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("encoder/lib")).unwrap();
+        let write = |name: &str| {
+            std::fs::write(root.join(name), name).unwrap();
+            Artifact {
+                path: PathBuf::from(name),
+                sha256: hash(name.as_bytes()),
+            }
+        };
+        let mut encoder = M7EncoderManifest {
+            cli: write("encoder/ffmpeg"),
+            libraries: [
+                "encoder/lib/libavcodec.63.dylib",
+                "encoder/lib/libavformat.63.dylib",
+                "encoder/lib/libavutil.61.dylib",
+                "encoder/lib/libx265.217.dylib",
+            ]
+            .map(write)
+            .into(),
+        };
+        assert!(capture_m7_encoder(&root, &encoder).is_some());
+
+        // A separately installed general CLI cannot stand in for the bundle.
+        let owned_cli = std::mem::replace(&mut encoder.cli, write("general-ffmpeg"));
+        assert!(capture_m7_encoder(&root, &encoder).is_none());
+        encoder.cli = owned_cli;
+
+        let one = encoder.libraries.pop().unwrap();
+        assert!(capture_m7_encoder(&root, &encoder).is_none());
+        std::fs::write(root.join(&one.path), b"different").unwrap();
+        encoder.libraries.push(one);
+        assert!(capture_m7_encoder(&root, &encoder).is_none());
     }
 }
 
@@ -607,6 +894,51 @@ mod title_scanner_identity_tests {
         );
     }
 
+    /// A stored FEL verdict is a claim about the picture the reconstruction
+    /// exports, so any change to its sources must decide whether that picture
+    /// changed (bump the version, every title is measured again) or not
+    /// (re-pin, every verdict is kept).
+    #[test]
+    fn fel_reconstruction_version_is_reviewed_against_its_sources() {
+        use sha2::{Digest, Sha256};
+        let mut sources = Sha256::new();
+        for bytes in [
+            &include_bytes!("../../../tools/dv_processing/fel_renderer.h")[..],
+            include_bytes!("../../../tools/dv_processing/fel_compose.h"),
+            include_bytes!("../../../tools/dv_processing/nlq_clipping.h"),
+            include_bytes!("../../../tools/dv_processing/dv_metadata.h"),
+            include_bytes!("../../../tools/dv_processing/rgb48.h"),
+            include_bytes!("../../../tools/dv_processing/yuv420p10.h"),
+            include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
+            include_bytes!("../../../tools/dv_processing/segment_decode_render.c"),
+        ] {
+            sources.update(bytes);
+        }
+        let parser = include_str!("../../../Dockerfile")
+            .lines()
+            .find(|line| line.starts_with("ARG PLURX_DV_DEPENDENCY_INPUTS="))
+            .expect("the Dockerfile pins the DV dependency inputs");
+        sources.update(parser.as_bytes());
+        sources.update(include_bytes!(
+            "../../../tools/dv_quality/bt2020_pq_rgb48.filter"
+        ));
+        assert_eq!(
+            hex::encode(sources.finalize()),
+            FEL_RECONSTRUCTION_SOURCES,
+            "the FEL reconstruction changed: if the pq-bilinear picture it exports \
+             changed, bump FEL_RECONSTRUCTION_VERSION (every title is measured again); \
+             either way re-pin FEL_RECONSTRUCTION_SOURCES"
+        );
+        let tools = ToolSet::lifecycle_fixture(backend(b"renderer one"));
+        let other = ToolSet::lifecycle_fixture(backend(b"renderer two"));
+        // Another bundle that renders the same reconstruction keeps verdicts.
+        assert_ne!(tools.backend_digest(), other.backend_digest());
+        assert_eq!(
+            tools.fel_reconstruction_identity(),
+            other.fel_reconstruction_identity()
+        );
+    }
+
     /// A carried-forward verdict is a claim about the scanner's sources, so
     /// any change to them must review the predecessor list before re-pinning.
     #[test]
@@ -614,6 +946,11 @@ mod title_scanner_identity_tests {
         use sha2::{Digest, Sha256};
         let mut sources = Sha256::new();
         sources.update(include_bytes!("../../../tools/dv_processing/scan_title.c"));
+        sources.update(include_bytes!(
+            "../../../tools/dv_processing/m7_title_census.h"
+        ));
+        sources.update(include_bytes!("../../../tools/dv_processing/coded_au.h"));
+        sources.update(include_bytes!("../../../tools/dv_processing/m7_limits.h"));
         sources.update(include_bytes!(
             "../../../tools/dv_processing/movie_source_io.h"
         ));
@@ -624,12 +961,32 @@ mod title_scanner_identity_tests {
         sources.update(include_bytes!(
             "../../../tools/dv_processing/build-dependencies.sh"
         ));
+        let parser = include_str!("../../../Dockerfile")
+            .lines()
+            .find(|line| line.starts_with("ARG PLURX_DV_DEPENDENCY_INPUTS="))
+            .expect("the Dockerfile pins the DV dependency inputs");
+        sources.update(parser.as_bytes());
         assert_eq!(
-            hex::encode(sources.finalize()),
-            TITLE_SCANNER_SOURCES,
-            "the title scanner changed: advance TITLE_SCANNER_GENERATION, review which \
-             TITLE_SCANNER_PREDECESSORS results still match, then re-pin"
+            Some(hex::encode(sources.finalize()).as_str()),
+            TITLE_SCANNER_SOURCE_HISTORY.last().copied(),
+            "the title scanner changed: append its sources to \
+             TITLE_SCANNER_SOURCE_HISTORY, advance TITLE_SCANNER_GENERATION, and review \
+             which TITLE_SCANNER_PREDECESSORS results still match"
         );
+        // A re-pin that replaced the last entry instead of appending would
+        // leave the generation behind: titles bound to the old digest at
+        // the same generation could then never be rebound.
+        assert_eq!(
+            i64::try_from(TITLE_SCANNER_SOURCE_HISTORY.len()).ok(),
+            Some(TITLE_SCANNER_GENERATION),
+            "one reviewed source hash per title scanner generation"
+        );
+        for (index, entry) in TITLE_SCANNER_SOURCE_HISTORY.iter().enumerate() {
+            assert!(
+                !TITLE_SCANNER_SOURCE_HISTORY[..index].contains(entry),
+                "{entry} is reviewed for two generations"
+            );
+        }
         for predecessor in TITLE_SCANNER_PREDECESSORS {
             assert!(
                 predecessor.len() == 64
@@ -641,8 +998,8 @@ mod title_scanner_identity_tests {
         }
     }
 
-    /// Every title-demand reader and writer uses the scanner key; FEL verdicts
-    /// keep the backend key because they measure the renderer.
+    /// Every title-demand reader and writer uses the scanner key, and every
+    /// FEL verdict the reconstruction key; neither names the whole backend.
     #[test]
     fn title_demand_call_sites_use_the_scanner_key() {
         for (name, source) in [
@@ -650,29 +1007,13 @@ mod title_scanner_identity_tests {
             ("dv_title.rs", include_str!("source_probe/dv_title.rs")),
         ] {
             assert!(source.contains("title_scanner_digest()"), "{name}");
-            // The backend key appears only as the FEL identity it measures.
-            assert_eq!(
-                source.matches("backend_digest()").count(),
-                source
-                    .matches("fel_identity(&tools.backend_digest())")
-                    .count(),
-                "{name}"
-            );
+            assert_eq!(source.matches("backend_digest()").count(), 0, "{name}");
         }
         let create = include_str!("transcode/manager/create.rs");
-        assert!(create.contains("self.fel_identity(&tools.backend_digest())"));
-        // FEL qualification is now a recipe request that carries no title
-        // demand, so the creator has no scanner-keyed call left. The backend
-        // key may still appear there only as the FEL identity it measures.
-        assert_eq!(
-            create.matches("backend_digest()").count(),
-            create
-                .matches("fel_identity(&tools.backend_digest())")
-                .count()
-                + create
-                    .matches("fel_identity_for_encoder(&tools.backend_digest(), ")
-                    .count()
-        );
+        assert!(create.contains("self.fel_identity(&tools.fel_reconstruction_identity())"));
+        // FEL qualification is a recipe request that carries no title demand,
+        // and its verdicts are keyed to the reconstruction, not the bundle.
+        assert_eq!(create.matches("backend_digest()").count(), 0);
         assert!(!create.contains("dv_title_demand"));
         // The index build is the remaining title-demand writer outside the probe.
         assert!(include_str!("fragindex.rs")
@@ -794,7 +1135,12 @@ mod bundle_capture_tests {
             );
         }
         // Self-consistent stale source bytes still cannot authorize this daemon.
-        for stale in ["author_p81.c", "movie_source_io.h", "source_reader.h"] {
+        for stale in [
+            "author_p81.c",
+            "movie_source_io.h",
+            "refit_exact.h",
+            "source_reader.h",
+        ] {
             let path = source.join(stale);
             let original = std::fs::read(&path).expect("read current fixture source");
             std::fs::write(&path, b"deliberately stale fixture source")

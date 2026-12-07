@@ -1,5 +1,37 @@
 use super::*;
 
+/// Failed fixture preparation still retains the original Core cleanup selector
+/// and application lifetime. Its caller preserves the owned fixture namespace
+/// on error; neither this diagnostic nor Drop proves native/journal closure.
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+pub(crate) struct SelectedStaticResolverTestError {
+    reason: String,
+    _cleanup:
+        Option<plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeCleanup>,
+    _application:
+        Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteApplicationLease>,
+}
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+impl std::fmt::Debug for SelectedStaticResolverTestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedStaticResolverTestError")
+            .field("reason", &self.reason)
+            .field("original_custody_retained", &self._cleanup.is_some())
+            .finish()
+    }
+}
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+impl SelectedStaticResolverTestError {
+    fn before_owner(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            _cleanup: None,
+            _application: None,
+        }
+    }
+}
+
 impl TranscodeManager {
     /// The claimed worker distinguishes a proved missing/changed row from a
     /// Store failure. The latter must remain retryable, not terminal authority.
@@ -162,7 +194,132 @@ impl TranscodeManager {
             .await?
             .ok_or("encoded plan unavailable".to_owned())
     }
-    fn encoded_output_intent(
+    /// Fixture counterpart of the selected static worker's actual P factory.
+    /// The generic test resolver above intentionally retains legacy admission.
+    /// Return the SAME cleanup and application lease alongside the Encoding:
+    /// the caller drops rich aliases before retiring M, after this frame leaves.
+    #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+    pub(crate) async fn resolve_selected_static_output_test(
+        &self,
+        request: &SessionRequest,
+        file: &plurx_core::domain::MediaFile,
+        planning: Arc<plurx_core::store::PlaybackPlanningSnapshot>,
+        source_object_version: String,
+        coordinator_frame_bytes: usize,
+        deadline: Instant,
+    ) -> Result<
+        (
+            Arc<crate::vodencode::Encoding>,
+            plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeCleanup,
+            plurx_core::adaptive_resources::runtime::finite_vod::FiniteApplicationLease,
+        ),
+        SelectedStaticResolverTestError,
+    > {
+        if coordinator_frame_bytes == 0 {
+            return Err(SelectedStaticResolverTestError::before_owner(
+                "unmeasured selected fixture coordinator",
+            ));
+        }
+        let runtime = self.resource_runtime.as_ref().ok_or_else(|| {
+            SelectedStaticResolverTestError::before_owner("selected fixture needs original runtime")
+        })?;
+        // Count actual retained request/snapshot capacities, original native
+        // coordinator frame and the EXISTING checked P-to-recipe allowance.
+        let application_bytes = (|| -> Option<usize> {
+            coordinator_frame_bytes
+                .checked_add(std::mem::size_of::<SessionRequest>())?
+                .checked_add(request.selected_finite_requested_heap_bytes()?)?
+                .checked_add(super::adaptive_attempts::retained_planning_snapshot_bytes(
+                    request, &planning,
+                )?)?
+                .checked_add(source_object_version.capacity())?
+                .checked_add(super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
+        })()
+        .ok_or_else(|| {
+            SelectedStaticResolverTestError::before_owner(
+                "selected fixture application capacity overflow",
+            )
+        })?;
+        runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .map_err(|error| {
+                SelectedStaticResolverTestError::before_owner(format!(
+                    "actual selected fixture P capacity: {error:?}"
+                ))
+            })?;
+        let probe = super::adaptive_attempts::fixed_planning_request(
+            self,
+            &planning,
+            &source_object_version,
+            application_bytes,
+        )
+        .map_err(SelectedStaticResolverTestError::before_owner)?;
+        // Synchronous registration in the original Core book precedes every
+        // source/parser/engine await. No test DTO or legacy permit stands in.
+        let mut owner = runtime
+            .prepare_fixed_planning_probe(probe, deadline)
+            .map_err(|error| SelectedStaticResolverTestError::before_owner(error.to_string()))?;
+        let application = match owner.take_application_lease(application_bytes) {
+            Ok(application) => application,
+            Err(error) => {
+                return Err(SelectedStaticResolverTestError {
+                    reason: error.to_string(),
+                    _cleanup: Some(owner.into_cleanup()),
+                    _application: None,
+                })
+            }
+        };
+        let result = async {
+            owner
+                .prepare_inputs(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            let report = owner
+                .collect_and_refine(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            if report.source_object_version() != source_object_version {
+                return Err("selected fixture original source changed".to_owned());
+            }
+            let encoding = self
+                .resolve_adaptive_encoding_from_probe(
+                    request,
+                    file,
+                    &planning,
+                    report,
+                    None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    None,
+                )
+                .await?;
+            let requested = encoding
+                .requested_heap_bytes()
+                .ok_or("selected fixture recipe capacity overflow")?;
+            if requested > super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES {
+                return Err(
+                    "selected fixture recipe exceeds original P-to-recipe allowance".to_owned(),
+                );
+            }
+            owner
+                .finish_native(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(encoding)
+        }
+        .await;
+        let cleanup = owner.into_cleanup();
+        match result {
+            Ok(encoding) => Ok((encoding, cleanup, application)),
+            Err(reason) => Err(SelectedStaticResolverTestError {
+                reason,
+                _cleanup: Some(cleanup),
+                _application: Some(application),
+            }),
+        }
+    }
+
+    pub(crate) fn encoded_output_intent(
         &self,
         request: &SessionRequest,
         encoding: &crate::vodencode::Encoding,
@@ -234,7 +391,7 @@ impl TranscodeManager {
         settings: &crate::vodserve::VodSettings,
         encoding: &crate::vodencode::Encoding,
     ) -> Result<Option<(String, bool)>, String> {
-        use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest};
+        use plurx_core::store::background_jobs::JobPayload;
         let node = request
             .candidate_context
             .as_ref()
@@ -250,7 +407,12 @@ impl TranscodeManager {
             return Err("encoded source changed before queue publication".to_owned());
         }
         // Allocation budget, never measured wire cost. Actual writes remain
-        // bounded by the same full-footprint preparation reservation.
+        // bounded by the same full-footprint preparation reservation. Unlike
+        // a copy's (`copy_preparation_footprint`), an encode's size is not
+        // bounded by its plan: the rate is a target the encoders do not hold
+        // over a whole title (`-qmax` has overridden `-maxrate` to 151 Mb/s),
+        // and a codec change can need more bits than the source spent, so
+        // the source-relative bound stays.
         let cap = u64::try_from(file.size)
             .ok()
             .and_then(|bytes| bytes.checked_mul(2))
@@ -272,56 +434,107 @@ impl TranscodeManager {
             scratch_bytes: i64::try_from(cap).map_err(|_| "encoded cap overflow")?,
             reason: "recent_demand".to_owned(),
         };
-        let digest = hex::encode(Sha256::digest(
-            serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
-        ));
+        self.enqueue_output_preparation(
+            payload,
+            "encoded_output_prepare",
+            "encoded_output",
+            file.id,
+            node,
+            &request.playback_id,
+        )
+        .await
+    }
+
+    /// Queue one shared preparation per output, with a waiter per playback.
+    ///
+    /// The payload carries the requesting session's candidate catalog, which
+    /// the job uses only to restore its selected candidate against the
+    /// planning snapshot current when it runs. The catalog's binding
+    /// generation and the client's presentation-target revision move from
+    /// one playback to the next without changing the output, so the job is
+    /// keyed by everything else: a later playback joins the queued job (the
+    /// store's conflict check ignores the catalog too) and hands it its own,
+    /// newer catalog, instead of queueing another job for the same output.
+    async fn enqueue_output_preparation(
+        &self,
+        payload: plurx_core::store::background_jobs::JobPayload,
+        scope: &str,
+        consumer_kind: &str,
+        file_id: i64,
+        node: &str,
+        playback_id: &str,
+    ) -> Result<Option<(String, bool)>, String> {
+        use plurx_core::store::background_jobs::{
+            EnqueueJob, EnqueueOutcome, JobRequest, RefreshOutputJobCatalog,
+        };
+        let digest = output_preparation_key(&payload)?;
         let now = crate::media_sessions::unix_ms();
         let proposed_id = uuid::Uuid::new_v4().to_string();
-        self.store
-            .enqueue_job(EnqueueJob {
-                id: proposed_id.clone(),
-                payload,
-                dedupe_key: digest.clone(),
-                priority: 1,
-                not_before_ms: now,
-                now_ms: now,
-                request: JobRequest {
-                    scope: "encoded_output_prepare".to_owned(),
-                    // Retain one waiter per playback on the shared preparation.
-                    request_id: hex::encode(Sha256::digest(format!(
-                        "{digest}:{}",
-                        request.playback_id
-                    ))),
-                    request_digest: digest,
-                    consumer_kind: "encoded_output".to_owned(),
-                    consumer_ref: file.id.to_string(),
-                    target_node_id: Some(node.to_owned()),
-                    // Viewer demand does not outlive the request retention
-                    // window: a row nothing executes expires instead of
-                    // holding a slot of the shared active-row cap forever.
-                    deadline_ms: Some(
-                        now.saturating_add(
+        let outcome =
+            self.store
+                .enqueue_job(EnqueueJob {
+                    id: proposed_id.clone(),
+                    payload: payload.clone(),
+                    dedupe_key: digest.clone(),
+                    priority: 1,
+                    not_before_ms: now,
+                    now_ms: now,
+                    request: JobRequest {
+                        scope: scope.to_owned(),
+                        // Retain one waiter per playback on the shared preparation.
+                        request_id: hex::encode(Sha256::digest(format!("{digest}:{playback_id}"))),
+                        request_digest: digest.clone(),
+                        consumer_kind: consumer_kind.to_owned(),
+                        consumer_ref: file_id.to_string(),
+                        target_node_id: Some(node.to_owned()),
+                        // Viewer demand does not outlive the request retention
+                        // window: a row nothing executes expires instead of
+                        // holding a slot of the shared active-row cap forever.
+                        deadline_ms: Some(now.saturating_add(
                             plurx_core::store::background_jobs::REQUEST_RETENTION_MS,
-                        ),
-                    ),
-                    retain_identity: false,
-                },
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .map(|outcome| match outcome {
-                // Accepted can also mean a new waiter joined an existing job.
-                plurx_core::store::background_jobs::EnqueueOutcome::Accepted { job_id, .. } => {
-                    let created = job_id == proposed_id;
-                    Some((job_id, created))
-                }
-                plurx_core::store::background_jobs::EnqueueOutcome::Existing {
-                    job_id,
-                    cancelled: false,
-                    ..
-                } => Some((job_id, false)),
-                _ => None,
-            })
+                        )),
+                        retain_identity: false,
+                    },
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+        let joined = match outcome {
+            // Accepted can also mean a new waiter joined an existing job.
+            EnqueueOutcome::Accepted { job_id, .. } => {
+                let created = job_id == proposed_id;
+                (job_id, created)
+            }
+            EnqueueOutcome::Existing {
+                job_id,
+                cancelled: false,
+                ..
+            } => (job_id, false),
+            _ => return Ok(None),
+        };
+        if !joined.1 && output_preparation_has_catalog(&payload) {
+            // Best effort: a running or once-claimed job keeps the catalog it
+            // already restored from, and a failure here costs nothing but a
+            // possibly stale restore later.
+            if let Err(error) = self
+                .store
+                .refresh_output_job_catalog(RefreshOutputJobCatalog {
+                    job_id: joined.0.clone(),
+                    dedupe_key: digest,
+                    payload,
+                    now_ms: now,
+                })
+                .await
+            {
+                tracing::info!(
+                    target: "plurxd::transcode",
+                    file_id,
+                    job_id = %joined.0,
+                    %error,
+                    "complete output preparation catalog not refreshed"
+                );
+            }
+        }
+        Ok(Some(joined))
     }
 
     pub(crate) async fn produce_encoded_output_job(
@@ -395,6 +608,7 @@ impl TranscodeManager {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id,
             playback_id: String::new(),
             request_id: None,
@@ -433,6 +647,43 @@ impl TranscodeManager {
             != Some(intent.target_node_id.as_str())
         {
             return Err(PreparationError::Fail("claimed_target_mismatch"));
+        }
+        #[cfg(target_os = "linux")]
+        if self.uses_selected_static_intent(file, &intent) {
+            // The compiler measures this exact async continuation before it
+            // is polled. Its original frame is charged with P rather than
+            // guessed from a Store wire size.
+            let frame_bytes = {
+                let future = self.produce_selected_static_job(
+                    &mut request,
+                    candidate_catalog.as_ref(),
+                    file,
+                    job,
+                    &fence,
+                    &intent,
+                    &policy_generation,
+                    &source_object_version,
+                    scratch_bytes,
+                    deadline,
+                    0,
+                );
+                std::mem::size_of_val(&future)
+            };
+            return self
+                .produce_selected_static_job(
+                    &mut request,
+                    candidate_catalog.as_ref(),
+                    file,
+                    job,
+                    &fence,
+                    &intent,
+                    &policy_generation,
+                    &source_object_version,
+                    scratch_bytes,
+                    deadline,
+                    frame_bytes,
+                )
+                .await;
         }
         if expected.is_some() {
             if !self
@@ -533,9 +784,7 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         settings: &crate::vodserve::VodSettings,
     ) -> Result<Option<(String, bool)>, String> {
-        use plurx_core::store::background_jobs::{
-            CopyOutputIntent, CopyOutputProfile, EnqueueJob, JobPayload, JobRequest,
-        };
+        use plurx_core::store::background_jobs::{CopyOutputIntent, CopyOutputProfile, JobPayload};
         let SessionKind::Copy {
             aac,
             preserve_dolby_vision,
@@ -574,13 +823,13 @@ impl TranscodeManager {
         );
         let claim = request.audio_claim.as_ref().expect("checked audio claim");
         if !claim.valid_snapshot()
-            || audio_delivery
-                != plurx_core::playback::audio::resolve_audio(
-                    selected_audio,
-                    &claim.profile(),
-                    plurx_core::playback::audio::AudioRoute::Progressive,
-                    file.audio_offset_ms,
-                )
+            || !audio_delivery.same_bytes(&plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
+                selected_audio,
+                &claim.profile(),
+                claim.muxed_copy_route(),
+                file.audio_offset_ms,
+            ))
         {
             return Ok(None);
         }
@@ -618,6 +867,7 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (width, height),
+            Some(&audio_delivery),
         );
         if context.is_some_and(|context| {
             actual != context.recipe_digest
@@ -630,13 +880,25 @@ impl TranscodeManager {
         if !source.unchanged().await {
             return Ok(None);
         }
-        let cap = u64::try_from(file.size)
-            .ok()
-            .and_then(|bytes| bytes.checked_mul(2))
-            .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-            .map(|bytes| bytes.min(settings.output_budget_bytes))
-            .filter(|bytes| *bytes > 0)
-            .ok_or("copy preparation allocation cap unavailable")?;
+        // The reservation is what the copy can write, not a multiple of the
+        // source: one copy of the source's bitstream, its fragment headers,
+        // any soundtrack it encodes and its metadata. Twice the source,
+        // clamped to the budget, reserved the whole budget for any source
+        // over half of it, so the row was claimable only while nothing else
+        // was retained.
+        let cap = crate::vodserve::retained::copy_output_cap(
+            file.size,
+            file.duration_ms,
+            &audio_delivery,
+        );
+        // One larger than the whole retained-output budget can never be
+        // admitted, and one whose encoded soundtrack has no known duration
+        // cannot be bounded; queuing either only left an unclaimable job
+        // behind for every playback of the title.
+        if !crate::vodserve::retained::copy_fits_output_budget(cap, settings.output_budget_bytes) {
+            return Ok(None);
+        }
+        let cap = cap.ok_or("copy preparation allocation cap unavailable")?;
         let intent = CopyOutputIntent {
             target_node_id: node.to_owned(),
             audio_index: request.audio_index,
@@ -685,56 +947,15 @@ impl TranscodeManager {
             scratch_bytes: i64::try_from(cap).map_err(|_| "copy cap overflow")?,
             reason: "recent_demand".to_owned(),
         };
-        let digest = hex::encode(Sha256::digest(
-            serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
-        ));
-        let now = crate::media_sessions::unix_ms();
-        let proposed_id = uuid::Uuid::new_v4().to_string();
-        self.store
-            .enqueue_job(EnqueueJob {
-                id: proposed_id.clone(),
-                payload,
-                dedupe_key: digest.clone(),
-                priority: 1,
-                not_before_ms: now,
-                now_ms: now,
-                request: JobRequest {
-                    scope: "copy_output_prepare".to_owned(),
-                    // Retain one waiter per playback on the shared preparation.
-                    request_id: hex::encode(Sha256::digest(format!(
-                        "{digest}:{}",
-                        request.playback_id
-                    ))),
-                    request_digest: digest,
-                    consumer_kind: "copy_output".to_owned(),
-                    consumer_ref: file.id.to_string(),
-                    target_node_id: Some(node.to_owned()),
-                    // Viewer demand does not outlive the request retention
-                    // window: a row nothing executes expires instead of
-                    // holding a slot of the shared active-row cap forever.
-                    deadline_ms: Some(
-                        now.saturating_add(
-                            plurx_core::store::background_jobs::REQUEST_RETENTION_MS,
-                        ),
-                    ),
-                    retain_identity: false,
-                },
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .map(|outcome| match outcome {
-                // Accepted can also mean a new waiter joined an existing job.
-                plurx_core::store::background_jobs::EnqueueOutcome::Accepted { job_id, .. } => {
-                    let created = job_id == proposed_id;
-                    Some((job_id, created))
-                }
-                plurx_core::store::background_jobs::EnqueueOutcome::Existing {
-                    job_id,
-                    cancelled: false,
-                    ..
-                } => Some((job_id, false)),
-                _ => None,
-            })
+        self.enqueue_output_preparation(
+            payload,
+            "copy_output_prepare",
+            "copy_output",
+            file.id,
+            node,
+            &request.playback_id,
+        )
+        .await
     }
 
     /// Actual copy preparation uses the existing claimed/admitted worker lane
@@ -797,6 +1018,13 @@ impl TranscodeManager {
         if !self.fragment_worker_idle(admission) {
             return Err(PreparationError::Yield("owner_busy"));
         }
+        let original_claim = job
+            .token
+            .as_ref()
+            .ok_or(PreparationError::Fail("copy_claim_token_missing"))?;
+        if fence.snapshot_for_claim(original_claim).await.is_none() {
+            return Err(PreparationError::Yield("lease_lost"));
+        }
         let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
         if !source.unchanged().await || source.object_version() != source_object_version {
             if !manual {
@@ -816,13 +1044,14 @@ impl TranscodeManager {
             .audio_claim
             .as_ref()
             .ok_or(PreparationError::Fail("copy_audio_claim_unavailable"))?;
-        let audio = plurx_core::playback::audio::resolve_audio(
+        let audio = plurx_core::playback::audio::resolve_program_audio(
+            &file.audio_streams,
             selected_audio,
             &claim.profile(),
-            plurx_core::playback::audio::AudioRoute::Progressive,
+            claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );
-        if audio != intent.audio_delivery {
+        if !audio.same_bytes(&intent.audio_delivery) {
             if !manual {
                 return Ok(Self::stop_unverifiable_candidate(&fence).await?);
             }
@@ -867,6 +1096,7 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (intent.width, intent.height),
+            Some(&audio),
         );
         let mut request = SessionRequest {
             split_audio: false,
@@ -883,6 +1113,7 @@ impl TranscodeManager {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: file.id,
             playback_id: String::new(),
             request_id: None,
@@ -1453,10 +1684,10 @@ impl TranscodeManager {
                     .iter()
                     .find(|stream| stream.index == index)
                     .ok_or_else(|| "offline subtitle track disappeared".to_owned())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                Some(
+                    plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                        .map_err(|refusal| refusal.to_string())?,
+                )
             }
             OfflineSubtitle::None | OfflineSubtitle::Native(_) => None,
         };
@@ -3337,5 +3568,130 @@ impl TranscodeManager {
             }
             tokio::time::sleep(PRODUCER_POLL).await;
         }
+    }
+}
+
+/// The identity of the job a preparation needs: its payload, with the
+/// requesting session's candidate catalog reduced to what decides whether
+/// the job can run and what it builds.
+///
+/// - The planning binding: the job restores its candidate against the
+///   snapshot current when it runs, and a catalog bound to another
+///   generation cannot restore. Playbacks of one generation share a job; a
+///   newer generation gets its own instead of joining one that will stop.
+/// - The selected candidate the job restores.
+/// - Whether the display reported a peak: a stripping copy for one that did
+///   not carries generated HDR10+ ([`crate::hdr10plus_copy_serving`]), a
+///   different output from the same intent.
+///
+/// Everything else in the catalog (the presentation-target revision, client
+/// build and other descriptive caps) moves between playbacks without
+/// changing the output. A catalog that does not parse keys the job whole.
+fn output_preparation_key(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> Result<String, String> {
+    let mut value = serde_json::to_value(payload).map_err(|error| error.to_string())?;
+    let object = value
+        .as_object_mut()
+        .ok_or("output preparation payload is not an object")?;
+    if let Some(catalog) = object.remove("candidate_catalog") {
+        object.insert(
+            "candidate_catalog_identity".to_owned(),
+            output_catalog_identity(catalog),
+        );
+    }
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(&value).map_err(|error| error.to_string())?,
+    )))
+}
+
+/// The part of a queued candidate catalog [`output_preparation_key`] keys by.
+fn output_catalog_identity(catalog: serde_json::Value) -> serde_json::Value {
+    serde_json::from_value::<crate::media_sessions::CandidateCatalogContext>(catalog.clone())
+        .ok()
+        .and_then(|context| {
+            Some(serde_json::json!({
+                "binding": serde_json::to_value(&context.binding).ok()?,
+                "candidate_id": context.candidate.id,
+                "candidate_recipe_digest": context.candidate.recipe_digest,
+                "display_peak_known": crate::hdr10plus_copy_serving::display_peak_known(
+                    Some(&context.caps)
+                ),
+            }))
+        })
+        .unwrap_or(catalog)
+}
+
+fn output_preparation_has_catalog(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> bool {
+    use plurx_core::store::background_jobs::JobPayload;
+    matches!(
+        payload,
+        JobPayload::CopyOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        } | JobPayload::EncodedOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        }
+    )
+}
+
+#[cfg(test)]
+mod output_preparation_key_tests {
+    use super::output_catalog_identity;
+
+    fn catalog(
+        generation: i64,
+        revision: u32,
+        max_nits: Option<u32>,
+        build: &str,
+    ) -> serde_json::Value {
+        let mut caps =
+            serde_json::to_value(plurx_core::playback::DeviceCaps::default()).expect("caps");
+        caps["display"] = serde_json::json!({
+            "hdr": true,
+            "dolby_vision": true,
+            "max_nits": max_nits,
+            "presentation_target": { "width_px": 2880, "height_px": 1620, "revision": revision },
+        });
+        caps["client"] = serde_json::json!({ "kind": "web", "build": build });
+        serde_json::json!({
+            "binding": { "generation": generation, "source_digest": "a".repeat(64) },
+            "candidate": {
+                "average_bps": 85237164, "complete_cache": false, "decoder_compatible": true,
+                "grade": "hdr10", "height": 2160, "id": "7d911979132361905d91044f2431dcae",
+                "peak_bps": null,
+                "recipe_digest": [3, 172, 50, 99, 243, 232, 45, 146, 47, 184, 129, 74, 239, 33,
+                    223, 232, 150, 226, 252, 45, 157, 211, 142, 93, 4, 40, 4, 195, 21, 65, 12, 159],
+                "route": "remux", "sustainable": true, "target_height": 2160, "width": 3840,
+            },
+            "caps": caps,
+        })
+    }
+
+    /// The production duplicates: one viewer's successive playbacks differ
+    /// only in the presentation-target revision and client build, and share
+    /// a job. A new planning generation, or a display with or without a
+    /// known peak (generated HDR10+ or not), does not.
+    #[test]
+    fn one_job_per_output_generation_and_hdr10plus_variant() {
+        let base = output_catalog_identity(catalog(75, 1, Some(1000), "a"));
+        assert!(base.get("binding").is_some(), "the catalog parses: {base}");
+        assert_eq!(
+            base,
+            output_catalog_identity(catalog(75, 4, Some(1000), "b"))
+        );
+        assert_ne!(
+            base,
+            output_catalog_identity(catalog(76, 1, Some(1000), "a"))
+        );
+        assert_ne!(base, output_catalog_identity(catalog(75, 1, None, "a")));
+        // Different peaks in the same targetable range build the same copy.
+        assert_eq!(
+            base,
+            output_catalog_identity(catalog(75, 1, Some(2000), "a"))
+        );
     }
 }

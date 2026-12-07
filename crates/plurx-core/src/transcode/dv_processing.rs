@@ -3,6 +3,18 @@
 //! Intent, source sampling and per-emitted-frame observations are separate.
 //! Saved intent and claimed helper scope never grant a processing route.
 
+mod source_mastering;
+#[cfg(any(target_os = "linux", test))]
+pub use source_mastering::source_master_metadata;
+#[cfg(target_os = "linux")]
+pub use source_mastering::{held_source_mastering, held_source_minimum};
+pub use source_mastering::{
+    source_mastering_from_frames, source_mastering_metadata, source_mastering_minimum,
+    source_mastering_minimum_from_frames,
+};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub use source_mastering::{source_st2086, source_st2086_from_frames};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -1155,6 +1167,20 @@ pub enum DvSelection {
     Selected(Box<DvProcessingPlan>),
 }
 
+impl DvSelection {
+    /// The fixed finite AVC recipe accepts the no-processing selection. A
+    /// selected DV graph owns a BTreeSet-backed sampled-coverage proof whose
+    /// node allocation is not represented by a requested Vec/String capacity;
+    /// refuse to report a falsely complete byte total for that specialized
+    /// recipe until it has its own bounded accounting contract.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::KeepExisting(_) => Some(0),
+            Self::Selected(_) => None,
+        }
+    }
+}
+
 /// The selected-worker identity is captured by the caller, never controller tools.
 pub struct DvResolutionInput {
     pub existing_route: DvExistingRoute,
@@ -1526,6 +1552,22 @@ pub fn dv_author_hdr10_window(
     bytes: &[u8],
     metadata: crate::fmp4::Hdr10OutputMetadata,
 ) -> Result<Vec<u8>, DvContractError> {
+    author_hdr10_window(bytes, Some(metadata), false)
+}
+
+/// Author the private HVC1 window used only by a rolling HDR10 picture splice.
+pub fn dv_author_hdr10_splice_window(
+    bytes: &[u8],
+    metadata: Option<crate::fmp4::Hdr10OutputMetadata>,
+) -> Result<Vec<u8>, DvContractError> {
+    author_hdr10_window(bytes, metadata, true)
+}
+
+fn author_hdr10_window(
+    bytes: &[u8],
+    metadata: Option<crate::fmp4::Hdr10OutputMetadata>,
+    picture_splice: bool,
+) -> Result<Vec<u8>, DvContractError> {
     use crate::fmp4::{FragmentReader, Unit};
     let invalid = || DvContractError::Invalid("post-encode targeted HDR10 metadata authoring");
     if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
@@ -1536,8 +1578,10 @@ pub fn dv_author_hdr10_window(
     let Some(Unit::Init(mut init)) = reader.next_unit().map_err(|_| invalid())? else {
         return Err(invalid());
     };
-    metadata.write_init(&mut init).map_err(|_| invalid())?;
-    let mut output = init.bytes.clone();
+    if let Some(metadata) = metadata {
+        metadata.write_init(&mut init).map_err(|_| invalid())?;
+    }
+    let mut output = Vec::new();
     let mut fragments = 0;
     while let Some(unit) = reader.next_unit().map_err(|_| invalid())? {
         let mut fragment = match unit {
@@ -1545,9 +1589,26 @@ pub fn dv_author_hdr10_window(
             Unit::Trailer => continue,
             Unit::Init(_) => return Err(invalid()),
         };
-        metadata
-            .write_fragment(&mut fragment, &init)
-            .map_err(|_| invalid())?;
+        if picture_splice {
+            if fragments != 0 {
+                return Err(DvContractError::Invalid(
+                    "HDR10 splice window has multiple fragments",
+                ));
+            }
+            crate::fmp4::video_splice::normalize_hdr10_splice_configuration(
+                &mut init,
+                &mut fragment,
+            )
+            .map_err(|_| DvContractError::Invalid("post-encode HDR10 splice configuration"))?;
+        }
+        if fragments == 0 {
+            output.extend_from_slice(&init.bytes);
+        }
+        if let Some(metadata) = metadata {
+            metadata
+                .write_fragment(&mut fragment, &init)
+                .map_err(|_| invalid())?;
+        }
         fragments += 1;
         output.extend_from_slice(&fragment.bytes);
         if output.len() > 64 * 1024 * 1024 {
@@ -2114,6 +2175,91 @@ pub fn dv_processing_preflight(
         return Ok(Some(R::UnsupportedProfileOrBase));
     }
     Ok(None)
+}
+
+/// What the ordinary delivery and the saved choices make of a processed
+/// upgrade for one device: the inputs of [`processed_destination`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessedDestinationInputs<'a> {
+    pub preferences: DvPreferences,
+    /// Settings → Playback: "Dolby Vision display target".
+    pub display_target_enabled: bool,
+    /// The device reports a display that is neither HDR nor Dolby Vision.
+    pub sdr_display: bool,
+    /// The ordinary delivery is a copy that keeps Dolby Vision.
+    pub copy_preserves_dv: bool,
+    /// The ordinary delivery is a copy that rewrites Profile 7 to 8.1.
+    pub copy_converts_dv: bool,
+    pub catalog: &'a DolbyVisionFacts,
+}
+
+/// The processed upgrade the server would attempt after the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessedDestination {
+    None,
+    Admitted(DvDestination),
+    /// Everything but its Playback setting admits it; `setting` is that key.
+    Disabled {
+        destination: DvDestination,
+        setting: &'static str,
+    },
+}
+
+/// The one rule for which processed destination a delivery would upgrade
+/// to: the quality catalogue offers it, the create path's trial runs it, and
+/// the item window's Picture row reports it (or the setting that keeps it
+/// off). A copy that keeps native Dolby Vision is already the full picture.
+pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> ProcessedDestination {
+    use crate::store::keys;
+    let dv = inputs.catalog;
+    let processable = matches!(dv.profile, Some(5 | 7 | 8));
+    let candidate = if inputs.copy_converts_dv {
+        (dv.profile == Some(7) && dv.el_present != Some(false)).then_some(DvDestination::Profile81)
+    } else if inputs.copy_preserves_dv || !processable {
+        None
+    } else if inputs.sdr_display && inputs.display_target_enabled {
+        Some(DvDestination::Sdr)
+    } else {
+        Some(DvDestination::Hdr10)
+    };
+    let Some(destination) = candidate else {
+        return ProcessedDestination::None;
+    };
+    match dv_processing_preflight(
+        DvExistingRoute::Other,
+        true,
+        destination,
+        inputs.preferences,
+        dv,
+    ) {
+        Ok(None) => ProcessedDestination::Admitted(destination),
+        // The setting is named only when switching it on would admit the
+        // destination: preflight checks the preference before the source, so
+        // an unsupported profile or base would otherwise read as fixable.
+        Ok(Some(DvFallbackReason::PreferenceDisabled))
+            if dv_processing_preflight(
+                DvExistingRoute::Other,
+                true,
+                destination,
+                DvPreferences {
+                    hdr_processing: true,
+                    fel_reencode: true,
+                    ..inputs.preferences
+                },
+                dv,
+            ) == Ok(None) =>
+        {
+            ProcessedDestination::Disabled {
+                destination,
+                setting: if destination == DvDestination::Profile81 {
+                    keys::DV_FEL_REENCODE
+                } else {
+                    keys::DV_HDR_PROCESSING
+                },
+            }
+        }
+        Ok(Some(_)) | Err(_) => ProcessedDestination::None,
+    }
 }
 
 pub fn resolve_dv_processing(input: &DvResolutionInput) -> Result<DvSelection, DvContractError> {

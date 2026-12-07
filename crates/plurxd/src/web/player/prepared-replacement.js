@@ -219,7 +219,8 @@ function settlePlaybackControlAcknowledgement(p,request){
         // successor reporter only after that callback has finished.
         setTimeout(()=>{
           if(PLAYER===p&&p.sessionId===pending.sessionId&&playbackOwnsAttachedMedia(p))
-            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap);
+            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap,
+              !!pending.enhancementStatus&&p.enhancementStatus===pending.enhancementStatus);
         },0);
       }
     }
@@ -381,9 +382,12 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     fileId:p.fileId,
     candidateRecipeDigest:(p.qualityCandidates||[]).find(row=>row.id===action.effective_selection?.candidate_id)?.recipe_digest?.slice(),
     playlistUrl:action.playlist_url,controlBootstrap:action.control||null,
+    deliveredAudio:action.delivered_audio&&typeof action.delivered_audio==='object'?action.delivered_audio:null,
     // The successor's own enhancement claim, parsed as on a create response;
     // absent (an older server) stays null.
     enhancement:typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null,
+    enhancementStatus:null,enhancementIntent:null,
+    hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
     sharedContext,
@@ -401,6 +405,13 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     incumbentHls:null,incumbentLoadPaused:false,incumbentResumeTimer:null,
     frameTimer:null,framePollTimer:null,frameListener:null,startedAt:Date.now()};
   p.prepared=state;
+  if(state.controlBootstrap&&typeof preparedEnhancementPending==="function"&&preparedEnhancementPending(state.enhancement)){
+    state.enhancementStatus={stage:"preparing"};
+    state.enhancementIntent=p.controlIntentGeneration||0;
+    // The current picture can already be enhanced. Its proof cannot settle
+    // the prepared picture, which owns this stage from exposure onward.
+    if(!playerEffectiveProcessing(p)) setPlayerEnhancementStatus(p,state.enhancementStatus);
+  }
   clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"staged",
     message:`preparing ${action.session_id} at film ${Math.round(filmMs/1000)}s `+
       `(origin ${Math.round(offeredOriginMs/1000)}s, ${preparedSelectionText(action.effective_selection)}) `+
@@ -426,7 +437,11 @@ function beginPreparedReplacement(p,action,sharedContext=null){
         if(preparedState(p)===state) state.warmFrameReady=true;
       }); }catch(e){}
     }
-    if(preferNativeHls(spare)||!window.Hls||!Hls.isSupported()) preparedNativeAttach(p,state,spare);
+    const native=preferNativeHls(spare,state.selection)||!window.Hls||!Hls.isSupported();
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"attachment",
+      message:`attaching ${native?"native HLS":"MSE"} `+
+        `for ${preparedSelectionText(state.selection)}`},playbackContext()));
+    if(native) preparedNativeAttach(p,state,spare);
     else preparedHlsAttach(p,state,spare);
   }catch(error){
     failPreparedReplacement(p,state,String(error&&error.message||error));
@@ -1131,12 +1146,13 @@ function preparedAlignSeek(spare,wanted){
 // half the ordinary lead in front of it. Half, not the whole lead: this is a
 // re-check after a seek the preparation already earned its runway for, and
 // demanding the full lead again would fail a successor that is fine.
-function preparedAlignedBuffered(spare){
+function preparedAlignedBuffered(spare,advance=0){
   try{
     if(!(Number(spare.readyState)>=3)) return false;
-    const at=spare.currentTime||0, need=at+PREPARED_BUFFER_LEAD_MS/2000;
+    const at=spare.currentTime||0, need=at+advance+PREPARED_BUFFER_LEAD_MS/2000;
+    const start=at+(advance>0?0:0.25);
     for(let i=0;i<spare.buffered.length;i++){
-      if(spare.buffered.start(i)<=at+0.25&&spare.buffered.end(i)>=need) return true;
+      if(spare.buffered.start(i)<=start&&spare.buffered.end(i)>=need) return true;
     }
   }catch(e){}
   return false;
@@ -1155,13 +1171,16 @@ function preparedFrameCadence(previous,current){
   return Number.isInteger(frames)&&frames>0&&Number.isFinite(interval)
     &&interval>0&&interval<=1?interval:null;
 }
-function preparedFramesMeet(incumbent,target,frameSeconds,rate){
-  if(!incumbent||!target||!Number.isFinite(frameSeconds)||frameSeconds<=0
-    ||!Number.isFinite(rate)||rate<=0) return false;
+function preparedFrameOffsetSeconds(incumbent,target,rate){
+  if(!incumbent||!target||!Number.isFinite(rate)||rate<=0) return NaN;
   const values=[incumbent.filmSeconds,target.filmSeconds,incumbent.displayMs,target.displayMs];
-  if(!values.every(Number.isFinite)) return false;
+  if(!values.every(Number.isFinite)) return NaN;
   const projected=target.filmSeconds+(incumbent.displayMs-target.displayMs)*rate/1000;
-  return Math.abs(projected-incumbent.filmSeconds)<=frameSeconds+1e-9;
+  return projected-incumbent.filmSeconds;
+}
+function preparedFramesMeet(incumbent,target,frameSeconds,rate){
+  return Number.isFinite(frameSeconds)&&frameSeconds>0
+    &&Math.abs(preparedFrameOffsetSeconds(incumbent,target,rate))<=frameSeconds+1e-9;
 }
 function exposePreparedReplacementAtFrame(p,state,v,spare){
   const voluntary=!!(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent));
@@ -1171,6 +1190,12 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   }
   if(!streamHasVideo(p,spare))
     return exposePreparedReplacement(p,state,v,spare,playbackFilmPositionMs(v,p));
+  // Decoded-frame proof compares pictures at the viewer's rate and refuses a
+  // successor running at any other. An MSE successor primed at the element
+  // default, so a viewer at another rate failed every handoff as lost
+  // alignment. Take the viewer's rate now, as native resume already does.
+  try{ spare.playbackRate=v.playbackRate; }
+  catch(e){ failPreparedReplacement(p,state,"could not match the viewer's rate");return false; }
   // No frame callbacks: the successor still has to show decoded frames at the
   // aligned position before it takes the picture. `readyState` and a landed
   // seek describe the element, not this position.
@@ -1182,6 +1207,14 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let settled=false,priorMediaTime=null,advancingSteps=0;
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
+  let previousLag=null,trim=null,corrected=false;
+  const restoreRate=()=>{
+    if(!trim) return true;
+    try{ spare.playbackRate=trim.rate; }catch(e){ return false; }
+    trim=null;
+    state.restorePreparedFrameRate=null;
+    return true;
+  };
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
@@ -1201,6 +1234,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       try{ cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId); }catch(e){}
     state.handoffFrameCallbackId=null;
     if(!live()) return;
+    restoreRate();
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
       failPreparedReplacement(p,state,"quality proof expired or incumbent pressure before voluntary commit");
@@ -1248,7 +1282,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       finish(false,"viewer-intent");
       return true;
     }
-    if(Number(spare.playbackRate)!==Number(v.playbackRate)||!preparedAlignedBuffered(spare)){
+    const rate=Number(v.playbackRate);
+    if(Number(spare.playbackRate)!==(trim?trim.faster:rate)
+      ||(trim&&rate!==trim.rate)||!preparedAlignedBuffered(spare)){
       finish(false,"lost-alignment");
       return true;
     }
@@ -1261,9 +1297,51 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // deadline, instead of comparing only the incumbent's new frame against
     // the successor's preceding frame. Exposure still requires the same
     // decoded one-frame tolerance and fresh evidence from both observers.
-    if(!preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,Number(v.playbackRate))) return false;
-    finish(true);
-    return true;
+    if(trim){
+      if(targetFrame===trim.successorFrame||incumbentFrame===trim.incumbentFrame) return false;
+      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.faster);
+      if(!Number.isFinite(frameSeconds)||!(offset>=-frameSeconds/2)) return false;
+      if(!restoreRate()){ finish(false,"frame-alignment-rate");return true; }
+      clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
+        message:`prepared ${state.sessionId} restored rate after decoded offset reached ${Math.round(offset*1000)} ms`},playbackContext()));
+      if(state.exposeFrameCallbackId!=null)
+        cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
+      if(state.handoffFrameCallbackId!=null)
+        cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId);
+      state.exposeFrameCallbackId=null;
+      state.handoffFrameCallbackId=null;
+      state.overlapPhase="corrected-video";
+      priorFrame=null;targetFrame=null;frameSeconds=null;
+      priorMediaTime=null;advancingSteps=0;lastAdvancingFrameAt=null;
+      incumbentFrame=null;lastIncumbentFrameAt=null;
+      requestFrame();
+      return true;
+    }
+    if(preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,rate)){
+      finish(true);
+      return true;
+    }
+    if(!state.hls||corrected||!Number.isFinite(frameSeconds)) return false;
+    // Converge the hidden decoder with the incumbent without flushing it.
+    // Wait for repeated lag and restore the viewer's rate before new proof.
+    const lag=-preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
+    if(!(lag>frameSeconds&&lag*1000<=PREPARED_ALIGN_SLACK_MS)){
+      previousLag=null;
+      return false;
+    }
+    if(previousLag?.frame===targetFrame) return false;
+    const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
+    previousLag={frame:targetFrame,seconds:lag};
+    const faster=Math.min(4,rate*1.5);
+    if(!stable||!(faster>rate)||!preparedAlignedBuffered(spare,lag)) return false;
+    corrected=true;
+    try{ spare.playbackRate=faster; }
+    catch(e){ finish(false,"frame-alignment-rate");return true; }
+    trim={rate,faster,successorFrame:targetFrame,incumbentFrame};
+    state.restorePreparedFrameRate=restoreRate;
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
+      message:`prepared ${state.sessionId} trimming decoded lag of ${Math.round(lag*1000)} ms at rate ${faster}`},playbackContext()));
+    return false;
   };
   const requestIncumbentFrame=()=>{
     if(settled) return;
@@ -1426,7 +1504,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
     deliveredDvProfile:p.deliveredDvProfile,qualityRange:p.mediaAttachment?.qualityRange,
-    enhancement:p.enhancement||null,health:p.health,healthObservedAt:p.healthObservedAt,
+    nativeSubtitles:p.mediaAttachment?.nativeSubtitles,
+    enhancement:p.enhancement||null,hdr10plus:p.hdr10plus||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
     muted:intent.muted,volume:intent.volume,playbackRate:intent.playbackRate,
     defaultPlaybackRate:intent.defaultPlaybackRate};
@@ -1442,13 +1521,31 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   state.predecessor.controlObservation={element:retired,context};
   // Authoritative before visible, so anything that reads PLAYER.hls during the
   // swap reads the instance that owns the picture.
-  clearEffectiveProcessing(p);
+  const enhancesPicture=!!state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0);
+  clearEffectiveProcessing(p,enhancesPicture);
+  if(enhancesPicture&&p.enhancementStatus!==state.enhancementStatus)
+    setPlayerEnhancementStatus(p,state.enhancementStatus);
   // The successor's own enhancement, as its StartResponse reported it (null
   // when the server sent none); the predecessor's is kept for a rollback. The
   // report cleared above still gates any `requires_effective_processing` claim.
   p.enhancement=state.enhancement||null;
   p.hls=state.hls;
+  p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
+  p.deliveredAudio=state.deliveredAudio||null;
+  // The committed offer is the server's word on what this session delivers.
+  // Control answers owner_transition until the predecessor drains, so its
+  // last response still describes the session that was replaced.
+  p.deliveredSelection={sessionId:state.sessionId,selection:state.selection||null};
+  // A prepared swap can retain the reporter attachment. Its new session
+  // still owns a new media demand and runway history.
+  if(p.abr){
+    p.abr.qualityPressureTransfer=null;
+    if(p.abr.candidateState){
+      p.abr.candidateState.previousRunwayMs=null;
+      p.abr.candidateState.mildSamples=0;
+    }
+  }
   p.probeUrl=state.playlistUrl;
   p.offset=state.mediaOriginMs/1000;
   p.vod=!!state.vod&&state.mediaOriginMs===0;
@@ -1465,7 +1562,15 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   // The built successor's delivery overrides the candidate's PQ base grade.
   // This also applies when the predecessor's catalog lacks the new candidate.
   if(state.selection?.dynamic_range) p.deliveredRange=state.selection.dynamic_range;
-  if(p.mediaAttachment) p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+  if(p.mediaAttachment){
+    p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+    // A prepared index does not promise a subtitle group. On a master, embedded tracks
+    // keep their ordinals. A saved track can move between the two manifests,
+    // so use its stable file-scoped WebVTT URL for the successor.
+    const native=p.mediaAttachment.nativeSubtitles||(p.subs||[]).filter(track=>track.native===true);
+    p.mediaAttachment.nativeSubtitles=state.playlistUrl.split(/[?#]/,1)[0].endsWith("/index.m3u8")
+      ? [] : native.filter(track=>!track.downloaded_subtitle_id&&!track.track_id);
+  }
   p.deliveredDvProfile=state.deliveredDvProfile??null;
   p.health=null;
   p.healthObservedAt=null;
@@ -1517,7 +1622,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // needed; the already-playing hls.js successor needs no second play call
     // at the compositor boundary, where reactivating its audio can delay the
     // first visible frame. The first-frame watchdog still owns rollback.
-    if(preferNativeHls(spare)||spare.paused)
+    if(!state.hls||spare.paused)
       try{ const resumed=spare.play(); if(resumed&&resumed.catch) resumed.catch(()=>{}); }catch(e){}
   }else{
     try{ spare.pause(); }catch(e){}
@@ -1545,6 +1650,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     p.preparedControlPending={actionId:state.actionId,sessionId:state.sessionId,
       predecessorSessionId:state.predecessor?.sessionId||null,
       bootstrap:state.controlBootstrap,sharedContext:state.sharedContext,
+      enhancementStatus:enhancesPicture?p.enhancementStatus:null,
       controlObservation:state.predecessor?.controlObservation};
     settleDirectedChange(p,p.directedChange,"committed",
       Math.round(performance.now()-((p.directedChange&&p.directedChange.tappedAt)||performance.now())));
@@ -1566,7 +1672,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // to a session showing the viewer nothing.
     state.state="failed";
     if(p.preparedCommitting===state) p.preparedCommitting=null;
-    rollbackPreparedReplacement(p,state,spare);
+    if(rollbackPreparedReplacement(p,state,spare)&&typeof declinePreparedEnhancement==="function")
+      declinePreparedEnhancement(p,state,"The enhanced stream did not display a frame. Playback continued on the original picture.");
     queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
     reportPreparedSeamAfterWindow(p,state,"switched_without_a_frame");
     // Rolled back to the incumbent, which is the quality the viewer was

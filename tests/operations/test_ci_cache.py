@@ -70,7 +70,7 @@ def duplicate_mapping_keys(path: Path) -> list[tuple[int, str]]:
 
 class CiCacheContractCase(unittest.TestCase):
     def test_github_yaml_has_no_duplicate_mapping_keys(self):
-        paths = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+        paths = sorted((ROOT / ".forgejo/workflows").glob("*.y*ml"))
         paths.extend(sorted((ROOT / ".github/actions").glob("*/action.y*ml")))
         failures = {
             str(path.relative_to(ROOT)): duplicates
@@ -86,7 +86,7 @@ class CiCacheContractCase(unittest.TestCase):
         prepare = (ROOT / "scripts/ci-cargo-cache-prepare").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         # The bound cannot be conditional on a rollout flag. It was, and the
         # flag was never set, so every job took the unbounded hosted path into
@@ -123,15 +123,15 @@ class CiCacheContractCase(unittest.TestCase):
         )
         self.assertNotIn("persistent-eligible", workflow)
         for caller in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/store-shards.yml",
-            ".github/workflows/cluster-store-backstop.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/store-shards.yml",
+            ".forgejo/workflows/cluster-store-backstop.yml",
         ):
             text = (ROOT / caller).read_text(encoding="utf-8")
             self.assertNotIn("persistent-eligible", text)
             self.assertNotIn("          execution-mode:", text)
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         self.assertEqual(
@@ -603,7 +603,7 @@ class CiCacheContractCase(unittest.TestCase):
         action = (ROOT / ".github/actions/buildx-cache/action.yml").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         self.assertIn("keep-state: true", action)
         self.assertIn('"${RUNNER_ENVIRONMENT:-}" = github-hosted', action)
@@ -969,7 +969,7 @@ class CiCacheContractCase(unittest.TestCase):
                     os.environ["CARGO_TARGET_DIR"] = previous
 
     def test_scope_outputs_are_only_read_by_direct_dependents(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
         matches = list(re.finditer(r"(?m)^  ([A-Za-z0-9_]+):\n", workflow))
         for index, match in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(workflow)
@@ -1002,7 +1002,7 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn("scripts/ci-cargo-cache-refresh", finalizer)
         self.assertIn('touch -- "$last_used"', refresh)
         self.assertIn("always() && steps.cargo-cache.outputs.local == 'true'", (
-            ROOT / ".github/workflows/ci.yml"
+            ROOT / ".forgejo/workflows/ci.yml"
         ).read_text(encoding="utf-8"))
         self.assertIn('marker="$(dirname -- "$target_dir")/.last-used"', pruner)
         self.assertIn("cache remains over budget", pruner)
@@ -1034,8 +1034,8 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertEqual(invalid.stdout.strip(), "legacy")
         self.assertIn("::warning::Unknown CI_EXECUTION_MODE", invalid.stderr)
 
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         for text in (workflow, effort):
@@ -1328,10 +1328,60 @@ class CiCacheContractCase(unittest.TestCase):
             # other's target directories mid-build.
             self.assertIn("forgejo-runner-03", outputs["cache_root"])
             self.assertTrue(outputs["cache_root"].startswith(str(tool_cache.resolve())))
+            self.assertTrue(outputs["target_dir"].startswith(outputs["cache_root"]))
             self.assertTrue(Path(outputs["target_dir"]).is_dir())
             written = (fixture / "env").read_text()
             self.assertIn(f"CARGO_HOME={outputs['cache_root']}/cargo-home", written)
             self.assertIn("CARGO_INCREMENTAL=0", written)
+
+    def test_cargo_cache_checks_workspace_target_when_persistent_target_is_too_small(self):
+        block = self._composite_run_block(
+            ".github/actions/cargo-cache/action.yml", "Select and bound"
+        )
+        for workspace_target_gib in (29, 24):
+            with self.subTest(workspace_target_gib=workspace_target_gib):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, tool_cache, environment = self._runner_fixture(directory)
+                    workspace = fixture / "workspace"
+                    workspace.mkdir()
+                    (workspace / "scripts").symlink_to(
+                        ROOT / "scripts", target_is_directory=True
+                    )
+                    environment["GITHUB_WORKSPACE"] = str(workspace)
+                    (fixture / "bin" / "df").write_text(
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        "  */tool-cache/*) total=25165824; available=15728640 ;;\n"
+                        f"  */workspace/target) total=37748736; "
+                        f"available={workspace_target_gib * 1024 * 1024} ;;\n"
+                        "  *) total=37748736; available=30408704 ;;\n"
+                        "esac\n"
+                        "printf '%s\\n' 'Filesystem 1024-blocks Used "
+                        "Available Capacity Mounted'\n"
+                        'printf "fixture %s 0 %s 0%% /fixture\\n" '
+                        '"$total" "$available"\n',
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-c", block],
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                    )
+                    target = workspace / "target"
+                    if workspace_target_gib < 25:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"24G available at {target}, need 25G", result.stderr)
+                        self.assertFalse((fixture / "env").exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(f"29G available at {target} (need 25G)", result.stdout)
+                        written = (fixture / "env").read_text(encoding="utf-8")
+                        outputs = (fixture / "output").read_text(encoding="utf-8")
+                        self.assertIn(f"CARGO_TARGET_DIR={target}\n", written)
+                        self.assertIn(f"CARGO_HOME={tool_cache.resolve()}/", written)
+                        self.assertIn(f"target_dir={target}\n", outputs)
+                        self.assertIn("local=true\n", outputs)
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(

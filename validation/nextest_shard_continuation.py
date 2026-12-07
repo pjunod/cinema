@@ -21,6 +21,7 @@ import tarfile
 import urllib.request
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import rust_units as units
@@ -107,6 +108,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # requested lane (docs/ci/REQUESTED-LANE.md): job conditions now key on
 # `lane_requested` and the merge train's named-test path is gone; every
 # compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed: a shard now gives its tests a temp directory on
+# the checkout's filesystem instead of the container overlay, which resource
+# custody refuses; the nextest commands, filters and bounds are unchanged.
 # main-fast-lane.yml re-reviewed for the TV navigation evidence retention
 # (90 -> 14 days on its upload step); no compile or test step changes.
 # main-fast-lane.yml re-reviewed for worker_control_proof moving into the
@@ -116,12 +120,55 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust-unit-inputs.toml re-reviewed for main a264d328b (#1986): one new
 # [[dynamic]] declaration for media_identity_reads_go_through_media_io's
 # source walk; no shard, recipe or existing declaration changes.
-HARNESS = {'.config/nextest.toml': 'b68e6d071b1e441727237de221cb60ac32e78f0ddff3d9636d9004f1e8d38c81',
- '.github/workflows/main-fast-lane.yml': '1d145bca0a46ba2d1173ccb4f274fdb7cfcf6e55fa322ecbb4c0251e84020b3f',
- '.github/workflows/rust-units.yml': '9bac3e8aebfe7fc16025588bef9283799f3c396a68c318f4efcf559422488548',
+# PR #1640 changes the Rust recipe to JUnit outcomes and requires positive
+# coverage before promotion. Both continuation sides still require the exact
+# reviewed recipe; receipts from the preceding recipe cannot cross this change.
+# Adaptive fixtures retain the bound static FFprobe and checkout-backed
+# scratch directory from the previous recipe. JUnit outcomes and positive
+# coverage still use the reviewed current-main continuation contract.
+# rust-units.yml and rust_units.py re-reviewed for shards of about 700 tests:
+# the shard cap, the gate's bound on the shard matrix and the selector's
+# request budget change; every compile and test command, filter, image and
+# resource bound is unchanged.
+# rust-units.yml and rust_units.py re-reviewed for per-test checkpoints
+# (docs/ci/RUST-UNIT-FANOUT.md §5a): nextest also writes its event stream, the
+# partition is sliced instead of hashed, and the verdict reads the log of a
+# shard that left no receipt. Isolation, test threads, stack, filters, image
+# and resource bounds are unchanged; a complete log still yields exactly its
+# report frames.
+# rust-units.yml, rust_units.py and rust-unit-inputs.toml re-reviewed for the AWS
+# fan-out (docs/ci/RUST-UNIT-FANOUT.md): with RUST_UNITS_FANOUT=aws a plan of two or more
+# shards runs as one shard job that sends its tests to spot VMs (validation/fanout/ci.py) and
+# prints one report frame per batch from the executors' checked results; validation/fanout/**
+# joins every crate's key. Without the variable every command, filter, image and bound is
+# unchanged, and a fan-out log still yields exactly its report frames.
+# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
+# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
+# the container overlay that resource custody refuses; its nextest command, filters, image
+# and bounds are unchanged.
+# rust-units.yml re-reviewed for the archive VM route (docs/ci/RUST-UNIT-ARCHIVE-VM.md): with
+# the repository variable RUST_UNITS_ARCHIVE=aws the archive job builds on a scaler-launched VM
+# in a 56 GiB / 16 CPU container with 16 Cargo jobs, checking those bounds first. Without the
+# variable its runner, container and checked bounds are the compile pool's, unchanged. A new
+# second step fails the job on a runner that is not its route's. On both routes the archive
+# command, its filter and the image are unchanged; the build step also prints its time and
+# peak memory. No select, shard, verdict or merge-base step changes.
+# main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
+# and its comments leave the job (paperwork, scripts/land and main's landing check run the
+# audit now); every compile and test command, image and resource bound is unchanged.
+HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
+ '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
+ '.github/workflows/rust-units.yml': '7550e6d0722de67ebbafa8cefa5095d735329c14168480d96b6a9dbfd7cc9a34',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
- 'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': 'ddab14543f580d1f5ed5005c438d705f78fba156d62d1fd5b71bed9792422294'}
+ 'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
+ 'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
+
+# The relocated manifest names the same two harness workflows at their new
+# paths. Different manifest bytes still require fresh evidence across the move.
+RUST_INPUTS = 'validation/rust-unit-inputs.toml'
+# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
+# fan-out above); the pin follows those bytes.
+RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -130,6 +177,7 @@ MANUAL_SCOPE_ENV = '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n 
 
 def projected_main_workflow(raw):
     r.require(isinstance(raw, bytes), 'Missing main-lane workflow source')
+    raw = mirror_guard.historical_recipe(raw)
     projected = raw.replace(MANUAL_SCOPE_ENV.encode(), MAIN_SCOPE_ENV.encode()) if raw.count(MANUAL_SCOPE_ENV.encode()) == 1 else raw
     plumbing = b"          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PLURX_PAPERWORK_CONTINUATION: preliminary\n"
     if b'PLURX_PAPERWORK_CONTINUATION' in projected:
@@ -153,7 +201,7 @@ def source_selection(candidate, base, repository='.'):
     trees, keys, witness = [], [], {}
     for label, revision in (('head', candidate), ('base', base)):
         tree = units.Tree(revision, repository)
-        path = '.github/workflows/main-fast-lane.yml'
+        path = mirror_guard.git_workflow_path(tree.commit, '.forgejo/workflows/main-fast-lane.yml', repository)
         actual = tree.text(path).encode()
         projected = projected_main_workflow(actual)
         mode, _ = tree.entries[path]
@@ -461,8 +509,9 @@ def reviewed_changes(record, candidate, universe):
               'Every nextest source change needs a reviewed witness')
     invalidated = set()
     for path, witness in changes.items():
-        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or path in retention.PROTOCOL_PATHS)
-                  and (not path.startswith('.github/') or path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
+        policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
+        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS)
+                  and (not path.startswith(('.github/', '.forgejo/')) or policy_path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
                   'Changed protected or unreviewed nextest input')
         r.require(isinstance(witness, dict)
                   and set(witness) in ({'before', 'after', 'affected', 'reason'},
@@ -474,11 +523,11 @@ def reviewed_changes(record, candidate, universe):
         r.require(witness['before'] == (retention.digest(before) if before is not None else None)
                   and witness['after'] == (retention.digest(after) if after is not None else None),
                   'Nextest applicability bytes differ')
-        if path == '.github/workflows/ci.yml':
+        if policy_path == '.github/workflows/ci.yml':
             from validation.workspace_rust_continuation import source_gate_workflow_compatible
             r.require(before is not None and after is not None and source_gate_workflow_compatible(before, after),
                       'Changed protected workflow outside the exact source-gate projection')
-        if path == '.github/workflows/main-fast-lane.yml':
+        if policy_path == '.github/workflows/main-fast-lane.yml':
             r.require(projected_main_workflow(before) == projected_main_workflow(after),
                       'Unreviewed automatic source-gate routing workflow')
         affected = witness['affected']
@@ -519,6 +568,8 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
         old, new = retention.git_bytes(prior, path), retention.git_bytes(candidate, path)
         if path == '.github/workflows/main-fast-lane.yml':
             old, new = projected_main_workflow(old), projected_main_workflow(new)
+        if path == RUST_INPUTS and mirror_guard.has_forgejo_layout(prior):
+            digest = RELOCATED_RUST_INPUTS_SHA256
         r.require(old is not None and retention.digest(old) == digest and old == new,
                   'Unreviewed nextest compiler/workflow/runtime recipe')
     run = api.get(f'/actions/runs/{run_id}')
@@ -532,8 +583,8 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
               'Dynamic-only Rust selection needs its own continuation contract')
     outcomes, logs, plan, universe = authenticate_observed(
         api, record, repository, prior, run_id, selected, current_run=current_run)
-    # A shard receipt is not an outcome source; authenticated original status
-    # rows remain authoritative, including all failures and abnormal exits.
+    # A shard receipt is not an outcome source; authenticated original JUnit
+    # frames remain authoritative, including all failures and abnormal exits.
     invalidated = reviewed_changes(record, candidate, universe)
     retired = reviewed_retirements(record, outcomes)
     retained = sorted(test for test, value in outcomes.items() if value == 'PASS' and test not in invalidated)
@@ -551,7 +602,7 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
 
 
 def authenticate_observed(api, record, repository, prior, run_id, selected, *, current_run=None):
-    """Verify the exact selected archive, raw statuses, and shard/target census."""
+    """Verify the exact selected archive, JUnit outcomes, and shard/target census."""
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')
     by_id = {item['id']: item for item in artifacts}
     r.require(len(by_id) == len(artifacts), 'Duplicate nextest artifact metadata')
@@ -559,15 +610,14 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     r.require(plan_meta['name'] == f'rust-units-plan-{run_id}' and plan_meta['run_id'] == run_id,
               'Original nextest plan identity differs')
     plan = artifact(api, plan_meta, 'plan.json')
-    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates', 'absent',
+    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates',
                             'filters', 'serial_filters'}, 'Unknown original nextest plan fields')
     r.require(plan['run'] == run_id and plan['head'] == prior and set(plan['crates']) == selected
               and all(not row['adopted'] and not row.get('only') and not row.get('exact')
                       for row in plan['crates'].values()), 'Incomplete original selected-crate census')
     r.require(isinstance(record['crate_artifacts'], dict)
               and set(record['crate_artifacts']) == selected, 'Missing selected crate receipts')
-    r.require(plan['shards'] in range(1, units.MAX_SHARDS + 1)
-              and not plan.get('absent'), 'Invalid or absent original plan bodies')
+    r.require(plan['shards'] in range(1, units.MAX_SHARDS + 1), 'Invalid original shard count')
     config = units.Config.load(units.Tree(prior).text(str(units.CONFIG)))
     auth = units.Authenticator(ForgeView(api), current_run if current_run is not None else int(os.environ['GITHUB_RUN_ID']), config)
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
@@ -591,11 +641,12 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
             r.require(job['run_id'] == run_id and job['repo_id'] == repository and job['attempt'] == 1,
                       'Original shard execution identity differs')
             if job['id'] not in logs:
-                environment_witness(auth.log(job['id']).encode())
-                rows = strict_outcomes(auth.log(job['id']).encode())
+                log = auth.log(job['id'])
+                environment_witness(log.encode())
+                rows = units.logged_outcomes(log)
                 r.require(not set(rows) & set(outcomes), 'Body executed in multiple original shards')
                 outcomes.update(rows)
-                logs[job['id']] = retention.digest(auth.log(job['id']).encode())
+                logs[job['id']] = retention.digest(log.encode())
                 log_rows[job['id']] = rows
         planned = set(plan['crates'][crate]['remaining'] + plan['crates'][crate]['serial'])
         r.require(all(units.crate_of(identity.split(' ', 1)[0]) == crate for identity in planned),
@@ -629,7 +680,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
                     r.require(identity not in declared and units.crate_of(identity.split(' ', 1)[0]) == crate,
                               'Duplicate or foreign shard body')
                     declared[identity] = status
-        r.require(declared == log_rows[job['id']], 'Shard JSON contradicts original raw statuses')
+        r.require(declared == log_rows[job['id']], 'Shard JSON contradicts original JUnit outcomes')
         shards.append(shard)
     logged_by_index = {shard['index']: log_rows[auth.job(run_id, shard['job'],
                        {'success', 'failure'}, 'shard')['id']] for shard in shards}

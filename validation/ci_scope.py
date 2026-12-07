@@ -59,10 +59,10 @@ SCOPE_KEYS = (
 # forcing the lane.
 CI_ROUTING_PATHS = (
     "Makefile",
-    ".github/workflows/ci.yml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
-    ".github/workflows/lint.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/lint.yml",
     "validation/ci_scope.py",
     "validation/points.toml",
     "validation/runner.py",
@@ -119,9 +119,9 @@ DESKTOP_MACOS_PATHS = (
     "Makefile",
     "validation/ci_scope.py",
     "validation/points.toml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
-    ".github/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/ci.yml",
 )
 
 APPLE_PATHS = (
@@ -142,6 +142,8 @@ APPLE_PATHS = (
 
 ANDROID_JVM_PATHS = (
     "clients/android/**",
+    # `make android` runs it on the APK the fast Android compile builds.
+    "scripts/android-tv-feature-gate",
     "tests/contracts/native-api.json",
     "tests/playback/player-input-contract.json",
     "tests/playback/playback-info-fields.json",
@@ -230,8 +232,8 @@ ANDROID_DEVICE_PATHS = (
 RELEASE_BUILD_PATHS = (
     ".dockerignore",
     ".github/actions/buildx-cache/**",
-    ".github/workflows/ci.yml",
-    ".github/workflows/publish-release.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/publish-release.yml",
     "Cargo.lock",
     "Cargo.toml",
     "**/Cargo.toml",
@@ -241,12 +243,15 @@ RELEASE_BUILD_PATHS = (
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
-    ".github/workflows/media-runtime.yml",
+    ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "rust-toolchain.toml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
@@ -269,12 +274,15 @@ CONTAINER_PATHS = (
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
-    ".github/workflows/media-runtime.yml",
+    ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
     "plurx.example.toml",
     "rust-toolchain.toml",

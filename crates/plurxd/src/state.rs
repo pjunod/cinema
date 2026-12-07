@@ -4,12 +4,18 @@
 mod cache_preparation;
 #[path = "library_work.rs"]
 mod library_work;
+#[path = "maintenance_runs.rs"]
+mod maintenance_runs;
 pub use library_work::ScanAdmission;
+use maintenance_runs::RunTrigger;
+pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
 #[path = "subtitle_work.rs"]
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +64,14 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
+
+// Construct each future outside its caller's poll frame. In debug builds,
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
+#[inline(never)]
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -818,6 +832,10 @@ impl StoreMetricsCache {
 /// Everything a request handler needs. Cheap to clone (all shared via `Arc`).
 #[derive(Clone)]
 pub struct AppState {
+    /// Opened once under SelectedStore's actual lock, before scratch/probes.
+    /// None means unsupported/unconfigured custody, NEVER zero resource usage.
+    pub(crate) resource_runtime:
+        Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     /// Addressed-node HTTPS intent and the actually loaded public identity.
     pub(crate) https: Option<Arc<crate::https::Control>>,
     pub store: Arc<dyn Store>,
@@ -858,6 +876,8 @@ pub struct AppState {
     pub(crate) clock_observer: crate::clock_offset::ClockObserver,
     pub(crate) copy_analysis: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
     pub(crate) copy_observation_dir: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) m7_experiment_dir: Option<PathBuf>,
     /// Bounded authenticated client for node-local activity snapshots.
     #[allow(dead_code)] // aggregation child #326 is the first consumer
     pub peer_activity: crate::http::internal_activity::PeerActivityClient,
@@ -1023,6 +1043,14 @@ const UNSIGNALLED_TRANSFER_PURPOSE: &str =
 /// Frame reads one tick of that walk may start: each opens and decodes media.
 const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 
+/// The Activity purpose of the HDR10+ first-frame walk's frame reads.
+const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
+
+/// Frame reads one tick of that walk may start: each opens and decodes media.
+/// Candidate pages a generation tick reads past unreadable titles.
+const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
+const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
+
 /// Where a first-frame walk's cursor ends after a page whose every attempted
 /// read was refused.
 ///
@@ -1134,6 +1162,53 @@ impl AppState {
         })
     }
 
+    /// Real selected-Store fixtures use production state inputs without
+    /// starting build_state's unrelated detached telemetry publisher.
+    /// Directory creation and all actual background owners remain with the
+    /// calling fixture; this projection starts no daemon loop.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn from_selected_store_for_test(
+        config: &plurx_core::config::Config,
+        selected: &plurx_core::cluster::migration::SelectedStore,
+        dirs: Dirs,
+    ) -> Self {
+        Self::new_configured(
+            AppConfig {
+                sharing_network: config.sharing.clone(),
+                server_name: config.server.name.clone(),
+                node_id: selected.identity.node_id.clone(),
+                cluster_advertisement: !config.cluster.advertise_host.trim().is_empty(),
+                trusted_proxies: config.server.trusted_proxies.clone(),
+                scan_prune_percent: config.storage.scan_prune_percent,
+                credential_key: Arc::clone(&selected.credential_key),
+                cluster_parts: crate::cluster::ClusterParts::of(selected),
+                cluster_id: selected.identity.cluster_id.clone(),
+                shared_cache_dir: config.cluster.shared_cache_dir.clone(),
+                shared_cache_id: config.cluster.shared_cache_id.clone(),
+                catalogue: selected.catalogue_reader(),
+                applied: selected.applied_view(),
+                snapshot_recovery_budgets: SnapshotRecoveryBudgets {
+                    chunk_secs: config.cluster.snapshot_chunk_timeout_secs,
+                    transfer_secs: config.cluster.snapshot_transfer_timeout_secs,
+                    install_secs: config.cluster.install_snapshot_timeout_secs,
+                },
+                data_dir: config.storage.data_dir.clone(),
+                credential_key_path: config.cluster.credential_key_path(&config.storage.data_dir),
+                backup_source: selected.local_client().map(crate::cluster::backup_source),
+            },
+            Arc::clone(&selected.store),
+            dirs,
+            Default::default(),
+            Default::default(),
+            LogBuffers {
+                general: Arc::new(LogBuffer::new(32)),
+                cluster: Arc::new(LogBuffer::new(32)),
+                sharing: Arc::new(LogBuffer::new(32)),
+            },
+            None,
+        )
+    }
+
     /// `node_id` is this server's stable id — the `node_id` a cache location
     /// is recorded against, so a cluster can tell whose copy is whose.
     ///
@@ -1177,6 +1252,60 @@ impl AppState {
         system: SystemInfo,
         logs: Arc<LogBuffer>,
     ) -> Self {
+        Self::new_unhooked_with_runtime(
+            server_name,
+            store,
+            dirs,
+            node_id,
+            encoder_caps,
+            system,
+            logs,
+            None,
+        )
+    }
+
+    /// [`AppState::new`] holding the node resource runtime the daemon builds
+    /// its state with; finite VOD and direct play on Linux run through it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_runtime(
+        server_name: String,
+        store: Arc<dyn Store>,
+        dirs: Dirs,
+        node_id: String,
+        encoder_caps: EncoderCaps,
+        system: SystemInfo,
+        logs: Arc<LogBuffer>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Self {
+        let state = Self::new_unhooked_with_runtime(
+            server_name,
+            store,
+            dirs,
+            node_id,
+            encoder_caps,
+            system,
+            logs,
+            resource_runtime,
+        );
+        crate::http::hls::prime_prepared_successors(&state, false);
+        state
+    }
+
+    /// [`AppState::new_unhooked`] holding the node resource runtime the
+    /// daemon builds its state with.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_unhooked_with_runtime(
+        server_name: String,
+        store: Arc<dyn Store>,
+        dirs: Dirs,
+        node_id: String,
+        encoder_caps: EncoderCaps,
+        system: SystemInfo,
+        logs: Arc<LogBuffer>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Self {
         let catalogue = CatalogueReader::authority(Arc::clone(&store));
         let applied = plurx_core::store::AppliedView::authority(Arc::clone(&store));
         Self::new_configured(
@@ -1212,6 +1341,7 @@ impl AppState {
                 cluster: Arc::new(LogBuffer::default()),
                 sharing: Arc::new(LogBuffer::new(64)),
             },
+            resource_runtime,
         )
     }
 
@@ -1222,6 +1352,7 @@ impl AppState {
         encoder_caps: EncoderCaps,
         system: SystemInfo,
         logs: LogBuffers,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Self {
         let AppConfig {
             sharing_network,
@@ -1244,6 +1375,8 @@ impl AppState {
         } = config;
         let copy_observation_dir = (!data_dir.as_os_str().is_empty())
             .then(|| data_dir.join("copy-ranges").join("observations"));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let m7_experiment_dir = (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("dv-m7"));
         let cluster = crate::cluster::Cluster::compose(cluster_parts, applied.applied_mark());
         let node_hostname = cluster.own_hostname();
         let clock_observer = crate::clock_offset::ClockObserver::new(cluster.operations().clock());
@@ -1376,6 +1509,7 @@ impl AppState {
                 node_id.clone(),
                 Some(cluster.calls()),
                 Some(cluster.directory()),
+                resource_runtime.clone(),
             )
             .with_subtitle_jobs(Arc::clone(&jobs))
             .with_serving_authority(cluster.authority())
@@ -1393,6 +1527,13 @@ impl AppState {
             node_id.clone(),
         );
         crate::copy_analysis::register_playback_cache(
+            &playback_cache,
+            &runtime_cache,
+            Arc::clone(&store),
+            node_id.clone(),
+        );
+        #[cfg(unix)]
+        crate::copy_analysis::truehd_artifact::register_playback_cache(
             &playback_cache,
             &runtime_cache,
             Arc::clone(&store),
@@ -1447,6 +1588,7 @@ impl AppState {
         let copy_analysis = Arc::clone(&jobs.copy_analysis);
 
         AppState {
+            resource_runtime,
             https: None,
             store,
             sharing,
@@ -1465,6 +1607,8 @@ impl AppState {
             clock_observer,
             copy_analysis,
             copy_observation_dir,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            m7_experiment_dir,
             node_hostname,
             cluster,
             media_pool,
@@ -1911,10 +2055,8 @@ pub struct JobManager {
     pub(crate) title_viewer_wake: tokio::sync::Notify,
     /// Wake durable library consumers promptly after local admission.
     library_wake: tokio::sync::Notify,
-    /// Per-request completion signals for a `POST /scan` that waits
-    /// (`wait_ms`). Local only: a request finished by another node is found
-    /// by the waiter's own re-read of the durable record.
-    scan_waiters: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Local completion signals for HTTP requests waiting on a scan receipt.
+    scan_waiters: std::sync::Mutex<HashMap<String, library_work::ScanWaiters>>,
     library_readiness: crate::background_jobs::LibraryReadiness,
     /// Shared with TranscodeManager when attached; standalone managers have
     /// no other encoder pool. Foreground subtitles reserve one CPU thread.
@@ -1932,6 +2074,8 @@ pub struct JobManager {
     /// minute scheduler ticks from stacking drain loops on the same node.
     cluster_index_working: std::sync::atomic::AtomicBool,
     cluster_analysis_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    split_truehd_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -1969,6 +2113,11 @@ pub struct JobManager {
     now_producing: Mutex<Option<ProducingNow>>,
     /// Set to ask the running pass to stop after the title it is on.
     stop_producing: std::sync::atomic::AtomicBool,
+    /// The title the pass is working on right now, cancelled by Activity's
+    /// Skip: that title is abandoned and cancelled in the queue, and the pass
+    /// moves on to its next claim. A fresh token per claim, so a Skip can
+    /// never reach past the title it was pressed against.
+    producing_title: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Jobs this node proved it cannot currently read. Claim filtering keeps
     /// the refusal local: a peer with the same absolute path mounted may take
     /// the row immediately, while this process avoids reclaiming and burning
@@ -2001,6 +2150,11 @@ pub struct JobManager {
     subtitle_source_sweep_cursor: Mutex<Option<String>>,
     /// The subtitle sidecar sweep's cursor: the last file id examined.
     subtitle_sidecar_sweep_cursor: Mutex<Option<i64>>,
+    /// Where the oversized-copy drain's bounded scan resumes: the last queued
+    /// copy row id it examined, or `None` once a scan has reached the end.
+    /// Without it, more fitting rows than one tick examines would hide every
+    /// oversized row behind them forever.
+    oversized_copy_drain_cursor: Mutex<Option<String>>,
     /// Files the last scans added or changed, oldest first, which the
     /// node-local fragment-index pass examines before its round-robin
     /// backlog. Without it a changed title waited for the cursor to wrap the
@@ -2024,6 +2178,9 @@ pub struct JobManager {
     /// cannot block scans or disk cleanup; this flag is the corresponding
     /// single-flight guarantee when a slow provider outlives its interval.
     retrying_artwork: std::sync::atomic::AtomicBool,
+    /// Maintenance jobs this process is running now. A run record from this
+    /// node that is not here was left by a process that stopped.
+    maintenance_running: Arc<std::sync::Mutex<std::collections::HashSet<MaintenanceJob>>>,
     /// EPUB parsing uses `spawn_blocking`, which cannot be cancelled by the
     /// artwork lease. Keep timed-out reads single-flight until the blocking
     /// worker itself exits so a slow mount cannot accumulate detached reads.
@@ -2185,6 +2342,39 @@ impl AnalysisProgress {
 #[cfg(test)]
 mod analysis_rate_tests;
 
+/// The stages a running Dolby Vision title job reports, in the plain words
+/// Activity shows. The job's scanner and renderers stream no byte or frame
+/// counts, so a title row carries its stage and elapsed time and nothing that
+/// would read as a percentage.
+pub(crate) mod dv_title_stage {
+    /// Claimed, before its first source read.
+    pub(crate) const STARTING: &str = "Starting";
+    /// The pinned scanner reads the whole title for its aggregate.
+    pub(crate) const SCANNING: &str = "Scanning Dolby Vision metadata";
+    /// FEL qualification: each sample window rendered and compared.
+    pub(crate) const RENDER_AND_COMPARE: &str = "GPU render and compare";
+    /// The native FEL playback head, built ahead of a viewer.
+    pub(crate) const PREPARING_PLAYBACK: &str = "Preparing enhanced playback";
+    /// M7: the held source's content hash.
+    pub(crate) const FINGERPRINTING: &str = "Fingerprinting the source";
+    /// M7: the census scan and fitted plan for a new title.
+    pub(crate) const PLANNING: &str = "Planning the conversion comparison";
+    /// M7: the candidate capture and comparison.
+    pub(crate) const COMPARING: &str = "Comparing conversion candidates";
+    /// The aggregate and its outcome written under the job's fence.
+    pub(crate) const PUBLISHING: &str = "Publishing results";
+    pub(crate) const ALL: [&str; 8] = [
+        STARTING,
+        SCANNING,
+        RENDER_AND_COMPARE,
+        PREPARING_PLAYBACK,
+        FINGERPRINTING,
+        PLANNING,
+        COMPARING,
+        PUBLISHING,
+    ];
+}
+
 const ANALYSIS_STAGES: [&str; 7] = [
     "probing",
     "fragment_index",
@@ -2305,6 +2495,8 @@ impl AnalysisRuntimeMetrics {
             "source_probe" => "probing",
             "hashing" => "fingerprints",
             "staged" | "publishing" => "verifying",
+            // A title job is source-probe lane work for its whole life.
+            other if dv_title_stage::ALL.contains(&other) => "probing",
             other => other,
         };
         ANALYSIS_STAGES
@@ -2337,12 +2529,17 @@ impl AnalysisRuntimeMetrics {
             .bytes_read
             .checked_div(wall_seconds)
             .unwrap_or(progress.bytes_read);
+        self.wall_seconds
+            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
+        // A stage-only row (a Dolby Vision title job) measures no bytes or
+        // media time; a zero sample would read as work that read nothing.
+        if progress.total_bytes == 0 && progress.bytes_read == 0 {
+            return;
+        }
         self.bytes
             .record(progress.bytes_read, &ANALYSIS_BYTES_BOUNDS);
         self.media_seconds
             .record(media_seconds, &ANALYSIS_SECONDS_BOUNDS);
-        self.wall_seconds
-            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
         self.throughput
             .record(throughput, &ANALYSIS_THROUGHPUT_BOUNDS);
     }
@@ -2481,6 +2678,23 @@ impl AnalysisProgressGuard {
             if row.registry_epoch == self.registry_epoch {
                 self.jobs.analysis_metrics.transition(&row.stage, stage);
                 row.stage = stage.into();
+                row.updated_at_ms = clock_ms();
+                row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
+            }
+        }
+    }
+
+    /// Mark the row as freshly observed without changing its stage: the
+    /// owner is still running the stage it last reported. Readers drop a row
+    /// whose `updated_at_ms` has gone stale.
+    pub(crate) fn keep_fresh(&self) {
+        let mut rows = self
+            .jobs
+            .analysis_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(row) = rows.get_mut(&(self.job_id.clone(), self.target_node_id.clone())) {
+            if row.registry_epoch == self.registry_epoch {
                 row.updated_at_ms = clock_ms();
                 row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
             }
@@ -2641,6 +2855,73 @@ fn measured_index_budget_secs(
     )
 }
 
+pub(crate) struct OriginalDisposableSourceRead {
+    admission: Arc<crate::transcode::FragmentAdmission>,
+    pressure: Arc<crate::admission::DisposableBackground>,
+}
+
+impl OriginalDisposableSourceRead {
+    pub(crate) fn register(
+        admission: Arc<crate::transcode::FragmentAdmission>,
+    ) -> Option<Arc<Self>> {
+        let pressure = admission.register_disposable_background()?;
+        Some(Arc::new(Self {
+            admission,
+            pressure,
+        }))
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.pressure.cancel.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_unknown(&self) -> bool {
+        self.pressure.cleanup_unknown()
+    }
+
+    /// The caller must join its original source and children before returning.
+    /// An abandoned scope retains its exact admissions as unknown.
+    pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
+        let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
+        let mut close = OriginalSourceReadClose(Some(Arc::clone(&keeper)));
+        let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
+        close.0 = None;
+        result
+    }
+}
+
+impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSourceRead {
+    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        plurx_core::process::bounded::OriginalWorkKeeper::retain_uncertainty(
+            self.admission.as_ref(),
+            reason,
+        );
+        if self.pressure.mark_cleanup_unknown() {
+            // Keep the exact CPU, heavy-lane and restart admissions charged
+            // when this read loses its positive cleanup evidence.
+            std::mem::forget((Arc::clone(&self.admission), Arc::clone(&self.pressure)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn requires_group_quiescence(&self) -> bool {
+        true
+    }
+}
+
+struct OriginalSourceReadClose(Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>);
+
+impl Drop for OriginalSourceReadClose {
+    fn drop(&mut self) {
+        if let Some(original) = self.0.take() {
+            original.retain_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+            );
+        }
+    }
+}
+
 /// Siblings still retry separately to get their own verdict. They share the
 /// elapsed time and coverage from the read that just timed out.
 fn index_file_budget_after_shared_pass(
@@ -2677,10 +2958,17 @@ fn index_file_budget_after_shared_pass(
 /// a preempted read starts over from the beginning next time.
 pub(crate) async fn local_index_until_foreground<T>(
     transcode: &TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     build: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let original = OriginalDisposableSourceRead::register(Arc::clone(admission))?;
+    let cancel = original.cancellation();
+    let build = original.run(build);
+    #[cfg(target_os = "linux")]
+    let build = plurx_core::process::bounded::pausable(
+        plurx_core::process::bounded::SourcePauseController::new(Duration::ZERO),
+        build,
+    );
     // Local builders inherit this token through every probe/child stage. Keep
     // polling the owner after cancellation: dropping it skips its explicit
     // child wait, source bridge closure and joined DV companion cleanup.
@@ -2688,6 +2976,10 @@ pub(crate) async fn local_index_until_foreground<T>(
     tokio::pin!(build);
     tokio::select! {
         biased;
+        () = cancel.cancelled() => {
+            let _ = build.await;
+            None
+        },
         () = async {
             while !transcode.fragment_must_yield(admission) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3088,6 +3380,16 @@ impl Drop for ClusterIndexWorkingGuard {
     }
 }
 
+#[cfg(unix)]
+struct SplitTrueHdWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SplitTrueHdWorkingGuard {
+    fn drop(&mut self) {
+        self.0.split_truehd_working.store(false, Ordering::Release);
+    }
+}
+
 struct ClusterAnalysisWorkingGuard(Arc<JobManager>);
 
 impl Drop for ClusterAnalysisWorkingGuard {
@@ -3115,6 +3417,7 @@ impl Drop for ProducingGuard {
     fn drop(&mut self) {
         self.0.producing.store(false, Ordering::Relaxed);
         self.0.stop_producing.store(false, Ordering::Relaxed);
+        self.0.end_producing_title();
         // The label has to go with the flag. A pass that ends between titles
         // would otherwise leave the activity feed claiming an encode that is
         // not happening — worse than saying nothing, because it is wrong.
@@ -3570,6 +3873,25 @@ pub(crate) struct PlaybackViewerDemand {
 }
 
 impl PlaybackViewerDemand {
+    /// Requested heap capacity beyond the inline value. No `..`: adding a
+    /// field forces this inventory to be reviewed.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The finite session record that charges a parked child's viewer is Linux-only; keep this portable projection compiled and tested on every platform."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let Self {
+            principal,
+            playback_id,
+        } = self;
+        principal
+            .requested_heap_bytes()?
+            .checked_add(playback_id.capacity())
+    }
+
     /// Local demand uses the Local viewer-interest path. Shared Source demand
     /// must retain its typed Source grant and use the separate Source join.
     pub(crate) fn require_local_authority(&self) -> Result<(), &'static str> {
@@ -3704,6 +4026,7 @@ fn subtitle_source_argv(
     ];
     args.extend(input_args.iter().cloned());
     args.extend(["-i".to_owned(), input.to_owned()]);
+    args.extend(["-threads", "1"].map(str::to_owned));
     args.extend(plan.args());
     args
 }
@@ -3783,6 +4106,25 @@ async fn join_subtitle_source_child(child: &mut tokio::process::Child) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn join_subtitle_source_group(pid: Option<u32>) {
+    let Some(group) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
+        if let Some(keeper) = plurx_core::process::bounded::original_keeper() {
+            keeper.retain_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::LeaderReapFailed,
+            );
+        }
+        return;
+    };
+    // The leader may return while a descendant still owns source or output.
+    while !plurx_core::process::bounded::source_group_quiescent(group, false)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -3868,10 +4210,17 @@ async fn run_subtitle_source_pass_owned(
             code: "source_process_failed",
             charge_attempt: true,
         })?;
-    let mut stderr = child.stderr.take().ok_or(AnalysisResolutionError::Retry {
-        code: "source_process_failed",
-        charge_attempt: true,
-    })?;
+    #[cfg(target_os = "linux")]
+    let original_pid = child.id();
+    let Some(mut stderr) = child.stderr.take() else {
+        join_subtitle_source_child(&mut child).await;
+        #[cfg(target_os = "linux")]
+        join_subtitle_source_group(original_pid).await;
+        return Err(AnalysisResolutionError::Retry {
+            code: "source_process_failed",
+            charge_attempt: true,
+        });
+    };
     let mut scan = plan.stderr_scan();
     let stderr_task = tokio::spawn(async move {
         let mut chunk = [0_u8; 8192];
@@ -3889,29 +4238,21 @@ async fn run_subtitle_source_pass_owned(
     tokio::pin!(deadline);
     let status = loop {
         tokio::select! {
-            () = lost.cancelled() => {
-                join_subtitle_source_child(&mut child).await;
-                stderr_task.abort();
-                return Err(AnalysisResolutionError::ClaimLost);
-            }
+            () = lost.cancelled() => break Err(AnalysisResolutionError::ClaimLost),
             () = &mut deadline => {
-                join_subtitle_source_child(&mut child).await;
-                stderr_task.abort();
-                return Err(AnalysisResolutionError::Retry {
+                break Err(AnalysisResolutionError::Retry {
                     code: "source_pass_timeout",
                     charge_attempt: true,
                 });
             }
             status = child.wait() => match status {
-                Ok(status)=>break status,
+                Ok(status)=>break Ok(status),
                 Err(error)=>{tracing::warn!(%error,"subtitle source wait failed; retaining claim and retrying");tokio::time::sleep(Duration::from_millis(100)).await;},
             },
             () = tokio::time::sleep(Duration::from_millis(500)) => {
                 progress();
                 if preempt_when_busy.is_some_and(|manager| !manager.pretranscode_worker_idle()) {
-                    join_subtitle_source_child(&mut child).await;
-                    stderr_task.abort();
-                    return Err(AnalysisResolutionError::Retry {
+                    break Err(AnalysisResolutionError::Retry {
                         code: "foreground_preempted",
                         charge_attempt: false,
                     });
@@ -3919,9 +4260,16 @@ async fn run_subtitle_source_pass_owned(
             }
         }
     };
-    progress();
+    if status.is_err() {
+        join_subtitle_source_child(&mut child).await;
+        stderr_task.abort();
+    } else {
+        progress();
+    }
+    #[cfg(target_os = "linux")]
+    join_subtitle_source_group(original_pid).await;
     let scan = stderr_task.await.ok().flatten();
-    if !status.success() {
+    if !status?.success() {
         return Err(AnalysisResolutionError::Retry {
             code: "source_process_failed",
             charge_attempt: true,
@@ -3944,12 +4292,16 @@ async fn fragment_index_video_identities(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     ))
 }
 
@@ -3980,12 +4332,16 @@ pub(crate) async fn fragment_index_video_identity_options(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     )
     .into_iter()
     .map(|video| {
@@ -4044,6 +4400,30 @@ async fn fragment_index_requested_video_options(
 /// for another node's request (`JobManager::analysis_executor_refusals`):
 /// one re-check per identity per quarter hour, instead of one per pass.
 const ANALYSIS_EXECUTOR_REFUSAL_TTL_MS: i64 = 15 * 60 * 1_000;
+
+#[cfg(target_os = "linux")]
+struct DiskRefitHelper {
+    original: Arc<crate::vodencode::dv_runtime::ToolSet>,
+}
+
+#[cfg(target_os = "linux")]
+impl DiskRefitHelper {
+    async fn capture() -> Result<(String, Self), String> {
+        let original = crate::vodencode::dv_runtime::ToolSet::capture()
+            .await
+            .map_err(|error| format!("waiting for F+ helper: {error}"))?
+            .ok_or("waiting for F+ helper installation")?;
+        Ok((original.refit_helper_identity(), Self { original }))
+    }
+
+    fn scanner(&self) -> Option<&Path> {
+        Some(self.original.scanner.as_path())
+    }
+
+    async fn is_current(&self) -> bool {
+        self.original.is_current().await
+    }
+}
 
 impl JobManager {
     pub(crate) fn configure_source_identity(
@@ -4186,6 +4566,8 @@ impl JobManager {
             indexing: std::sync::atomic::AtomicBool::new(false),
             cluster_index_working: std::sync::atomic::AtomicBool::new(false),
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            split_truehd_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -4202,6 +4584,7 @@ impl JobManager {
             finished_analysis_rows: std::sync::Mutex::new(Vec::new()),
             now_producing: Mutex::new(None),
             stop_producing: std::sync::atomic::AtomicBool::new(false),
+            producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
@@ -4210,12 +4593,14 @@ impl JobManager {
             fragment_index_sweep_cursor: Mutex::new(None),
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
+            oversized_copy_drain_cursor: Mutex::new(None),
             fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
             local_index_pass: std::sync::atomic::AtomicBool::new(false),
             fresh_noted_at: std::sync::Mutex::new(std::collections::HashMap::new()),
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
+            maintenance_running: Arc::default(),
             book_cover_workers: metadata::book::CoverMaterializationWorkers::default(),
             last_genre_backfill: Mutex::new(None),
         }
@@ -5111,7 +5496,7 @@ impl JobManager {
     ) -> Result<
         Option<(
             plurx_core::store::dv_refit_jobs::RefitCurveTable,
-            std::sync::Arc<crate::dv_tools::ToolSet>,
+            DiskRefitHelper,
         )>,
         String,
     > {
@@ -5149,15 +5534,12 @@ impl JobManager {
             .await
             .map_err(|e| format!("reading F+ curves for disk conversion: {e}"))?
             .ok_or("waiting for a current F+ fit or recorded content refusal")?;
-        let tools = crate::dv_tools::ToolSet::capture()
-            .await
-            .map_err(|e| format!("waiting for F+ helper: {e}"))?
-            .ok_or("waiting for F+ helper installation")?;
+        let (helper_identity, tools) = DiskRefitHelper::capture().await?;
         if table.superseded_at_ms.is_some()
             || table.title.source_size != file.size
             || table.title.source_mtime != file.mtime
             || table.title.video_index != video_index
-            || table.title.helper_identity != tools.refit_helper_identity()
+            || table.title.helper_identity != helper_identity
             || table.title.fit_version != plurx_core::transcode::dv_refit::FIT_VERSION
         {
             return Err("waiting for a current F+ fit for this source, stream and helper".into());
@@ -5323,7 +5705,7 @@ impl JobManager {
             #[cfg(target_os = "linux")]
             let fitted_input = fitted
                 .as_ref()
-                .map(|(table, tools)| (table, tools.scanner.as_path()));
+                .and_then(|(table, tools)| tools.scanner().map(|scanner| (table, scanner)));
             #[cfg(not(target_os = "linux"))]
             let fitted_input = None;
             match publisher
@@ -5847,6 +6229,25 @@ impl JobManager {
         guard
     }
 
+    /// A Dolby Vision title job's row: stage and elapsed only. It reports no
+    /// byte total, so no reader can derive a percentage from it.
+    pub(crate) fn start_title_progress(
+        self: &Arc<Self>,
+        token: &plurx_core::store::background_jobs::JobToken,
+        file_id: i64,
+    ) -> AnalysisProgressGuard {
+        let guard = self.start_analysis_progress(
+            (&token.job_id, ""),
+            file_id,
+            "dolby_vision_title",
+            dv_title_stage::STARTING,
+            0,
+            0,
+        );
+        guard.attach_attempt(token);
+        guard
+    }
+
     fn start_analysis_progress(
         self: &Arc<Self>,
         identity: (&str, &str),
@@ -6126,6 +6527,65 @@ impl JobManager {
         }
         self.stop_producing.store(true, Ordering::Relaxed);
         true
+    }
+
+    /// Whether [`Self::stop_producing`] has asked the running pass to stop.
+    #[cfg(test)]
+    pub(crate) fn producer_stop_requested(&self) -> bool {
+        self.stop_producing.load(Ordering::Relaxed)
+    }
+
+    /// Activity's Skip: abandon the title the pass is encoding or preparing
+    /// now and go on to the next one. Unlike [`Self::stop_producing`] this
+    /// does not wait for the title: its partial output is discarded and its
+    /// job is cancelled (a later discovery pass or play may queue it again).
+    /// Returns whether a title was in progress to skip.
+    pub async fn skip_producing_title(&self) -> bool {
+        if !self.producing.load(Ordering::Relaxed) || self.now_producing.lock().await.is_none() {
+            return false;
+        }
+        let Ok(title) = self.producing_title.lock() else {
+            return false;
+        };
+        match title.as_ref() {
+            Some(token) if !token.is_cancelled() => {
+                token.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh skip token for the claim the pass is about to make.
+    fn begin_producing_title(&self) -> tokio_util::sync::CancellationToken {
+        let token = tokio_util::sync::CancellationToken::new();
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = Some(token.clone());
+        }
+        token
+    }
+
+    fn end_producing_title(&self) {
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = None;
+        }
+    }
+
+    /// Publish a running title with its skip token, for tests that put the
+    /// server in the state an admin presses Skip in.
+    #[cfg(test)]
+    pub(crate) async fn set_producing_for_test(
+        &self,
+        now: Option<ProducingNow>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.producing.store(now.is_some(), Ordering::Relaxed);
+        self.set_producing(now.clone()).await;
+        if now.is_some() {
+            Some(self.begin_producing_title())
+        } else {
+            self.end_producing_title();
+            None
+        }
     }
 
     /// Snapshot of all libraries' scan statuses, with live progress attached
@@ -6528,7 +6988,7 @@ impl JobManager {
         outcome
     }
 
-    fn tmdb_client(&self, key: String) -> TmdbClient {
+    pub(crate) fn tmdb_client(&self, key: String) -> TmdbClient {
         #[cfg(test)]
         if let Some((base, image_base)) = &self.tmdb_base {
             return TmdbClient::new(key.as_str()).with_base(base, image_base);
@@ -7088,6 +7548,7 @@ impl JobManager {
     /// local cadence override so real-daemon tests can wait on scheduler-owned
     /// prerequisites without adding a full minute to every fixture.
     pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {
+        self.close_interrupted_runs().await;
         self.scan_on_startup().await;
         #[cfg(feature = "cluster-integration-tests")]
         let interval = std::env::var("PLURX_TEST_SCHEDULER_TICK_MS")
@@ -7162,11 +7623,15 @@ impl JobManager {
                 return;
             }
         };
+        let run = self.begin_run(RunTrigger::Startup);
+        let mut queued = 0;
         for library in libraries {
             if self.trigger_scan_as(library.id, ScanTrigger::Startup).await {
+                queued += 1;
                 tracing::info!(library = library.id, name = %library.name, "startup scan started");
             }
         }
+        self.record_startup_scan(run, queued).await;
     }
 
     /// Independent durable consumers: discovery keeps its existing cadence,
@@ -7181,7 +7646,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7217,16 +7682,40 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
             loop {
-                let kinds = [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate];
+                let kinds = [
+                    JobKind::FragmentIndexBuild,
+                    JobKind::ArtifactHydrate,
+                    JobKind::SplitTrueHdPrepare,
+                ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SplitTrueHdWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::copy_analysis::truehd_work::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
                 // Copy-range observations are metadata-owned Analysis work of
                 // their own, independent of the optional cluster cache build.
                 if self
@@ -7286,8 +7775,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7298,14 +7787,14 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
@@ -7370,6 +7859,7 @@ impl JobManager {
             upkeep.maintain_background_queue().await;
         });
         let libraries = self.store.list_libraries().await?;
+        let (vod_index_mins, last_vod_index) = self.analysis_discovery().await;
         let global = GlobalSchedule {
             probe_retry_mins: self.job_interval(keys::JOB_PROBE_RETRY_MINS).await,
             last_probe_retry: self.job_stamp(keys::JOB_LAST_PROBE_RETRY).await,
@@ -7394,13 +7884,8 @@ impl JobManager {
                 .await,
             cache_produce_mins: self.job_interval(keys::JOB_CACHE_PRODUCE_MINS).await,
             last_cache_produce: self.job_stamp(keys::JOB_LAST_CACHE_PRODUCE).await,
-            // VOD is the only HLS presentation, so an absent index cadence
-            // cannot mean "leave the library permanently unplayable". An
-            // explicit stored zero still pauses indexing.
-            vod_index_mins: self.job_interval_or(keys::VOD_INDEX_MINS, 15).await,
-            last_vod_index: self
-                .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
-                .await,
+            vod_index_mins,
+            last_vod_index,
         };
         for job in due_jobs(now(), &libraries, global) {
             match job {
@@ -7418,32 +7903,8 @@ impl JobManager {
                 // cannot retry every minute forever.
                 DueJob::RetryProbes => {
                     if let Some(lease) = self.acquire_job("repair:probe".to_owned()).await? {
-                        let lost = lease.loss_token();
-                        let publisher = lease.publisher(self.store.as_ref());
-                        self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
-                        let result: Result<(), StoreError> = tokio::select! {
-                            result = async {
-                                let files = self.store.files_missing_probe(None).await?;
-                                if !files.is_empty() {
-                                    let report =
-                                        scan::reprobe_files_with_publication(&publisher, &files)
-                                            .await?;
-                                    tracing::info!(
-                                        attempted = report.attempted,
-                                        repaired = report.repaired,
-                                        still_failing = report.still_failing,
-                                        "scheduled re-probe finished"
-                                    );
-                                }
-                                Ok(())
-                            } => result,
-                            () = lost.cancelled() => Err(StoreError::Task(
-                                "cluster probe-repair lease was lost".to_owned(),
-                            )),
-                        };
-                        drop(publisher);
-                        let _ = lease.release().await;
-                        result?;
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_probe_retry(lease, run).await?;
                     }
                 }
                 DueJob::RetryArtwork => {
@@ -7454,23 +7915,11 @@ impl JobManager {
                     tokio::spawn(async move { state.artwork_retry_pass().await });
                 }
                 DueJob::CleanupTranscode => {
-                    self.stamp_local(keys::JOB_LAST_TRANSCODE_CLEANUP).await;
-                    // Startup clears proven previous-process scratch under the daemon
-                    // lock before admission. Retirement alone owns live-process paths.
-                    // The cache is swept here as well as before each producer
-                    // run, and the redundancy is the point: production and
-                    // eviction are different settings, and a server whose
-                    // producer was turned off after filling the cache still has
-                    // to be able to get its disk back.
-                    if let Some((root, node)) = transcode.cache_location() {
-                        crate::cachekeep::sweep_with_readers(
-                            &self.store,
-                            root,
-                            node,
-                            transcode.cache_readers(),
-                            now(),
-                        )
-                        .await;
+                    // A Run now still sweeping is this tick's work done; a
+                    // second record would only replace its result.
+                    if let Some(running) = self.mark_running(MaintenanceJob::TranscodeCleanup) {
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_transcode_cleanup(transcode, run, running).await;
                     }
                 }
                 DueJob::PruneTelemetry => {
@@ -7586,6 +8035,14 @@ impl JobManager {
             let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_unsignalled_transfer().await });
         }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_hdr10plus_frames().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.scan_hdr10plus_generation().await });
+        }
         Ok(())
     }
 
@@ -7595,32 +8052,11 @@ impl JobManager {
             tracing::debug!("an artwork retry pass is already running; skipping this one");
             return;
         }
-        let _guard = ArtworkRetryGuard(Arc::clone(&self));
+        let guard = ArtworkRetryGuard(Arc::clone(&self));
         match self.acquire_job("provider:artwork".to_owned()).await {
             Ok(Some(lease)) => {
-                let lost = lease.loss_token();
-                let publisher = lease.publisher(self.store.as_ref());
-                self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
-                let result = tokio::select! {
-                    result = self.sweep_artwork_with_publication(
-                        keys::ARTWORK_RETRY_BACKOFF_SECS,
-                        &publisher,
-                    ) => result,
-                    () = lost.cancelled() => Err(StoreError::Task(
-                        "cluster artwork lease was lost".to_owned(),
-                    )),
-                };
-                match result {
-                    Ok(report) => tracing::debug!(
-                        repaired = report.repaired,
-                        "cluster artwork retry publication complete"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "artwork retry sweep failed");
-                    }
-                }
-                drop(publisher);
-                let _ = lease.release().await;
+                let run = self.begin_run(RunTrigger::Scheduled);
+                self.run_artwork_retry(lease, guard, run).await;
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = %error, "artwork retry lease failed"),
@@ -7745,12 +8181,17 @@ impl JobManager {
         };
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_CACHE_PRODUCE, &publisher).await;
+        let _running = self.mark_running(MaintenanceJob::CacheProduce);
+        let run = self.begin_run(RunTrigger::Scheduled);
+        self.record_cache_produce(&run, &publisher, None).await;
         let lost = lease.loss_token();
         use crate::produce;
         let discoveries = match self.prediction_discoveries().await {
             Ok(discoveries) => discoveries,
             Err(error) => {
                 tracing::warn!(%error, "candidate generator could not read demand");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -7795,6 +8236,8 @@ impl JobManager {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(%error, "candidate generation could not read transcode policy");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -7940,6 +8383,12 @@ impl JobManager {
                 ..PlaybackEvent::default()
             },
         );
+        self.record_cache_produce(
+            &run,
+            &publisher,
+            Some(Ok(RunResult::CacheProduce { enqueued, skipped })),
+        )
+        .await;
         drop(publisher);
         let _ = lease.release().await;
     }
@@ -8993,6 +9442,380 @@ impl JobManager {
         );
     }
 
+    /// Ask the first frame of every title catalogued plain HDR10 (HEVC or
+    /// AV1) whether it carries HDR10+ (E-3EDECE2CA6).
+    ///
+    /// HDR10+ is per-frame metadata that FFprobe's stream read never lists,
+    /// so every HDR10+ title scanned before the scanner asked its frames is
+    /// labelled "HDR10". A scan is incremental on size and mtime and never
+    /// revisits those rows; this walk gives each the scanner's own bounded
+    /// first-frame read, once per leaf probe pipeline digest. The child
+    /// appears on the Activity page as "catalogue HDR10+ re-probe of titles
+    /// catalogued plain HDR10", with a stop beside it.
+    /// Scan one Dolby Vision title a tick into generated HDR10+ (E-3EDECE2CA6
+    /// AC-4): its RPUs cut the shots, its base-layer pictures give each
+    /// shot's ST 2094-40 statistics (`crate::hdr10plus_generation`). One
+    /// cluster lease (`catalogue:hdr10plus-generation`); the store's
+    /// candidate query skips every title already scanned for its current
+    /// identity and scan version, so no cursor or completion stamp is kept.
+    /// A failed scan is recorded with its reason and not retried until the
+    /// file or the scan version changes. The child appears on the Activity
+    /// page as an HDR10+ generation scan, at background priority.
+    async fn scan_hdr10plus_generation(self: Arc<Self>) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-generation".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ generation lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        // Page past candidates this tick cannot read (an offline root, a
+        // file changed but not yet rescanned, one backing off after a
+        // transient fault), so they never hide the titles behind them.
+        let mut after = 0;
+        'pages: for _ in 0..HDR10PLUS_GENERATION_PAGES_PER_TICK {
+            let candidates = match self
+                .store
+                .hdr10plus_generation_candidates(after, VERSION, 16)
+                .await
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for HDR10+ generation");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            for candidate in candidates {
+                after = candidate.id;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                if crate::hdr10plus_generation::backing_off(candidate.id) {
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => continue,
+                }
+                let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
+                    continue;
+                };
+                let started = std::time::Instant::now();
+                let outcome = crate::hdr10plus_generation::scan_title(
+                    std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                    crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
+                    // The runtime cache only places GPU driver caches, which the
+                    // scan's software decode never uses (and which are disabled).
+                    &std::env::temp_dir(),
+                    &lost,
+                )
+                .await;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                let generation = match outcome {
+                    Ok((time_base, shots)) => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            shots = shots.len(),
+                            seconds = started.elapsed().as_secs(),
+                            "HDR10+ generation: scanned"
+                        );
+                        Hdr10PlusGeneration::succeeded(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            time_base,
+                            shots,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Title(why)) => {
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: no shots for this title");
+                        Hdr10PlusGeneration::failed(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            &why,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Transient(why)) => {
+                        // Not a fact about the title: nothing is recorded, and
+                        // the title is tried again after a back-off.
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan interrupted");
+                        crate::hdr10plus_generation::back_off(candidate.id);
+                        break 'pages;
+                    }
+                };
+                // A scan can take hours: record it only for the bytes it read.
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    _ => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "HDR10+ generation: the file changed during its scan"
+                        );
+                        break 'pages;
+                    }
+                }
+                if let Err(error) = self
+                    .store
+                    .put_hdr10plus_generation(
+                        &generation,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |at| at.as_millis() as i64),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+                }
+                // One title a tick: a scan decodes the whole title.
+                break 'pages;
+            }
+        }
+        let _ = lease.release().await;
+    }
+
+    async fn backfill_hdr10plus_frames(self: Arc<Self>) {
+        let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
+            return;
+        };
+        self.backfill_hdr10plus_frames_with(
+            &digest,
+            |path| async move {
+                plurx_core::scan::probe::first_frame_document(&path, HDR10PLUS_FRAME_PURPOSE).await
+            },
+            plurx_core::scan::probe::self_check,
+        )
+        .await;
+    }
+
+    /// [`Self::backfill_hdr10plus_frames`] with the pipeline digest and the
+    /// frame read supplied, so the walk is testable without media.
+    ///
+    /// The same rules as [`Self::backfill_unsignalled_transfer_with`]: one
+    /// cluster lease (`catalogue:hdr10plus-frames`), at most
+    /// [`HDR10PLUS_FRAME_READS_PER_TICK`] reads per tick, a cursor that moves
+    /// past a row only on evidence about it, and a completion stamp holding
+    /// the digest it completed for. A frame that carries ST 2094-40 relabels
+    /// the row "HDR10+", fenced to the exact row snapshot and to the row
+    /// still being plain HDR10; any other frame leaves the row as it is.
+    async fn backfill_hdr10plus_frames_with<F, Fut, G, GFut>(
+        &self,
+        digest: &str,
+        read_frame: F,
+        self_check: G,
+    ) where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+        G: FnOnce() -> GFut,
+        GFut: std::future::Future<Output = bool>,
+    {
+        const PAGE: i64 = 256;
+        match self
+            .store
+            .get_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(done)) if done == digest => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the HDR10+ re-probe stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-frames".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ re-probe lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor_key = self.local_job_key(keys::JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                let (for_digest, id) = value.trim().rsplit_once(':')?;
+                (for_digest == digest).then(|| id.parse::<i64>().ok())?
+            })
+            .unwrap_or(0);
+        let page = match self.store.files_with_plain_hdr10(cursor, PAGE).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "listing files for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+        if page.is_empty() {
+            match self
+                .store
+                .put_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE, digest)
+                .await
+            {
+                Ok(()) => tracing::info!(digest, "HDR10+ re-probe: complete"),
+                Err(error) => tracing::warn!(%error, "stamping the HDR10+ re-probe complete"),
+            }
+            let _ = lease.release().await;
+            return;
+        }
+        let roots: Vec<PathBuf> = match self.store.list_libraries().await {
+            Ok(libraries) => libraries
+                .into_iter()
+                .flat_map(|library| library.paths)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "listing library roots for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+
+        let mut walked = cursor;
+        let mut tally = FrameBackfillTally::default();
+        let mut before_first_refusal = None;
+        let mut reads = 0usize;
+        for candidate in page {
+            if lost.is_cancelled() || reads >= HDR10PLUS_FRAME_READS_PER_TICK {
+                break;
+            }
+            if !plurx_core::scan::probe::stored_document_may_carry_hdr10plus(&candidate.probe_json)
+            {
+                tally.ineligible += 1;
+                walked = candidate.id;
+                continue;
+            }
+            let path = PathBuf::from(&candidate.path);
+            match scan::file_stat(&path).await {
+                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                Ok(_) => {
+                    tally.changed += 1;
+                    walked = candidate.id;
+                    continue;
+                }
+                Err(error) => {
+                    let root = roots
+                        .iter()
+                        .filter(|root| path.starts_with(root))
+                        .max_by_key(|root| root.as_os_str().len());
+                    let root_available = match root {
+                        Some(root) => scan::library_root_available(root).await,
+                        None => true,
+                    };
+                    if root_available {
+                        tally.gone += 1;
+                        walked = candidate.id;
+                        continue;
+                    }
+                    tracing::info!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: library root unavailable here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            reads += 1;
+            match read_frame(path).await {
+                Ok(frame) => {
+                    if plurx_core::scan::probe::frame_shows_hdr10plus(&candidate.probe_json, &frame)
+                    {
+                        match self.store.set_file_hdr10plus(&candidate).await {
+                            Ok(true) => {
+                                tally.observed += 1;
+                                tracing::info!(
+                                    file_id = candidate.id,
+                                    "HDR10+ re-probe: the first frame carries ST 2094-40; relabelled"
+                                );
+                            }
+                            Ok(false) => tally.fenced += 1,
+                            Err(error) => {
+                                tracing::warn!(
+                                    file_id = candidate.id,
+                                    %error,
+                                    "writing the first frame's HDR10+ label"
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        tally.absent += 1;
+                    }
+                }
+                Err(error) if error.is_file_verdict() => {
+                    tally.refused += 1;
+                    before_first_refusal.get_or_insert(walked);
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "ffprobe refused the first frame; the row stays plain HDR10"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: ffprobe could not read here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            walked = candidate.id;
+        }
+        walked = settle_refused_page(
+            "HDR10+ re-probe",
+            &tally,
+            walked,
+            before_first_refusal.unwrap_or(cursor),
+            self_check,
+        )
+        .await;
+        if walked > cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &format!("{digest}:{walked}"))
+                .await
+            {
+                tracing::warn!(%error, "advancing the HDR10+ re-probe cursor");
+            }
+        }
+        let _ = lease.release().await;
+        tracing::info!(
+            relabelled = tally.observed,
+            still_hdr10 = tally.absent,
+            refused = tally.refused,
+            fenced = tally.fenced,
+            changed = tally.changed,
+            gone = tally.gone,
+            ineligible = tally.ineligible,
+            cursor = walked,
+            "HDR10+ re-probe: read first frames"
+        );
+    }
+
     /// One bounded page of the subtitle-source store's sweep.
     ///
     /// Its own rule and cursor: `sweep_local_orphans` considers only index
@@ -9443,16 +10266,20 @@ impl JobManager {
                     self.settle_index_priority(&transcode, file_id);
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     let Some(held) =
                         admit_local_fragment_work(&transcode, &mut took_queued_turn).await
                     else {
                         return;
                     };
+                    let held = Arc::new(held);
                     let established = local_index_until_foreground(
                         &transcode,
                         &held,
-                        crate::hevc_census::ensure_index_census(self.store.as_ref(), &file),
+                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
                     )
                     .await;
                     match established {
@@ -9566,7 +10393,9 @@ impl JobManager {
             // the cursor stamp, so the file stays due rather than half done.
             let admission = match admission {
                 Some(held) => Some(held),
-                None => admit_local_fragment_work(&transcode, &mut took_queued_turn).await,
+                None => admit_local_fragment_work(&transcode, &mut took_queued_turn)
+                    .await
+                    .map(Arc::new),
             };
             let Some(admission) = admission else {
                 tracing::info!(
@@ -10110,7 +10939,10 @@ impl JobManager {
                 let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     match self
                         .request_file_analysis_for_identity(
                             file_id,
@@ -11944,15 +12776,20 @@ impl JobManager {
                     break;
                 }
             };
-            if Arc::clone(self)
-                .run_cluster_fragment_index_job(
+            let admission = Arc::new(admission);
+            let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+                admission.clone();
+            if plurx_core::process::bounded::with_original_work_keeper(
+                keeper,
+                Arc::clone(self).run_cluster_fragment_index_job(
                     Arc::clone(&transcode),
                     job,
                     worker.clone(),
                     active.fence(),
                     &admission,
-                )
-                .await
+                ),
+            )
+            .await
             {
                 built += 1;
             }
@@ -12200,7 +13037,9 @@ impl JobManager {
     ) -> bool {
         let result = fence
             .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
-                error_code: None,
+                // The attempt keeps the code (`background_job_attempts.error_code`),
+                // which is how the jobs page says why this attempt yielded.
+                error_code: Some(code.to_owned()),
                 checkpoint: None,
                 not_before_ms: retry_at_ms,
             })
@@ -12272,7 +13111,7 @@ impl JobManager {
         job: plurx_core::store::ClusterFragmentIndexJob,
         worker: ClusterFragmentIndexWorker,
         fence: crate::background_jobs::JobFence,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &Arc<crate::transcode::FragmentAdmission>,
     ) -> bool {
         const LOCAL_REFUSAL_MS: i64 = 30_000;
         /// Hard background I/O budget. HEVC copy proof hashes the full source;
@@ -12580,10 +13419,8 @@ impl JobManager {
                     self.yield_fragment_index_job(
                         &fence,
                         &job,
-                        // A yield writes no durable code, but the lost-write
-                        // log is the one place this distinction can still be
-                        // read, and it is the distinction the code above
-                        // exists to make.
+                        // The yielded attempt records this code, so the jobs
+                        // page can tell a refusal from a timed-out mount.
                         code,
                         if timed_out {
                             now.saturating_add(retry_ms)
@@ -13300,14 +14137,158 @@ impl JobManager {
     }
 
     /// The preparation lane's minute drain: cancel the queued rows the
-    /// Store's output switch no longer admits. Never the view's switch: the
-    /// drain cancels work, and a view that has not applied an enable yet
-    /// would cancel what the operator just asked for.
+    /// Store's settings no longer admit, the output switch's disabled kinds
+    /// and copies the retained-output budget can never hold. Never the
+    /// view's settings: the drain cancels work, and a view that has not
+    /// applied an enable yet would cancel what the operator just asked for.
     pub(crate) async fn drain_output_preparation_from_store(&self) -> usize {
-        match self.output_preparation_for_drain().await {
+        let disabled = match self.output_preparation_for_drain().await {
             Some(mode) => self.drain_disabled_output_preparation(mode).await,
             None => 0,
+        };
+        let oversized = match self.store.get_setting(keys::CACHE_MAX_GB).await {
+            // The budget exactly as a VOD start reads it to refuse such a copy.
+            // No budget (the cache is off, or the value is unusable) is not a
+            // zero budget: claims pause and the rows wait, as they would for
+            // the claim loop, rather than being cancelled wholesale.
+            Ok(value) => match crate::cachekeep::cache_budget(value.as_deref()) {
+                Some(budget) => self.drain_unpublishable_copy_preparation(budget).await,
+                None => 0,
+            },
+            Err(error) => {
+                tracing::debug!(%error, "output budget unreadable; oversized-copy drain skipped");
+                0
+            }
+        };
+        disabled + oversized
+    }
+
+    /// Cancel queued copy preparations the retained-output budget can never
+    /// admit, and those still asking for the former twice-the-source cap
+    /// ([`crate::vodserve::retained::queued_copy_cap`]).
+    ///
+    /// No claim pass admits a row asking for more than the whole budget, so
+    /// it waits, unclaimable, until its waiters expire. A row asking for
+    /// more than its footprint is claimable only while little else is
+    /// retained, and the next playback queues the same output beside it with
+    /// its footprint. Enqueue refuses new
+    /// ones; this retires the ones queued before that refusal existed, or
+    /// before the operator lowered the budget. A guarded cancel, as the
+    /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
+    /// its executor settles it. Bounded: eight pages of 32 rows per tick,
+    /// resuming where the previous tick stopped and wrapping at the end.
+    pub(crate) async fn drain_unpublishable_copy_preparation(&self, budget: u64) -> usize {
+        use plurx_core::store::background_jobs::{
+            CancelJob, JobKind, JobPayload, JobQuery, JobState,
+        };
+        const PAGE: usize = 32;
+        const PAGES: usize = 8;
+        let mut drained = 0;
+        let mut after_id = self.oversized_copy_drain_cursor.lock().await.clone();
+        let mut scanned_to_end = false;
+        for _ in 0..PAGES {
+            let page = match self
+                .store
+                .list_jobs(JobQuery {
+                    node_id: None,
+                    state: Some(JobState::Queued),
+                    kind: Some(JobKind::CopyOutputPrepare),
+                    after_id: after_id.take(),
+                    limit: PAGE,
+                })
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::debug!(%error, "could not list queued copy preparation");
+                    break;
+                }
+            };
+            for job in page.jobs {
+                let Ok(JobPayload::CopyOutputPrepare {
+                    file_id,
+                    source_size,
+                    scratch_bytes,
+                    intent,
+                    ..
+                }) = job.supported_payload()
+                else {
+                    continue;
+                };
+                // Only an encoded soundtrack needs the title's duration; a
+                // row whose file cannot be read is judged by its source.
+                let duration = match &intent.audio_delivery.action {
+                    plurx_core::playback::audio::AudioAction::Encode { .. } => {
+                        match self.store.get_file(file_id).await {
+                            Ok(Some(file)) => Some(file.duration_ms),
+                            _ => None,
+                        }
+                    }
+                    _ => Some(None),
+                };
+                let current = match duration {
+                    Some(duration_ms) => crate::vodserve::retained::copy_output_cap(
+                        source_size,
+                        duration_ms,
+                        &intent.audio_delivery,
+                    ),
+                    None => crate::vodserve::retained::copy_preparation_footprint(source_size, 0),
+                };
+                let reason = match crate::vodserve::retained::queued_copy_cap(
+                    scratch_bytes,
+                    current,
+                    duration.is_some(),
+                    budget,
+                ) {
+                    crate::vodserve::retained::QueuedCopyCap::Keep => continue,
+                    crate::vodserve::retained::QueuedCopyCap::Unpublishable => {
+                        "copy_larger_than_output_budget"
+                    }
+                    crate::vodserve::retained::QueuedCopyCap::Superseded => "copy_cap_superseded",
+                };
+                match self
+                    .store
+                    .cancel_job(CancelJob {
+                        job_id: job.id.clone(),
+                        now_ms: clock_ms(),
+                    })
+                    .await
+                {
+                    Ok(Some(cancelled)) => {
+                        drained += 1;
+                        if reason == "copy_cap_superseded" {
+                            crate::telemetry::record_superseded_copy_preparation_drained();
+                        } else {
+                            crate::telemetry::record_oversized_copy_preparation_drained();
+                        }
+                        tracing::info!(
+                            job = %job.id,
+                            source_size,
+                            scratch_bytes,
+                            current_cap = ?current,
+                            budget,
+                            state = ?cancelled.state,
+                            reason,
+                            "cancelled queued copy preparation"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(job = %job.id, %error, "oversized copy drain failed")
+                    }
+                }
+            }
+            match page.next_after_id {
+                Some(next) => after_id = Some(next),
+                None => {
+                    scanned_to_end = true;
+                    break;
+                }
+            }
         }
+        *self.oversized_copy_drain_cursor.lock().await =
+            if scanned_to_end { None } else { after_id };
+        drained
     }
 
     /// `lanes` narrowed to what this node's job authority lets it execute.
@@ -13439,7 +14420,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,
@@ -13515,6 +14507,8 @@ impl JobManager {
             {
                 break;
             }
+            // Activity's Skip for whatever this iteration claims.
+            let title_skip = self.begin_producing_title();
             if !transcode.pretranscode_worker_idle() {
                 *reasons.entry("foreground_or_offline_busy").or_default() += 1;
                 break;
@@ -13615,12 +14609,18 @@ impl JobManager {
             };
             let (job, active, fence) = match claim {
                 crate::background_jobs::PreparationClaim::Encoded(job, active, _admission) => {
-                    let fence = active.fence();
-                    let observation = transcode.copy_preparation_attachment_observation();
-                    let result = {
-                        let operation = async {
-                            let plurx_core::store::background_jobs::JobPayload::EncodedOutputPrepare {
-                                file_id, source_size, source_mtime, reason, ..
+                    let application = active.fence().application_group().clone();
+                    let pass = async {
+                        let _admission = _admission;
+                        let controller =
+                            crate::background_jobs::BackgroundJobController::new(job, active);
+                        let job = controller.job();
+                        let fence = controller.fence();
+                        let observation = transcode.copy_preparation_attachment_observation();
+                        let result = {
+                            let operation = async {
+                                let plurx_core::store::background_jobs::JobPayload::EncodedOutputPrepare {
+                                file_id, source_size, source_mtime, reason, intent, ..
                             } = job.supported_payload().map_err(|_| {
                                 crate::background_jobs::PreparationError::Fail(
                                     "encoded_payload_unsupported",
@@ -13631,83 +14631,110 @@ impl JobManager {
                                     "encoded_payload_unsupported",
                                 ));
                             };
-                            let Some(file) =
-                                crate::transcode::TranscodeManager::claimed_preparation_file(
-                                    self.store.as_ref(),
-                                    file_id,
-                                    source_size,
-                                    source_mtime,
-                                    &fence,
-                                )
-                                .await?
-                            else {
-                                return Ok(false);
-                            };
-                            let item = self
-                                .store
-                                .get_item(file.item_id)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            self.publish_preparation(&file, item.as_ref(), &reason, index)
-                                .await;
-                            let roots = match item {
-                                Some(item) => self
+                                let Some(file) =
+                                    crate::transcode::TranscodeManager::claimed_preparation_file(
+                                        self.store.as_ref(),
+                                        file_id,
+                                        source_size,
+                                        source_mtime,
+                                        &fence,
+                                    )
+                                    .await?
+                                else {
+                                    return Ok(false);
+                                };
+                                let item = self
                                     .store
-                                    .get_library(item.library_id)
+                                    .get_item(file.item_id)
                                     .await
-                                    .map_err(|error| error.to_string())?
-                                    .map(|library| library.paths)
-                                    .unwrap_or_default(),
-                                None => Vec::new(),
+                                    .map_err(|error| error.to_string())?;
+                                self.publish_preparation(&file, item.as_ref(), &reason, index)
+                                    .await;
+                                let roots = match item {
+                                    Some(item) => self
+                                        .store
+                                        .get_library(item.library_id)
+                                        .await
+                                        .map_err(|error| error.to_string())?
+                                        .map(|library| library.paths)
+                                        .unwrap_or_default(),
+                                    None => Vec::new(),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let selected_static =
+                                    transcode.uses_selected_static_intent(&file, &intent);
+                                #[cfg(not(target_os = "linux"))]
+                                let selected_static = {
+                                    let _ = &intent;
+                                    false
+                                };
+                                if !selected_static {
+                                    let original =
+                                        job.token.as_ref().ok_or("encoded claim token missing")?;
+                                    if fence.snapshot_for_claim(original).await.is_none() {
+                                        return Err(
+                                            crate::background_jobs::PreparationError::Stop(
+                                                "ownership_lost",
+                                            ),
+                                        );
+                                    }
+                                    crate::transcode::pretranscode_source_snapshot(&file, &roots)
+                                        .await
+                                        .ok_or("encoded source unavailable on owner")?;
+                                }
+                                transcode
+                                    .produce_encoded_output_job(
+                                        &file,
+                                        job,
+                                        fence.clone(),
+                                        deadline,
+                                        observation,
+                                    )
+                                    .await
                             };
-                            crate::transcode::pretranscode_source_snapshot(&file, &roots)
-                                .await
-                                .ok_or("encoded source unavailable on owner")?;
-                            transcode
-                                .produce_encoded_output_job(
-                                    &file,
-                                    &job,
-                                    fence.clone(),
-                                    deadline,
-                                    observation,
-                                )
-                                .await
+                            // Activity's Stop reaches a running preparation here:
+                            // the watcher polls this every PRODUCER_POLL and
+                            // abandons the operation, and the settle below
+                            // cancels the job instead of yielding it.
+                            crate::background_jobs::watch_copy_preparation(
+                                &fence,
+                                deadline.into(),
+                                || {
+                                    !self.stop_producing.load(Ordering::Relaxed)
+                                        && !title_skip.is_cancelled()
+                                        && transcode.encoded_preparation_still_idle(observation)
+                                },
+                                operation,
+                            )
+                            .await
                         };
-                        // Activity's Stop reaches a running preparation here:
-                        // the watcher polls this every PRODUCER_POLL and
-                        // abandons the operation, and the settle below
-                        // cancels the job instead of yielding it.
-                        crate::background_jobs::watch_copy_preparation(
-                            &fence,
-                            deadline.into(),
-                            || {
-                                !self.stop_producing.load(Ordering::Relaxed)
-                                    && transcode.encoded_preparation_still_idle(observation)
-                            },
-                            operation,
-                        )
-                        .await
-                    };
-                    let reason = self
-                        .settle_output_preparation(
-                            &job,
-                            &fence,
-                            "encoded_output",
-                            result,
-                            fence.loss_token().is_cancelled()
-                                || std::time::Instant::now() >= deadline
-                                || !transcode.encoded_preparation_still_idle(observation),
-                            self.stop_producing.load(Ordering::Relaxed),
-                        )
-                        .await;
-                    match reason {
-                        None => produced += 1,
-                        Some(reason) => {
-                            skipped += 1;
-                            *reasons.entry(reason).or_default() += 1;
+                        let reason = self
+                            .settle_output_preparation(
+                                job,
+                                &fence,
+                                "encoded_output",
+                                result,
+                                fence.loss_token().is_cancelled()
+                                    || std::time::Instant::now() >= deadline
+                                    || !transcode.encoded_preparation_still_idle(observation),
+                                self.stop_producing.load(Ordering::Relaxed)
+                                    || title_skip.is_cancelled(),
+                            )
+                            .await;
+                        match reason {
+                            None => produced += 1,
+                            Some(reason) => {
+                                skipped += 1;
+                                *reasons.entry(reason).or_default() += 1;
+                            }
                         }
-                    }
-                    active.finish().await;
+                        drop(fence);
+                        let _ = controller.finish().await;
+                    };
+                    application
+                        .frame(pass)
+                        .expect("original inline encoded pass registered before M entry")
+                        .await;
                     continue;
                 }
                 crate::background_jobs::PreparationClaim::Transcode(job, active, fence) => {
@@ -13766,6 +14793,16 @@ impl JobManager {
                             };
                             // Preserve the existing worker's configured-library
                             // boundary before the independently held source open.
+                            let original_claim = job.token.as_ref().ok_or(
+                                crate::background_jobs::PreparationError::Fail(
+                                    "copy_claim_token_missing",
+                                ),
+                            )?;
+                            if fence.snapshot_for_claim(original_claim).await.is_none() {
+                                return Err(crate::background_jobs::PreparationError::Yield(
+                                    "lease_lost",
+                                ));
+                            }
                             crate::transcode::pretranscode_source_snapshot(&file, &roots)
                                 .await
                                 .ok_or("copy source unavailable on owner")?;
@@ -13784,6 +14821,7 @@ impl JobManager {
                             deadline.into(),
                             || {
                                 !self.stop_producing.load(Ordering::Relaxed)
+                                    && !title_skip.is_cancelled()
                                     && transcode
                                         .copy_preparation_still_idle(&admission, observation)
                             },
@@ -13800,7 +14838,8 @@ impl JobManager {
                             fence.loss_token().is_cancelled()
                                 || std::time::Instant::now() >= deadline
                                 || !transcode.copy_preparation_still_idle(&admission, observation),
-                            self.stop_producing.load(Ordering::Relaxed),
+                            self.stop_producing.load(Ordering::Relaxed)
+                                || title_skip.is_cancelled(),
                         )
                         .await;
                     match reason {
@@ -13862,6 +14901,12 @@ impl JobManager {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
+            if fence.snapshot().await.is_none() {
+                active.finish().await;
+                skipped += 1;
+                *reasons.entry("lease_lost").or_default() += 1;
+                continue;
+            }
             let Some(source_snapshot) =
                 crate::transcode::pretranscode_source_snapshot(&file, &trusted_roots).await
             else {
@@ -13915,16 +14960,27 @@ impl JobManager {
                 total: PRODUCE_MAX_PER_PASS,
             }))
             .await;
-            let result = transcode
-                .produce_pretranscode_job(
-                    &file,
-                    job.target_height,
-                    deadline,
-                    &lost,
-                    source_snapshot,
-                    fence.clone(),
-                )
-                .await;
+            // The encode ends on a lost lease or on Activity's Skip; the
+            // producer resumes from published boundaries either way, so the
+            // same cancellation path serves both.
+            let title_cancel = lost.child_token();
+            let produce = transcode.produce_pretranscode_job(
+                &file,
+                job.target_height,
+                deadline,
+                &title_cancel,
+                source_snapshot,
+                fence.clone(),
+            );
+            tokio::pin!(produce);
+            let result = loop {
+                tokio::select! {
+                    result = &mut produce => break result,
+                    () = title_skip.cancelled(), if !title_cancel.is_cancelled() => {
+                        title_cancel.cancel();
+                    }
+                }
+            };
             match result {
                 Ok(PretranscodeProduceOutcome::Ready(made)) => {
                     produced += 1;
@@ -13939,6 +14995,20 @@ impl JobManager {
                         parts = made.parts,
                         "distributed speculative transcode ready"
                     );
+                }
+                // Skipped from Activity: cancelled rather than yielded, so the
+                // queue does not hand the same title straight back. A later
+                // discovery pass may enqueue it again.
+                _ if title_skip.is_cancelled() && !lost.is_cancelled() => {
+                    if let Err(error) = fence
+                        .cancel_job(self.store.as_ref(), "operator_skipped", clock_ms())
+                        .await
+                    {
+                        tracing::warn!(job = job.id, %error, "skipped speculative transcode could not be cancelled");
+                    }
+                    tracing::info!(job = job.id, title = %title, "speculative transcode skipped by an operator");
+                    skipped += 1;
+                    *reasons.entry("operator_skipped").or_default() += 1;
                 }
                 Ok(PretranscodeProduceOutcome::Yielded(_)) if lost.is_cancelled() => {
                     skipped += 1;
@@ -14330,6 +15400,21 @@ impl JobManager {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(default_value)
             .max(0)
+    }
+
+    /// This node's pass that looks for new files to analyze: its interval in
+    /// minutes (0 pauses it) and when it last ran on this node, in Unix
+    /// seconds. The scheduler and Activity read it from here, so the time the
+    /// page names is the time the scheduler uses.
+    pub(crate) async fn analysis_discovery(&self) -> (i64, Option<i64>) {
+        // VOD is the only HLS presentation, so an absent index cadence
+        // cannot mean "leave the library permanently unplayable". An
+        // explicit stored zero still pauses indexing.
+        let mins = self.job_interval_or(keys::VOD_INDEX_MINS, 15).await;
+        let last = self
+            .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
+            .await;
+        (mins, last)
     }
 
     async fn job_stamp(&self, key: &str) -> Option<i64> {

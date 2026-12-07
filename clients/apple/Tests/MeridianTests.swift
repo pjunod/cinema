@@ -463,8 +463,16 @@ final class MeridianTests: XCTestCase {
         let stack = try XCTUnwrap(findNavigation(settings))
         XCTAssertEqual(stack.viewControllers.count, 1)
         state.push = true
-        settle(0.6)
+        // The retained native stack can deliver the root disappearance after
+        // UIKit finishes the push. Count tab changes only after that callback.
+        settle(until: {
+            stack.viewControllers.count == 2 && stack.transitionCoordinator == nil
+                && state.detailHasAppeared && state.rootDisappearances > 0
+        })
         XCTAssertEqual(stack.viewControllers.count, 2)
+        XCTAssertNil(stack.transitionCoordinator)
+        XCTAssertTrue(state.detailHasAppeared)
+        XCTAssertEqual(state.rootDisappearances, 1)
         let detail = try XCTUnwrap(stack.topViewController)
         let disappearances = state.disappearances
         state.selection = .downloads

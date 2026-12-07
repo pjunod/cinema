@@ -12,10 +12,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from typing import Callable
 
-from validation.runner import Catalog, REPO_ROOT, load_catalog, matches
+from validation.runner import (
+    Catalog, CatalogError, REPO_ROOT, glob_regex, load_catalog, normalize_path,
+)
 from validation.test_markers import TEST_ADDITION_RE, defines_test
 
 
@@ -128,7 +131,6 @@ class ClientFixEntry:
     test_anchor: str
     supplements: str | None = None
     # The tests/client-fixes.d/ fragment the row lives in; None for a ledger row.
-    # Errors about the row are the pull request's own when it touched this file.
     file: Path | None = None
 
 
@@ -196,8 +198,8 @@ class HistoryReport:
     merges: tuple[MergeRegression, ...] = ()
     pending: tuple[str, ...] = ()
     covered_by_trailer: tuple[str, ...] = ()
-    # With a merge target: the gaps that came only from commits and files
-    # already on it. Reported, never failing (`audit_history`'s `merge_target`).
+    # With a merge target: the errors the target already has. Reported, never
+    # failing the change (`audit_history`'s `merge_target`).
     inherited: tuple[str, ...] = ()
     merge_target: str | None = None
 
@@ -219,43 +221,56 @@ class HistoryReport:
 
 
 class _Errors(list):
-    """Error messages, each remembering the commits and files it is about.
+    """Error messages, each with the key it is compared by.
 
-    A plain `append` is about nothing in particular, so it is always the
-    change's own error. `add` (or an `about` block) records the commits and
-    tracked paths that produced the error; `audit_history` uses that to tell
-    a gap the change introduced from one that is already on its merge target.
+    A pull request is judged by the errors its merge candidate has beyond
+    those its merge target already has (`_own_errors`), compared by key and
+    by count. A message's key is the message itself, except that inside an
+    `about(where, stable)` block a row's position (`fixes[115]`), which moves
+    when rows are added above it, is replaced by its stable name.
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self.blame: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
-        self.unblamed: set[str] = set()
-        self._scope: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        self.keys: list[str] = []
+        self._rename: tuple[str, str] | None = None
 
     def append(self, message: str) -> None:  # type: ignore[override]
-        if self._scope is None:
-            super().append(message)
-            self.unblamed.add(message)
-        else:
-            self.add(message, *self._scope)
-
-    def add(self, message: str, commits=(), paths=()) -> None:
         super().append(message)
-        if not commits and not paths:
-            self.unblamed.add(message)
-            return
-        old_commits, old_paths = self.blame.get(message, (frozenset(), frozenset()))
-        self.blame[message] = (old_commits | frozenset(commits), old_paths | frozenset(paths))
+        rename = self._rename
+        self.keys.append(message.replace(*rename) if rename else message)
 
     @contextlib.contextmanager
-    def about(self, commits=(), paths=()):
-        previous = self._scope
-        self._scope = (tuple(commits), tuple(paths))
+    def about(self, where: str, stable: str):
+        previous = self._rename
+        self._rename = (where, stable)
         try:
             yield
         finally:
-            self._scope = previous
+            self._rename = previous
+
+
+def _own_errors(candidate: _Errors, target: _Errors) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the candidate's errors the target does not have, those it does).
+
+    Compared by key and by count: a second duplicate anchor row added beside
+    one already on the target is the change's own, though the message is the
+    same. This is the whole of attribution. It replaces blaming an error on
+    the files and commits it mentions, which made a pull request that edited
+    tests/client-fixes.toml own every anchor gap already on main
+    (2026-12-03..05: six lane runs failed for #2177's and #2239's gaps).
+    """
+
+    remaining = Counter(target.keys)
+    own: list[str] = []
+    inherited: list[str] = []
+    for message, key in zip(candidate, candidate.keys):
+        if remaining[key] > 0:
+            remaining[key] -= 1
+            inherited.append(message)
+        else:
+            own.append(message)
+    return tuple(dict.fromkeys(own)), tuple(dict.fromkeys(inherited))
 
 
 def _strings(value: object, field: str) -> tuple[str, ...]:
@@ -592,7 +607,7 @@ def landing_commit_title(subject: str) -> tuple[str, str] | None:
     return None
 
 
-def _git(root: Path, *args: str) -> str:
+def _git_env() -> dict[str, str]:
     env = os.environ.copy()
     # Hooks export repository-local paths for the outer checkout. History may
     # intentionally inspect a linked worktree or a fixture repository, where
@@ -607,6 +622,10 @@ def _git(root: Path, *args: str) -> str:
         "GIT_WORK_TREE",
     ):
         env.pop(name, None)
+    return env
+
+
+def _git(root: Path, *args: str, stdin: str | None = None) -> str:
     try:
         return subprocess.run(
             ("git", *args),
@@ -614,12 +633,189 @@ def _git(root: Path, *args: str) -> str:
             check=True,
             text=True,
             errors="replace",
+            input=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=_git_env(),
         ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise HistoryError(f"cannot inspect git history: {exc}") from exc
+
+
+class _CatFile:
+    """Blobs by object name (`<sha>`, `<commit>:<path>`), through one `git cat-file --batch`.
+
+    The audit reads thousands of small files out of commits and trees; one
+    process per read was most of its running time. Callers pass only names
+    that cannot change (object IDs, or a full commit ID and a path), so
+    answers are cached for the life of the reader.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._process: subprocess.Popen | None = None
+        self._cache: dict[str, str | None] = {}
+        self._ids: dict[str, str] = {}
+        self._by_id: dict[str, str] = {}
+
+    def read(self, name: str) -> str | None:
+        """The blob's text, or None when the name is missing or not a blob."""
+
+        if "\n" in name:
+            return None
+        if name in self._cache:
+            return self._cache[name]
+        try:
+            if self._process is None:
+                self._process = subprocess.Popen(
+                    ("git", "cat-file", "--batch"), cwd=self.root, env=_git_env(),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            assert self._process.stdin is not None and self._process.stdout is not None
+            self._process.stdin.write(name.encode("utf-8") + b"\n")
+            self._process.stdin.flush()
+            header = self._process.stdout.readline().decode("utf-8", "replace").split()
+            if not header:
+                raise HistoryError(f"git cat-file stopped answering at {name!r}")
+            if len(header) != 3 or header[-1] in ("missing", "ambiguous"):
+                text = None
+            else:
+                data = self._process.stdout.read(int(header[2]))
+                self._process.stdout.read(1)
+                text = None
+                if header[1] == "blob":
+                    # One copy per blob, however many commits name it.
+                    text = self._by_id.setdefault(header[0], data.decode("utf-8", "replace"))
+                    self._ids[name] = header[0]
+        except (OSError, ValueError) as exc:
+            raise HistoryError(f"cannot read {name!r} from git: {exc}") from exc
+        self._cache[name] = text
+        return text
+
+    def blob_id(self, name: str) -> str | None:
+        """The blob a name resolves to, or None when it names no blob."""
+
+        self.read(name)
+        return self._ids.get(name)
+
+    def close(self) -> None:
+        if self._process is not None:
+            for stream in (self._process.stdin, self._process.stdout):
+                if stream is not None:
+                    stream.close()
+            self._process.wait()
+            self._process = None
+
+
+class Files:
+    """The files the audit reads, as one checkout or one Git tree has them."""
+
+    def is_file(self, path: str) -> bool:
+        raise NotImplementedError
+
+    def read(self, path: str) -> str | None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class WorktreeFiles(Files):
+    """Files as they are on disk, dirty edits included: a local run."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def is_file(self, path: str) -> bool:
+        return (self.root / path).is_file()
+
+    def read(self, path: str) -> str | None:
+        target = self.root / path
+        if not target.is_file():
+            return None
+        try:
+            return target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+
+class TreeFiles(Files):
+    """Files as one immutable Git tree holds them: a merge candidate, or a merge target.
+
+    A pull request is judged by comparing the audit of the tree it would land
+    with the audit of the tree it lands on, so both sides are read the same
+    way, from Git objects, never from whichever checkout happens to be on disk.
+    """
+
+    def __init__(self, root: Path, treeish: str, cat: _CatFile | None = None) -> None:
+        self.root = root
+        self.tree = _git(root, "rev-parse", "--verify", f"{treeish}^{{tree}}").strip()
+        self._blobs: dict[str, str] = {}
+        for record in _git(root, "ls-tree", "-r", "-z", "--full-tree", self.tree).split("\0"):
+            if not record:
+                continue
+            meta, path = record.split("\t", 1)
+            _mode, kind, sha = meta.split()
+            if kind == "blob":
+                self._blobs[path] = sha
+        self._own_cat = cat is None
+        self._cat = cat or _CatFile(root)
+
+    def is_file(self, path: str) -> bool:
+        return path in self._blobs
+
+    def read(self, path: str) -> str | None:
+        sha = self._blobs.get(path)
+        return None if sha is None else self._cat.read(sha)
+
+    def materialize(self, paths: tuple[str, ...], into: Path) -> None:
+        """Write these files, or every file under these folders, beneath `into`."""
+
+        for wanted in paths:
+            prefix = wanted.rstrip("/") + "/"
+            for path in sorted(p for p in self._blobs if p == wanted or p.startswith(prefix)):
+                target = into / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(self.read(path) or "", encoding="utf-8")
+
+    def close(self) -> None:
+        if self._own_cat:
+            self._cat.close()
+
+
+class _Memo:
+    """What one audit learns that a second audit, of a neighbouring state, can reuse.
+
+    A pull request is judged by auditing its merge candidate and its merge
+    target. Both share almost all of their history, and every fact here is a
+    fact about an immutable object: a commit's patch, whether a landing's
+    `Regression-Test:` line resolves in a given blob, a path's catalog points
+    under one catalog text. So the second audit costs a fraction of the first.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.cat = _CatFile(root)
+        self.patches: dict[str, str] = {}
+        self.resolved: dict[tuple[str, str], str | None] = {}
+        self.points: dict[tuple[tuple[tuple[str, tuple[str, ...]], ...], str], frozenset[str]] = {}
+
+    def close(self) -> None:
+        self.cat.close()
+
+
+def _by_prefix(shas) -> dict[str, list[str]]:
+    """Full SHAs by their first seven digits: every ledger prefix has at least seven."""
+
+    index: dict[str, list[str]] = {}
+    for sha in shas:
+        index.setdefault(sha[:7], []).append(sha)
+    return index
+
+
+def _named(index: dict[str, list[str]], prefix: str) -> tuple[str, ...]:
+    """The SHAs in `index` that `prefix` (seven or more digits) names."""
+
+    return tuple(sha for sha in index.get(prefix[:7], ()) if sha.startswith(prefix))
 
 
 def _is_test_path(path: str) -> bool:
@@ -803,9 +999,6 @@ class LandingAudit:
     covers: frozenset[str] = frozenset()
     introduced: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     landed: frozenset[str] = frozenset()
-    # error -> the landing commit it is about; errors absent here are about
-    # the ledger itself.
-    blame: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _excuse(ledger: MergeLedger, sha: str) -> str | None:
@@ -822,6 +1015,7 @@ def audit_merge_regressions(
     boundary: str | None,
     post_boundary: frozenset[str],
     landed_baseline: str | None = None,
+    memo: _Memo | None = None,
 ) -> LandingAudit:
     """Audit the `Regression-Test:` lines on landing commits past the boundary.
 
@@ -836,7 +1030,6 @@ def audit_merge_regressions(
         return LandingAudit()
     rows: list[MergeRegression] = []
     errors: list[str] = []
-    blame: dict[str, str] = {}
     covers: set[str] = set()
     introduced: dict[str, list[str]] = {}
     landings: list[str] = []
@@ -852,19 +1045,21 @@ def audit_merge_regressions(
         if landing.commit not in post_boundary:
             errors.append(f"verified landing {landing.commit} names no commit past the boundary {ledger.enforce_after}")
 
+    # One `git log` carries every commit's parents, tree, subject and message;
+    # per-landing `git show` and `rev-list` calls were minutes of the audit.
     log = _git(
-        root, "log", "--format=%H%x1f%P%x1f%s%x1e", *history_heads, "--not", boundary, "--"
+        root, "log", "--format=%x00%H%x1f%P%x1f%T%x1f%s%x1f%B", *history_heads, "--not", boundary, "--"
     )
-    for record in log.split("\x1e"):
-        record = record.strip("\n")
-        if not record:
+    candidates: list[tuple[str, list[str], tuple[str, str], str]] = []
+    for record in log.split("\x00"):
+        if not record.strip("\n"):
             continue
-        sha, parents, subject = record.split("\x1f", 2)
+        sha, parents, tree, subject, message = record.split("\x1f", 4)
         landed = landing_commit_title(subject)
         verified = next((row for row in ledger.landings if row.commit == sha), None)
         if verified is not None:
             if (tuple(parents.split()) != verified.parents or subject != verified.title
-                    or _git(root, "show", "-s", "--format=%T", sha).strip() != verified.tree):
+                    or tree != verified.tree):
                 errors.append(f"verified landing {sha[:8]} (#{verified.pull}) immutable merge identity mismatch")
                 continue
             if landed is not None:
@@ -873,52 +1068,20 @@ def audit_merge_regressions(
             landed = (verified.title, verified.pull)
         if landed is None:
             continue
-        title, pull = landed
-        landings.append(sha)
-        parent_list = parents.split()
-        brought = (
-            _git(root, "rev-list", f"{parent_list[0]}..{sha}", "--").split()
-            if len(parent_list) > 1
-            else [sha]
-        )
-        for commit in brought:
-            introduced.setdefault(commit, []).append(sha)
-
-        excuse = _excuse(ledger, sha)
-        message = _git(root, "show", "-s", "--format=%B", sha)
-        fields = parse_regression_fields(message)
-        read = git_tree_reader(root, sha)
-        problems = [
-            problem
-            for problem in (
-                resolve_regression_test(value, read, "its own tree") for value in fields
-            )
-            if problem is not None
-        ]
-        corrective = bool(CORRECTIVE_RE.match(title))
-        resolved = bool(fields) and not problems
-        if excuse is None:
-            for problem in problems:
-                errors.append(f"landing commit {sha[:8]} (#{pull}): {problem}")
-                blame[errors[-1]] = sha
-            if corrective and not fields:
-                errors.append(
-                    f"corrective landing commit {sha[:8]} (#{pull}) carries no "
-                    f"{REGRESSION_TRAILER}: line: {title}"
-                )
-                blame[errors[-1]] = sha
-        if resolved or excuse is not None:
-            covers.update(brought)
-        rows.append(
-            MergeRegression(
-                landing=sha,
-                pull=pull,
-                title=title,
-                corrective=corrective,
-                tests=fields,
-                resolved=resolved,
-            )
-        )
+        candidates.append((sha, parents.split(), landed, message))
+    brought_by = _brought(root, history_heads, [(sha, parents) for sha, parents, _, _ in candidates])
+    own_memo = memo is None
+    memo = memo or _Memo(root)
+    try:
+        for sha, parent_list, (title, pull), message in candidates:
+            landings.append(sha)
+            for commit in brought_by[sha]:
+                introduced.setdefault(commit, []).append(sha)
+            _audit_one_landing(sha, title, pull, message, ledger, memo, rows, errors, covers,
+                               brought_by[sha])
+    finally:
+        if own_memo:
+            memo.close()
 
     if landed_baseline is not None:
         # The authenticated promotion base is actual main. Integration task
@@ -939,7 +1102,86 @@ def audit_merge_regressions(
         covers=frozenset(covers),
         introduced={commit: tuple(by) for commit, by in introduced.items()},
         landed=landed_set,
-        blame=blame,
+    )
+
+
+def _brought(root: Path, heads: tuple[str, ...],
+             landings: list[tuple[str, list[str]]]) -> dict[str, tuple[str, ...]]:
+    """What each landing brought to its first parent: `git rev-list <first parent>..<landing>`.
+
+    Answered from one `git rev-list --parents` over the whole graph, as
+    ancestor bitsets, instead of one `rev-list` process per landing.
+    """
+
+    merges = [(sha, parents) for sha, parents in landings if len(parents) > 1]
+    result: dict[str, tuple[str, ...]] = {sha: (sha,) for sha, parents in landings if len(parents) <= 1}
+    if not merges:
+        return result
+    graph = [line.split() for line in _git(root, "rev-list", "--topo-order", "--parents", *heads, "--").splitlines()]
+    order = [row[0] for row in reversed(graph)]
+    index = {sha: position for position, sha in enumerate(order)}
+    parents_of = {row[0]: row[1:] for row in graph}
+    ancestors: dict[str, int] = {}
+    for sha in order:
+        bits = 1 << index[sha]
+        for parent in parents_of[sha]:
+            # Topological order: every parent reachable from the heads is already done.
+            bits |= ancestors.get(parent, 0)
+        ancestors[sha] = bits
+    for sha, parents in merges:
+        remaining = ancestors[sha] & ~ancestors.get(parents[0], 0)
+        brought = []
+        while remaining:
+            low = remaining & -remaining
+            brought.append(order[low.bit_length() - 1])
+            remaining ^= low
+        # Newest first, as `git rev-list` prints them.
+        result[sha] = tuple(reversed(brought))
+    return result
+
+
+def _audit_one_landing(sha: str, title: str, pull: str, message: str, ledger: MergeLedger,
+                       memo: _Memo, rows: list, errors: list[str], covers: set[str],
+                       brought: tuple[str, ...]) -> None:
+    excuse = _excuse(ledger, sha)
+    cat, resolved_in = memo.cat, memo.resolved
+    fields = parse_regression_fields(message)
+
+    def read(path: str, sha: str = sha) -> str | None:
+        return cat.read(f"{sha}:{path}")
+
+    def resolve(value: str) -> str | None:
+        # Whether a line resolves depends only on the blob its path names,
+        # and most landings carry a test file another landing already had.
+        blob = cat.blob_id(f"{sha}:{value.partition('::')[0].strip()}")
+        if blob is None:
+            return resolve_regression_test(value, read, "its own tree")
+        if (blob, value) not in resolved_in:
+            resolved_in[(blob, value)] = resolve_regression_test(value, read, "its own tree")
+        return resolved_in[(blob, value)]
+
+    problems = [problem for problem in (resolve(value) for value in fields) if problem is not None]
+    corrective = bool(CORRECTIVE_RE.match(title))
+    resolved = bool(fields) and not problems
+    if excuse is None:
+        for problem in problems:
+            errors.append(f"landing commit {sha[:8]} (#{pull}): {problem}")
+        if corrective and not fields:
+            errors.append(
+                f"corrective landing commit {sha[:8]} (#{pull}) carries no "
+                f"{REGRESSION_TRAILER}: line: {title}"
+            )
+    if resolved or excuse is not None:
+        covers.update(brought)
+    rows.append(
+        MergeRegression(
+            landing=sha,
+            pull=pull,
+            title=title,
+            corrective=corrective,
+            tests=fields,
+            resolved=resolved,
+        )
     )
 
 
@@ -949,51 +1191,106 @@ def discover_issues(
     explicit_prefixes: tuple[str, ...] = (),
     history_heads: tuple[str, ...] | None = None,
     post_boundary: frozenset[str] = frozenset(),
+    files: Files | None = None,
+    memo: _Memo | None = None,
 ) -> tuple[IssueCommit, ...]:
-    issues: list[IssueCommit] = []
+    files = files or WorktreeFiles(root)
     heads = history_heads if history_heads is not None else _history_heads(root)
-    history = _git(root, "log", "--no-merges", "--format=%H%x09%s", *heads, "--")
-    for line in history.splitlines():
-        sha, subject = line.split("\t", 1)
+    # One `git log` names every commit's paths; a `diff-tree` per corrective
+    # commit (6,000 of them) was most of the audit's seven minutes.
+    history = _git(
+        root, "-c", "log.showRoot=true", "log", "--no-merges", "--no-renames", "--name-only",
+        "--format=%x00%H%x09%s", *heads, "--",
+    )
+    found: list[tuple[str, str, tuple[str, ...]]] = []
+    explicit = _by_prefix(explicit_prefixes)
+    for record in history.split("\x00"):
+        if not record.strip():
+            continue
+        header, _, listing = record.partition("\n")
+        sha, subject = header.split("\t", 1)
         if not is_corrective(subject, sha, post_boundary) and not any(
-            sha.startswith(prefix) for prefix in explicit_prefixes
+            sha.startswith(prefix) for prefix in explicit.get(sha[:7], ())
         ):
             continue
-        paths = tuple(
-            path
-            for path in _git(
-                root,
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                sha,
-            ).splitlines()
-            if path
-        )
-        points = tuple(
-            point.id
-            for point in catalog.points
-            if any(matches(path, point.paths) for path in paths)
-        )
-        patch = _git(root, "show", "--format=", "--unified=0", "--no-ext-diff", sha)
-        current_evidence_file = any(
-            (root / path).is_file() for path in paths if _is_test_path(path)
-        )
-        inline_evidence = bool(TEST_ADDITION_RE.search(patch)) and any(
-            (root / path).is_file() for path in paths
-        )
+        found.append((sha, subject, tuple(path for path in listing.splitlines() if path)))
+
+    evidence: dict[str, bool] = {}
+    needs_patch: list[str] = []
+    for sha, _, paths in found:
+        evidence[sha] = any(files.is_file(path) for path in paths if _is_test_path(path))
+        if not evidence[sha] and any(files.is_file(path) for path in paths):
+            needs_patch.append(sha)
+    patches = memo.patches if memo is not None else {}
+    patches.update(_patches(root, [sha for sha in needs_patch if sha not in patches]))
+    for sha in needs_patch:
+        evidence[sha] = bool(TEST_ADDITION_RE.search(patches[sha]))
+
+    # Each catalog pattern compiled once for the whole audit. Going through
+    # `matches` per path leaned on `glob_regex`'s bounded cache, which a
+    # cyclic scan of a catalog larger than the bound (1,165 patterns against
+    # 1,024 on 2026-12-06) misses every time: minutes of recompiling.
+    compiled = [
+        (point.id, tuple(glob_regex(pattern) for pattern in point.paths)) for point in catalog.points
+    ]
+    # Keyed by the catalog's points as well as the path: the two audits of a
+    # pull request share the cache only where they share the catalog.
+    shape = tuple((point.id, point.paths) for point in catalog.points)
+    points_for_path = memo.points if memo is not None else {}
+    issues: list[IssueCommit] = []
+    for sha, subject, paths in found:
+        affected_points: set[str] = set()
+        for path in paths:
+            if (shape, path) not in points_for_path:
+                normalized = normalize_path(path)
+                points_for_path[(shape, path)] = frozenset(
+                    point_id for point_id, patterns in compiled
+                    if any(pattern.match(normalized) for pattern in patterns)
+                )
+            affected_points.update(points_for_path[(shape, path)])
+        points = tuple(point.id for point in catalog.points if point.id in affected_points)
         issues.append(
             IssueCommit(
                 sha=sha,
                 subject=subject,
                 paths=paths,
                 point_ids=points,
-                direct_test_evidence=current_evidence_file or inline_evidence,
+                direct_test_evidence=evidence[sha],
             )
         )
     return tuple(issues)
+
+
+_PATCH_MARK = "\x00plurx-history-commit "
+
+
+def _patches(root: Path, shas: list[str]) -> dict[str, str]:
+    """Each commit's zero-context patch, from one `git log` over all of them."""
+
+    if not shas:
+        return {}
+    output = _git(
+        root, "-c", "log.showRoot=true", "log", "--no-walk=unsorted", "--stdin", "--no-color",
+        "--no-ext-diff", "--unified=0", "-p", "--format=%x00plurx-history-commit %H",
+        stdin="\n".join(shas) + "\n",
+    )
+    patches: dict[str, str] = {}
+    for chunk in output.split(_PATCH_MARK)[1:]:
+        sha, _, patch = chunk.partition("\n")
+        patches[sha.strip()] = patch
+    missing = [sha for sha in shas if sha not in patches]
+    if missing:
+        raise HistoryError(f"git log returned no patch for {len(missing)} commits, e.g. {missing[0]}")
+    return patches
+
+
+def _inside(root: Path, path: Path) -> str | None:
+    """`path` relative to `root`, or None when it lies outside the repository."""
+
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
 
 
 def audit_history(
@@ -1004,36 +1301,183 @@ def audit_history(
     merge_ledger_path: Path | None = None,
     landed_baseline: str | None = None,
     merge_target: str | None = None,
+    candidate: str | None = None,
 ) -> HistoryReport:
     """The corrective-history audit.
 
     Without `merge_target` every gap is an error: the full audit, which is
-    what judges `main` itself (`make history-check`, `ci.yml`). With it --
-    the pull request lane -- an error fails only when the change is
-    responsible for it: it is about a commit not reachable from the merge
-    target, or about a ledger, fragment or anchored file the change edits,
-    or it is about nothing more specific (a malformed ledger). A gap that came
-    only from commits and files already on the merge target cannot be fixed by
-    the change's author and is returned in `inherited` instead, to be reported
-    and followed up on that branch.
+    what judges `main` itself (`make history-check`, the landing check that
+    runs on every push to main).
+
+    With it -- a pull request, at push time (`scripts/paperwork`) or at
+    landing (`scripts/land`) -- the same audit runs twice: once on the merge
+    candidate, once on the merge target's own tree and history. The change's
+    errors are the candidate's errors the target does not already have
+    (`_own_errors`); the target's own gaps are returned in `inherited`, to be
+    reported and never to fail the change, because nothing its author does can
+    clear them. The landing check on main reports them where they are owned.
+
+    The candidate is the checkout as it is on disk (dirty edits included,
+    with any pending merge's heads), or, given `candidate`, that commit's tree
+    and history -- what `scripts/land` is about to put on main.
     """
+
+    client_fixes_path = client_fixes_path or root / "tests" / "client-fixes.toml"
+    merge_ledger_path = merge_ledger_path or root / "validation" / "merge-errata.toml"
+    memo = _Memo(root)
+    try:
+        if merge_target is None and candidate is None:
+            catalog = catalog or load_catalog()
+            report, _ = _audit(
+                root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
+                landed_baseline, _history_heads(root), WorktreeFiles(root), memo,
+            )
+            return report
+        try:
+            target = (
+                _git(root, "rev-parse", "--verify", f"{merge_target}^{{commit}}").strip()
+                if merge_target is not None
+                else None
+            )
+        except HistoryError as exc:
+            raise HistoryError(f"merge target {merge_target!r} does not resolve") from exc
+        # What counts as already on main. The target is main, so all of it
+        # has landed; the candidate is the change on top of main, so what it
+        # shares with main has (its fork point, or main itself for a merge
+        # candidate). Judged this way on both sides, a corrective commit that
+        # reached main without a landing commit is an error of main's own,
+        # not of the next landing that brings it into `landed`.
+        if landed_baseline is None and target is not None:
+            head = candidate or _history_heads(root)[0]
+            landed_baseline = _git(root, "merge-base", head, target).strip() or None
+        try:
+            candidate_report, candidate_errors = _audit_tree(
+                root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
+                landed_baseline, candidate, memo,
+            )
+        except HistoryError as exc:
+            if target is None:
+                raise
+            # A refusal to load is not an error the audit can subtract: the
+            # candidate was never audited, so nothing this change adds was
+            # judged. It fails, closed, whether or not main is broken too.
+            try:
+                _audit_tree(root, catalog, coverage_path, client_fixes_path,
+                            merge_ledger_path, target, target, memo)
+            except HistoryError as broken:
+                raise HistoryError(
+                    f"{exc} -- {merge_target} cannot be audited either ({broken}), so this "
+                    f"change's corrective evidence is unverified, not passed: repair "
+                    f"{merge_target} first (its landing check is red and names it)"
+                ) from exc
+            raise
+        if target is None:
+            return candidate_report
+        try:
+            _, target_errors = _audit_tree(
+                root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
+                target, target, memo,
+            )
+        except HistoryError:
+            # Main cannot be audited at all; the landing check on main says
+            # so. Nothing can be subtracted, so every candidate error counts.
+            target_errors = _Errors()
+        own, inherited = _own_errors(candidate_errors, target_errors)
+        return dataclasses.replace(
+            candidate_report, errors=own, inherited=inherited, merge_target=merge_target
+        )
+    finally:
+        memo.close()
+
+
+def _audit_tree(
+    root: Path,
+    catalog: Catalog,
+    coverage_path: Path,
+    client_fixes_path: Path,
+    merge_ledger_path: Path,
+    landed_baseline: str | None,
+    commit: str | None,
+    memo: _Memo,
+) -> tuple[HistoryReport, _Errors]:
+    """`_audit` of the worktree (`commit` None), or of one commit's tree and history.
+
+    A commit's ledgers and catalog are its own versions, written to a scratch
+    folder for the loaders; a ledger kept outside the repository has no
+    version in any tree and is read where it is. With no `catalog`, each side
+    reads `validation/points.toml` from its own tree. A refusal names paths as
+    the tree does, never the scratch folder, so the two sides of a pull
+    request refuse identically when the target is what is broken.
+    """
+
+    if commit is None:
+        catalog = catalog or load_catalog()
+        return _audit(
+            root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
+            landed_baseline, _history_heads(root), WorktreeFiles(root), memo,
+        )
+    files = TreeFiles(root, commit, memo.cat)
+    catalog_path = catalog.path if catalog is not None else root / "validation" / "points.toml"
+    paths = {
+        "coverage": coverage_path,
+        # `load_coverage` refuses a tree that still has the legacy ledger.
+        "legacy_coverage": coverage_path.with_suffix(".toml"),
+        "client_fixes": client_fixes_path,
+        "client_fix_fragments": client_fixes_path.with_name(client_fixes_path.stem + ".d"),
+        "merge_ledger": merge_ledger_path,
+        "catalog": catalog_path,
+    }
+    with tempfile.TemporaryDirectory(prefix="plurx-history-") as scratch:
+        into = Path(scratch)
+        located: dict[str, Path] = {}
+        for name, path in paths.items():
+            relative = _inside(root, path)
+            located[name] = path if relative is None else into / relative
+            if relative is not None:
+                files.materialize((relative,), into)
+        # Git keeps no empty folders; an empty mapping folder is still one.
+        if _inside(root, coverage_path) is not None:
+            located["coverage"].mkdir(parents=True, exist_ok=True)
+        try:
+            catalog_in_tree = _inside(root, catalog_path)
+            if catalog_in_tree is None:
+                tree_catalog = catalog or load_catalog(catalog_path)
+            elif not files.is_file(catalog_in_tree):
+                raise HistoryError(f"{catalog_in_tree} is not in the tree: there is no catalog to audit against")
+            else:
+                tree_catalog = load_catalog(located["catalog"])
+            return _audit(
+                root, tree_catalog, located["coverage"], located["client_fixes"],
+                located["merge_ledger"], landed_baseline, (commit,), files, memo,
+            )
+        except (HistoryError, CatalogError) as exc:
+            message = str(exc).replace(f"{into.resolve()}/", "").replace(f"{into}/", "")
+            if isinstance(exc, HistoryError) and message == str(exc):
+                raise
+            raise HistoryError(message) from exc
+
+
+def _audit(
+    root: Path,
+    catalog: Catalog,
+    coverage_path: Path,
+    client_fixes_path: Path,
+    merge_ledger_path: Path,
+    landed_baseline: str | None,
+    history_heads: tuple[str, ...],
+    files: Files,
+    memo: _Memo,
+) -> tuple[HistoryReport, _Errors]:
+    """One audit of one state: the history behind `history_heads`, the files in `files`."""
+
     if landed_baseline is not None:
         if not re.fullmatch(r"[0-9a-f]{40}", landed_baseline):
             raise HistoryError("promotion history baseline must be an immutable commit SHA")
-        _git(root, "merge-base", "--is-ancestor", landed_baseline, "HEAD")
+        _git(root, "merge-base", "--is-ancestor", landed_baseline, history_heads[0])
     entries = load_coverage(coverage_path)
-    client_fixes = load_client_fixes(
-        client_fixes_path or root / "tests" / "client-fixes.toml"
-    )
-    merge_ledger = load_merge_ledger(
-        merge_ledger_path or root / "validation" / "merge-errata.toml"
-    )
-    catalog = catalog or load_catalog()
-    history_heads = _history_heads(root)
+    client_fixes = load_client_fixes(client_fixes_path)
+    merge_ledger = load_merge_ledger(merge_ledger_path)
     errors = _Errors()
-    coverage_file = _relative(root, coverage_path)
-    client_fixes_file = _relative(root, client_fixes_path or root / "tests" / "client-fixes.toml")
-    ledger_file = _relative(root, merge_ledger_path or root / "validation" / "merge-errata.toml")
     post_boundary: frozenset[str] = frozenset()
     boundary: str | None = None
     if merge_ledger.enforce_after:
@@ -1057,108 +1501,94 @@ def audit_history(
         + tuple(prefix for entry in client_fixes.fixes for prefix in entry.commits),
         history_heads,
         post_boundary,
+        files,
+        memo,
     )
     landing = audit_merge_regressions(
-        root, history_heads, merge_ledger, boundary, post_boundary, landed_baseline
+        root, history_heads, merge_ledger, boundary, post_boundary, landed_baseline, memo
     )
     for error in landing.errors:
-        if error in landing.blame:
-            errors.add(error, (landing.blame[error],), (ledger_file,))
-        else:
-            errors.append(error)
+        errors.append(error)
 
     by_sha = {issue.sha: issue for issue in issues}
     resolved: dict[str, CoverageEntry] = {}
     anchored: set[str] = set()
 
-    # Which audited commits a ledger row's prefixes name, for attributing its
-    # errors (`_split_by_merge_target`). Prefixes are at least seven digits.
-    by_prefix: dict[str, list[str]] = {}
-    for sha in {*by_sha, *post_boundary}:
-        by_prefix.setdefault(sha[:7], []).append(sha)
-
-    def named_by(prefixes: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(
-            sha for prefix in prefixes for sha in by_prefix.get(prefix[:7], ())
-            if sha.startswith(prefix)
-        )
+    # Which audited commits a ledger row's prefix names; prefixes have at
+    # least seven digits.
+    audited = _by_prefix(by_sha)
+    past_boundary = _by_prefix(post_boundary)
 
     for entry in entries:
-        entry_commits = named_by(entry.commits)
-        entry_path = f"{coverage_file}/{entry.origin}"
-        catalog_paths = (entry_path, _relative(root, catalog.path))
-        with errors.about(entry_commits, (entry_path,)):
-            where = entry.origin
-            # The freeze, phase B. A fragment is evidence for the pre-boundary
-            # range and nothing else: neither a new fragment nor a commit added to
-            # an old one may name a commit past the boundary. Such a commit
-            # carries its evidence on the commit that lands it, where the tree it
-            # names can never change under it.
-            for prefix in entry.commits:
-                if any(sha.startswith(prefix) for sha in post_boundary):
-                    errors.append(
-                        f"{where} maps {prefix}, which is past the frozen "
-                        f"boundary {merge_ledger.enforce_after}: name its test in "
-                        f"the pull request as `{REGRESSION_TRAILER}: <path>::<name>` "
-                        f"so its landing commit carries it, instead of adding to "
-                        f"validation/regressions.d"
-                    )
-            if not entry.commits:
-                errors.append(f"{where} has no commits")
-            if not entry.reason:
-                errors.append(f"{where} has no reason")
-            if entry.ignore and (entry.points or entry.checks):
-                errors.append(f"{where} ignore entries cannot claim points or checks")
-            if not entry.ignore and not entry.checks:
-                errors.append(f"{where} has no checks")
-            for point in entry.points:
-                if point not in catalog.point_map:
-                    errors.add(f"{where} references unknown point {point}", entry_commits, catalog_paths)
-            for check in entry.checks:
-                if check not in catalog.check_map:
-                    errors.add(f"{where} references unknown check {check}", entry_commits, catalog_paths)
+        where = entry.origin
+        # The freeze, phase B. A fragment is evidence for the pre-boundary
+        # range and nothing else: neither a new fragment nor a commit added to
+        # an old one may name a commit past the boundary. Such a commit
+        # carries its evidence on the commit that lands it, where the tree it
+        # names can never change under it.
+        for prefix in entry.commits:
+            if _named(past_boundary, prefix):
+                errors.append(
+                    f"{where} maps {prefix}, which is past the frozen "
+                    f"boundary {merge_ledger.enforce_after}: name its test in "
+                    f"the pull request as `{REGRESSION_TRAILER}: <path>::<name>` "
+                    f"so its landing commit carries it, instead of adding to "
+                    f"validation/regressions.d"
+                )
+        if not entry.commits:
+            errors.append(f"{where} has no commits")
+        if not entry.reason:
+            errors.append(f"{where} has no reason")
+        if entry.ignore and (entry.points or entry.checks):
+            errors.append(f"{where} ignore entries cannot claim points or checks")
+        if not entry.ignore and not entry.checks:
+            errors.append(f"{where} has no checks")
+        for point in entry.points:
+            if point not in catalog.point_map:
+                errors.append(f"{where} references unknown point {point}")
+        for check in entry.checks:
+            if check not in catalog.check_map:
+                errors.append(f"{where} references unknown check {check}")
 
-            for prefix in entry.commits:
-                matches_sha = tuple(sha for sha in by_sha if sha.startswith(prefix))
-                if len(matches_sha) != 1:
-                    errors.append(
-                        f"{where} commit {prefix} matches {len(matches_sha)} audited commits"
-                    )
-                    continue
-                sha = matches_sha[0]
-                issue = by_sha[sha]
-                if sha in resolved:
-                    errors.append(f"corrective commit {prefix} is covered more than once")
-                    continue
-                resolved[sha] = entry
-                if (
-                    not entry.ignore
-                    and issue.point_ids
-                    and not set(issue.point_ids).intersection(entry.points)
-                ):
-                    errors.add(
-                        f"{where} commit {prefix} maps to {', '.join(issue.point_ids)}; "
-                        f"entry claims {', '.join(entry.points) or 'no point'}",
-                        entry_commits, catalog_paths,
-                    )
+        for prefix in entry.commits:
+            matches_sha = _named(audited, prefix)
+            if len(matches_sha) != 1:
+                errors.append(
+                    f"{where} commit {prefix} matches {len(matches_sha)} audited commits"
+                )
+                continue
+            sha = matches_sha[0]
+            issue = by_sha[sha]
+            if sha in resolved:
+                errors.append(f"corrective commit {prefix} is covered more than once")
+                continue
+            resolved[sha] = entry
+            if (
+                not entry.ignore
+                and issue.point_ids
+                and not set(issue.point_ids).intersection(entry.points)
+            ):
+                errors.append(
+                    f"{where} commit {prefix} maps to {', '.join(issue.point_ids)}; "
+                    f"entry claims {', '.join(entry.points) or 'no point'}"
+                )
 
-            allowed_checks = set(catalog.always_checks)
-            for point in entry.points:
-                if point in catalog.point_map:
-                    allowed_checks.update(catalog.point_map[point].checks)
-            for check in entry.checks:
-                if check in catalog.check_map and check not in allowed_checks:
-                    errors.add(
-                        f"{where} check {check} is not evidence for its listed point(s)",
-                        entry_commits, catalog_paths,
-                    )
+        allowed_checks = set(catalog.always_checks)
+        for point in entry.points:
+            if point in catalog.point_map:
+                allowed_checks.update(catalog.point_map[point].checks)
+        for check in entry.checks:
+            if check in catalog.check_map and check not in allowed_checks:
+                errors.append(
+                    f"{where} check {check} is not evidence for its listed point(s)"
+                )
 
     anchor_ids: set[str] = set()
     anchor_prefixes: set[str] = set()
     for index, entry in enumerate(client_fixes.fixes):
-        row_file = _relative(root, entry.file) if entry.file is not None else client_fixes_file
-        with errors.about(named_by(entry.commits), (row_file, entry.source, entry.test)):
-            where = f"fixes[{index}]"
+        where = f"fixes[{index}]"
+        # A row's position moves when rows are added above it; its id does not.
+        with errors.about(where, f"client fix {entry.id!r}"):
             if not entry.id or entry.id in anchor_ids:
                 errors.append(f"{where} has a missing or duplicate id {entry.id!r}")
             anchor_ids.add(entry.id)
@@ -1166,17 +1596,16 @@ def audit_history(
                 (entry.source, entry.source_anchor, "source"),
                 (entry.test, entry.test_anchor, "test"),
             ):
-                target = root / path
-                if not target.is_file():
+                if not files.is_file(path):
                     errors.append(f"{where} missing {kind} path {path}")
-                elif anchor not in target.read_text(encoding="utf-8"):
+                elif anchor not in (files.read(path) or ""):
                     errors.append(f"{where} lost {kind} anchor {anchor!r} in {path}")
             for prefix in entry.commits:
                 if prefix in anchor_prefixes:
                     errors.append(f"client fix commit {prefix} is anchored more than once")
                     continue
                 anchor_prefixes.add(prefix)
-                matches_sha = tuple(sha for sha in by_sha if sha.startswith(prefix))
+                matches_sha = _named(audited, prefix)
                 if len(matches_sha) != 1:
                     errors.append(
                         f"{where} commit {prefix} matches {len(matches_sha)} corrective commits"
@@ -1217,10 +1646,9 @@ def audit_history(
             # commit could offer (a fragment, a direct test change) is replaced
             # by the `Regression-Test:` lines on the commit that lands it.
             if client_anchor_required and issue.sha not in anchored:
-                errors.add(
+                errors.append(
                     f"corrective client commit {issue.sha[:8]} needs a "
-                    f"tests/client-fixes.toml anchor row: {issue.subject}",
-                    (issue.sha,), (client_fixes_file,),
+                    f"tests/client-fixes.toml anchor row: {issue.subject}"
                 )
             if not is_corrective(issue.subject, issue.sha, post_boundary):
                 # Here only because a `tests/client-fixes.toml` row names it.
@@ -1233,17 +1661,15 @@ def audit_history(
                 trailer_covered.add(issue.sha)
             elif issue.sha in landing.introduced:
                 by = ", ".join(sha[:8] for sha in landing.introduced[issue.sha])
-                errors.add(
+                errors.append(
                     f"corrective commit {issue.sha[:8]} landed in {by} with no "
-                    f"{REGRESSION_TRAILER}: line that resolves: {issue.subject}",
-                    (issue.sha, *landing.introduced[issue.sha]), (ledger_file,),
+                    f"{REGRESSION_TRAILER}: line that resolves: {issue.subject}"
                 )
             elif issue.sha in landing.landed and _excuse(merge_ledger, issue.sha) is None:
-                errors.add(
+                errors.append(
                     f"corrective commit {issue.sha[:8]} reached main outside any "
                     f"landing commit, so nothing can carry its "
-                    f"{REGRESSION_TRAILER}: line: {issue.subject}",
-                    (issue.sha,), (ledger_file,),
+                    f"{REGRESSION_TRAILER}: line: {issue.subject}"
                 )
             elif issue.sha not in landing.landed:
                 # Not on `main` yet. Its pull request's description is where
@@ -1253,10 +1679,9 @@ def audit_history(
             continue
         if client_anchor_required:
             if issue.sha not in anchored:
-                errors.add(
+                errors.append(
                     f"corrective client commit {issue.sha[:8]} needs a "
-                    f"tests/client-fixes.toml anchor row: {issue.subject}",
-                    (issue.sha,), (client_fixes_file,),
+                    f"tests/client-fixes.toml anchor row: {issue.subject}"
                 )
             continue
         runtime_mapping_required = issue.sha in explicit_commits and any(
@@ -1264,24 +1689,18 @@ def audit_history(
         )
         if runtime_mapping_required:
             if issue.sha not in resolved and issue.sha not in anchored:
-                errors.add(
+                errors.append(
                     f"corrective runtime commit {issue.sha[:8]} needs an explicit "
-                    f"regressions.d mapping or client-fix anchor: {issue.subject}",
-                    (issue.sha,), (coverage_file, client_fixes_file),
+                    f"regressions.d mapping or client-fix anchor: {issue.subject}"
                 )
             continue
         if issue.point_ids and issue.direct_test_evidence:
             continue
         if issue.sha not in resolved:
             missing = "functionality point" if not issue.point_ids else "regression evidence"
-            errors.add(
-                f"corrective commit {issue.sha[:8]} has no {missing}: {issue.subject}",
-                (issue.sha,), (coverage_file, client_fixes_file),
+            errors.append(
+                f"corrective commit {issue.sha[:8]} has no {missing}: {issue.subject}"
             )
-
-    failing, inherited = tuple(errors), ()
-    if merge_target is not None:
-        failing, inherited = _split_by_merge_target(root, errors, history_heads, merge_target)
 
     return HistoryReport(
         issues=issues,
@@ -1290,55 +1709,11 @@ def audit_history(
         ),
         covered_by_anchor=tuple(sorted(anchored)),
         ignored=tuple(sorted(sha for sha, entry in resolved.items() if entry.ignore)),
-        errors=failing,
+        errors=tuple(errors),
         merges=landing.rows,
         pending=tuple(sorted(pending)),
         covered_by_trailer=tuple(sorted(trailer_covered)),
-        inherited=inherited,
-        merge_target=merge_target,
-    )
-
-
-def _relative(root: Path, path: Path) -> str:
-    try:
-        return Path(os.path.relpath(Path(path).resolve(), Path(root).resolve())).as_posix()
-    except ValueError:
-        return Path(path).as_posix()
-
-
-def _split_by_merge_target(
-    root: Path, errors: _Errors, history_heads: tuple[str, ...], merge_target: str
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """(the change's own errors, the errors already on `merge_target`).
-
-    Own commits are those the audited heads have and the merge target does
-    not; own files are those that differ between the merge base and the
-    checkout. An error stays the change's own when it is about any own commit
-    or own file, or about nothing recorded at all.
-    """
-
-    target = _git(root, "rev-parse", "--verify", f"{merge_target}^{{commit}}").strip()
-    own_commits = frozenset(
-        _git(root, "rev-list", *history_heads, "--not", target, "--").split()
-    )
-    base = _git(root, "merge-base", history_heads[0], target).strip()
-    # Report both sides of a rename: an anchored path that disappears is a
-    # change to that path even when Git detects its contents at a new name.
-    own_paths = frozenset(_git(root, "diff", "--no-renames", "--name-only", base, "--").splitlines())
-
-    def touched(path: str) -> bool:
-        path = path.rstrip("/")
-        return any(changed == path or changed.startswith(path + "/") for changed in own_paths)
-
-    def own(message: str) -> bool:
-        if message in errors.unblamed or message not in errors.blame:
-            return True
-        commits, paths = errors.blame[message]
-        return bool(commits & own_commits) or any(touched(path) for path in paths)
-
-    failing = tuple(dict.fromkeys(error for error in errors if own(error)))
-    inherited = tuple(dict.fromkeys(error for error in errors if not own(error)))
-    return failing, inherited
+    ), errors
 
 
 def _write_report(path: Path, report: HistoryReport) -> None:
@@ -1426,6 +1801,60 @@ def authenticated_history_baseline(environment: dict[str, str], root: Path) -> s
     return str(binding["base_sha"])
 
 
+def _check_push(before: str, after: str, report_path: Path | None, root: Path = REPO_ROOT) -> int:
+    """Judge main after a push: every error fails, and each is named as new or standing.
+
+    The pull request audits subtract main's errors so that no change fails
+    for what it did not do. That only holds if main's errors are owned
+    somewhere: here, on main's own run, where a push that brings one is
+    named and a standing one keeps the run red until it is repaired.
+    """
+
+    known = bool(before.strip("0"))
+    if known:
+        try:
+            _git(root, "rev-parse", "--verify", f"{before}^{{commit}}")
+        except HistoryError:
+            known = False
+    after = _git(root, "rev-parse", "--verify", f"{after}^{{commit}}").strip()
+    coverage = root / "validation" / "regressions.d"
+    # The pushed commit is main: everything reachable from it has landed.
+    if known:
+        report = audit_history(root, coverage_path=coverage, merge_target=before, candidate=after,
+                               landed_baseline=after)
+        new, standing = report.errors, report.inherited
+    else:
+        report = audit_history(root, coverage_path=coverage, candidate=after, landed_baseline=after)
+        new, standing = (), report.errors
+    if report_path:
+        _write_report(report_path, report)
+    if not new and not standing:
+        print(f"history ok on {after[:9]}: {len(report.issues)} corrective commits, "
+              f"{len(report.merges)} landing commits past the boundary")
+        return 0
+    for error in new:
+        print(f"::error::new in this push: {error.splitlines()[0]}")
+    for error in standing:
+        print(f"::error::standing on main: {error.splitlines()[0]}")
+    if new:
+        print(f"BOOKKEEPING ERRORS THIS PUSH BROUGHT TO MAIN ({before[:9]}..{after[:9]}):",
+              file=sys.stderr)
+        for error in new:
+            print(f"  - {error}", file=sys.stderr)
+    if standing:
+        print("bookkeeping errors already standing on main before this push:", file=sys.stderr)
+        for error in standing:
+            print(f"  - {error}", file=sys.stderr)
+    print(
+        "Pull requests no longer fail for these: their audit subtracts main's errors, so "
+        "main's own run is where they are owned. Repair each on main in one pull request "
+        "(the missing anchor row or evidence, or an [[errata]] row in "
+        "validation/merge-errata.toml for a landing commit that cannot be amended).",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify every historical corrective commit has validation evidence."
@@ -1435,12 +1864,26 @@ def main(argv: list[str] | None = None) -> int:
         "--merge-target",
         default=os.environ.get("PLURX_HISTORY_MERGE_TARGET") or None,
         help=(
-            "pull request mode: fail only on gaps this change introduces (commits not "
-            "reachable from REF, or ledger/anchor files it edits); gaps already on REF "
-            "are reported and do not fail (default: $PLURX_HISTORY_MERGE_TARGET; unset "
-            "audits the whole history and fails on any gap)"
+            "pull request mode: fail only on errors REF does not already have, comparing "
+            "this audit with one of REF's own tree and history; REF's errors are reported "
+            "and do not fail (default: $PLURX_HISTORY_MERGE_TARGET; unset audits the whole "
+            "history and fails on any gap)"
         ),
         metavar="REF",
+    )
+    parser.add_argument(
+        "--push-before",
+        metavar="COMMIT",
+        help=(
+            "main's landing check: the full audit of --candidate (default HEAD), failing on "
+            "any error, with the errors this push brought apart from those already standing "
+            "at COMMIT. An unknown or all-zero COMMIT (a new branch) is the full audit alone"
+        ),
+    )
+    parser.add_argument(
+        "--candidate",
+        help="audit this commit's tree and history instead of the checkout (a merge candidate)",
+        metavar="COMMIT",
     )
     parser.add_argument(
         "--compare-legacy",
@@ -1453,18 +1896,21 @@ def main(argv: list[str] | None = None) -> int:
             verify_migration_fidelity(args.compare_legacy, DEFAULT_COVERAGE)
             print("regression-ledger migration preserves every legacy entry")
             return 0
+        if args.push_before is not None:
+            return _check_push(args.push_before, args.candidate or "HEAD", args.report)
         baseline = authenticated_history_baseline(dict(os.environ), REPO_ROOT)
-        report = audit_history(landed_baseline=baseline, merge_target=args.merge_target)
-    except HistoryError as exc:
+        report = audit_history(
+            landed_baseline=baseline, merge_target=args.merge_target, candidate=args.candidate
+        )
+    except (HistoryError, CatalogError) as exc:
         print(f"history audit error: {exc}", file=sys.stderr)
         return 2
     if args.report:
         _write_report(args.report, report)
     if report.inherited:
         print(
-            f"history gaps already on {report.merge_target} -- reported, NOT failing this "
-            f"change; they need a follow-up on {report.merge_target} "
-            f"(an errata row in validation/merge-errata.toml, or the missing evidence):"
+            f"history errors already on {report.merge_target} -- reported, NOT failing this "
+            f"change; the landing check on {report.merge_target} owns them:"
         )
         for error in report.inherited:
             print(f"  - [on {report.merge_target}] {error}")

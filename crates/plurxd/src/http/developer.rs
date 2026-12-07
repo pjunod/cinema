@@ -221,11 +221,148 @@ fn clock_measurement(state: &AppState, enforced: bool) -> DeveloperEnableItem {
                      two consecutive rounds above {CLOCK_OFFSET_REFUSAL_MS} ms make /readyz \
                      answer 503. Startup is never refused. Now: {current}; \
                      plurx_cluster_clock_advisory_refusals_total counts what it would have \
-                     refused while off"
+                     refused while off. Independently of this switch, a cross-node adaptive \
+                     preparation grant always needs this same evidence when it is issued and \
+                     accepted; once accepted, only the local clock can close it. \
+                     plurx_cluster_clock_continuous_refusals_total counts both seams"
                 ),
             },
         ],
     }
+}
+
+/// Cross-node adaptive placement has no switch: a fresh peer quote is used
+/// whenever the create can prove its grant and the worker can admit it.
+/// Facts only, never a gate.
+async fn adaptive_remote_placement(state: &AppState) -> DeveloperEnableItem {
+    use crate::cluster_features::{count, count_window, Feature, Reason};
+    let policy = state.cluster.clock().check_evidence();
+    let mut admissions = vec![(
+        state.node_id.clone(),
+        crate::cluster_features::local_admission(state),
+    )];
+    admissions.extend(state.media_pool.peer_admissions().await);
+    let (resources_status, resources_evidence) = worker_resources_evidence(&admissions);
+    let reasons = Feature::RemotePlacement.reasons();
+    let window = reasons
+        .iter()
+        .map(|reason| (*reason, count_window(Feature::RemotePlacement, *reason)))
+        .collect::<Vec<_>>();
+    let placed_window = count_window(Feature::RemotePlacement, Reason::Placed);
+    let refused_window = window
+        .iter()
+        .filter(|(reason, _)| *reason != Reason::Placed)
+        .map(|(_, count)| count)
+        .sum::<u64>();
+    let describe = |counts: &[(Reason, u64)]| {
+        counts
+            .iter()
+            .map(|(reason, count)| format!("{} {count}", reason.label()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let since_start = reasons
+        .iter()
+        .map(|reason| (*reason, count(Feature::RemotePlacement, *reason)))
+        .collect::<Vec<_>>();
+    DeveloperEnableItem {
+        id: "adaptive_remote_placement",
+        title: "Cross-node adaptive placement",
+        enabled: None,
+        setting: None,
+        requirements: vec![
+            DeveloperRequirement {
+                id: "remote_grant_policy",
+                title: "Cluster clock admits a cross-node grant",
+                status: if policy.is_ok() {
+                    RequirementStatus::Met
+                } else {
+                    RequirementStatus::Unmet
+                },
+                evidence: match policy {
+                    Ok(()) => "Current evidence admits a grant: an adaptive create may be \
+                               prepared on a peer whose quote is fresh"
+                        .to_owned(),
+                    Err(cause) => format!(
+                        "Current evidence refuses a grant ({cause}): adaptive creates pass \
+                         over peer workers before Claim and place on this node or the next \
+                         candidate"
+                    ),
+                },
+            },
+            DeveloperRequirement {
+                id: "worker_resources",
+                title: "Worker resources",
+                status: resources_status,
+                evidence: resources_evidence,
+            },
+            DeveloperRequirement {
+                id: "remote_placements",
+                title: "Peer placement activity",
+                status: if placed_window == 0 && refused_window > 0 {
+                    RequirementStatus::Unmet
+                } else {
+                    RequirementStatus::Met
+                },
+                evidence: format!(
+                    "As coordinator, last hour: {}. Since this process started: {}. \
+                     plurx_adaptive_remote_placements_total and \
+                     plurx_cluster_feature_outcomes_total{{feature=\"remote_placement\"}} carry \
+                     these counts; the Cluster Features table lists each refusal's peer and \
+                     reason",
+                    describe(&window),
+                    describe(&since_start),
+                ),
+            },
+        ],
+    }
+}
+
+/// Met when every node that reports admission can admit; Unmet names each
+/// node that cannot and the ceilings it could not read.
+fn worker_resources_evidence(
+    admissions: &[(String, Option<crate::cluster_features::NodeAdmission>)],
+) -> (RequirementStatus, String) {
+    let mut cannot = Vec::new();
+    let mut can = Vec::new();
+    let mut silent = Vec::new();
+    for (node_id, admission) in admissions {
+        match admission {
+            Some(admission) if admission.can_admit => can.push(node_id.clone()),
+            Some(admission) if admission.unknown_dimensions.is_empty() => {
+                cannot.push(format!("{node_id} (resource ledger unreadable)"));
+            }
+            Some(admission) => cannot.push(format!(
+                "{node_id} ({} capacity unknown)",
+                admission.unknown_dimensions.join(", ")
+            )),
+            None => silent.push(node_id.clone()),
+        }
+    }
+    let mut evidence = Vec::new();
+    if !cannot.is_empty() {
+        evidence.push(format!(
+            "Cannot admit work, so placement passes them over: {}",
+            cannot.join("; ")
+        ));
+    }
+    if !can.is_empty() {
+        evidence.push(format!("Can admit: {}", can.join(", ")));
+    }
+    if !silent.is_empty() {
+        evidence.push(format!(
+            "No admission reported (older build or no resource ledger): {}",
+            silent.join(", ")
+        ));
+    }
+    let status = if !cannot.is_empty() {
+        RequirementStatus::Unmet
+    } else if can.is_empty() {
+        RequirementStatus::Unobservable
+    } else {
+        RequirementStatus::Met
+    };
+    (status, evidence.join(". "))
 }
 
 /// `POST /api/v1/developer/macos-video-processing/reprobe` — admin, bounded,
@@ -602,6 +739,7 @@ pub(crate) async fn readiness(
                     jellyfin_standard_port(&state)],
             },
             clock_measurement(&state, clock_guard_enforced),
+            adaptive_remote_placement(&state).await,
             durable_cluster_work(&state).await,
             indexing_while_serving(&state).await,
             processed_dv_upgrade(&state).await,
@@ -2000,7 +2138,11 @@ async fn dolby_vision_fel_reencode(
             .map_err(|error| error.to_string());
         let facts = state.transcode.live_reconstruction_facts().await;
         let counts = match &tools {
-            Ok(Some(tools)) => match state.transcode.fel_identity(&tools.backend_digest()).await {
+            Ok(Some(tools)) => match state
+                .transcode
+                .fel_identity(&tools.fel_reconstruction_identity())
+                .await
+            {
                 Ok(identity) => state
                     .store
                     .dv_fel_verdict_counts(&identity)
@@ -2210,6 +2352,7 @@ fn dolby_vision_refit_items(
 }
 
 /// What this node knows about the per-title FEL qualification.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone)]
 #[cfg(any(target_os = "linux", test))]
 struct FelQualityFacts {

@@ -879,6 +879,89 @@ async fn read_reminders(
 
 #[async_trait]
 impl DvrStore for HiqliteAuthStore {
+    #[cfg(target_os = "linux")]
+    fn has_local_dvr_commit_authority(&self) -> bool {
+        self.client().has_local_replica()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn local_dvr_trial_exclusion(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<super::DvrTrialExclusion>, StoreError> {
+        let unavailable = |reason: &'static str| {
+            tracing::debug!(target: "plurx_core::store", reason, "local DVR trial exclusion unavailable");
+            Ok(None)
+        };
+        let Some(owner) = self
+            .client()
+            .try_hold_local_singleton_write_authority(deadline)
+            .await?
+        else {
+            return unavailable("local singleton write authority not held");
+        };
+        // Watch before the single census snapshot. All ordinary SQL can
+        // still commit, including settings, rules and the trial's own rows.
+        let Some(changes) = self.client().dvr_trial_watch() else {
+            return unavailable("no DVR trial change watch");
+        };
+        // Keep unresolved remote ownership when membership contracts to a
+        // singleton. The local writer guard alone cannot prove it closed.
+        use super::adaptive_resource_attempts::trial_domain;
+        let capture_obligations = super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL;
+        let physical_quiescence = trial_domain::dvr_trial_custody_quiescent_guard();
+        let no_trial = trial_domain::dvr_capture_unheld_guard();
+        let sql = format!(
+            "SELECT ({capture_obligations}) AND ({physical_quiescence}) AND ({no_trial}) AS count"
+        );
+        // authority: census capture, held trials, and native custody before entry.
+        let snapshot = self.client().query_consistent_map::<CountRow, _>(
+            "local_dvr_trial_exclusion",
+            sql,
+            params!(),
+        );
+        let started = tokio::time::Instant::now();
+        let Ok(rows) = tokio::time::timeout_at(deadline, snapshot).await else {
+            tracing::debug!(target: "plurx_core::store",
+                waited_ms = started.elapsed().as_millis(),
+                "local DVR trial exclusion census missed its deadline");
+            return Ok(None);
+        };
+        let rows = rows?;
+        if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            return unavailable("DVR obligations are not clear");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return unavailable("deadline passed after the census");
+        }
+        if changes.moved() {
+            return unavailable("DVR state changed during the census");
+        }
+        if !owner.is_current() {
+            return unavailable("singleton write authority changed");
+        }
+        Ok(Some(super::DvrTrialExclusion(
+            super::DvrTrialExclusionKind::Replicated {
+                owner,
+                changes: std::sync::Arc::new(changes),
+            },
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cluster_dvr_trial_observer(&self) -> Option<super::DvrTrialExclusion> {
+        let membership = self.client().dvr_trial_membership()?;
+        let membership_log = membership.multi_voter_membership_log()?;
+        let watch = super::ClusterDvrTrialWatch {
+            membership,
+            membership_log,
+            changes: std::sync::Arc::new(self.client().dvr_trial_watch()?),
+        };
+        watch.is_current().then_some(super::DvrTrialExclusion(
+            super::DvrTrialExclusionKind::Cluster(watch),
+        ))
+    }
+
     async fn list_dvr_rules(&self) -> Result<Vec<DvrRule>, StoreError> {
         self.client()
             .query_consistent_map::<RuleRow, _>(

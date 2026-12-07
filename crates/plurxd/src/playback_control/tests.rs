@@ -359,6 +359,7 @@ fn a_switch_onto_media_that_never_published_aborts_the_preparation() {
     let binding = || PreparedActionBinding {
         successor: PreparedSuccessorAction {
             delivered_dolby_vision_profile: None,
+            processed_transition: None,
             enhancement: None,
             control: None,
             staged_incarnation_id: staged.clone(),
@@ -370,13 +371,14 @@ fn a_switch_onto_media_that_never_published_aborts_the_preparation() {
         },
         action: ControlAction::Prepare {
             delivered_dolby_vision_profile: None,
+            processed_transition: None,
             enhancement: None,
             control: None,
             action_id: action_id.clone(),
             session_id: "session".to_owned(),
             playlist_url: "/hls/session/index.m3u8".to_owned(),
             media_origin_ms: 0,
-            effective_selection: selection.clone(),
+            effective_selection: Box::new(selection.clone()),
         },
         acknowledgement: None,
     };
@@ -988,6 +990,8 @@ fn vod_status_delivering(
     delivered_bps: Option<i64>,
 ) -> HlsSessionInfo {
     HlsSessionInfo::Vod(Box::new(crate::vodserve::VodSessionInfo {
+        resource_service: None,
+        audio_resource_service: None,
         dolby_vision_refit: None,
         dv_refit_digest: None,
         dv_refit_identity_reason: None,
@@ -2344,6 +2348,7 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
             prepared_action: Some(PreparedActionBinding {
                 successor: PreparedSuccessorAction {
                     delivered_dolby_vision_profile: None,
+                    processed_transition: None,
                     enhancement: None,
                     control: None,
                     staged_incarnation_id: staged.clone(),
@@ -2365,13 +2370,14 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
                 },
                 action: ControlAction::Prepare {
                     delivered_dolby_vision_profile: None,
+                    processed_transition: None,
                     enhancement: None,
                     control: None,
                     action_id: action_id.clone(),
                     session_id: "session".to_owned(),
                     playlist_url: "/hls/session/index.m3u8".to_owned(),
                     media_origin_ms: offered_origin_ms,
-                    effective_selection: EffectiveSelection {
+                    effective_selection: Box::new(EffectiveSelection {
                         audio_alternates: false,
                         candidate_id: None,
                         quality_auto: true,
@@ -2381,7 +2387,7 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
                         audio_offset_ms: 0,
                         codec: "h264".to_owned(),
                         dynamic_range: None,
-                    },
+                    }),
                 },
                 acknowledgement: None,
             }),
@@ -2622,13 +2628,14 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
     let session = uuid::Uuid::new_v4().to_string();
     let honest = ControlAction::Prepare {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         control: None,
         enhancement: None,
         action_id: uuid::Uuid::new_v4().to_string(),
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 0,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     };
     assert!(believable(&honest), "a successor addressed by its own id");
 
@@ -2649,6 +2656,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "a protocol-relative URL onto another host",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2662,6 +2670,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "an absolute URL onto another host",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2675,6 +2684,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "no session at all",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2688,6 +2698,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "no action id to fence the acknowledgement with",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: String::new(),
@@ -2701,6 +2712,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "an action id that acknowledgements cannot parse",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: "not-a-uuid".to_owned(),
@@ -2714,6 +2726,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "a backslash-relative URL, which browsers treat as //",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2727,6 +2740,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "the session named only in a query parameter",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2740,6 +2754,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "the session named only in a fragment",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2753,6 +2768,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "a path that climbs out of the session's own",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2766,6 +2782,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "encoded dot segments normalized after validation",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2779,6 +2796,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "an internal backslash normalized as a path separator",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2792,6 +2810,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "an arbitrary same-origin route containing the session id",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2805,6 +2824,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "a session id that is not one",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2820,6 +2840,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             "an origin outside the representable media range",
             ControlAction::Prepare {
                 delivered_dolby_vision_profile: None,
+                processed_transition: None,
                 enhancement: None,
                 control: None,
                 action_id: action_id.clone(),
@@ -2837,6 +2858,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
     invalid_selection.height = crate::transcode::MAX_HEIGHT + 1;
     let invalid_nested = ControlAction::Prepare {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         control: None,
         enhancement: None,
         action_id,
@@ -2869,13 +2891,14 @@ fn a_relayed_preparation_needs_the_declared_vocabulary() {
     let session = uuid::Uuid::new_v4().to_string();
     let action = ControlAction::Prepare {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         control: None,
         enhancement: None,
         action_id: uuid::Uuid::new_v4().to_string(),
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 0,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     };
     assert!(believable(&action));
     assert!(
@@ -2892,13 +2915,14 @@ fn prepare_action() -> ControlAction {
     let session = uuid::Uuid::new_v4().to_string();
     ControlAction::Prepare {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         action_id: uuid::Uuid::new_v4().to_string(),
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 6_000,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     }
 }
 
@@ -3001,6 +3025,7 @@ fn a_new_ask_in_the_same_packet_refuses_the_old_asks_commit() {
         let prepared_session_id = uuid::Uuid::new_v4().to_string();
         let successor = PreparedSuccessorAction {
             delivered_dolby_vision_profile: None,
+            processed_transition: None,
             enhancement: None,
             control: None,
             staged_incarnation_id: staged_incarnation_id.clone(),
@@ -3265,6 +3290,7 @@ fn a_refused_packet_cannot_advance_the_ask_and_strand_a_successor() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -3382,6 +3408,7 @@ fn a_successor_staged_without_a_recorded_ask_still_commits() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -3712,6 +3739,50 @@ fn equal_sequence_replays_but_lower_sequence_and_other_client_are_stale() {
 }
 
 #[test]
+fn staging_platform_requires_an_accepted_exchange_in_the_exact_owner_epoch() {
+    let request = request();
+    let mut state = ControlState::default();
+    let started = Instant::now();
+    let platform = Some(ClientPlatform::Android);
+
+    assert_eq!(
+        state.accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            ControlAcceptance::unavailable(platform),
+        ),
+        Err(ControlStateError::Unavailable)
+    );
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 1),
+        None
+    );
+
+    state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            ControlAcceptance::new(platform, None),
+        )
+        .expect("first exchange accepted");
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 1),
+        platform
+    );
+    assert_eq!(
+        state.client_platform_for_owner(&request.generation, 2),
+        None
+    );
+    assert_eq!(state.client_platform_for_owner("other-generation", 1), None);
+}
+
+#[test]
 fn equal_sequence_requires_the_exact_request_fingerprint() {
     let request = request();
     let mut state = ControlState::default();
@@ -3769,6 +3840,7 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id,
@@ -3869,6 +3941,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -4035,6 +4108,7 @@ fn failed_preparation_acknowledgement_moves_the_slot_to_aborting() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -4089,6 +4163,100 @@ fn failed_preparation_acknowledgement_moves_the_slot_to_aborting() {
     );
 }
 
+fn invalid_staged_successor(staged_incarnation_id: &str) -> ControlAcceptance {
+    ControlAcceptance {
+        prepared_successor: PreparedSuccessorObservation::Invalid {
+            staged_incarnation_id: staged_incarnation_id.to_owned(),
+        },
+        ..ControlAcceptance::new(Some(ClientPlatform::Apple), None)
+    }
+}
+
+/// A staged successor whose durable row failed its identity checks is a
+/// definite answer, not a failed read. The exchange is accepted and advances,
+/// and the slot holding that successor is aborted through the same directive
+/// a client `Failed` takes, so the client is declined at once instead of being
+/// answered 503 until its offer bound runs out.
+#[test]
+fn an_invalid_staged_successor_aborts_its_slot_and_accepts_the_exchange() {
+    let request = request();
+    let mut state = ControlState::default();
+    let started = Instant::now();
+    let staged_incarnation_id = uuid::Uuid::new_v4().to_string();
+    assert!(state.stage_preparation(
+        staged_incarnation_id.clone(),
+        request.generation.clone(),
+        i64::MAX,
+        None,
+    ));
+    let accepted = state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&staged_incarnation_id),
+        )
+        .expect("an invalid successor does not fail the exchange");
+    assert_eq!(accepted.0, ControlDisposition::Accepted);
+    assert_eq!(accepted.1, 1);
+    assert_eq!(accepted.2, ControlAction::None);
+    let abort = Some(PreparationDirective::Abort {
+        staged_incarnation_id: staged_incarnation_id.clone(),
+        acknowledgement_rejected: false,
+    });
+    assert_eq!(state.preparation_directive(), abort);
+    assert_eq!(
+        state.preparation,
+        PreparationSlot::Aborting {
+            staged_incarnation_id: staged_incarnation_id.clone(),
+        }
+    );
+
+    // An exact replay answers the same directive, so a lost response still
+    // settles the abort.
+    let replay = state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&staged_incarnation_id),
+        )
+        .expect("exact replay");
+    assert_eq!(replay.0, ControlDisposition::Replay);
+    assert_eq!(state.preparation_directive(), abort);
+}
+
+/// A successor this actor does not hold (another predecessor's, or one
+/// already settling) is declined but never torn down from here.
+#[test]
+fn an_invalid_staged_successor_this_slot_does_not_hold_is_only_declined() {
+    let request = request();
+    let mut state = ControlState::default();
+    let held = uuid::Uuid::new_v4().to_string();
+    assert!(state.stage_preparation(held.clone(), request.generation.clone(), i64::MAX, None,));
+    let accepted = state
+        .accept_at(
+            Instant::now(),
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&uuid::Uuid::new_v4().to_string()),
+        )
+        .expect("an invalid successor does not fail the exchange");
+    assert_eq!(accepted.0, ControlDisposition::Accepted);
+    assert_eq!(accepted.2, ControlAction::None);
+    assert_eq!(state.preparation_directive(), None);
+    assert!(matches!(
+        &state.preparation,
+        PreparationSlot::Staged { staged_incarnation_id, .. } if *staged_incarnation_id == held
+    ));
+}
+
 #[test]
 fn committed_acknowledgement_cannot_share_an_end_exchange() {
     let mut request = request();
@@ -4126,6 +4294,7 @@ fn expired_or_abort_won_commit_acknowledgement_is_rejected_and_replayed() {
         let prepared_session_id = uuid::Uuid::new_v4().to_string();
         let successor = PreparedSuccessorAction {
             delivered_dolby_vision_profile: None,
+            processed_transition: None,
             enhancement: None,
             control: None,
             staged_incarnation_id: staged_incarnation_id.clone(),
@@ -4222,6 +4391,7 @@ fn settled_deadline_abort_still_rejects_its_late_commit_acknowledgement() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -4373,6 +4543,7 @@ fn vocabulary_is_frozen_for_the_sequence_that_was_accepted() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id,
@@ -4429,6 +4600,7 @@ fn a_changed_payload_cannot_consume_the_next_sequence() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id,
@@ -4492,6 +4664,7 @@ fn owner_epoch_rollover_aborts_instead_of_reannouncing_old_staging() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id,
@@ -4548,6 +4721,7 @@ fn an_expired_preparation_cannot_cross_the_acceptance_boundary() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id,
@@ -4788,6 +4962,9 @@ fn relay_request() -> ControlRelayRequest {
 
 fn owned_control(request: &ControlRequestV1) -> OwnedLocalControlRequest {
     OwnedLocalControlRequest {
+        #[cfg(target_os = "linux")]
+        consumer_metadata_bytes: None,
+        _allocation: None,
         generation: request.generation.clone(),
         owner_epoch: request.control_epoch,
         client_instance_id: request.client_instance_id.clone(),
@@ -5264,6 +5441,7 @@ async fn a_staged_successor_round_trips_through_the_actor_mailbox() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: "successor-1".to_owned(),
@@ -5353,6 +5531,7 @@ async fn preparation_ownership_transfers_before_a_dropped_actor_reply() {
     let prepared_session_id = uuid::Uuid::new_v4().to_string();
     let successor = PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         control: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
@@ -5408,6 +5587,9 @@ async fn preparation_ownership_transfers_before_a_dropped_actor_reply() {
     handle
         .enqueue_command(RollingControlCommand::Control {
             request: Box::new(OwnedLocalControlRequest {
+                #[cfg(target_os = "linux")]
+                consumer_metadata_bytes: None,
+                _allocation: None,
                 generation: request.generation.clone(),
                 owner_epoch: request.control_epoch,
                 client_instance_id: request.client_instance_id.clone(),
@@ -6489,7 +6671,8 @@ fn producer_progress_batch_proves_contiguous_deadlines_and_freezes_the_first_gap
         );
     }
     let contiguous_blocks = contiguous.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(contiguous)] = contiguous_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(contiguous))] = contiguous_blocks.as_slice()
+    else {
         panic!("one contiguous progress block");
     };
     assert_eq!(
@@ -6527,7 +6710,7 @@ fn producer_progress_batch_proves_contiguous_deadlines_and_freezes_the_first_gap
         );
     }
     let gapped_blocks = gapped.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(gapped)] = gapped_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(gapped))] = gapped_blocks.as_slice() else {
         panic!("one gapped progress block");
     };
     assert_eq!(
@@ -7756,7 +7939,8 @@ fn command_envelope_splits_progress_and_preserves_global_ingress_order() {
     let (reply, _response) = tokio::sync::oneshot::channel();
     let envelope = ingress.seal_command(RollingControlCommand::Snapshot { reply });
     assert_eq!(envelope.sealed_flow_barriers, 0);
-    let [RollingProducerIngressBlock::Progress(preceding)] = envelope.preceding_producer.as_slice()
+    let [Some(RollingProducerIngressBlock::Progress(preceding))] =
+        envelope.preceding_producer.as_slice()
     else {
         panic!("command seals exactly its preceding progress batch");
     };
@@ -7781,7 +7965,8 @@ fn command_envelope_splits_progress_and_preserves_global_ingress_order() {
         started + Duration::from_secs(2),
     );
     let successor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(successor)] = successor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(successor))] = successor_blocks.as_slice()
+    else {
         panic!("post-command progress starts a successor batch");
     };
     assert!(successor.first_sequence() > envelope.sequence);
@@ -7855,7 +8040,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
     let snapshot_envelope = RollingControlEnvelope {
         sequence: 1,
         published_at,
-        preceding_producer: Vec::new(),
+        preceding_producer: RollingProducerIngressBlocks::new(),
         sealed_flow_barriers: 0,
         command: RollingControlCommand::Snapshot {
             reply: snapshot_reply,
@@ -7865,7 +8050,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
     let envelope = RollingControlEnvelope {
         sequence: 2,
         published_at: published_at + Duration::from_millis(1),
-        preceding_producer: Vec::new(),
+        preceding_producer: RollingProducerIngressBlocks::new(),
         sealed_flow_barriers: 0,
         command: RollingControlCommand::Renew {
             kind: "sequenced-before-deadline",
@@ -7898,7 +8083,7 @@ async fn command_publication_time_not_dispatch_delay_owns_lease_ordering() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: tied,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::Terminal {
                 cause: RollingTerminalCause::End,
@@ -8074,7 +8259,7 @@ fn producer_progress_watermark_rejects_a_cross_drain_repeat_as_deadline_evidence
         started,
     );
     let initial_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(initial)] = initial_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(initial))] = initial_blocks.as_slice() else {
         panic!("initial progress batch");
     };
     assert_eq!(
@@ -8108,7 +8293,7 @@ fn producer_progress_watermark_rejects_a_cross_drain_repeat_as_deadline_evidence
         started + Duration::from_secs(14),
     );
     let repeated_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(repeated)] = repeated_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(repeated))] = repeated_blocks.as_slice() else {
         panic!("post-drain progress batch");
     };
     assert_eq!(
@@ -8142,7 +8327,8 @@ fn producer_progress_watermark_resets_for_successor_and_rejects_late_predecessor
         started,
     );
     let predecessor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(predecessor)] = predecessor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(predecessor))] = predecessor_blocks.as_slice()
+    else {
         panic!("predecessor progress batch");
     };
     assert_eq!(
@@ -8187,7 +8373,8 @@ fn producer_progress_watermark_resets_for_successor_and_rejects_late_predecessor
         started + Duration::from_secs(3),
     );
     let successor_blocks = ingress.drain_blocks();
-    let [RollingProducerIngressBlock::Progress(successor)] = successor_blocks.as_slice() else {
+    let [Some(RollingProducerIngressBlock::Progress(successor))] = successor_blocks.as_slice()
+    else {
         panic!("successor progress batch");
     };
     assert_eq!(successor.producer_attempt, 2);
@@ -10154,6 +10341,7 @@ fn session_request(kind: SessionKind) -> crate::transcode::SessionRequest {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -10778,6 +10966,7 @@ fn a_grade_intent_comes_off_the_request() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -12818,7 +13007,7 @@ async fn exact_deadline_attempt_media_wins_then_retains_one_published_failure() 
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: deadline,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14055,7 +14244,7 @@ fn incomplete_exit_evidence_fails_once_without_waiting_for_the_deadline() {
     ));
     assert_eq!(
         actor.poll_producer_decision_at(0),
-        ProducerDecisionPoll::Decision(retained)
+        ProducerDecisionPoll::Decision(retained.into())
     );
 }
 
@@ -14086,7 +14275,7 @@ async fn generation_and_protocol_responses_are_due_first_at_exact_deadline() {
             .handle_command(RollingControlEnvelope {
                 sequence: 1,
                 published_at: deadline,
-                preceding_producer: Vec::new(),
+                preceding_producer: RollingProducerIngressBlocks::new(),
                 sealed_flow_barriers: 0,
                 command: RollingControlCommand::AuthorizeResponsePublication {
                     publication,
@@ -14130,7 +14319,7 @@ async fn cancelled_attempt_media_admission_cannot_mutate_or_win_the_deadline() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: deadline,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14177,7 +14366,7 @@ async fn cancelled_or_expired_response_commits_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "cancelled-response-eof",
@@ -14196,7 +14385,7 @@ async fn cancelled_or_expired_response_commits_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: started + Duration::from_millis(2),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "expired-response-eof",
@@ -14242,13 +14431,14 @@ async fn accepted_segment_eof_projects_frontier_and_flow_before_reply() {
         high_segment: Arc::clone(&high_segment),
         fetched_end_ms: Arc::clone(&fetched_end_ms),
         flow_sync: Arc::clone(&flow_sync),
+        _lifetime: ActorPayloadLifetime::default(),
     };
     let (reply, response) = tokio::sync::oneshot::channel();
     actor
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::CommitMedia {
                 kind: "accepted-response-eof",
@@ -14387,7 +14577,7 @@ async fn cancelled_or_expired_http_observations_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_millis(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::ObservePublication {
                 observation: publication(attempt, true, 7, 28_000, None),
@@ -14402,7 +14592,7 @@ async fn cancelled_or_expired_http_observations_do_not_mutate_actor_delivery() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: started + Duration::from_millis(2),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::ObservePublication {
                 observation: publication(attempt, true, 8, 32_000, None),
@@ -14433,7 +14623,7 @@ async fn cancellation_after_attempt_media_mutation_keeps_the_synchronous_handoff
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: started + Duration::from_secs(1),
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::AuthorizeResponsePublication {
                 publication: RollingResponsePublication::attempt_media(
@@ -14493,7 +14683,7 @@ async fn applied_failure_consumes_a_preceding_exit_and_replays_permanently() {
         .handle_command(RollingControlEnvelope {
             sequence: 2,
             published_at: exit_at,
-            preceding_producer: vec![exit],
+            preceding_producer: RollingProducerIngressBlocks::from([exit]),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::DecisionApplied {
                 decision_sequence: 1,
@@ -15008,7 +15198,7 @@ async fn successor_exit_before_retry_ack_is_retained_as_the_final_decision() {
         .handle_command(RollingControlEnvelope {
             sequence: 1,
             published_at: exit_at,
-            preceding_producer: Vec::new(),
+            preceding_producer: RollingProducerIngressBlocks::new(),
             sealed_flow_barriers: 0,
             command: RollingControlCommand::DecisionApplied {
                 decision_sequence: 1,
@@ -15179,11 +15369,11 @@ fn producer_decision_slot_is_immutable_redeliverable_and_bounded() {
     ));
     assert_eq!(
         actor.poll_producer_decision_at(0),
-        ProducerDecisionPoll::Decision(Arc::new(decision.clone()))
+        ProducerDecisionPoll::Decision(Arc::new(decision.clone()).into())
     );
     assert_eq!(
         actor.poll_producer_decision_at(6),
-        ProducerDecisionPoll::Decision(Arc::new(decision))
+        ProducerDecisionPoll::Decision(Arc::new(decision).into())
     );
     assert_eq!(
         actor.poll_producer_decision_at(7),
@@ -15304,11 +15494,13 @@ async fn decision_poll_replays_without_a_fake_application_acknowledgement() {
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision.clone())))
+        Ok(ProducerDecisionPoll::Decision(
+            Arc::new(decision.clone()).into()
+        ))
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
     assert_eq!(
         handle.poll_producer_decision(4).await,
@@ -15382,7 +15574,7 @@ async fn cancelled_decision_poll_does_not_consume_the_actor_slot() {
 
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
 }
 
@@ -15463,7 +15655,7 @@ async fn unexpected_executor_exit_is_visible_while_the_actor_remains_live() {
     );
     assert_eq!(
         handle.poll_producer_decision(0).await,
-        Ok(ProducerDecisionPoll::Decision(Arc::new(decision)))
+        Ok(ProducerDecisionPoll::Decision(Arc::new(decision).into()))
     );
     assert_eq!(handle.executor_observation_for_test().0, "lost");
     assert_eq!(
@@ -16904,6 +17096,7 @@ fn accept_step_rejection_order() {
     let staged_incarnation_id = uuid::Uuid::new_v4().to_string();
     let successor = |media_origin_ms: i64| PreparedSuccessorAction {
         delivered_dolby_vision_profile: None,
+        processed_transition: None,
         enhancement: None,
         staged_incarnation_id: staged_incarnation_id.clone(),
         deadline_ms: i64::MAX,
@@ -17600,6 +17793,71 @@ fn accept_step_retires_outstanding_fences_only_on_adoption() {
     );
 }
 
+#[test]
+fn finite_control_preflight_refusal_preserves_prior_sequence_and_observation_token() {
+    let client = "22222222-2222-4222-8222-222222222222";
+    let first = web_snapshot_request("incumbent_while_replacement_pending", "finite-control", 1);
+    let first_snapshot = PlaybackDemandSnapshot::from(&first);
+    let mut state = ControlState::default();
+    // The incumbent's packet came one full control interval before this
+    // follow-up, so the follow-up is judged on budget, not rate-limited.
+    let original = state
+        .accept_at(
+            Instant::now()
+                .checked_sub(MIN_CONTROL_INTERVAL)
+                .expect("one control interval ago"),
+            "finite-control",
+            1,
+            client,
+            1,
+            ControlAcceptance::observed(
+                first_snapshot.platform(),
+                &PreparedSuccessorObservation::NotRequested,
+                first_snapshot.acknowledgement.as_ref(),
+                first_snapshot.request_fingerprint.as_deref(),
+                &first_snapshot.selection,
+                first_snapshot.capabilities.as_ref(),
+            ),
+        )
+        .expect("first accepted control");
+    assert_eq!(original.0, ControlDisposition::Accepted);
+    state.observe(
+        &first_snapshot.selection,
+        first_snapshot.capabilities.as_ref(),
+    );
+    let published_live = Arc::clone(&state.observational_live);
+    let second = web_snapshot_request("incumbent_after_250ms_of_progress", "finite-control", 2);
+    let second_snapshot = PlaybackDemandSnapshot::from(&second);
+    let request = || ControlRequestView {
+        generation: "finite-control",
+        owner_epoch: 1,
+        client_instance_id: client,
+        sequence: 2,
+        acceptance: ControlAcceptance::observed(
+            second_snapshot.platform(),
+            &PreparedSuccessorObservation::NotRequested,
+            second_snapshot.acknowledgement.as_ref(),
+            second_snapshot.request_fingerprint.as_deref(),
+            &second_snapshot.selection,
+            second_snapshot.capabilities.as_ref(),
+        ),
+    };
+    let refused_for_budget = state.prepare_finite_control(request(), &second_snapshot);
+    assert!(refused_for_budget.accepted());
+    assert!(refused_for_budget.requested_heap_bytes().is_some());
+    drop(refused_for_budget); // reserve failure: no adoption
+    assert_eq!(state.last_sequence, 1);
+    assert!(Arc::ptr_eq(&published_live, &state.observational_live));
+    assert!(published_live.load(Ordering::Acquire));
+    let admitted = state.prepare_finite_control(request(), &second_snapshot);
+    let (outcome, _, _) = admitted.adopt(&mut state);
+    assert_eq!(
+        outcome.expect("charged acceptance").0,
+        ControlDisposition::Accepted
+    );
+    assert_eq!(state.last_sequence, 2);
+}
+
 /// plurx Player's first control exchange, as its own test suite pins it
 /// (`clients/linux-player/tests/test_launcher.py::ControlContract`). The
 /// launcher once sent no capabilities: the server answered its first exchange
@@ -17963,6 +18221,7 @@ fn prepared_delivery_profile_survives_wire_and_legacy_absence() {
         effective_selection: selection,
         enhancement: None,
         delivered_dolby_vision_profile: Some(8),
+        processed_transition: None,
     }
     .into_action();
     let mut wire = serde_json::to_value(&action).expect("Prepare serialization");
@@ -17982,6 +18241,7 @@ fn prepared_delivery_profile_survives_wire_and_legacy_absence() {
         legacy,
         ControlAction::Prepare {
             delivered_dolby_vision_profile: None,
+            processed_transition: None,
             ..
         }
     ));
@@ -17991,6 +18251,78 @@ fn prepared_delivery_profile_survives_wire_and_legacy_absence() {
         .is_none());
     wire["delivered_dolby_vision_profile"] = serde_json::json!("8");
     assert!(serde_json::from_value::<ControlAction>(wire).is_err());
+}
+
+#[test]
+fn prepared_processed_transition_survives_relay_and_requires_exact_delivery() {
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+
+    let mut selection = prepared_selection();
+    selection.dynamic_range = Some("dolby_vision".to_owned());
+    selection.quality_auto = true;
+    selection.height = 2160;
+    let recipe_digest = [42; 32];
+    let successor_id = CandidateId::for_recipe_digest(recipe_digest);
+    selection.candidate_id = Some(successor_id);
+    let session = uuid::Uuid::new_v4().to_string();
+    let action = PreparedSuccessorAction {
+        staged_incarnation_id: uuid::Uuid::new_v4().to_string(),
+        deadline_ms: i64::MAX,
+        session_id: session.clone(),
+        playlist_url: format!("/api/v1/hls/{session}/index.m3u8"),
+        control: None,
+        media_origin_ms: 0,
+        effective_selection: selection,
+        enhancement: Some(
+            serde_json::from_value(serde_json::json!({
+                "active": ["FEL"],
+                "details": [{
+                    "badge": "FEL",
+                    "active": true,
+                    "text": "Reconstructed full enhancement layer."
+                }]
+            }))
+            .expect("FEL enhancement"),
+        ),
+        delivered_dolby_vision_profile: Some(8),
+        processed_transition: Some(Box::new(ProcessedCandidateTransition {
+            predecessor_candidate_id: CandidateId::for_recipe_digest([17; 32]),
+            successor_candidate: QualityCandidate {
+                id: successor_id,
+                recipe_digest,
+                route: CandidateRoute::Encode,
+                planned_codec: Some("hevc".to_owned()),
+                processed_dv: true,
+                normalized_geometry: true,
+                width: 3840,
+                height: 2160,
+                target_height: 2160,
+                average_bps: None,
+                peak_bps: None,
+                grade: plurx_core::transcode::OutputGrade::Hdr10,
+                decoder_compatible: true,
+                complete_cache: false,
+                sustainable: true,
+            },
+        })),
+    }
+    .into_action();
+    let mut wire = serde_json::to_value(&action).expect("Prepare serialization");
+    let parsed: ControlAction = serde_json::from_value(wire.clone()).expect("Prepare parsing");
+    assert_eq!(parsed, action);
+    assert!(believable(&parsed));
+
+    wire["processed_transition"]["successor_candidate"]["target_height"] = 1080.into();
+    let wrong_rung = serde_json::from_value(wire.clone()).expect("Prepare shape");
+    assert!(!believable(&wrong_rung));
+
+    // A reader that predates the additive action field drops it at relay.
+    // The original response shape remains a valid ordinary Prepare.
+    wire.as_object_mut()
+        .expect("serialized Prepare action")
+        .remove("processed_transition");
+    let legacy = serde_json::from_value(wire).expect("legacy Prepare shape");
+    assert!(believable(&legacy));
 }
 
 /// A split copy serves every soundtrack as an alternate on one attachment:
@@ -18044,6 +18376,39 @@ fn only_a_copy_that_negotiated_split_audio_delivers_alternates() {
         |url: &str| EffectiveSelection::from_request(&request, 1080, None).started_as(url);
     assert!(started("/api/v1/hls/s/master.m3u8").audio_alternates);
     assert!(!started("/api/v1/hls/s/index.m3u8").audio_alternates);
+    // A rolling split copy carries one soundtrack behind its master, so
+    // another track is a new recipe, not an alternate.
+    let mut rolling = request.clone();
+    rolling.rolling_hls_layout = Some(crate::transcode::RollingHlsLayout::SplitV1 {
+        video: "a".repeat(64),
+        audio: "b".repeat(64),
+        audio_index: 0,
+    });
+    let rolling_started = EffectiveSelection::from_request(&rolling, 1080, None)
+        .started_as("/api/v1/hls/s/master.m3u8");
+    assert!(!rolling_started.audio_alternates);
+    let mut other_track = rolling_started.clone();
+    other_track.audio_track = Some(1);
+    assert!(matches!(
+        decide_preparation(
+            view(&rolling_started),
+            view(&other_track),
+            Some(&can_prepare(true)),
+            roomy()
+        ),
+        PreparationDecision::Prepare { .. }
+    ));
+    // A staged rolling successor leaves its layout to the engine, so its
+    // durable recipe has no layout; its Live delivery still carries one
+    // soundtrack.
+    let mut successor = request.clone();
+    successor.presentation = crate::transcode::Presentation::Live;
+    assert!(successor.rolling_hls_layout.is_none());
+    assert!(
+        !EffectiveSelection::from_request(&successor, 1080, None)
+            .started_as("/api/v1/hls/s/master.m3u8")
+            .audio_alternates
+    );
     request.kind = SessionKind::Transcode { height: 1080 };
     assert!(!EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
 }

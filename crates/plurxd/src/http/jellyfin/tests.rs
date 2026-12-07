@@ -31,6 +31,37 @@ fn refused_requests_are_logged_without_credentials() {
 }
 use http_body_util::BodyExt;
 use tower::ServiceExt;
+
+async fn assert_retryable_encoded_segment(response: axum::response::Response) -> Value {
+    let retry_after = response.headers().get("retry-after").cloned();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("unavailable segment body")
+        .to_bytes();
+    let pending: Value = serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!(
+            "untyped segment 503 ({error}): {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    match pending["code"].as_str() {
+        Some("segment_pending") => {
+            assert_eq!(
+                retry_after.as_ref().and_then(|value| value.to_str().ok()),
+                Some("1"),
+                "{pending}"
+            );
+        }
+        // A response prepared against the old rendition can be fenced during
+        // the same session's generation transition. Retry the original URL.
+        Some("response_state_changed" | "response_owner_transition") => {}
+        _ => panic!("unexpected segment 503: {pending}"),
+    }
+    pending
+}
+
 fn request(method: &str, path: &str, token: Option<&str>, body: Value) -> Request<Body> {
     let mut r = Request::builder()
         .method(method)
@@ -504,6 +535,8 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("root-mounted child");
     assert_eq!(child.status(), StatusCode::OK, "{}", root_children[0]);
+    // Release the manifest response owner before asking the rendition to retire.
+    drop(child);
     if encoded {
         assert!(
             !master.contains("#EXT-X-MEDIA") && !master.contains("SUBTITLES="),
@@ -558,17 +591,22 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
     ))
     .await
     .expect("native init");
-    let init = init
-        .into_body()
-        .collect()
-        .await
-        .expect("init bytes")
-        .to_bytes();
+    let (init_len, init_suffix) = {
+        let init = init
+            .into_body()
+            .collect()
+            .await
+            .expect("init bytes")
+            .to_bytes();
+        let len = init.len();
+        let suffix: [u8; 3] = init[len - 3..].try_into().expect("init suffix");
+        (len, suffix)
+    };
     let crossing_range = || {
         let mut range = request("GET", segment_url, Some(&f.token), Value::Null);
         range.headers_mut().insert(
             "range",
-            format!("bytes={}-{}", init.len() - 3, init.len() + 4)
+            format!("bytes={}-{}", init_len - 3, init_len + 4)
                 .parse()
                 .expect("range"),
         );
@@ -582,21 +620,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("crossing range");
     while encoded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = response
-            .into_body()
-            .collect()
-            .await
-            .expect("pending segment body")
-            .to_bytes();
-        let pending: Value = serde_json::from_slice(&pending).expect("typed pending segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(response).await;
         assert!(
             segment_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded segment never completed: {pending}"
@@ -623,7 +647,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(bytes.len(), 8);
-    assert_eq!(&bytes[..3], &init[init.len() - 3..]);
+    assert_eq!(&bytes[..3], &init_suffix);
     let fresh = f
         .state
         .store
@@ -670,12 +694,9 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         StatusCode::OK,
         "the play survives a recovered authority loss"
     );
-    let recovered_bytes = recovered
-        .into_body()
-        .collect()
+    let recovered_bytes = streamed_body(recovered.into_body())
         .await
-        .expect("complete recovered fragment")
-        .to_bytes();
+        .expect("complete recovered fragment");
     assert!(!recovered_bytes.is_empty());
     if encoded {
         let response = f
@@ -685,12 +706,9 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
             .await
             .expect("whole encoded fragment");
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response
-            .into_body()
-            .collect()
+        let bytes = streamed_body(response.into_body())
             .await
-            .expect("whole encoded body")
-            .to_bytes();
+            .expect("whole encoded body");
         let decoded_input = f.root.path().join("encoded-alias-get.mp4");
         tokio::fs::write(&decoded_input, &bytes)
             .await
@@ -769,22 +787,7 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         .await
         .expect("resume after idle reap");
     while encoded && resumed.status() == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(
-            resumed
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        let pending = resumed
-            .into_body()
-            .collect()
-            .await
-            .expect("pending resumed segment body")
-            .to_bytes();
-        let pending: Value =
-            serde_json::from_slice(&pending).expect("typed pending resumed segment");
-        assert_eq!(pending["code"], "segment_pending", "{pending}");
+        let pending = assert_retryable_encoded_segment(resumed).await;
         assert!(
             resume_started.elapsed() < std::time::Duration::from_secs(60),
             "native encoded resume never completed: {pending}"
@@ -909,6 +912,9 @@ struct PlaybackFixture {
     item: String,
     source: String,
     native_item: i64,
+    // The node resource runtime the daemon's state holds; on Linux a direct
+    // play and an encoded start open through it. Dropped after the state.
+    _runtime: Option<crate::test_runtime::RealRuntime>,
 }
 async fn playback_fixture() -> PlaybackFixture {
     use plurx_core::domain::{
@@ -937,7 +943,8 @@ async fn playback_fixture() -> PlaybackFixture {
     ] {
         std::fs::create_dir_all(path).expect("fixture cache root");
     }
-    let state = AppState::new_unhooked(
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let state = AppState::new_unhooked_with_runtime(
         "playback-contract".into(),
         store,
         dirs,
@@ -945,6 +952,9 @@ async fn playback_fixture() -> PlaybackFixture {
         Default::default(),
         Default::default(),
         std::sync::Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     );
     let app = super::super::router(state.clone());
     setup(&app).await;
@@ -989,7 +999,7 @@ async fn playback_fixture() -> PlaybackFixture {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("source epoch")
         .as_secs() as i64;
-    state.store.upsert_file(native_item,path.to_str().expect("path"),16,mtime,&ProbeResult {duration_ms:Some(100_000),container:Some("mp4".into()),video_codec:Some("h264".into()),video_codec_tag:Some("avc1".into()),video_profile:Some("Main".into()),width:Some(1920),height:Some(1080),bit_depth:Some(8),bitrate:Some(100_000),audio_streams:vec![AudioStream {index:0,codec:"aac".into(), channel_layout: None,channels:Some(2),sample_rate:Some(48_000),language:None,title:None,default:true}],raw_json:Some(json!({"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},{"index":1,"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}).to_string()),..Default::default()}).await.expect("file");
+    state.store.upsert_file(native_item,path.to_str().expect("path"),16,mtime,&ProbeResult {duration_ms:Some(100_000),container:Some("mp4".into()),video_codec:Some("h264".into()),video_codec_tag:Some("avc1".into()),video_profile:Some("Main".into()),width:Some(1920),height:Some(1080),bit_depth:Some(8),bitrate:Some(100_000),audio_streams:vec![AudioStream {index:0,profile:None,stream_id:None,commentary:false,descriptions:false,codec:"aac".into(), channel_layout: None,channels:Some(2),sample_rate:Some(48_000),language:None,title:None,default:true}],raw_json:Some(json!({"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},{"index":1,"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}).to_string()),..Default::default()}).await.expect("file");
     let (token, user) = facade_login(&app).await;
     let (status, page) = json_call(
         &app,
@@ -1016,6 +1026,7 @@ async fn playback_fixture() -> PlaybackFixture {
         item,
         source,
         native_item,
+        _runtime: runtime,
     }
 }
 async fn negotiate(f: &PlaybackFixture) -> Value {
@@ -1333,6 +1344,8 @@ fn android_direct_url(f: &PlaybackFixture, item: &str, tag: &str) -> String {
 }
 #[tokio::test]
 async fn jellyfin_scoped_media_link_serves_one_title_without_login_and_ends_with_stop_or_logout() {
+    let refusals = std::sync::Arc::new(crate::logbuf::LogBuffer::new(256));
+    let _capture = crate::logbuf::capture_for_test(&refusals);
     let f = playback_fixture().await;
     let negotiation = negotiate(&f).await;
     let play = negotiation["PlaySessionId"].as_str().expect("play");
@@ -1406,7 +1419,19 @@ async fn jellyfin_scoped_media_link_serves_one_title_without_login_and_ends_with
             .parse()
             .expect("metadata"),
     );
-    assert_eq!(status_of(&f, metadata).await.0, StatusCode::OK);
+    let (status, body) = status_of(&f, metadata).await;
+    let stages: Vec<String> = refusals
+        .tail("WARN", 64)
+        .into_iter()
+        .filter(|entry| entry.target == "plurxd::transcode")
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body {:?}; refusals {stages:#?}",
+        String::from_utf8_lossy(&body)
+    );
     // The link names one title: another item path or a guessed tag refuse.
     let other = WireId::random().to_hex();
     assert_eq!(
@@ -2933,6 +2958,11 @@ fn jellyfin_source_projection_keeps_global_zero_and_omits_relative_indices_and_n
 }
 
 fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
+    subtitle_probe_with_image(container, "hdmv_pgs_subtitle")
+}
+
+/// [`subtitle_probe`] with its image track (stream 3) in another codec.
+fn subtitle_probe_with_image(container: &str, image: &str) -> plurx_core::domain::ProbeResult {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
     let track = |index: i64, codec: &str| SubtitleStream {
         index,
@@ -2954,6 +2984,10 @@ fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
             bit_depth: Some(8),
             bitrate: Some(100_000),
             audio_streams: vec![AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "aac".into(),
                 channel_layout: None,
@@ -2965,7 +2999,7 @@ fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
             }],
             subtitle_streams: vec![
                 track(2, "subrip"),
-                track(3, "hdmv_pgs_subtitle"),
+                track(3, image),
                 track(4, "ass"),
             ],
             raw_json: Some(
@@ -2973,12 +3007,60 @@ fn subtitle_probe(container: &str) -> plurx_core::domain::ProbeResult {
                     {"index":0,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},
                     {"index":1,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
                     {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}},
-                    {"index":3,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng"}},
+                    {"index":3,"codec_type":"subtitle","codec_name":image,"tags":{"language":"eng"}},
                     {"index":4,"codec_type":"subtitle","codec_name":"ass","tags":{"language":"eng"}}]})
                 .to_string(),
             ),
             ..Default::default()
         }
+}
+
+/// A DVB image subtitle is not text to a Jellyfin client either. Before the
+/// shared classification it was offered as an External VTT sidecar the
+/// extractor could never produce.
+#[tokio::test]
+async fn jellyfin_reports_a_dvb_subtitle_as_an_image_track_that_is_encoded() {
+    let f = playback_fixture().await;
+    let path = f
+        .root
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("movie.mp4");
+    f.state
+        .store
+        .upsert_file(
+            f.native_item,
+            path.to_str().expect("path"),
+            16,
+            1,
+            &subtitle_probe_with_image("mkv", "dvb_subtitle"),
+        )
+        .await
+        .expect("probe");
+    // Infuse 8.5.6: External VTT only, so any track called text becomes a
+    // sidecar URL.
+    let body = json!({"UserId":f.user,"MediaSourceId":f.source,"AudioStreamIndex":0,"SubtitleStreamIndex":-1,
+        "DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv","VideoCodec":"h264","AudioCodec":"aac"}],
+        "SubtitleProfiles":[{"Format":"vtt","Method":"External","AllowChunkedResponse":true}]}});
+    let request = request(
+        "POST",
+        &format!("/jellyfin/Items/{}/PlaybackInfo", f.item),
+        Some(&f.token),
+        body,
+    );
+    let (status, body) = json_call(&f.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dvb = body["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .find(|s| s["Type"] == "Subtitle" && s["Index"] == 3)
+        .cloned()
+        .expect("the DVB track");
+    assert_eq!(dvb["IsTextSubtitleStream"], false, "{dvb}");
+    assert_eq!(dvb["DeliveryMethod"], "Encode", "{dvb}");
+    assert!(dvb.get("DeliveryUrl").is_none(), "{dvb}");
 }
 
 #[tokio::test]
@@ -3474,4 +3556,18 @@ async fn jellyfin_contract_routes_answer_their_minimum_semantics_and_are_counted
         assert!(text.contains(line), "{line} missing from:\n{text}");
     }
     assert!(!text.contains(&f.item) && !text.contains(&f.token) && !text.contains(&play));
+}
+
+/// Read a response body as a client socket does: copy each frame out and
+/// drop it before polling the next. A finite reader lends one response
+/// buffer at a time, so holding every frame (as `collect` does) would wait
+/// on its own buffer.
+async fn streamed_body(mut body: axum::body::Body) -> Result<Vec<u8>, axum::Error> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
 }

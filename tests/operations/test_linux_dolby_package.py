@@ -461,9 +461,11 @@ Version needs section '.gnu.version_r' contains 1 entry:
             (root / "config_components.h").write_bytes(b"actual decoder component configuration")
             (root / "build-static-ffprobe").write_bytes(b"actual recipe")
             source = {"source_sha256": "a" * 64, "source_commit": "b" * 40,
-                      "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64}}
+                      "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64},
+                      "mat_eof_patch_sha256": "e" * 64}
             union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
                      "local_patch_sha256": source["local_patch_sha256"],
+                     "mat_eof_patch_sha256": source["mat_eof_patch_sha256"],
                      "quilt_digest": module.canonical_digest(source["upstream_quilt"])}
             sealed = {"schema_version": 1, "kind": "sealed-source-parser", "source": union,
                       "executable_sha256": module.sha(binary),
@@ -689,6 +691,79 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             with self.assertRaisesRegex(ValueError, "shipping executable changed"):
                 module.verify_shipping_runtime(package)
 
+    def test_shipping_runtime_binds_truehd_mat_source_offer(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            with self.assertRaisesRegex(ValueError, "TrueHD MAT source pin is missing"):
+                module.validate_shipping_package(package, require_mat=True)
+            source = (Path(__file__).resolve().parents[2] / "scripts/linux-video-ffmpeg-patches"
+                      / "0002-preserve-pending-truehd-mat.patch")
+            facts["source"]["mat_eof_patch_sha256"] = module.sha(source)
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            self.assertEqual(module.validate_shipping_package(package, require_mat=True), facts)
+            offered.write_bytes(b"unrelated patch")
+            with self.assertRaisesRegex(ValueError, "shipping TrueHD MAT patch changed"):
+                module.validate_shipping_package(package)
+            offered.unlink()
+            offered.symlink_to(source)
+            with self.assertRaisesRegex(ValueError, "shipping TrueHD MAT patch changed"):
+                module.validate_shipping_package(package)
+
+    def test_shipping_runtime_binds_hls_seek_source_offer(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package, require_hls_seek=True)
+            source = (Path(__file__).resolve().parents[2] / "scripts/linux-video-ffmpeg-patches"
+                      / "0003-anchor-hls-seeks-to-first-output-packet.patch")
+            facts["source"]["hls_seek_patch_sha256"] = module.sha(source)
+            (package / "provenance/linux-dolby-package.json").write_text(json.dumps(facts))
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            self.assertEqual(module.validate_shipping_package(package, require_hls_seek=True), facts)
+            offered.write_bytes(b"replacement patch")
+            with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package)
+
+    def test_shipping_runtime_binds_all_profile7_splitter_patches(self):
+        module = recipe()
+        preparer = module.load("prepare-linux-dolby-ffmpeg")
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            facts["source"]["dovi_split_patch_sha256"] = preparer.DOVI_SPLIT_PATCHES.copy()
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            offers = package / "provenance/source-offer"
+            offers.mkdir()
+            patch_directory = Path(preparer.__file__).with_name("linux-video-ffmpeg-patches")
+            for name in preparer.DOVI_SPLIT_PATCHES:
+                (offers / name).write_bytes((patch_directory / name).read_bytes())
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            for name in preparer.DOVI_SPLIT_PATCHES:
+                with self.subTest(patch=name):
+                    patch = offers / name
+                    patch.unlink()
+                    with self.assertRaisesRegex(ValueError, "splitter patch is missing or changed"):
+                        module.validate_shipping_package(package)
+                    patch.write_bytes(b"replacement patch")
+                    with self.assertRaisesRegex(ValueError, "splitter patch is missing or changed"):
+                        module.validate_shipping_package(package)
+                    patch.write_bytes((patch_directory / name).read_bytes())
+            facts["source"]["dovi_split_patch_sha256"].pop(next(iter(preparer.DOVI_SPLIT_PATCHES)))
+            capsule.write_text(json.dumps(facts))
+            with self.assertRaisesRegex(ValueError, "source union differs"):
+                module.validate_shipping_package(package)
+
     def test_installed_runtime_verification_refuses_missing_changed_or_ambiguous_provider_manifests(self):
         module = recipe()
         with tempfile.TemporaryDirectory() as directory:
@@ -731,6 +806,55 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             capsule.write_text(json.dumps({"elf_closure": {}}))
             with self.assertRaisesRegex(ValueError, "no audited system ELF closure"):
                 module.shipping_system_objects(package)
+
+    def test_ffmpeg_planning_inventory_is_the_exact_audited_producer_closure(self):
+        module = recipe()
+        package = Path("/work/package")
+        interpreter = Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        libc = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+
+        def record(digest, distributed, dependencies):
+            return {
+                "sha256": digest * 64,
+                "distributed": distributed,
+                "needed": list(dependencies),
+                "resolved_dependencies": dependencies,
+            }
+
+        records = {
+            str(package / "ffmpeg"): record("a", True, {"libavcodec.so": str(package / "lib/libavcodec.so")}),
+            str(package / "lib/libavcodec.so"): record("b", True, {"libc.so.6": libc}),
+            str(package / "ffprobe"): record("c", True, {}),
+            str(interpreter): record("d", False, {}),
+            libc: record("e", False, {}),
+        }
+        inventory = module.ffmpeg_planning_elf(package, records, interpreter)
+        self.assertEqual(inventory["producer"], "ffmpeg")
+        self.assertEqual(inventory["interpreter"], str(interpreter))
+        self.assertEqual({obj["path"]: obj["sha256"] for obj in inventory["objects"]}, {
+            "ffmpeg": "a" * 64,
+            "lib/libavcodec.so": "b" * 64,
+            str(interpreter): "d" * 64,
+            libc: "e" * 64,
+        })
+        records.pop(libc)
+        with self.assertRaisesRegex(ValueError, "missing its audit"):
+            module.ffmpeg_planning_elf(package, records, interpreter)
+
+    def test_shipping_rejects_a_changed_ffmpeg_planning_manifest(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            manifest = package / "provenance/ffmpeg-planning-elf.json"
+            manifest.write_text('{"schema_version":1}\n')
+            facts["ffmpeg_planning_elf_sha256"] = module.sha(manifest)
+            capsule = package / "provenance/linux-dolby-package.json"
+            capsule.write_text(json.dumps(facts))
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            manifest.write_text("{}\n")
+            with self.assertRaisesRegex(ValueError, "planning ELF manifest changed"):
+                module.validate_shipping_package(package)
 
     def test_only_dolby_shipping_targets_retire_the_competing_debian_media_sdk(self):
         docker = (Path(__file__).resolve().parents[2] / "Dockerfile.media-runtime").read_text()

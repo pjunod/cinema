@@ -56,7 +56,8 @@ pub const LEADER_RETRY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(14);
 #[cfg(feature = "sqlite")]
 pub use crate::client::{
     DB_LOCAL_READ_PROTOCOL_VERSION, DbQuorumWatermark, LocalDbCoreStop, LocalDbMembershipSnapshot,
-    LocalDbRaftMetrics, LocalDbRaftSnapshot, WriteAck,
+    LocalDbRaftMetrics, LocalDbRaftSnapshot, LocalSingletonAuthorityWatch,
+    LocalSingletonWriteAuthority, WriteAck,
 };
 /// The database Raft metrics [`Client::metrics_db`] returns (Raft ids are `u64`), named so a
 /// caller can forward them without depending on `openraft` itself (Plurx).
@@ -81,11 +82,13 @@ pub use crate::store::state_machine::sqlite::state_machine::{
     validation_applied_payload_counts, validation_applied_sql_class_counts,
     validation_apply_pause_observed, validation_pause_apply,
     validation_register_applied_sql_classes, validation_resume_apply,
+    validation_wait_until_apply_paused,
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::transport_status::{
-    LocalSnapshotTransportStatus, SnapshotTransportDirection, SnapshotTransportObservation,
-    SnapshotTransportPhase, SnapshotTransportStatus,
+    LocalSnapshotTransportStatus, RaftConnectionCount, RaftConnectionDirection,
+    SnapshotTransportDirection, SnapshotTransportObservation, SnapshotTransportPhase,
+    SnapshotTransportStatus,
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::{client::Client, error::Error};
@@ -231,6 +234,40 @@ mod empty {
             &[]
         }
     }
+}
+
+pub use start::StartupResources;
+
+/// Start with caller-owned resources and the ordinary membership policy.
+#[cfg(feature = "sqlite")]
+pub async fn start_node_with_membership_admission_and_resources(
+    node_config: NodeConfig,
+    admission: std::sync::Arc<dyn membership_admission::MembershipAdmission>,
+    resources: StartupResources,
+) -> Result<Client, Error> {
+    start::start_node_inner_with_resources::<empty::Empty>(
+        Box::new(node_config),
+        Some(admission),
+        start::StartupPhase::Normal,
+        resources,
+    )
+    .await
+}
+
+/// Start clock observation while preserving caller resource ownership.
+#[cfg(feature = "sqlite")]
+pub async fn start_node_for_clock_observation_with_resources(
+    node_config: NodeConfig,
+    admission: std::sync::Arc<dyn membership_admission::MembershipAdmission>,
+    resources: StartupResources,
+) -> Result<Client, Error> {
+    start::start_node_inner_with_resources::<empty::Empty>(
+        Box::new(node_config),
+        Some(admission),
+        start::StartupPhase::ClockObservation,
+        resources,
+    )
+    .await
 }
 
 /// The main entry function to start a Raft / Hiqlite node.

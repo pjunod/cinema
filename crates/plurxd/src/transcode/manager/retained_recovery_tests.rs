@@ -67,6 +67,48 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     assert!(may_start_native_fel(&resume));
     assert!(!may_prefer_prepared_native_fel(&resume));
 
+    let mut negotiated = resume;
+    negotiated
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert!(!negotiated.split_audio);
+    assert!(!may_start_native_fel(&negotiated));
+    negotiated.start_seconds = 0.0;
+    assert!(!may_prefer_prepared_native_fel(&negotiated));
+    negotiated.split_audio = true;
+    assert!(may_prefer_prepared_native_fel(&negotiated));
+
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut eac3 = negotiated.clone();
+    eac3.candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .audio
+        .push("eac3".into());
+    eac3.audio_delivery = Some(AudioDelivery {
+        action: AudioAction::Encode {
+            codec: "eac3".to_owned(),
+            channels: 6,
+            layout: Some("5.1".to_owned()),
+            bitrate_kbps: 640,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        source_index: None,
+        reason: String::new(),
+    });
+    assert!(may_start_native_fel(&eac3));
+    assert!(!may_prefer_prepared_native_fel(&eac3), "AAC warm head");
+    eac3.start_seconds = 3533.785;
+    assert!(may_start_native_fel(&eac3), "native E-AC-3 resume");
+    eac3.split_audio = false;
+    assert!(!may_start_native_fel(&eac3), "explicit muxed retry");
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
@@ -92,6 +134,64 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation() {
+    use plurx_core::transcode::dv_fel_qualification::FelVerdict;
+
+    let mut request = ready_native_fel_request();
+    request.start_seconds = 1006.468;
+    request.split_audio = true;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+
+    request
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        Some(NativeFelStartPreference::ProveResume)
+    );
+    assert_eq!(native_fel_start_preference(&request, None), None);
+    let declined = FelVerdict {
+        schema: 1,
+        identity: "measured-recipe".to_owned(),
+        source_size: 1,
+        source_mtime: 1,
+        admitted: false,
+        served_mean: 2.0,
+        dropped_mean: 1.0,
+        served_p99: 2.0,
+        dropped_p99: 1.0,
+        p99_tolerance: 0.0,
+        measured_at_ms: 1,
+        windows: Vec::new(),
+        derived_from: None,
+    };
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Current(declined))),
+        None
+    );
+
+    request.split_audio = false;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+    request.split_audio = true;
+    request.start_seconds = 0.0;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     use crate::transcode::manager_start::NATIVE_FEL_START_UNAVAILABLE;
     let error = vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, "copy producer unavailable");
@@ -103,6 +203,19 @@ fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     assert!(!native_fel_can_try_vod(&error, Some(now)));
     let authority_lost = vod_refusal_error("serving_fence", "serving authority changed");
     assert!(!native_fel_can_try_vod(&authority_lost, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unproved_native_resume_preference_returns_to_vod_before_publication() {
+    use crate::transcode::manager_start::native_cra_media_origin;
+
+    let refusal = native_cra_media_origin(None, true).expect_err("the preference requires proof");
+    assert!(native_fel_can_try_vod(
+        &refusal,
+        Some(tokio::time::Instant::now() + Duration::from_secs(1))
+    ));
+    assert_eq!(native_cra_media_origin(None, false), Ok(None));
 }
 
 #[cfg(target_os = "linux")]
@@ -504,6 +617,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
         continuous_media: None,
         quality_catalog: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         candidate_context: Some(Box::new(TranscodeManager::candidate_context(&candidate))),
         vod_only: false,
         passive_vod: false,
@@ -542,6 +656,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             file: facts.file.clone(),
             probe_json: None,
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: None,
         },

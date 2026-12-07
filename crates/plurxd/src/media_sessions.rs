@@ -28,6 +28,8 @@ use plurx_core::error::StoreError;
 use plurx_core::store::{AppliedView, FactInstant, StampCheck, Store, ViewSource, ViewStamp};
 use plurx_core::transcode::OutputGrade;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use uuid::Uuid;
 
 use crate::http::peer_transport::{
     deadline_after, PeerAuthMode, PeerResponse, PeerTransport, PeerTransportError,
@@ -44,12 +46,63 @@ pub(crate) const START_PATH: &str = "/internal/cluster/media/sessions/start";
 pub(crate) const PREPARE_PATH: &str = "/internal/cluster/media/sessions/prepare";
 pub(crate) const ACTIVATE_PATH: &str = "/internal/cluster/media/sessions/activate";
 pub(crate) const ABORT_PATH: &str = "/internal/cluster/media/sessions/abort";
+/// Versioned physical-attempt worker protocol. Store rows remain the
+/// authority for phase and identity; these bodies carry no native proof.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The physical-attempt transport is currently entered only by Linux native workers; keep stable protocol names for unsupported-platform routing and compatibility."
+    )
+)]
+pub(crate) const ADAPTIVE_ATTEMPT_PREPARE_PATH: &str =
+    "/internal/cluster/media/adaptive-attempts/prepare";
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The physical-attempt transport is currently entered only by Linux native workers; keep stable protocol names for unsupported-platform routing and compatibility."
+    )
+)]
+pub(crate) const ADAPTIVE_ATTEMPT_ADOPT_PATH: &str =
+    "/internal/cluster/media/adaptive-attempts/adopt";
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The physical-attempt transport is currently entered only by Linux native workers; keep stable protocol names for unsupported-platform routing and compatibility."
+    )
+)]
+pub(crate) const ADAPTIVE_ATTEMPT_CANCEL_PATH: &str =
+    "/internal/cluster/media/adaptive-attempts/cancel";
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The physical-attempt transport is currently entered only by Linux native workers; keep stable protocol names for unsupported-platform routing and compatibility."
+    )
+)]
+pub(crate) const ADAPTIVE_ATTEMPT_STATUS_PATH: &str =
+    "/internal/cluster/media/adaptive-attempts/status";
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The physical-attempt transport is currently entered only by Linux native workers; keep stable protocol names for unsupported-platform routing and compatibility."
+    )
+)]
+pub(crate) const ADAPTIVE_ATTEMPT_VERSION: u16 = 1;
 pub(crate) const RELAY_PATH: &str = "/internal/cluster/media/sessions/relay";
 pub(crate) const CONTROL_PATH: &str = "/internal/cluster/media/sessions/control";
 pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 96 * 1024;
+/// Adopt carries the canonical response and recipe plus the separate Prepared
+/// preview. The aggregate is charged and checked before transport entry.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub(crate) const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
 pub(crate) const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
+pub(crate) const REMOTE_START_HDR10PLUS_HEADER: &str = "x-plurx-start-hdr10plus";
 /// Durable marker carried by a prepared successor's persisted start response.
 ///
 /// The preparation ledger authorizes media before commit. Commit removes that
@@ -59,6 +112,8 @@ pub(crate) const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
 pub(crate) const PREPARED_SUCCESSOR_PLAN_NOTE: &str = "prepared_quality_handoff";
 
 const MAX_START_RESPONSE_BYTES: usize = 128 * 1024;
+#[cfg(target_os = "linux")]
+pub(crate) const ADAPTIVE_PREVIEW_BYTES: usize = 32 * 1024;
 pub(crate) const START_DEADLINE: Duration = plurx_core::cluster::timing::media::START_DEADLINE;
 pub(crate) const OWNER_ASSIGNMENT_DEADLINE: Duration =
     plurx_core::cluster::timing::media::OWNER_ASSIGNMENT_DEADLINE;
@@ -284,6 +339,78 @@ impl SessionSettlementGuard {
             .or_insert(0) += 1;
         Self {
             session_id: session_id.to_owned(),
+        }
+    }
+}
+
+/// Adaptive owners already have fixed controller slots. Keep their settlement
+/// protection in fixed UUID storage too: no String or retained HashMap growth
+/// is acquired by a finite role. Lease snapshots still allocate bounded IDs.
+#[cfg(target_os = "linux")]
+static ADAPTIVE_SETTLEMENT_PROTECTED: StdMutex<
+    [Option<(Uuid, usize)>; crate::transcode::adaptive_attempts::MAX_LOCAL_ATTEMPTS],
+> = StdMutex::new([None; crate::transcode::adaptive_attempts::MAX_LOCAL_ATTEMPTS]);
+
+#[cfg(target_os = "linux")]
+pub(crate) struct AdaptiveSessionSettlementGuard {
+    session_id: Uuid,
+}
+
+#[cfg(target_os = "linux")]
+impl AdaptiveSessionSettlementGuard {
+    pub(crate) fn try_begin(session_id: Uuid) -> Option<Self> {
+        if session_id.is_nil() {
+            return None;
+        }
+        let mut slots = ADAPTIVE_SETTLEMENT_PROTECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, holders)) = slots.iter_mut().flatten().find(|(id, _)| *id == session_id) {
+            *holders = holders.checked_add(1)?;
+        } else {
+            *slots.iter_mut().find(|slot| slot.is_none())? = Some((session_id, 1));
+        }
+        Some(Self { session_id })
+    }
+}
+
+fn adaptive_publication_in_progress(session_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Uuid::parse_str(session_id).is_ok_and(|session_id| {
+            ADAPTIVE_SETTLEMENT_PROTECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flatten()
+                .any(|(id, _)| *id == session_id)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AdaptiveSessionSettlementGuard {
+    fn drop(&mut self) {
+        let mut slots = ADAPTIVE_SETTLEMENT_PROTECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = slots
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(id, _)| *id == self.session_id))
+        else {
+            return;
+        };
+        let Some((_, holders)) = slot else {
+            return;
+        };
+        *holders = holders.saturating_sub(1);
+        if *holders == 0 {
+            *slot = None;
         }
     }
 }
@@ -872,18 +999,49 @@ impl Drop for SessionSettlementGuard {
 }
 
 pub(crate) fn settlement_protected_ids() -> HashSet<String> {
-    SESSION_SETTLEMENT_PROTECTED
+    // Snapshot both kinds under one lock order. A continuous handoff from
+    // adaptive to ordinary protection must never disappear between reads.
+    let ordinary = SESSION_SETTLEMENT_PROTECTED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .cloned()
-        .collect()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(target_os = "linux")]
+    let adaptive = ADAPTIVE_SETTLEMENT_PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ids: HashSet<String> = ordinary.keys().cloned().collect();
+    #[cfg(target_os = "linux")]
+    let ids = {
+        let mut ids = ids;
+        ids.extend(adaptive.iter().flatten().map(|(id, _)| id.to_string()));
+        ids
+    };
+    #[cfg(target_os = "linux")]
+    drop(adaptive);
+    drop(ordinary);
+    ids
 }
 
 impl Drop for TakeoverMetricGuard {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
         TAKEOVER_METRICS.outcomes[self.method][self.outcome].fetch_add(1, Ordering::Relaxed);
+        // A lost race is another node's takeover; that node records it.
+        let feature = match self.outcome {
+            TAKEOVER_WON => Some((crate::cluster_features::Reason::TakenOver, "")),
+            TAKEOVER_SKIPPED => Some((
+                crate::cluster_features::Reason::Refused,
+                "takeover skipped: clock or settlement refused it",
+            )),
+            TAKEOVER_FAILED => Some((crate::cluster_features::Reason::Failed, "takeover failed")),
+            _ => None,
+        };
+        if let Some((reason, detail)) = feature {
+            crate::cluster_features::record(
+                crate::cluster_features::Feature::SessionTakeover,
+                reason,
+                detail,
+            );
+        }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let bucket = TAKEOVER_BUCKETS_MS
             .iter()
@@ -1775,9 +1933,371 @@ fn remote_wire_principal(
     }
 }
 
+/// A negotiated transport envelope only. Old strict start parsers refuse
+/// it, and the ordinary durable recipe retains its existing shape.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InitialHardwareRemoteStart<T> {
+    pub cutoff_unix_ms: i64,
+    pub start: T,
+}
+
 impl RemoteStartRequest {
     pub(crate) fn is_valid(&self) -> bool {
         remote_start_envelope_is_valid(self) && worker_session_request_is_valid(&self.request)
+    }
+
+    pub(crate) fn initial_hardware_start_shape(&self) -> bool {
+        self.principal.local_user_id().is_some()
+            && self.library_channel.is_none()
+            && self.request.presentation == crate::transcode::Presentation::Vod
+            && matches!(self.request.kind, SessionKind::Transcode { .. })
+            && self.request.previous_session_id.is_none()
+            && self.request.reopen_reason.is_none()
+            && !self.request.passive_vod
+            && self.request.continuous_media.is_none()
+            && self.request.subtitle_burn.is_none()
+            && self.candidate_catalog.as_ref().is_some_and(|catalog| {
+                !catalog.candidate.processed_dv
+                    && catalog.candidate.decoder_compatible
+                    && catalog.candidate.route
+                        == plurx_core::playback::candidate::CandidateRoute::Encode
+            })
+    }
+
+    /// Requested capacities of the selected finite software worker envelope
+    /// that the original planning coordinator retains after its HTTP waiter
+    /// returns. Unsupported nested production families return `None`; the
+    /// caller must refuse them before admitting P. This is an application
+    /// payload count, separate from Tokio/allocator-private task headers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        if self.retained_output.is_some()
+            || self.library_channel.is_some()
+            || self.request.continuous_media.is_some()
+            || self.request.quality_catalog.is_some()
+            || self.request.candidate_context.is_some()
+            || self.principal.local_user_id().is_none()
+        {
+            return None;
+        }
+        let mut bytes = self.incarnation_id.capacity();
+        bytes = bytes.checked_add(self.request.selected_finite_requested_heap_bytes()?)?;
+        if let Some(catalog) = &self.candidate_catalog {
+            bytes = bytes.checked_add(selected_finite_device_caps_heap_bytes(&catalog.caps)?)?;
+            bytes = bytes.checked_add(
+                catalog
+                    .candidate
+                    .planned_codec
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?;
+            bytes = bytes.checked_add(catalog.binding.source_digest.capacity())?;
+            if let Some(query) = catalog.catalog_query.as_ref() {
+                bytes = bytes.checked_add(query.requested_heap_bytes()?)?;
+            }
+            if let Some(query) = &catalog.catalog_query {
+                bytes = bytes.checked_add(query.requested_heap_bytes()?)?;
+            }
+        }
+        if let Some(caps) = &self.decoder_caps {
+            bytes = bytes.checked_add(caps.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+}
+
+fn requested_vec_bytes<T>(values: &Vec<T>) -> Option<usize> {
+    values.capacity().checked_mul(std::mem::size_of::<T>())
+}
+
+fn requested_string_vec_bytes(values: &Vec<String>) -> Option<usize> {
+    let mut bytes = requested_vec_bytes(values)?;
+    for value in values {
+        bytes = bytes.checked_add(value.capacity())?;
+    }
+    Some(bytes)
+}
+
+pub(crate) fn selected_finite_device_caps_heap_bytes(
+    caps: &plurx_core::playback::DeviceCaps,
+) -> Option<usize> {
+    // No `..`: adding any owned field forces this inventory to be reviewed.
+    let plurx_core::playback::DeviceCaps {
+        decoder_compaction,
+        v: _,
+        client,
+        video,
+        audio,
+        audio_sinks,
+        audio_sink_version: _,
+        hls_audio_sample_entries,
+        hls_audio_sinks,
+        containers,
+        transports,
+        progressive_hevc_sample_entries,
+        hls_hevc_sample_entries,
+        hls_truehd_sample_entry,
+        subtitle_overlays,
+        dv_transport,
+        display,
+        learned_limits,
+        legacy_blanket_dolby_vision: _,
+        max_height: _,
+    } = caps;
+    let mut bytes = decoder_compaction
+        .as_ref()
+        .map_or(0, String::capacity)
+        .checked_add(hls_truehd_sample_entry.as_ref().map_or(0, String::capacity))?;
+    if let Some(client) = client {
+        let plurx_core::playback::caps::ClientInfo { kind, build, ua } = client;
+        bytes = bytes
+            .checked_add(kind.capacity())?
+            .checked_add(build.capacity())?
+            .checked_add(ua.capacity())?;
+    }
+    if let Some(display) = display {
+        let plurx_core::playback::caps::DisplayCaps {
+            hdr: _,
+            hdr10plus: _,
+            dolby_vision: _,
+            max_nits: _,
+            peak_source: _,
+            presentation_target: _,
+        } = display;
+    }
+    bytes = bytes.checked_add(requested_vec_bytes(video)?)?;
+    for entry in video {
+        let plurx_core::playback::VideoCaps {
+            codec,
+            profiles,
+            max_height: _,
+            max_width: _,
+            max_frame_rate: _,
+            max_bitrate_bps: _,
+            present,
+            dv_profiles,
+        } = entry;
+        bytes = bytes
+            .checked_add(codec.capacity())?
+            .checked_add(requested_string_vec_bytes(profiles)?)?
+            .checked_add(requested_vec_bytes(present)?)?
+            .checked_add(requested_vec_bytes(dv_profiles)?)?;
+    }
+    bytes = bytes
+        .checked_add(requested_string_vec_bytes(audio)?)?
+        .checked_add(requested_string_vec_bytes(hls_audio_sample_entries)?)?;
+    for sinks in [audio_sinks, hls_audio_sinks] {
+        bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
+        for sink in sinks {
+            let plurx_core::playback::AudioSink {
+                codec,
+                max_channels: _,
+                passthrough: _,
+                sample_rates_hz,
+                evidence: _,
+            } = sink;
+            bytes = bytes
+                .checked_add(codec.capacity())?
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        }
+    }
+    for values in [containers, transports, subtitle_overlays] {
+        bytes = bytes.checked_add(requested_string_vec_bytes(values)?)?;
+    }
+    for values in [progressive_hevc_sample_entries, hls_hevc_sample_entries]
+        .into_iter()
+        .flatten()
+    {
+        bytes = bytes.checked_add(requested_string_vec_bytes(values)?)?;
+    }
+    bytes = bytes
+        .checked_add(dv_transport.as_ref().map_or(0, String::capacity))?
+        .checked_add(requested_vec_bytes(learned_limits)?)?;
+    for limit in learned_limits {
+        let plurx_core::playback::LearnedLimit {
+            identity,
+            label,
+            lost: _,
+            secs: _,
+            rate: _,
+            at_ms: _,
+        } = limit;
+        bytes = bytes
+            .checked_add(identity.capacity())?
+            .checked_add(label.capacity())?;
+    }
+    Some(bytes)
+}
+
+/// Deep requested capacities of retained JSON values. Objects use the same
+/// pinned Rust BTreeMap B=6 node bound as the planning snapshot projection;
+/// wire length is never substituted for resident strings, vectors or nodes.
+#[cfg(target_os = "linux")]
+pub(crate) fn selected_finite_json_heap_bytes(value: &serde_json::Value) -> Option<usize> {
+    match value {
+        serde_json::Value::String(text) => Some(text.capacity()),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .try_fold(requested_vec_bytes(values)?, |bytes, value| {
+                bytes.checked_add(selected_finite_json_heap_bytes(value)?)
+            }),
+        serde_json::Value::Object(values) => {
+            let node = std::mem::size_of::<(String, serde_json::Value)>()
+                .checked_mul(11)?
+                .checked_add(16 * std::mem::size_of::<usize>())?;
+            let bytes = if values.is_empty() {
+                0
+            } else {
+                values.len().checked_add(1)?.checked_mul(node)?
+            };
+            values.iter().try_fold(bytes, |bytes, (key, value)| {
+                bytes
+                    .checked_add(key.capacity())?
+                    .checked_add(selected_finite_json_heap_bytes(value)?)
+            })
+        }
+        _ => Some(0),
+    }
+}
+
+/// Only the pure selected static context is supported here. This never counts
+/// a prepared admission or arbitrary nested request as a bounded empty value.
+#[cfg(target_os = "linux")]
+fn selected_finite_candidate_context_heap_bytes(
+    context: &crate::transcode::CandidateExecutionContext,
+) -> Option<usize> {
+    let crate::transcode::CandidateExecutionContext {
+        catalog_query,
+        required_fel_qualification,
+        ordinary_request,
+        retained_output,
+        display_target,
+        display_target_note,
+        dv_row_facts,
+        canonical_caps,
+        selected_candidate,
+        planning_binding,
+        planning_snapshot,
+        owner_node_id,
+        candidate_id: _,
+        recipe_digest: _,
+        normalized_geometry: _,
+        grade: _,
+        profile: _,
+    } = context;
+    if required_fel_qualification.is_some()
+        || ordinary_request.is_some()
+        || retained_output.is_some()
+        || display_target.is_some()
+        || display_target_note.is_some()
+        // Frozen beside the display-target policy from the same probe
+        // snapshot (main #4bc6527ad era): not part of a pure selected context.
+        || dv_row_facts.is_some()
+    {
+        return None;
+    }
+    let caps = canonical_caps.as_ref()?;
+    let crate::media_pool::PlanningBinding {
+        generation: _,
+        source_digest,
+    } = planning_binding.as_ref()?;
+    let snapshot = planning_snapshot.as_ref()?;
+    let plurx_core::playback::candidate::QualityCandidate {
+        planned_codec,
+        id: _,
+        recipe_digest: _,
+        route: _,
+        processed_dv: _,
+        normalized_geometry: _,
+        width: _,
+        height: _,
+        target_height: _,
+        average_bps: _,
+        peak_bps: _,
+        grade: _,
+        decoder_compatible: _,
+        complete_cache: _,
+        sustainable: _,
+    } = selected_candidate;
+    let query_bytes = match catalog_query {
+        Some(query) => query.requested_heap_bytes()?,
+        None => 0,
+    };
+    std::mem::size_of::<crate::transcode::CandidateExecutionContext>()
+        .checked_add(query_bytes)?
+        .checked_add(selected_finite_device_caps_heap_bytes(caps)?)?
+        .checked_add(planned_codec.as_ref().map_or(0, String::capacity))?
+        .checked_add(source_digest.capacity())?
+        .checked_add(owner_node_id.as_ref()?.capacity())?
+        .checked_add(
+            std::mem::size_of::<plurx_core::store::PlaybackPlanningSnapshot>()
+                + 2 * std::mem::size_of::<usize>(),
+        )?
+        .checked_add(
+            crate::transcode::TranscodeManager::selected_planning_snapshot_heap_bytes(snapshot)?,
+        )
+}
+
+#[cfg(target_os = "linux")]
+impl SessionRequest {
+    pub(crate) fn is_exact_adaptive_fel(&self) -> bool {
+        self.is_adaptive_fel() && self.start_seconds == 0.0
+    }
+
+    pub(crate) fn is_adaptive_fel(&self) -> bool {
+        self.dv_processing_destination
+            == Some(plurx_core::transcode::dv_processing::DvDestination::Profile81)
+            && self.presentation == crate::transcode::Presentation::Vod
+            && matches!(self.kind, crate::transcode::SessionKind::Transcode { .. })
+            && self.subtitle_burn.is_none()
+            && self.continuous_media.is_none()
+            && matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            && self.rolling_hls_layout.is_none()
+            && !self.passive_vod
+    }
+
+    pub(crate) fn selected_finite_requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.adaptive_request_base_heap_bytes()?;
+        if let Some(context) = &self.candidate_context {
+            bytes = bytes.checked_add(selected_finite_candidate_context_heap_bytes(context)?)?;
+        }
+        Some(bytes)
+    }
+
+    /// Actual inline request fields, excluding independently retained planning.
+    pub(crate) fn adaptive_request_base_heap_bytes(&self) -> Option<usize> {
+        if self.continuous_media.is_some()
+            || self.quality_catalog.is_some()
+            || !matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            || self.rolling_hls_layout.is_some()
+        {
+            return None;
+        }
+        let mut bytes = self
+            .playback_id
+            .capacity()
+            .checked_add(self.request_id.as_ref().map_or(0, String::capacity))?
+            .checked_add(
+                self.previous_session_id
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(self.transport.as_ref().map_or(0, String::capacity))?
+            .checked_add(self.dv_refit_digest.as_ref().map_or(0, String::capacity))?;
+        if let Some(delivery) = &self.audio_delivery {
+            bytes = bytes.checked_add(delivery.requested_heap_bytes()?)?;
+        }
+        if let Some(claim) = &self.audio_claim {
+            bytes = bytes.checked_add(claim.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
     }
 }
 
@@ -1829,6 +2349,18 @@ fn takeover_recipe_is_valid(request: &RemoteStartRequest) -> bool {
         && worker_session_request_fields_are_valid(&request.request)
         && (request.request.presentation == crate::transcode::Presentation::Live
             || request.request.rolling_hls_layout.is_some())
+}
+
+/// A staged prepared successor's durable recipe, as the incumbent's control
+/// exchange reads it before offering the successor.
+///
+/// A VOD successor carries the worker-ingress contract. A rolling successor
+/// (a recovery incumbent's, which stays on the rolling engine) is primed on
+/// this node and never crosses worker ingress; it carries the durable rolling
+/// contract takeover already reads. The caller confines the rolling arm to a
+/// local owner, as staging does.
+pub(crate) fn staged_successor_recipe_is_valid(request: &RemoteStartRequest, local: bool) -> bool {
+    request.is_valid() || (local && takeover_recipe_is_valid(request))
 }
 
 /// The request contract shared by public ingress and private worker ingress.
@@ -1943,6 +2475,13 @@ pub(crate) struct RemoteStartResponse {
     /// to the owner's effective-processing report for the indicator.
     #[serde(skip)]
     pub processed_fel: Option<bool>,
+    /// Whether the owner observed HDR10+ in the served encoding. Kept outside
+    /// the strict legacy Start body and relayed in its optional header.
+    #[serde(skip)]
+    pub hdr10plus_carried: Option<bool>,
+    /// Whether that HDR10+ is generated.
+    #[serde(skip)]
+    pub hdr10plus_generated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1965,10 +2504,479 @@ pub(crate) struct RemoteStartResponse {
     pub activation_generation: Option<u64>,
 }
 
-/// Attach a worker to a successor that the shared preparation ledger already
-/// reserved for this target. The recipe stays in the durable row; the wire
-/// carries only exact identity, so a peer cannot ask the target to prime bytes
-/// that Store did not authorize first.
+#[cfg(any(target_os = "linux", test))]
+mod adaptive_intent;
+#[cfg(target_os = "linux")]
+pub(crate) use adaptive_intent::bounded_digest as bounded_adaptive_digest;
+#[cfg(target_os = "linux")]
+pub(crate) use adaptive_intent::bounded_digest_bytes as bounded_adaptive_digest_bytes;
+
+/// Versioned adaptive preparation retains the authoritative attempt identity
+/// alongside intent that the worker rederives locally before native entry.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptPrepareV1 {
+    pub version: u16,
+    pub claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+    #[serde(
+        default,
+        skip_serializing_if = "AdaptivePreparePurpose::is_legacy_create"
+    )]
+    pub purpose: AdaptivePreparePurpose,
+    pub recipe: RemoteStartRequest,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AdaptivePreparePurpose {
+    #[default]
+    Create,
+    WholePlannerCreate,
+    DeferredFel,
+}
+
+#[cfg(target_os = "linux")]
+impl AdaptivePreparePurpose {
+    fn is_legacy_create(&self) -> bool {
+        *self == Self::Create
+    }
+
+    pub(crate) fn is_create(self) -> bool {
+        matches!(self, Self::Create | Self::WholePlannerCreate)
+    }
+
+    pub(crate) fn accepts_recipe(self, recipe: &RemoteStartRequest) -> bool {
+        if self != Self::WholePlannerCreate {
+            return true;
+        }
+        let request = &recipe.request;
+        cfg!(all(target_arch = "x86_64", target_env = "gnu"))
+            && request.presentation == crate::transcode::Presentation::Vod
+            && matches!(request.kind, SessionKind::Transcode { .. })
+            && request.start_seconds == 0.0
+            && !request.hdr10
+            && request.subtitle_burn.is_none()
+            && request.dv_processing_destination.is_none()
+            && request.continuous_media.is_none()
+            && request.vod_copy_layout.is_none()
+            && request.rolling_hls_layout.is_none()
+            && recipe.library_channel.is_none()
+    }
+
+    pub(crate) fn bind_intent(self, recipe_digest: String) -> Result<String, String> {
+        match self {
+            Self::Create => Ok(recipe_digest),
+            Self::WholePlannerCreate => {
+                bounded_adaptive_digest(&("plurx:whole-planner-create-intent:v1", recipe_digest))
+            }
+            Self::DeferredFel => {
+                bounded_adaptive_digest(&("plurx:deferred-fel-intent:v1", recipe_digest))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AdaptiveAttemptPrepareV1 {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.version == ADAPTIVE_ATTEMPT_VERSION
+            && self.recipe.is_valid()
+            && self.purpose.accepts_recipe(&self.recipe)
+            && (self.purpose.is_create()
+                || (self.recipe.request.is_adaptive_fel()
+                    && self.claim.key.validate(&self.claim.binding).is_ok()
+                    && self
+                        .claim
+                        .binding
+                        .expected_predecessor_incarnation_id
+                        .is_some()
+                    && self
+                        .claim
+                        .binding
+                        .expected_predecessor_owner_epoch
+                        .is_some()))
+            && self.claim.binding.key == self.claim.key.request
+            && self.recipe.incarnation_id == self.claim.key.route_incarnation_id.to_string()
+            && self.recipe.principal == self.claim.binding.principal
+            && self.recipe.request.request_id.as_deref()
+                == Some(self.recipe.incarnation_id.as_str())
+    }
+
+    pub(crate) fn verify_original_intent(&mut self) -> Result<(), String> {
+        let recipe_digest = self
+            .recipe
+            .adaptive_root_intent_digest(self.claim.binding.key.request_incarnation_id)?;
+        if self.purpose.bind_intent(recipe_digest)? != self.claim.binding.intent_digest {
+            return Err("adaptive worker intent digest differs from the original request".into());
+        }
+        Ok(())
+    }
+}
+
+/// Private adaptive preparation extension only. It does not change the
+/// global media protocol, legacy recipes, or ordinary serving lease TTL.
+#[cfg(target_os = "linux")]
+pub(crate) const ADAPTIVE_CAUSAL_PREPARE_VERSION: u16 = 2;
+
+/// Typed code of a worker's 503 when the cluster clock refuses an original
+/// grant. Retryable: the coordinator fences the registration through this
+/// worker and offers the create to its next candidate.
+#[cfg(target_os = "linux")]
+pub(crate) const ADAPTIVE_GRANT_CLOCK_REFUSED: &str = "cluster_clock_grant_refused";
+
+/// Only an authenticated worker's known policy refusal carries this evidence.
+/// A refusal never grants capacity or proves that its original owner is closed.
+#[cfg(target_os = "linux")]
+pub(crate) const ADAPTIVE_TRIAL_REFUSED: &str = "adaptive_trial_refused";
+#[cfg(target_os = "linux")]
+const MAX_ADAPTIVE_TRIAL_REFUSAL_BYTES: usize = 1024;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveTrialRefusalV1 {
+    version: u16,
+    code: AdaptiveTrialRefusalCode,
+    message: String,
+    pub(crate) reason: plurx_core::resource_policy::TrialRefusal,
+}
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize)]
+enum AdaptiveTrialRefusalCode {
+    #[serde(rename = "adaptive_trial_refused")]
+    TrialRefused,
+}
+#[cfg(target_os = "linux")]
+impl AdaptiveTrialRefusalV1 {
+    pub(crate) fn new(reason: plurx_core::resource_policy::TrialRefusal) -> Self {
+        Self {
+            version: 1,
+            code: AdaptiveTrialRefusalCode::TrialRefused,
+            message: format!("adaptive trial refused: {reason:?}"),
+            reason,
+        }
+    }
+    /// Strict and bounded before allocating a diagnostic; unknown protocol
+    /// versions, fields and reasons carry no policy/capacity evidence.
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() > MAX_ADAPTIVE_TRIAL_REFUSAL_BYTES {
+            return None;
+        }
+        let value: Self = serde_json::from_slice(body).ok()?;
+        (value.version == 1).then_some(value)
+    }
+    /// An invalid policy-shaped response must hold rather than bypass the
+    /// policy-specific original-cleanup gate through generic 503 retry. Limit
+    /// all parsing/scanning first. Oversized replies and malformed JSON objects
+    /// conservatively hold, including truncated escaped codes. Valid generic
+    /// objects and legacy non-JSON bodies retain their prior classification.
+    pub(crate) fn invalid_response_requires_hold(body: &[u8]) -> bool {
+        if body.len() > MAX_ADAPTIVE_TRIAL_REFUSAL_BYTES {
+            return true;
+        }
+        if body
+            .windows(ADAPTIVE_TRIAL_REFUSED.len())
+            .any(|bytes| bytes == ADAPTIVE_TRIAL_REFUSED.as_bytes())
+        {
+            return true;
+        }
+        if body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return false;
+        }
+        // Serde decodes escaped code strings and rejects duplicate `code`
+        // fields; a Value object alone would silently discard a duplicate.
+        #[derive(Deserialize)]
+        struct RefusalCodeHint {
+            #[serde(default)]
+            code: Option<serde_json::Value>,
+        }
+        match serde_json::from_slice::<RefusalCodeHint>(body) {
+            Ok(hint) => {
+                hint.code.as_ref().and_then(serde_json::Value::as_str)
+                    == Some(ADAPTIVE_TRIAL_REFUSED)
+            }
+            Err(_) => true,
+        }
+    }
+    pub(crate) fn into_api_error(self) -> crate::http::error::ApiError {
+        crate::http::error::ApiError::typed_detail(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            ADAPTIVE_TRIAL_REFUSED,
+            self.message,
+            serde_json::json!({"version": self.version, "reason": self.reason}),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the bounded authenticated envelope inline; a Box would add another allocation beside the original request/coordinator payload."
+)]
+pub(crate) enum AdaptiveAttemptPrepareControlV2 {
+    Register {
+        version: u16,
+        prepare: AdaptiveAttemptPrepareV1,
+    },
+    Grant {
+        version: u16,
+        claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
+        nonce: uuid::Uuid,
+        allowance_ms: u32,
+    },
+}
+
+/// An authenticated receipt for the SAME charged inert registration. W0 is
+/// private worker state: neither public timestamps nor this nonce authorize
+/// capacity, native work, native absence, or a ledger release.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptRegisteredV2 {
+    pub version: u16,
+    pub nonce: uuid::Uuid,
+    pub attempt_id: uuid::Uuid,
+    pub worker_instance_id: uuid::Uuid,
+    pub serving_generation: u64,
+}
+
+/// Processed candidate IDs bind local source-object and executable identity.
+/// The exact FEL request fixes output semantics and rate independently; each
+/// worker must prove its own local recipe before reporting this contract.
+#[cfg(target_os = "linux")]
+pub(crate) fn same_fel_output_contract(
+    requested: &plurx_core::playback::candidate::QualityCandidate,
+    actual: &plurx_core::playback::candidate::QualityCandidate,
+) -> bool {
+    use plurx_core::playback::candidate::CandidateRoute;
+
+    requested.identity_matches()
+        && actual.identity_matches()
+        && requested.route == CandidateRoute::Encode
+        && actual.route == requested.route
+        && requested.processed_dv
+        && actual.processed_dv
+        && requested.decoder_compatible
+        && actual.decoder_compatible
+        && requested.planned_codec.as_deref() == Some("hevc")
+        && actual.planned_codec == requested.planned_codec
+        && actual.grade == OutputGrade::Hdr10
+        && actual.grade == requested.grade
+        && actual.normalized_geometry == requested.normalized_geometry
+        && actual.target_height == requested.target_height
+        && actual.width == requested.width
+        && actual.height == requested.height
+        && requested.average_bps.is_some_and(|rate| rate > 0)
+        && actual.average_bps == requested.average_bps
+        && requested.peak_bps.is_some_and(|rate| rate > 0)
+        && actual.peak_bps == requested.peak_bps
+        // Previous production/cache observations do not travel with the
+        // request. This response describes a fresh verified window only.
+        && !actual.complete_cache
+        && actual.sustainable
+}
+
+/// A cold Auto request binds the incumbent description and requested
+/// processing, not a hypothetical processed candidate. The ordinary recipe
+/// supplies the raster ceiling; the independently verified worker returns its
+/// actual bounded HEVC rate for normal post-preparation link admission.
+#[cfg(target_os = "linux")]
+pub(crate) fn deferred_fel_output_matches(
+    request: &SessionRequest,
+    incumbent: &plurx_core::playback::candidate::QualityCandidate,
+    actual: &plurx_core::playback::candidate::QualityCandidate,
+) -> bool {
+    use crate::transcode::SessionKind;
+    use plurx_core::playback::candidate::CandidateRoute;
+
+    if incumbent.processed_dv {
+        return same_fel_output_contract(incumbent, actual);
+    }
+    let SessionKind::Transcode { height } = request.kind else {
+        return false;
+    };
+    request.is_adaptive_fel()
+        && request.automatic
+        && incumbent.identity_matches()
+        && incumbent.decoder_compatible
+        && incumbent.width > 0
+        && incumbent.height > 0
+        && incumbent.route == CandidateRoute::Remux
+        && i64::from(incumbent.target_height) >= height
+        && actual.playable()
+        && actual.route == CandidateRoute::Encode
+        && actual.processed_dv
+        && actual.grade == OutputGrade::Hdr10
+        && i64::from(actual.target_height) == height
+        && actual.height <= actual.target_height
+        && actual.width <= incumbent.width
+        && actual
+            .average_bps
+            .zip(actual.peak_bps)
+            .is_some_and(|(average, peak)| {
+                average > 0
+                    && average <= peak
+                    && request
+                        .finite_bitrate_limit_bps
+                        .is_none_or(|limit| peak <= u64::from(limit))
+            })
+        && !actual.complete_cache
+        && actual.sustainable
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn equivalent_fel_candidates_can_have_distinct_worker_identities() {
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+
+    let requested = QualityCandidate {
+        id: CandidateId::for_recipe_digest([1; 32]),
+        recipe_digest: [1; 32],
+        route: CandidateRoute::Encode,
+        processed_dv: true,
+        planned_codec: Some("hevc".into()),
+        normalized_geometry: false,
+        width: 3840,
+        height: 2160,
+        target_height: 2160,
+        average_bps: Some(20_000_000),
+        peak_bps: Some(24_000_000),
+        grade: OutputGrade::Hdr10,
+        decoder_compatible: true,
+        complete_cache: false,
+        sustainable: false,
+    };
+    let mut actual = QualityCandidate {
+        id: CandidateId::for_recipe_digest([2; 32]),
+        recipe_digest: [2; 32],
+        sustainable: true,
+        ..requested.clone()
+    };
+    assert!(same_fel_output_contract(&requested, &actual));
+    actual.peak_bps = Some(24_000_001);
+    assert!(!same_fel_output_contract(&requested, &actual));
+    actual.peak_bps = requested.peak_bps;
+    actual.height -= 2;
+    assert!(!same_fel_output_contract(&requested, &actual));
+    actual.height = requested.height;
+    actual.complete_cache = true;
+    assert!(!same_fel_output_contract(&requested, &actual));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const ADAPTIVE_PROCESSED_CAPACITY_REFUSED: &str = "processed_worker_capacity";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdaptiveProcessedRefusal {
+    AdmissionLimit,
+    RecipeUnverified,
+    CleanupPending,
+}
+
+#[cfg(target_os = "linux")]
+impl AdaptiveProcessedRefusal {
+    pub(crate) fn into_api_error(self) -> crate::http::error::ApiError {
+        let (code, message) = match self {
+            Self::AdmissionLimit => (
+                ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                "the worker's configured processed FEL admission limit is occupied or too small",
+            ),
+            Self::RecipeUnverified => (
+                "processed_recipe_unverified",
+                "the worker could not verify the exact FEL recipe within the original preparation",
+            ),
+            Self::CleanupPending => (
+                "processed_cleanup_pending",
+                "the worker could not confirm closure of the original FEL preparation",
+            ),
+        };
+        crate::http::error::ApiError::typed(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message,
+        )
+    }
+
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        match code {
+            ADAPTIVE_PROCESSED_CAPACITY_REFUSED => Some(Self::AdmissionLimit),
+            "processed_recipe_unverified" => Some(Self::RecipeUnverified),
+            "processed_cleanup_pending" => Some(Self::CleanupPending),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptPreparedV1 {
+    pub version: u16,
+    pub worker: plurx_core::store::adaptive_resource_attempts::WorkerBinding,
+    /// Exact bounded canonical worker recipe used by Store Adopt.
+    pub selected_recipe_json: String,
+    /// Constructed from the same dormant Rendition plan before Store Winner.
+    /// Adopt compares these exact bytes, then checks the attached plan again.
+    pub preview_json: String,
+    /// Only sent for a negotiated exact FEL attempt. Old ordinary peers
+    /// retain the strict original response shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub processed_fel: bool,
+    /// The exact verified film interval for deferred preparation only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_window_ms: Option<(i64, i64)>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptAdoptV1 {
+    pub version: u16,
+    pub adoption: plurx_core::store::adaptive_resource_attempts::AdaptiveAdoption,
+    /// Exact Prepared preview bytes, separate from the canonical public
+    /// StartResponse persisted by Store for ordinary resolved replay.
+    pub preview_json: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptStagedAdoptV1 {
+    pub version: u16,
+    pub adoption: plurx_core::store::adaptive_resource_attempts::AdaptiveStagedAdoption,
+    pub preview_json: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptCancelV1 {
+    pub version: u16,
+    pub fence: plurx_core::store::adaptive_resource_attempts::AttemptFence,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveAttemptStatusV1 {
+    pub version: u16,
+    pub binding: plurx_core::store::adaptive_resource_attempts::RequestBinding,
+    pub key: plurx_core::store::adaptive_resource_attempts::AttemptKey,
+}
+
+/// Attach a worker to a successor that Store already reserved for this target.
+/// Preserve the strict legacy wire conversion, including its negotiated
+/// output-capture compatibility, independently of the adaptive v1 envelope.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     try_from = "RemotePrepareRequestWire",
@@ -2082,6 +3090,10 @@ pub(crate) enum RemoteSessionStartOwnership {
 /// Why a remote start produced no session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemoteStartFailure {
+    /// The exact ingress generation changed before the Start dispatch.
+    IngressFenced,
+    /// The original hardware deadline expired before the Start dispatch.
+    OriginalDeadlineExpired,
     /// The worker answered 503: it cannot take this start now.
     Unavailable,
     /// The worker answered 503 naming a terminal capacity code: no retry of
@@ -2203,6 +3215,9 @@ fn decode_remote_start_response(
                 .dv_processing_header
                 .as_deref()
                 .and_then(|header| info.processed_dv_profile_from_header(header));
+            if let Some(header) = response.hdr10plus_header.as_deref() {
+                info.read_hdr10plus_header(header);
+            }
             info
         })
         .filter(RemoteStartResponse::is_valid)
@@ -2221,6 +3236,8 @@ impl From<StartInfo> for RemoteStartResponse {
             rolling_hls_layout: info.rolling_hls_layout,
             processed_dv_profile: info.processed_dv_profile,
             processed_fel: info.processed_fel,
+            hdr10plus_carried: Some(info.hdr10plus_carried),
+            hdr10plus_generated: Some(info.hdr10plus_generated),
             retained_output: info.retained_output,
             audio_delivery: info.audio_delivery,
             session_id: info.session_id,
@@ -2240,6 +3257,99 @@ impl From<StartInfo> for RemoteStartResponse {
 }
 
 impl RemoteStartResponse {
+    /// Report the owner's observed carriage without changing the strict Start body.
+    pub(crate) fn hdr10plus_header(&self) -> Option<String> {
+        let state = match (self.hdr10plus_carried?, self.hdr10plus_generated?) {
+            (false, false) => "absent",
+            (true, false) => "carried",
+            (true, true) => "generated",
+            (false, true) => return None,
+        };
+        Some(format!("{}:{state}", self.session_id))
+    }
+
+    fn read_hdr10plus_header(&mut self, header: &str) {
+        let Some((session, state)) = header.split_once(':') else {
+            return;
+        };
+        if session != self.session_id {
+            return;
+        }
+        // Copy starts use Sdr as an encoder-grade sentinel. Their actual
+        // dynamic range comes from the delivered source and copy options.
+        let can_carry =
+            self.grade == OutputGrade::Hdr10 || matches!(self.kind, SessionKind::Copy { .. });
+        let (carried, generated) = match state {
+            "absent" => (false, false),
+            "carried" if can_carry => (true, false),
+            "generated" if can_carry => (true, true),
+            _ => return,
+        };
+        self.hdr10plus_carried = Some(carried);
+        self.hdr10plus_generated = Some(generated);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adaptive_preview_requested_heap_bytes(&self) -> Option<usize> {
+        // This preview binds the single muxed index. Negotiated layouts have
+        // their own publication proof and do not enter its charged partition.
+        if self.retained_output.is_some()
+            || !matches!(
+                self.vod_copy_layout.as_ref(),
+                None | Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+            )
+            || self.rolling_hls_layout.is_some()
+        {
+            return None;
+        }
+        self.session_id
+            .capacity()
+            .checked_add(self.playlist_url.capacity())?
+            .checked_add(self.encoder.capacity())?
+            .checked_add(
+                self.audio_delivery
+                    .as_ref()
+                    .map_or(Some(0), |audio| audio.requested_heap_bytes())?,
+            )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bounded_adaptive_preview_json(&self) -> Result<String, String> {
+        if !self.is_valid()
+            || self
+                .adaptive_preview_requested_heap_bytes()
+                .is_none_or(|bytes| bytes > ADAPTIVE_PREVIEW_BYTES)
+        {
+            return Err("adaptive preview exceeds its measured object partition".into());
+        }
+        struct Bounded(Vec<u8>);
+        impl std::io::Write for Bounded {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > ADAPTIVE_PREVIEW_BYTES.saturating_sub(self.0.len()) {
+                    return Err(std::io::Error::other(
+                        "adaptive preview exceeds its wire partition",
+                    ));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(ADAPTIVE_PREVIEW_BYTES)
+            .map_err(|_| "adaptive preview allocation refused")?;
+        if bytes.capacity() > ADAPTIVE_PREVIEW_BYTES {
+            return Err("adaptive preview allocator exceeded its partition".into());
+        }
+        let mut bounded = Bounded(bytes);
+        serde_json::to_writer(&mut bounded, self)
+            .map_err(|error| format!("encoding bounded adaptive preview: {error}"))?;
+        String::from_utf8(bounded.0).map_err(|_| "adaptive preview is not UTF-8".to_owned())
+    }
+
     /// Optional bounded sidecar keeps older strict START body readers valid.
     pub(crate) fn processed_dv_header(&self) -> Option<String> {
         self.processed_dv_profile
@@ -2398,6 +3508,23 @@ fn is_zero_i64(value: &i64) -> bool {
 /// Select the prepared scalar VOD envelope on the existing playlist path.
 pub(crate) const PREPARED_VOD_NATIVE_MODE: u8 = 2;
 
+pub(crate) const PREPARED_VIDEO_RELAY_PREFIX: &str = "prepared-video-";
+
+/// Canonical, nonnegative milliseconds carried by the existing segment
+/// envelope. An older owner refuses this name as an unknown media object.
+pub(crate) fn prepared_video_relay_anchor(name: &str) -> Option<i64> {
+    let digits = name
+        .strip_prefix(PREPARED_VIDEO_RELAY_PREFIX)?
+        .strip_suffix(".m3u8")?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "resource", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RelayResource {
@@ -2512,6 +3639,21 @@ impl RelayHeaders {
 }
 
 impl RelayResource {
+    pub(crate) fn is_read(&self) -> bool {
+        !matches!(self, Self::Delete | Self::PassivePresence { .. })
+    }
+
+    pub(crate) fn peer_purpose(&self) -> crate::cluster::Purpose {
+        if self.is_read() {
+            // A read already has an exact owner from the durable route.
+            // Placement readiness can drop while that member still owns a
+            // live session. The owner checks authority and the route again.
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        }
+    }
+
     /// Unknown peers receive the original strict envelope. This changes only
     /// acquisition metadata, never media authority, resources, or deadlines.
     pub(crate) fn for_acquisition_peer(&self, supported: bool) -> Self {
@@ -2575,6 +3717,12 @@ impl RelayResource {
             | Self::ContinuousFamily
             | Self::SubtitlePlaylist { .. }
             | Self::ChildPlaylist { .. } => RELAY_PLAYLIST_MAX_LIFETIME,
+            Self::SubtitleSegment { segment, .. } if segment == "prepared.m3u8" => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
+            Self::Segment { segment } if prepared_video_relay_anchor(segment).is_some() => {
+                RELAY_PLAYLIST_MAX_LIFETIME
+            }
             Self::Segment { .. } | Self::ChildSegment { .. } => RELAY_SEGMENT_MAX_LIFETIME,
             Self::Status
             | Self::SubtitleSegment { .. }
@@ -4005,13 +5153,20 @@ impl MediaSessionCoordinator {
         node_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<String, PeerTransportError> {
-        owner_base(
-            tokio::time::timeout_at(
-                deadline,
-                self.directory.peers(crate::cluster::Purpose::MediaWorkers),
-            )
+        self.peer_base_for(node_id, deadline, crate::cluster::Purpose::MediaWorkers)
             .await
-            .ok(),
+    }
+
+    async fn peer_base_for(
+        &self,
+        node_id: &str,
+        deadline: tokio::time::Instant,
+        purpose: crate::cluster::Purpose,
+    ) -> Result<String, PeerTransportError> {
+        owner_base(
+            tokio::time::timeout_at(deadline, self.directory.peers(purpose))
+                .await
+                .ok(),
             node_id,
         )
     }
@@ -4136,9 +5291,35 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RemoteStartRequest,
+        upgrade: Option<&crate::http::hls::processed_upgrade::RemoteUpgrade>,
         deadline: tokio::time::Instant,
+        initial_hardware_cutoff: Option<i64>,
+        may_dispatch: impl FnOnce() -> Result<(), RemoteStartFailure>,
     ) -> Result<RemoteSessionStart, RemoteStartFailure> {
-        let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
+        let upgraded_body = upgrade
+            .filter(|_| initial_hardware_cutoff.is_none())
+            .and_then(|upgrade| {
+                serde_json::to_vec(&crate::http::hls::processed_upgrade::RemoteUpgradeStart {
+                    start: request,
+                    upgrade: upgrade.clone(),
+                })
+                .ok()
+            })
+            .filter(|body| body.len() <= MAX_CONTROL_REQUEST_BYTES);
+        let used_upgrade_envelope = upgraded_body.is_some();
+        let legacy_body =
+            || serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse);
+        let body = match (initial_hardware_cutoff, upgraded_body) {
+            (Some(cutoff_unix_ms), _) => serde_json::to_vec(&InitialHardwareRemoteStart {
+                cutoff_unix_ms,
+                start: request,
+            })
+            .map_err(|_| PeerTransportError::InvalidResponse)?,
+            (None, Some(body)) => body,
+            // The optional part must not turn a valid ordinary START into a
+            // capacity or envelope refusal.
+            (None, None) => legacy_body()?,
+        };
         if body.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err(PeerTransportError::InvalidResponse.into());
         }
@@ -4146,9 +5327,9 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::TimedOut.into());
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        let response = self
-            .transport
-            .request_with_static_header(
+        may_dispatch()?;
+        let send = |body| {
+            self.transport.request_with_static_header(
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
@@ -4159,7 +5340,14 @@ impl MediaSessionCoordinator {
                 PeerAuthMode::ExactRequest,
                 (REMOTE_START_OWNERSHIP_HEADER, REMOTE_START_OWNERSHIP_V1),
             )
-            .await?;
+        };
+        let mut response = send(body).await?;
+        // A recently advertised worker can restart into an older binary.
+        // START's 400 is before producer allocation; a missing or ambiguous
+        // reply still follows the usual exact-incarnation retry.
+        if used_upgrade_envelope && response.status == reqwest::StatusCode::BAD_REQUEST {
+            response = send(legacy_body()?).await?;
+        }
         // The worker's own word that it cannot take this start now: the
         // status its start route answers for a capacity refusal, a serving
         // fence or start infrastructure, each of which a retry can outlive.
@@ -4176,6 +5364,109 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse.into());
         }
         Ok(started)
+    }
+
+    /// Authenticated, bounded transport for the separate adaptive worker
+    /// protocol. A 202 or an uncertain reply is never converted into a new
+    /// attempt: callers reread the exact Store/worker status and replay the
+    /// original operation.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_attempt_peer_request<T: Serialize>(
+        &self,
+        owner_node_id: &str,
+        path: &'static str,
+        value: &T,
+        deadline: tokio::time::Instant,
+    ) -> Result<PeerResponse, PeerTransportError> {
+        if !matches!(
+            path,
+            ADAPTIVE_ATTEMPT_PREPARE_PATH
+                | ADAPTIVE_ATTEMPT_ADOPT_PATH
+                | ADAPTIVE_ATTEMPT_CANCEL_PATH
+                | ADAPTIVE_ATTEMPT_STATUS_PATH
+        ) || tokio::time::Instant::now() >= deadline
+        {
+            return Err(PeerTransportError::InvalidResponse);
+        }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                path,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+                PeerAuthMode::ExactRequest,
+            )
+            .await
+    }
+
+    /// Old workers can still complete the same Adopt. Only a signed response
+    /// can add evidence about loss of the admitted serving generation.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_original_adopt_peer_request(
+        &self,
+        owner_node_id: &str,
+        value: &AdaptiveAttemptAdoptV1,
+        deadline: tokio::time::Instant,
+    ) -> Result<(PeerResponse, bool), PeerTransportError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PeerTransportError::TimedOut);
+        }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request_with_optional_member_response(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                ADAPTIVE_ATTEMPT_ADOPT_PATH,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+            )
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encode_adaptive_attempt_request<T: Serialize>(
+        value: &T,
+    ) -> Result<Vec<u8>, PeerTransportError> {
+        struct BoundedBody(Vec<u8>);
+        impl std::io::Write for BoundedBody {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let next = self
+                    .0
+                    .len()
+                    .checked_add(bytes.len())
+                    .filter(|next| *next <= MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES)
+                    .ok_or_else(|| {
+                        std::io::Error::other("adaptive request exceeds its fixed envelope")
+                    })?;
+                if next > self.0.capacity() {
+                    return Err(std::io::Error::other(
+                        "adaptive request would grow after reservation",
+                    ));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut body = BoundedBody(Vec::new());
+        body.0
+            .try_reserve_exact(MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES)
+            .map_err(|_| PeerTransportError::InvalidResponse)?;
+        if body.0.capacity() > MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES {
+            return Err(PeerTransportError::InvalidResponse);
+        }
+        serde_json::to_writer(&mut body, value).map_err(|_| PeerTransportError::InvalidResponse)?;
+        Ok(body.0)
     }
 
     pub(crate) async fn activate_remote(
@@ -4299,6 +5590,9 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RelayRequest,
+        #[cfg(target_os = "linux")] protection: Option<
+            Arc<crate::admission::ProtectedPlaybackLane>,
+        >,
     ) -> Result<Response<Body>, PeerTransportError> {
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         if body.len() > MAX_CONTROL_REQUEST_BYTES {
@@ -4309,7 +5603,9 @@ impl MediaSessionCoordinator {
             .transport_budget_at(unix_ms())
             .ok_or(PeerTransportError::TimedOut)?;
         let deadline = now + budget;
-        let base = self.peer_base(owner_node_id, deadline).await?;
+        let base = self
+            .peer_base_for(owner_node_id, deadline, request.resource.peer_purpose())
+            .await?;
         let response = self
             .transport
             .request_stream(
@@ -4322,7 +5618,17 @@ impl MediaSessionCoordinator {
                 PeerAuthMode::ExactRequest,
             )
             .await?;
-        relay_response(response)
+        relay_response_with_limits_observed(
+            response,
+            MAX_ADMITTED_MEDIA_BODY_LIFETIME,
+            MEDIA_BODY_NO_PROGRESS_TIMEOUT,
+            None,
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            protection,
+        )
     }
 
     /// Exact authenticated closure of an outer accepted driver. No request
@@ -4347,7 +5653,15 @@ impl MediaSessionCoordinator {
         let deadline = deadline_after(Duration::from_millis(
             u64::try_from(remaining).map_err(|_| PeerTransportError::InvalidResponse)?,
         ));
-        let base = self.peer_base(ingress_node, deadline).await?;
+        // An ingress can retain an accepted driver while ineligible for
+        // media placement. The close endpoint independently verifies the
+        // signed owner, exact registration, and live driver.
+        let purpose = if request.principal_kind == "source" {
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        };
+        let base = self.peer_base_for(ingress_node, deadline, purpose).await?;
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         let response = self
             .transport
@@ -4670,6 +5984,7 @@ fn validated_control_relay_response(
         .map_err(|_| PeerTransportError::InvalidResponse)?;
     let mut processing_header = None;
     let mut skip_header = None;
+    let mut status_header = None;
     let body = if status.is_success() {
         let parsed =
             serde_json::from_slice::<crate::playback_control::ControlResponseV1>(&response.body)
@@ -4697,6 +6012,16 @@ fn validated_control_relay_response(
                 )
             })
             .and_then(|report| report.owner_header());
+        status_header = response
+            .enhancement_status_header
+            .as_ref()
+            .and_then(|header| {
+                crate::http::hls::processed_upgrade::EnhancementStatus::from_owner_wire(
+                    header.as_bytes(),
+                    &request.generation,
+                )
+            })
+            .and_then(|status| status.owner_header());
         serde_json::to_vec(&parsed).map_err(|_| PeerTransportError::InvalidResponse)?
     } else {
         let parsed =
@@ -4715,6 +6040,12 @@ fn validated_control_relay_response(
     }
     if let Some(report) = skip_header {
         builder = builder.header("x-plurx-processing-skip", report);
+    }
+    if let Some(status) = status_header {
+        builder = builder.header(
+            crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER,
+            status,
+        );
     }
     builder
         .body(Body::from(body))
@@ -4911,14 +6242,7 @@ fn validate_route_resolution(
     Ok(resolution)
 }
 
-fn relay_response(response: reqwest::Response) -> Result<Response<Body>, PeerTransportError> {
-    relay_response_with_limits(
-        response,
-        MAX_ADMITTED_MEDIA_BODY_LIFETIME,
-        MEDIA_BODY_NO_PROGRESS_TIMEOUT,
-    )
-}
-
+#[cfg(test)]
 pub(crate) fn relay_response_with_limits(
     response: reqwest::Response,
     max_lifetime: Duration,
@@ -4932,6 +6256,8 @@ pub(crate) fn relay_response_with_limits(
         None,
         None,
         None,
+        #[cfg(target_os = "linux")]
+        None,
     )
 }
 
@@ -4941,6 +6267,7 @@ pub(crate) fn relay_response_with_limits_counted_bounded(
     no_progress_timeout: Duration,
     relayed_bytes: Arc<std::sync::atomic::AtomicU64>,
     max_body_bytes: u64,
+    #[cfg(target_os = "linux")] protection: Arc<crate::admission::ProtectedPlaybackLane>,
 ) -> Result<Response<Body>, PeerTransportError> {
     relay_response_with_limits_observed(
         response,
@@ -4950,17 +6277,65 @@ pub(crate) fn relay_response_with_limits_counted_bounded(
         None,
         Some(relayed_bytes),
         Some(max_body_bytes),
+        #[cfg(target_os = "linux")]
+        Some(protection),
     )
 }
 
-struct RelayPumpCompletion(Option<tokio::sync::oneshot::Sender<()>>);
+struct RelayPumpCompletion {
+    sender: Option<tokio::sync::oneshot::Sender<crate::media_pool::RelayIngressObservation>>,
+    observed: crate::media_pool::RelayIngressObservation,
+}
+
+impl RelayPumpCompletion {
+    fn record_wait(
+        &mut self,
+        leg: crate::media_pool::RelayIngressLeg,
+        wait: &RelayPumpWait,
+        no_progress: bool,
+    ) {
+        let waited = wait.pending_since.map(|started| started.elapsed());
+        crate::media_pool::observe_relay_ingress_wait(leg, waited, no_progress);
+        if self.sender.is_some() {
+            self.observed.record_wait(leg, waited, no_progress);
+        }
+    }
+}
 
 impl Drop for RelayPumpCompletion {
     fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            let _ = completion.send(());
+        if let Some(completion) = self.sender.take() {
+            let _ = completion.send(self.observed);
         }
     }
+}
+
+/// Observe an actual Pending poll of the original operation. An immediately
+/// ready operation provides no queue or upstream delay sample.
+#[derive(Default)]
+struct RelayPumpWait {
+    pending_since: Option<tokio::time::Instant>,
+}
+
+impl RelayPumpWait {
+    async fn poll<F: Future>(&mut self, operation: F, waiting: impl Fn() -> bool) -> F::Output {
+        let mut operation = std::pin::pin!(operation);
+        std::future::poll_fn(|context| {
+            let result = operation.as_mut().poll(context);
+            if result.is_pending() && self.pending_since.is_none() && waiting() {
+                self.pending_since = Some(tokio::time::Instant::now());
+            }
+            result
+        })
+        .await
+    }
+}
+
+enum RelayPumpStep<T> {
+    Ready(T),
+    Lifetime,
+    NoProgress,
+    DownstreamClosed,
 }
 
 #[derive(Clone)]
@@ -4998,14 +6373,16 @@ impl RelayBodyTerminal {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // existing optional observations, limits and original lane
 fn relay_response_with_limits_observed(
     response: reqwest::Response,
     max_lifetime: Duration,
     no_progress_timeout: Duration,
-    completion: Option<tokio::sync::oneshot::Sender<()>>,
+    completion: Option<tokio::sync::oneshot::Sender<crate::media_pool::RelayIngressObservation>>,
     upstream_pulls: Option<Arc<std::sync::atomic::AtomicUsize>>,
     relayed_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     max_body_bytes: Option<u64>,
+    #[cfg(target_os = "linux")] protection: Option<Arc<crate::admission::ProtectedPlaybackLane>>,
 ) -> Result<Response<Body>, PeerTransportError> {
     if max_body_bytes.is_some_and(|limit| {
         response
@@ -5036,7 +6413,6 @@ fn relay_response_with_limits_observed(
             builder = builder.header(name, value.as_bytes());
         }
     }
-    let mut upstream = Box::pin(response.bytes_stream());
     let (sender, receiver) =
         tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(RELAY_BODY_CHANNEL_CAPACITY);
     let terminal = RelayBodyTerminal::new();
@@ -5047,9 +6423,32 @@ fn relay_response_with_limits_observed(
     // `closed()`/a failed send so abandoning the public body cancels the peer.
     let body_deadline = tokio::time::Instant::now() + max_lifetime;
     let pump_terminal = terminal.clone();
+    let lifetime = crate::http::stream::RelayLifetime::new(
+        crate::http::retain_relay_restart_admission(),
+        #[cfg(target_os = "linux")]
+        protection,
+    );
+    // Field order also keeps the original admission until the response
+    // drops if this task is cancelled before its first poll.
+    let original = (response, lifetime.clone());
     tokio::spawn(async move {
-        let _completion = RelayPumpCompletion(completion);
+        use crate::media_pool::RelayIngressLeg::{DownstreamQueue, UpstreamBody};
+
+        let mut completion = RelayPumpCompletion {
+            sender: completion,
+            observed: crate::media_pool::RelayIngressObservation::default(),
+        };
+        let (response, _lifetime) = original;
+        // The local upstream reader is destroyed before this token. The peer
+        // has its own independent response and native read lifetime.
+        let mut upstream = Box::pin(response.bytes_stream());
         let fail = |kind, message: String| pump_terminal.fail(kind, message);
+        let fail_lifetime = || {
+            fail(
+                io::ErrorKind::TimedOut,
+                "relayed media response exceeded its post-header total lifetime".to_owned(),
+            );
+        };
         let mut body_bytes = 0_u64;
         loop {
             // Reserve bounded downstream capacity before asking reqwest for
@@ -5058,50 +6457,67 @@ fn relay_response_with_limits_observed(
             // a blocked send future beyond the advertised queue capacity.
             let reserve_deadline =
                 (tokio::time::Instant::now() + no_progress_timeout).min(body_deadline);
-            let permit = tokio::select! {
+            let mut wait = RelayPumpWait::default();
+            let reserve = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(body_deadline) => {
-                    fail(
-                        io::ErrorKind::TimedOut,
-                        "relayed media response exceeded its post-header total lifetime".to_owned(),
-                    );
+                _ = tokio::time::sleep_until(body_deadline) => RelayPumpStep::Lifetime,
+                _ = tokio::time::sleep_until(reserve_deadline) => RelayPumpStep::NoProgress,
+                // A cooperative yield with free space is not queue backpressure.
+                permit = wait.poll(sender.reserve(), || sender.capacity() == 0) => RelayPumpStep::Ready(permit),
+            };
+            completion.record_wait(
+                DownstreamQueue,
+                &wait,
+                matches!(reserve, RelayPumpStep::NoProgress),
+            );
+            let permit = match reserve {
+                RelayPumpStep::Ready(Ok(permit)) => permit,
+                RelayPumpStep::Ready(Err(_)) | RelayPumpStep::DownstreamClosed => return,
+                RelayPumpStep::Lifetime => {
+                    fail_lifetime();
                     return;
                 }
-                _ = tokio::time::sleep_until(reserve_deadline) => {
+                RelayPumpStep::NoProgress => {
                     fail(
                         io::ErrorKind::TimedOut,
                         "relayed media response exceeded its post-header downstream no-progress deadline".to_owned(),
                     );
                     return;
                 }
-                permit = sender.reserve() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => return,
-                },
             };
             let progress_deadline =
                 (tokio::time::Instant::now() + no_progress_timeout).min(body_deadline);
             if let Some(pulls) = upstream_pulls.as_ref() {
                 pulls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
+            let mut wait = RelayPumpWait::default();
             let next = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(body_deadline) => {
+                _ = tokio::time::sleep_until(body_deadline) => RelayPumpStep::Lifetime,
+                _ = sender.closed() => RelayPumpStep::DownstreamClosed,
+                _ = tokio::time::sleep_until(progress_deadline) => RelayPumpStep::NoProgress,
+                next = wait.poll(upstream.next(), || true) => RelayPumpStep::Ready(next),
+            };
+            completion.record_wait(
+                UpstreamBody,
+                &wait,
+                matches!(next, RelayPumpStep::NoProgress),
+            );
+            let next = match next {
+                RelayPumpStep::Ready(next) => next,
+                RelayPumpStep::DownstreamClosed => return,
+                RelayPumpStep::Lifetime => {
+                    fail_lifetime();
+                    return;
+                }
+                RelayPumpStep::NoProgress => {
                     fail(
                         io::ErrorKind::TimedOut,
-                        "relayed media response exceeded its post-header total lifetime".to_owned(),
+                        "relayed media response exceeded its post-header no-progress deadline"
+                            .to_owned(),
                     );
                     return;
                 }
-                _ = sender.closed() => return,
-                _ = tokio::time::sleep_until(progress_deadline) => {
-                    fail(
-                        io::ErrorKind::TimedOut,
-                        "relayed media response exceeded its post-header no-progress deadline".to_owned(),
-                    );
-                    return;
-                }
-                next = upstream.next() => next,
             };
             let bytes = match next {
                 Some(Ok(bytes)) => bytes,
@@ -5182,12 +6598,18 @@ fn relay_response_with_limits_observed(
                 });
                 return Some((Err(error), (receiver, terminal, body_deadline, true)));
             }
+            if let Ok(bytes) = &item {
+                crate::media_pool::observe_relay_http_handoff(
+                    u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                );
+            }
             Some((item, (receiver, terminal, body_deadline, false)))
         },
     );
-    builder
+    let response = builder
         .body(Body::from_stream(stream))
-        .map_err(|_| PeerTransportError::InvalidResponse)
+        .map_err(|_| PeerTransportError::InvalidResponse)?;
+    Ok(lifetime.protect(response))
 }
 
 pub(crate) fn unix_ms() -> i64 {
@@ -5431,7 +6853,9 @@ async fn run_publication_reconciliation_phase<F, Fut>(
     stream::iter(candidates)
         .for_each_concurrent(LEASE_RENEWAL_FANOUT, |lease| {
             let incarnation_id = lease.incarnation_id.clone();
-            let operation = (tokio::time::Instant::now() < deadline).then(|| reconcile(lease));
+            let operation = (tokio::time::Instant::now() < deadline
+                && !adaptive_publication_in_progress(&lease.session_id))
+            .then(|| reconcile(lease));
             async move {
                 if let Some(operation) = operation {
                     if tokio::time::timeout_at(deadline, operation).await.is_err() {
@@ -5505,7 +6929,13 @@ async fn reconcile_owned_publication_fences(
                     return;
                 }
             };
-            if route.publication_ready_at_ms == 0 || tokio::time::Instant::now() >= deadline {
+            // Recheck after the Store read. Adopt acquires its protection
+            // before committing an active route and holds it through its own
+            // publication. This pass may have started before that commit.
+            if route.publication_ready_at_ms == 0
+                || tokio::time::Instant::now() >= deadline
+                || adaptive_publication_in_progress(&route.session_id)
+            {
                 return;
             }
             let now_ms = unix_ms();
@@ -5935,7 +7365,11 @@ pub(crate) async fn lease_loop(state: AppState) {
         // observed either through its settlement guard or through the adopted
         // worker/lease seed. Freezing this set before the read let the same
         // tick misclassify a just-claimed successor as stale and End it.
-        let mut live = lease_tick_live(state.transcode.renewable_session_ids().await);
+        let mut live = lease_tick_live_after_handoff(
+            &state.transcode,
+            state.transcode.renewable_session_ids().await,
+        )
+        .await;
         let fresh_seeds = state.media_sessions.take_lease_seeds().await;
         let fresh_seed_incarnations = fresh_seeds.keys().cloned().collect::<HashSet<_>>();
         // Publication inserts the seed before dropping its settlement guard.
@@ -7548,6 +8982,7 @@ pub(crate) fn takeover_eligible_route(session_id: &str, incarnation_id: &str) ->
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -7641,11 +9076,12 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover cannot replace a session serving an EVENT playlist".to_owned());
     }
-    // Takeover is the only producer of a `Presentation::Live` recipe —
-    // `takeover_recipe_is_valid` requires that stamp and both public and
-    // worker ingress refuse it — so it was also the one path that could put a
-    // session on the retained growing-HLS engine while the switch that governs
-    // that engine was off. It consults the switch now.
+    // Takeover and a rolling incumbent's prepared successor are the only
+    // producers of a `Presentation::Live` recipe — both public and worker
+    // ingress refuse it — so they are the paths that could put a session on
+    // the retained growing-HLS engine while the switch that governs that
+    // engine was off. Each consults the switch (preparation in
+    // `rolling_successor_admitted`).
     //
     // This is a decision, and it was taken the other way first. The argument
     // for adopting anyway is that the session already exists and someone is
@@ -7688,6 +9124,16 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         // correct behaviour, so it is a skip and not a failure.
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover source revision changed".to_owned());
+    }
+    if envelope.request.subtitle_burn.is_some_and(|index| {
+        file.downloaded_subtitle(index).is_some()
+            || !file
+                .subtitle_streams
+                .iter()
+                .any(|track| track.index == index)
+    }) {
+        metric.outcome = TAKEOVER_SKIPPED;
+        return Err("takeover cannot verify the original subtitle burn track".to_owned());
     }
     let (frontier_offset_ms, restart_ms) = takeover_resume(&route, &envelope.request.kind);
     envelope.request.start_seconds = restart_ms as f64 / 1_000.0;
@@ -7751,6 +9197,7 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         media_sequence: start_number,
         discontinuity_sequence: route.discontinuity_sequence.saturating_add(1),
         owner_epoch: next_epoch,
+        predecessor_node_id: Some(route.owner_node_id.clone()),
     };
     let settlement_state = state.clone();
     tokio::spawn(async move {
@@ -7851,6 +9298,19 @@ fn lease_tick_live(renewable_session_ids: Vec<String>) -> HashSet<String> {
     live
 }
 
+/// Sample workers again after protection. If the first worker snapshot ran
+/// before attachment and the guard snapshot after its release, the published
+/// worker must be visible here. Existing takeover/replacement seeds still
+/// close their own handoffs; adaptive owners need no new retained seed map.
+async fn lease_tick_live_after_handoff(
+    manager: &TranscodeManager,
+    first_renewable: Vec<String>,
+) -> HashSet<String> {
+    let mut live = lease_tick_live(first_renewable);
+    live.extend(manager.renewable_session_ids().await);
+    live
+}
+
 fn lease_tick_active<'a>(
     routes: &'a [OwnedMediaSessionLease],
     live: &HashSet<String>,
@@ -7868,6 +9328,87 @@ fn lease_tick_active<'a>(
         // missing-from-inventory reaper does not see it either.
         .filter(|route| !drain_window_closed(route, now_ms))
         .collect()
+}
+
+/// Classify the real post-Adopt lease through the production lease tick.
+/// The attempt is paused before attachment, so no worker frontier exists yet.
+#[cfg(all(test, feature = "cluster-integration-tests", target_os = "linux"))]
+pub(crate) fn assert_adaptive_adopt_lease_transition(
+    routes: &[OwnedMediaSessionLease],
+    session_id: &str,
+    renewable: Vec<String>,
+    now_ms: i64,
+) {
+    assert!(
+        routes.iter().any(|route| route.session_id == session_id),
+        "committed owner is inventoried"
+    );
+    assert!(
+        !renewable.iter().any(|id| id == session_id),
+        "worker is not attached at the barrier"
+    );
+    let live = lease_tick_live(renewable);
+    assert!(
+        live.contains(session_id),
+        "Adopt-to-attach gap must retain durable ownership"
+    );
+    assert!(
+        !lease_tick_active(routes, &live, now_ms)
+            .iter()
+            .any(|route| route.session_id == session_id),
+        "no frontier means no renewal"
+    );
+    let stale = take_stale_settlement_candidates(
+        routes,
+        &live,
+        &mut HashSet::new(),
+        &mut HashMap::new(),
+        tokio::time::Instant::now(),
+        now_ms,
+    );
+    assert!(
+        !stale
+            .iter()
+            .any(|(route, _)| route.session_id == session_id),
+        "stale settlement must not race adaptive attachment"
+    );
+}
+
+#[cfg(all(test, feature = "cluster-integration-tests", target_os = "linux"))]
+pub(crate) async fn assert_adaptive_adopt_liveness_handoff(
+    manager: &TranscodeManager,
+    routes: &[OwnedMediaSessionLease],
+    session_id: &str,
+    stale_workers: Vec<String>,
+    now_ms: i64,
+) {
+    assert!(!stale_workers.iter().any(|id| id == session_id));
+    assert!(
+        !settlement_protected_ids().contains(session_id),
+        "original guard handed off"
+    );
+    let live = lease_tick_live_after_handoff(manager, stale_workers).await;
+    assert!(
+        live.contains(session_id),
+        "actual published worker closes the guard snapshot gap"
+    );
+    assert!(
+        lease_tick_active(routes, &live, now_ms)
+            .iter()
+            .any(|route| route.session_id == session_id),
+        "established worker is renewable"
+    );
+    let stale = take_stale_settlement_candidates(
+        routes,
+        &live,
+        &mut HashSet::new(),
+        &mut HashMap::new(),
+        tokio::time::Instant::now(),
+        now_ms,
+    );
+    assert!(!stale
+        .iter()
+        .any(|(route, _)| route.session_id == session_id));
 }
 
 /// Whether this owned route is draining and its deadline has passed.

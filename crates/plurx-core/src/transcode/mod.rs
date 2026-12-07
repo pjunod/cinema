@@ -16,7 +16,10 @@ mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;
 mod dolby;
+pub mod dv_ext_blocks;
 pub mod dv_fel_qualification;
+pub mod dv_m7_receipt;
+pub mod dv_m7_scoring;
 pub mod dv_processing;
 pub mod dv_refit;
 pub mod dv_refit_serve;
@@ -24,6 +27,7 @@ pub mod dv_refit_title;
 pub mod dvconvert;
 mod encoder;
 mod enhancement_rate;
+pub mod hdr10plus_scan;
 pub mod health;
 pub mod hevc_census;
 mod hevc_scan;
@@ -32,9 +36,12 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
 pub mod split_master;
+pub mod truehd;
 mod vod;
 mod vod_copy_layout;
+pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;
 pub use decode::{
@@ -67,8 +74,9 @@ pub use encoder::{
     RECONSTRUCTED_P81_RECIPE,
 };
 pub use enhancement_rate::{
-    enhancement_source_budget, enhancement_stream_rate, validate_encoded_enhancement_envelope,
-    EnhancementRateEnvelope, EnhancementRateLimits, EnhancementRateProvenance,
+    enhancement_source_budget, enhancement_stream_rate, source_hevc_level_idc,
+    validate_encoded_enhancement_envelope, EnhancementRateEnvelope, EnhancementRateLimits,
+    EnhancementRateProvenance,
 };
 pub use macos::{
     MacosProcessingAvailability, MacosProcessingContext, MacosProcessingGraph,
@@ -459,7 +467,11 @@ pub fn copy_mp4_video_timescale(probe_json: Option<&str>) -> Option<u32> {
 /// from. The copy path converts those packets through Annex B so ffmpeg's
 /// `extract_extradata` filter can rebuild a complete hvcC before muxing.
 pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Option<&str>) -> bool {
-    if !matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    hevc_parameter_set_promotion(CopyVideoProbeSource::from(source), probe_json)
+}
+
+fn hevc_parameter_set_promotion(source: CopyVideoProbeSource, probe_json: Option<&str>) -> bool {
+    if !source.is_hevc {
         return false;
     }
     let Ok(probe) = serde_json::from_str::<serde_json::Value>(probe_json.unwrap_or_default())
@@ -487,6 +499,44 @@ pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Opt
         == Some(23)
 }
 
+/// Scanner fields needed to resolve stored copy-video probe facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeSource {
+    pub is_hevc: bool,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+impl From<&MediaFile> for CopyVideoProbeSource {
+    fn from(source: &MediaFile) -> Self {
+        Self {
+            is_hevc: matches!(source.video_codec.as_deref(), Some("hevc" | "h265")),
+            size: source.size,
+            mtime: source.mtime,
+        }
+    }
+}
+
+/// Probe-derived fields of the copy-video recipe, independent of node policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeFacts {
+    pub promotes_parameter_sets: bool,
+    pub retains_parameter_sets: bool,
+    pub packet_clock_timescale: Option<u32>,
+}
+
+impl CopyVideoProbeFacts {
+    pub fn from_probe(source: CopyVideoProbeSource, probe_json: Option<&str>) -> Self {
+        Self {
+            promotes_parameter_sets: hevc_parameter_set_promotion(source, probe_json),
+            retains_parameter_sets: hevc_census::in_band_parameter_sets_vary_for(
+                source, probe_json,
+            ),
+            packet_clock_timescale: copy_mp4_video_timescale(probe_json),
+        }
+    }
+}
+
 /// Facts that determine the copied video byte stream.
 ///
 /// Keeping this as one value prevents the index, production segmenter, and
@@ -498,6 +548,7 @@ pub struct CopyVideoOptions {
     promote_hevc_parameter_sets: bool,
     dv_convert: bool,
     dv_refit_digest: Option<[u8; 32]>,
+    hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
     packet_clock_timescale: Option<u32>,
 }
@@ -510,6 +561,7 @@ impl CopyVideoOptions {
             promote_hevc_parameter_sets: false,
             dv_convert: false,
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
             packet_clock_timescale: None,
         }
@@ -587,6 +639,7 @@ impl CopyVideoOptions {
         }
         if convert {
             self.preserve_dolby_vision = true;
+            self.hdr10plus_generated_digest = None;
         }
         self
     }
@@ -606,6 +659,25 @@ impl CopyVideoOptions {
         self.dv_refit_digest
     }
 
+    /// Write the per-shot HDR10+ a Dolby Vision title's scan generated
+    /// (`store::hdr10plus_generated`) into a stripped copy's samples, for a
+    /// display with no known peak. Only a stripping copy takes it: one that
+    /// keeps or converts the RPUs is Dolby Vision, not HDR10. Like the refit
+    /// digest it is an output-affecting fact, so it reaches the index
+    /// identity and gives the carrying copy its own index.
+    pub const fn with_hdr10plus_generated(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.hdr10plus_generated_digest = if self.preserve_dolby_vision || self.dv_convert {
+            None
+        } else {
+            digest
+        };
+        self
+    }
+
+    pub const fn hdr10plus_generated(self) -> Option<[u8; 32]> {
+        self.hdr10plus_generated_digest
+    }
+
     pub fn from_probe(
         source: &MediaFile,
         probe_json: Option<&str>,
@@ -613,11 +685,13 @@ impl CopyVideoOptions {
         preserve_dolby_vision: bool,
     ) -> Self {
         Self::new(have_dovi_bsf, preserve_dolby_vision)
-            .with_parameter_set_promotion(hevc_parameter_set_promotion_required(source, probe_json))
-            .with_parameter_set_retention(hevc_census::in_band_parameter_sets_vary(
-                source, probe_json,
-            ))
-            .with_packet_clock_timescale(copy_mp4_video_timescale(probe_json))
+            .with_probe_facts(CopyVideoProbeFacts::from_probe(source.into(), probe_json))
+    }
+
+    pub const fn with_probe_facts(self, facts: CopyVideoProbeFacts) -> Self {
+        self.with_parameter_set_promotion(facts.promotes_parameter_sets)
+            .with_parameter_set_retention(facts.retains_parameter_sets)
+            .with_packet_clock_timescale(facts.packet_clock_timescale)
     }
 
     pub const fn promotes_parameter_sets(self) -> bool {
@@ -832,8 +906,51 @@ pub enum ToneMap {
 pub struct SubtitleBurn {
     /// 0-based index among the file's subtitle streams.
     pub subtitle_index: i64,
-    /// Whether the sub is a bitmap format (PGS/VobSub) → overlay, vs text.
+    /// Whether the sub is a bitmap format (PGS/VobSub/DVB) → overlay, vs text.
     pub bitmap: bool,
+}
+
+/// A burn was asked for a subtitle no filter graph can draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeliverableSubtitle {
+    /// The scanned codec name, for the refusal's message.
+    pub codec: String,
+}
+
+impl std::fmt::Display for UndeliverableSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the selected subtitle ({}) cannot be shown: this server has no decoder for it",
+            self.codec
+        )
+    }
+}
+
+impl SubtitleBurn {
+    /// The one way production code turns a selected track into a burn.
+    ///
+    /// The graph is chosen by the shared [`crate::tracks::SubtitleKind`]:
+    /// bitmaps (PGS included) are composited with `overlay`, text is drawn
+    /// with libass, and a codec of neither kind is refused here — once — so
+    /// no caller can build a libass filter over an image stream or a graph
+    /// over a stream nothing decodes.
+    pub fn for_codec(subtitle_index: i64, codec: &str) -> Result<Self, UndeliverableSubtitle> {
+        use crate::tracks::SubtitleKind;
+        let bitmap = match crate::tracks::subtitle_kind(codec) {
+            SubtitleKind::Pgs | SubtitleKind::Bitmap => true,
+            SubtitleKind::NativeText | SubtitleKind::Text | SubtitleKind::StyledText => false,
+            SubtitleKind::Undeliverable => {
+                return Err(UndeliverableSubtitle {
+                    codec: codec.to_owned(),
+                })
+            }
+        };
+        Ok(Self {
+            subtitle_index,
+            bitmap,
+        })
+    }
 }
 
 /// Everything needed to build a transcode command.
@@ -899,6 +1016,23 @@ pub struct TranscodeOptions {
     /// to a viewer — and on any one box the same workload computes the same
     /// budget anyway.
     pub software_threads: Option<u32>,
+}
+
+impl TranscodeOptions {
+    /// Requested capacities of path/string values retained by the options.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .subtitle_file
+            .as_ref()
+            .map_or(0, std::path::PathBuf::capacity);
+        if let Some(audio) = &self.audio {
+            bytes = bytes.checked_add(audio.requested_heap_bytes()?)?;
+        }
+        if let Some(policy) = &self.strict_dolby {
+            bytes = bytes.checked_add(policy.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
 }
 
 /// Attempt-local values consumed by the HLS command builder after semantic
@@ -1707,6 +1841,28 @@ pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecutio
     rolling_args_for_plan(plan, execution, RollingMuxer::Hls)
 }
 
+/// The rolling fMP4 re-encode recipe for a fixture title, without a resolved
+/// plan: the same builder, the same timestamps and muxer flags.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn fixture_rolling_fmp4_args(
+    source: &MediaFile,
+    encoder: Encoder,
+    options: &TranscodeOptions,
+) -> Vec<String> {
+    hls_args_inner(
+        Some(source),
+        &source.path.to_string_lossy(),
+        encoder,
+        options,
+        Pacing::unpaced(),
+        "unused",
+        Some(false),
+        None,
+        DiagnosticLogging::Legacy,
+        RollingMuxer::FragmentedMp4,
+    )
+}
+
 /// Preserve the admitted movie graph and keyframe cadence while sending whole
 /// fMP4 fragments to the rolling writer, which owns HLS publication.
 pub fn rolling_fmp4_pipe_args(
@@ -2029,7 +2185,10 @@ fn hls_args_inner(
     let encode_audio = plan.is_none_or(|plan| plan.options().input_has_audio);
     if encode_audio {
         args.push("-map".into());
-        match opts.audio_index {
+        let delivered = opts.audio.as_ref().map_or(opts.audio_index, |audio| {
+            audio.delivered_index(opts.audio_index)
+        });
+        match delivered {
             Some(i) => args.push(format!("0:a:{i}?")),
             None => args.push("0:a:0?".to_owned()),
         }
@@ -2610,7 +2769,11 @@ pub fn push_audio_delivery_args(
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
             }
-            args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            // A lossless encoder has no target rate; its bitrate is only a
+            // planning budget.
+            if !matches!(codec.as_str(), "flac" | "alac") {
+                args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            }
             if legacy_copy_conversion {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
@@ -2665,6 +2828,9 @@ fn copy_input_args_with_offset_mode(
     offset_mode: CopyAudioOffsetMode,
 ) -> Vec<String> {
     let transcode_audio = audio.map_or(transcode_audio, |audio| audio.transcodes());
+    // A delivery may carry a proven same-program companion's bytes instead
+    // of the selected stream's: map, and size, the stream it delivers.
+    let audio_index = audio.map_or(audio_index, |audio| audio.delivered_index(audio_index));
     let source_path = source.path.to_string_lossy().into_owned();
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
 
@@ -3016,6 +3182,10 @@ pub fn copy_mp4_carries_audio_codec(codec: &str) -> bool {
     !matches!(codec.to_ascii_lowercase().as_str(), "truehd" | "mlp")
 }
 
+fn truehd_copy(audio: Option<&crate::playback::audio::AudioDelivery>) -> bool {
+    audio.and_then(crate::playback::audio::AudioDelivery::muxed_fmp4_copy_codec) == Some("truehd")
+}
+
 pub fn copy_pipe_args(
     source: &MediaFile,
     start_seconds: f64,
@@ -3072,6 +3242,9 @@ pub fn copy_pipe_args_with_audio_delivery(
         video,
         audio,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output(&mut args, "pipe:1");
     args
 }
@@ -3225,6 +3398,9 @@ fn copy_pipe_args_with_index_measurement_timeline(
         audio,
         CopyAudioOffsetMode::SingleInputPacketTimestamps,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
@@ -3464,6 +3640,13 @@ pub fn hls_copy_args_with_audio_delivery(
         dolby_vision,
         audio,
     );
+
+    if truehd_copy(audio) {
+        args.extend([
+            "-hls_segment_options".to_owned(),
+            "strict=experimental".to_owned(),
+        ]);
+    }
 
     // fMP4 HLS. Segments split at existing keyframes (copy can't force them), so
     // a normally-GOP'd source segments cleanly; the init segment is `init.mp4`.

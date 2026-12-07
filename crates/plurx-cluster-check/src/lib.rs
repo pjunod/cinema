@@ -5375,12 +5375,17 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     let root = tempfile::tempdir().context("degraded four-voter leave data root")?;
     let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 4).await?;
 
-    cluster.request(1, Request::Bootstrap).await?.require_ok()?;
+    cluster
+        .request(1, Request::Bootstrap)
+        .await?
+        .require_ok()
+        .context("bootstrap the four-voter leave fixture")?;
     for node_id in 2..=4 {
         cluster
             .request(node_id, Request::Open)
             .await?
-            .require_ok()?;
+            .require_ok()
+            .with_context(|| format!("open voter {node_id} for the degraded leave"))?;
     }
     cluster.wait_for_voters(&[1, 2, 3, 4]).await?;
 
@@ -5397,28 +5402,11 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .request(departed, Request::LeaveVoter)
         .await?
-        .require_ok()?;
-    cluster
-        .request(
-            departed,
-            Request::HeartbeatPreservesTombstone {
-                node_id: harness_node_identity(departed),
-            },
-        )
-        .await?
-        .require_ok()?;
-    require_membership_error(
-        cluster
-            .request(
-                departed,
-                Request::ClaimArtworkRepair {
-                    item_id: 9_004,
-                    lease_ms: 100,
-                },
-            )
-            .await?,
-        "local_node_not_active",
-    )?;
+        .require_ok()
+        .context("commit the degraded leader's self-leave")?;
+
+    // The leave commits before the surviving quorum elects. Wait for the
+    // new leader before forcing a subsequent heartbeat from the removed node.
     cluster.wait_for_voters(&remaining).await?;
 
     let live_survivors = remaining
@@ -5440,6 +5428,28 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .wait_for_membership_roster(observer, &remaining, successor)
         .await?;
+    cluster
+        .request(
+            departed,
+            Request::HeartbeatPreservesTombstone {
+                node_id: harness_node_identity(departed),
+            },
+        )
+        .await?
+        .require_ok()
+        .context("confirm the removed leader's heartbeat preserves its tombstone")?;
+    require_membership_error(
+        cluster
+            .request(
+                departed,
+                Request::ClaimArtworkRepair {
+                    item_id: 9_004,
+                    lease_ms: 100,
+                },
+            )
+            .await?,
+        "local_node_not_active",
+    )?;
     cluster.shutdown_all().await?;
     Ok(())
 }
@@ -8931,6 +8941,10 @@ pub enum Response {
     },
     ProcessResources {
         resources: ProcessResourceCount,
+        /// The Raft stream ledger read with `resources`, for pairing.
+        raft_connections: Vec<hiqlite::RaftConnectionCount>,
+        /// The database Raft leader this node saw when it sampled.
+        raft_leader: Option<u64>,
     },
     ArtworkFenceApply {
         setting: bool,
@@ -10967,6 +10981,7 @@ async fn handle_request(
                 audio_offset_ms: 0,
                 subtitle_index: None,
                 subtitle_language: None,
+                subtitle_cache_identity: None,
                 subtitle_mode: "none".to_owned(),
                 estimated_bytes: 700,
                 reserved_bytes: 900,
@@ -11530,9 +11545,15 @@ async fn handle_request(
         Request::RecoveryStatus => Ok(Response::RecoveryStatus {
             status: transport_recovery::recovery_runtime_status(client).await?,
         }),
-        Request::ProcessResources => Ok(Response::ProcessResources {
-            resources: transport_recovery::process_resources(client)?,
-        }),
+        Request::ProcessResources => {
+            let (resources, raft_connections, raft_leader) =
+                transport_recovery::process_resources(client).await?;
+            Ok(Response::ProcessResources {
+                resources,
+                raft_connections,
+                raft_leader,
+            })
+        }
         Request::ForceCompaction {
             ref phase,
             ref background,
@@ -12734,6 +12755,7 @@ async fn seed_offline_removal_work(
             audio_offset_ms: 0,
             subtitle_index: None,
             subtitle_language: None,
+            subtitle_cache_identity: None,
             subtitle_mode: "none".to_owned(),
             estimated_bytes: 700,
             reserved_bytes: 900,
@@ -12886,6 +12908,7 @@ async fn seed_offline_work_during_removal(
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 700,
         reserved_bytes: 900,
@@ -13503,6 +13526,7 @@ async fn exercise(store: &HiqliteAuthStore, ordinal: u64) -> Result<()> {
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 700,
         reserved_bytes: 900,

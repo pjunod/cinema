@@ -50,6 +50,7 @@ pub(crate) struct ResolvedCopyIndex {
     pub(crate) rendition_cache_key: String,
     /// The init contract the seal published. A generation serves this index
     /// only when its own muxer init, promoted, has exactly this contract.
+    pub(crate) artifact: CopyIndexV3Artifact,
     pub(crate) init_contract_sha256: String,
 }
 
@@ -394,6 +395,7 @@ impl Consumer<'_> {
             index,
             object_version: self.object_version.clone(),
             rendition_cache_key,
+            artifact: artifact.clone(),
             init_contract_sha256: artifact.init_contract_sha256.clone(),
         }))
     }
@@ -509,6 +511,33 @@ async fn read_local(path: &Path, artifact: &CopyIndexV3Artifact) -> LocalBlob {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LocalBlob::Missing,
         Err(error) => LocalBlob::Unreadable(format!("read {}: {error}", path.display())),
     }
+}
+
+/// Reopen the exact cached index a soundtrack demand froze. A missing blob
+/// is recoverable by its normal holder path; no weaker index fits this plan.
+#[cfg(unix)]
+pub(crate) async fn read_local_soundtrack_index(
+    runtime_cache: &Path,
+    artifact: &CopyIndexV3Artifact,
+) -> Result<FragmentIndex, String> {
+    artifact.validate().map_err(|error| error.to_string())?;
+    let root = crate::copy_analysis::v3_root(runtime_cache);
+    let path = crate::copy_analysis::v3_blob_path(&root, &artifact.blob_sha256)
+        .ok_or("invalid soundtrack video index digest")?;
+    let _pin = crate::playback_cache::pin(&path).map_err(|error| error.to_string())?;
+    let parent = path.parent().ok_or("invalid soundtrack video index path")?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("invalid soundtrack video index name")?;
+    let directory = plurx_core::fs_secure::SecureDirectory::open(parent)
+        .await
+        .map_err(|error| error.to_string())?;
+    let blob = directory
+        .read_bounded_child(name, artifact.bytes as u64)
+        .await
+        .map_err(|error| error.to_string())?;
+    decode_verified(&blob, artifact)
 }
 
 /// Remove this node's copy of a variant that failed verification. The caller
@@ -783,13 +812,24 @@ async fn load_blob(
             holder,
             "copy index v3 hydrated from a peer"
         );
+        crate::cluster_features::record_peer(
+            crate::cluster_features::Feature::PeerFetch,
+            crate::cluster_features::Reason::Fetched,
+            "",
+            &holder,
+        );
         return Ok(Loaded::Blob(body));
     }
-    Ok(if possible == 0 {
-        Loaded::NoHolder
-    } else {
-        Loaded::Unavailable
-    })
+    if possible == 0 {
+        // No peer holds it: nothing was refused.
+        return Ok(Loaded::NoHolder);
+    }
+    crate::cluster_features::record(
+        crate::cluster_features::Feature::PeerFetch,
+        crate::cluster_features::Reason::Failed,
+        "no holder answered a copy index fetch with the exact blob",
+    );
+    Ok(Loaded::Unavailable)
 }
 
 #[cfg(test)]

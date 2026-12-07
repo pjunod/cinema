@@ -28,12 +28,16 @@ const SHARED_DECISION=(()=>{
       copy_range_input_limit:"This file's video is too large for the sharing host to stream as it is. Convert it to play.",
       copy_observation_skew:"The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play.",
       hevc_configuration_unsupported:"This file's HEVC video settings are ones the sharing host cannot stream as they are. Convert it to play.",
+      source_declaration_unsupported:"This file's video header describes it differently from its pictures, so the sharing host cannot stream it as it is. Convert it to play.",
       copy_target_exceeded:"This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play.",
       copy_clock_unknown:"The sharing host could not read this file's timing to stream it.",
       copy_sync_unverified:"The sharing host could not line up this file's audio and video at that position.",
       // A busy host past the decision's wait: stopped with Try again, never a
       // "still starting" surface, because nothing retries a decision itself.
       sharing_decision_busy:"The sharing host is busy. Try again shortly.",
+      // A request the viewer's server cannot verify, such as a locator from
+      // before the share changed.
+      sharing_invalid_request:"This shared playback request is no longer valid. Reopen the item and try again.",
       // A local create's retryable "not yet" codes, which B answers only to a
       // Start that sent its start clock.
       startup_timeout:"The sharing host is still preparing this stream.",

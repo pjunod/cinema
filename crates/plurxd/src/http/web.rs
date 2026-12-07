@@ -5,7 +5,7 @@
 //! non-API GET path.
 //!
 //! The app is not one file. `index.html` is a 97-line shell of markup and tags;
-//! the CSS and the JavaScript live in the one hundred one files of [`WEB_ASSETS`],
+//! the CSS and the JavaScript live in the one hundred seven files of [`WEB_ASSETS`],
 //! which is also their load order. There is no bundler and no build step —
 //! `docs/clients/WEB-SHELL-LAYOUT.md` is the map, and adding a file means a row
 //! there, a row here, and a tag in the shell, or the tests below say so.
@@ -109,14 +109,19 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("player/menus.js",                        WebAsset::BodyScript,  include_str!("../web/player/menus.js")),
     ("player/audio-sync.js",                   WebAsset::BodyScript,  include_str!("../web/player/audio-sync.js")),
     ("player/subtitle-translation.js",          WebAsset::BodyScript,  include_str!("../web/player/subtitle-translation.js")),
+    ("player/ai-subtitles.js",                 WebAsset::BodyScript, include_str!("../web/player/ai-subtitles.js")),
     ("player/subtitle-text-translation.js",      WebAsset::BodyScript,  include_str!("../web/player/subtitle-text-translation.js")),
     ("player/shared-subtitle-captions.js",       WebAsset::BodyScript,  include_str!("../web/player/shared-subtitle-captions.js")),
     ("player/stats.js",                        WebAsset::BodyScript,  include_str!("../web/player/stats.js")),
     ("player/watch-presentation.js", WebAsset::BodyScript, include_str!("../web/player/watch-presentation.js")),
     ("detail/watch-browser.js", WebAsset::BodyScript, include_str!("../web/detail/watch-browser.js")),
+    ("pages/activity-ui.js",                   WebAsset::BodyScript,  include_str!("../web/pages/activity-ui.js")),
     ("pages/activity.js",                      WebAsset::BodyScript,  include_str!("../web/pages/activity.js")),
     ("pages/analysis.js",                      WebAsset::BodyScript,  include_str!("../web/pages/analysis.js")),
     ("pages/activity-stream.js",               WebAsset::BodyScript,  include_str!("../web/pages/activity-stream.js")),
+    ("pages/activity-now.js",                  WebAsset::BodyScript,  include_str!("../web/pages/activity-now.js")),
+    ("pages/activity-work.js",                 WebAsset::BodyScript,  include_str!("../web/pages/activity-work.js")),
+    ("pages/activity-nodes.js",                WebAsset::BodyScript,  include_str!("../web/pages/activity-nodes.js")),
     ("pages/settings.js",                      WebAsset::BodyScript,  include_str!("../web/pages/settings.js")),
     ("pages/settings-panels.js",               WebAsset::BodyScript,  include_str!("../web/pages/settings-panels.js")),
     ("pages/live-tv.js",                       WebAsset::BodyScript,  include_str!("../web/pages/live-tv.js")),
@@ -137,6 +142,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("layouts/register-classic.js",            WebAsset::BodyScript,  include_str!("../web/layouts/register-classic.js")),
     ("layouts/theater.js",                     WebAsset::BodyScript,  include_str!("../web/layouts/theater.js")),
     ("layouts/meridian.js",                    WebAsset::BodyScript,  include_str!("../web/layouts/meridian.js")),
+    ("layouts/marquee.js",                     WebAsset::BodyScript,  include_str!("../web/layouts/marquee.js")),
     ("pages/reader.js",                        WebAsset::BodyScript,  include_str!("../web/pages/reader.js")),
     ("pages/library-channels-page.js",         WebAsset::BodyScript,  include_str!("../web/pages/library-channels-page.js")),
     ("pages/shared-artwork.js",                WebAsset::BodyScript,  include_str!("../web/pages/shared-artwork.js")),
@@ -1013,14 +1019,14 @@ mod tests {
 
     #[test]
     fn activity_stream_rows_render_control_and_production_facts() {
-        // The Stream cell is a state pill, a meter strip and a details
-        // disclosure, each its own painter; the sentence-joiner is gone.
+        // A stream row is a state pill, a meter strip and a details section,
+        // each its own painter; the sentence-joiner is gone.
         let body = body_source();
         for helper in [
             "function activityStreamState",
             "function activityStreamMeters",
             "function activityStreamDetails",
-            "function activityStreamCell",
+            "function activityWatchRow",
         ] {
             assert!(body.contains(helper), "missing Activity painter {helper}");
         }
@@ -1036,10 +1042,14 @@ mod tests {
         ] {
             assert!(body.contains(label), "missing Activity field {label}");
         }
-        // …and they are all one row's business, so a reader knows where to go.
+        // …and the stream painters live together, so a reader knows where to go.
         assert_eq!(
-            row_with("function activityStreamCell"),
+            row_with("function activityStreamDetails"),
             "pages/activity-stream.js"
+        );
+        assert_eq!(
+            row_with("function activityWatchRow"),
+            "pages/activity-now.js"
         );
     }
 

@@ -2,29 +2,26 @@
 set -eu
 
 image="${1:-plurx/plurxd:latest}"
+ready_timeout="${PLURX_CONTAINER_READY_TIMEOUT_SECONDS:-60}"
+case "$ready_timeout" in
+  0*|*[!0-9]*)
+    echo 'PLURX_CONTAINER_READY_TIMEOUT_SECONDS must be a positive integer' >&2
+    exit 2
+    ;;
+esac
 name="plurx-validation-$$"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/plurx-container-smoke.XXXXXX")"
-# The image deliberately runs as an unprivileged user. The host-created test
-# directory belongs to the caller, so make this one disposable directory
-# writable by the container before asking it to create its database.
-chmod 0777 "$scratch"
+data_volume=
 
 cleanup() {
-  docker rm -f "$name" >/dev/null 2>&1 || true
-  # The service correctly creates state as its unprivileged container UID,
-  # which may not match the host runner's UID. Make the disposable bind
-  # contents removable before the host deletes the scratch directory.
-  docker run --rm \
-    --user 0:0 \
-    --entrypoint /bin/sh \
-    --volume "$scratch:/scratch" \
-    "$image" \
-    -c 'chmod -R a+rwX /scratch' >/dev/null 2>&1 || true
-  case "$scratch" in
-    */plurx-container-smoke.*) rm -rf -- "$scratch" ;;
-  esac
+  docker rm -f -v "$name" >/dev/null 2>&1 || true
+  if [ -n "$data_volume" ]; then
+    docker volume rm "$data_volume" >/dev/null 2>&1 || true
+  fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 container_user="$(docker image inspect --format '{{.Config.User}}' "$image")"
 if [ "$container_user" != "plurx" ]; then
@@ -32,12 +29,20 @@ if [ "$container_user" != "plurx" ]; then
   exit 1
 fi
 
+# The daemon requires a data directory whose ancestry cannot be replaced by
+# other users. Initialize a fresh volume before starting as the image user.
+# Skip image copy-up so subsequent mounts retain the initialized mode.
+data_volume="$(docker volume create)"
+docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --mount "type=volume,src=$data_volume,dst=/var/lib/plurx,volume-nocopy" "$image" \
+  -ec 'chown plurx /var/lib/plurx && chmod 0700 /var/lib/plurx'
+
 docker create \
   --name "$name" \
   --publish 127.0.0.1:0:32400 \
   --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly \
   --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly \
-  --volume "$scratch:/var/lib/plurx" \
+  --mount "type=volume,src=$data_volume,dst=/var/lib/plurx,volume-nocopy" \
   "$image" >/dev/null
 docker start "$name" >/dev/null
 
@@ -50,16 +55,20 @@ fi
 port="${binding##*:}"
 base="http://127.0.0.1:$port"
 
-attempt=0
-until curl -fsS "$base/readyz" >/dev/null 2>&1; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -ge 60 ]; then
-    docker logs "$name" >&2 || true
-    echo "container did not become ready at $base within 60 seconds" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_ready() {
+  deadline=$(($(date +%s) + ready_timeout))
+  until curl -fsS --max-time 2 "$base/readyz" >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      docker logs "$name" >&2 || true
+      curl -sS --max-time 2 -w '(HTTP %{http_code})\n' "$base/readyz" >&2 || true
+      echo "container did not become ready $1 at $base within $ready_timeout seconds" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
+wait_ready 'on startup'
 
 # `grep -q` exits after the first match and can close the pipe while curl is
 # still writing. With `pipefail`, curl then reports error 23 even though the
@@ -84,16 +93,7 @@ if [ -z "$binding" ]; then
 fi
 port="${binding##*:}"
 base="http://127.0.0.1:$port"
-attempt=0
-until curl -fsS "$base/readyz" >/dev/null 2>&1; do
-  attempt=$((attempt + 1))
-  if [ "$attempt" -ge 60 ]; then
-    docker logs "$name" >&2 || true
-    echo "container did not become ready after stop/start" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_ready 'after stop/start'
 
 after="$(curl -fsS "$base/api/v1/server")"
 instance_after="$(printf '%s' "$after" | sed -n 's/.*"instance_id":"\([^"]*\)".*/\1/p')"

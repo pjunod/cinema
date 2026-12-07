@@ -38,6 +38,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/system.rs", "system_info", 3, false),
     // Diagnostics only; `remote_placement_ready` admits, so it stays.
     ("media_pool.rs", "diagnostics", 2, true),
+    // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
+    // display only; no admission or placement decision reads it.
+    ("cluster_features.rs", "feature_toggles", 2, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     (
@@ -54,6 +57,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/hls/start_plan.rs", "confirm_unbound_remote", 1, true),
     ("http/hls/start_plan.rs", "ingress_plan", 2, true),
     ("http/hls/start_plan.rs", "owner_plan", 2, true),
+    // A peer's catalog plans through `owner_plan` off the bounded Linux
+    // build; on it, the bounded view read matches the sender's binding.
+    ("http/hls/start_plan.rs", "peer_catalog_plan", 1, true),
     // A4 (`docs/cluster/IDLE-QUORUM-POLLERS-BUILD.md`): background loops
     // that read a switch or tunable to decide their next tick. Each is in a
     // stays file and is pinned again in `IDLE_LOOP_READS` below.
@@ -67,11 +73,6 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("state.rs", "lane_cluster_fragment_index_enabled", 1, true),
     ("state.rs", "lane_subtitle_source_queue_enabled", 1, true),
     ("state.rs", "read_preparation_lanes", 1, true),
-    // The subtitle worker's 15 s passes: whether transcription and the
-    // managed models are on, and how. Their claims and configuration
-    // writes read the Store.
-    ("subtitle_models/config.rs", "read_applied", 1, true),
-    ("subtitle_transcription.rs", "pass_settings", 1, true),
     // Live TV loops: whether this node has recording, reminder, library or
     // guide work. Each pays the Store's read and acts on it when it does.
     ("http/live_tv.rs", "guide_viewed_on", 1, true),
@@ -124,6 +125,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "http/stream.rs",
         "local_decision",
     ),
+    // Picture presents the applied playback settings in a read-only response.
+    (
+        "http/stream.rs",
+        "decision_for_file",
+        "http/stream.rs",
+        "picture_post",
+    ),
     (
         "http/stream.rs",
         "decision_for_file",
@@ -154,7 +162,15 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "http/system.rs",
         "get_settings",
     ),
-    // With `SettingsDtoSource::Authority` (pinned below).
+    // With `SettingsDtoSource::Authority` (pinned below). The capacity form
+    // (cb7bc7588) is its own transaction boundary and answers the same way:
+    // the response is the post-commit Authority snapshot, never the view.
+    (
+        "http/system.rs",
+        "settings_dto",
+        "http/system.rs",
+        "update_resource_capacity",
+    ),
     (
         "http/system.rs",
         "settings_dto",
@@ -168,22 +184,16 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "directory",
     ),
     (
+        "cluster_features.rs",
+        "feature_toggles",
+        "cluster_features.rs",
+        "local_features",
+    ),
+    (
         "http/hls/start_plan.rs",
         "confirm_unbound_remote",
         "http/hls/create.rs",
         "create_with_purpose_attempt",
-    ),
-    (
-        "subtitle_models/config.rs",
-        "read_applied",
-        "subtitle_models/mod.rs",
-        "worker_pass",
-    ),
-    (
-        "subtitle_transcription.rs",
-        "pass_settings",
-        "subtitle_transcription.rs",
-        "pass",
     ),
     (
         "http/live_tv.rs",
@@ -260,6 +270,20 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "ingress_plan",
         "http/hls/create.rs",
         "prepare_startup",
+    ),
+    // The bounded create re-plans ordinarily after a bounded refusal.
+    (
+        "http/hls/start_plan.rs",
+        "ingress_plan",
+        "http/hls/start_plan.rs",
+        "ordinary_after_bounded_refusal",
+    ),
+    // A peer's catalog answer plans at the sender's binding.
+    (
+        "http/hls/start_plan.rs",
+        "peer_catalog_plan",
+        "media_pool.rs",
+        "local_quality_catalog",
     ),
     // D3d: a peers catalog request plans at the senders binding.
     (
@@ -487,7 +511,39 @@ pub(super) fn mask(src: &str) -> String {
     String::from_utf8(out).expect("masking keeps ASCII and whole characters")
 }
 
-/// A masked source with every `#[cfg(test)]` item blanked.
+/// The next test-only attribute at or after `from`: `#[cfg(test)]`, or a
+/// `#[cfg(all(test, ...))]` conjunction, which is just as test-only. (An
+/// `any(test, ...)` can be production and is not one.) Returns where the
+/// attribute starts and where its item starts.
+fn next_test_attribute(masked: &str, from: usize) -> Option<(usize, usize)> {
+    let plain = masked[from..]
+        .find("#[cfg(test)]")
+        .map(|offset| from + offset);
+    let conjunction = masked[from..]
+        .find("#[cfg(all(test,")
+        .map(|offset| from + offset);
+    let start = match (plain, conjunction) {
+        (Some(plain), Some(conjunction)) => plain.min(conjunction),
+        (found, None) | (None, found) => found?,
+    };
+    if Some(start) == plain {
+        return Some((start, start + "#[cfg(test)]".len()));
+    }
+    // The attribute closes at the `]` that balances its opening `#[`.
+    let mut depth = 0_usize;
+    for (index, byte) in masked.bytes().enumerate().skip(start + "#[".len()) {
+        match byte {
+            b'[' => depth += 1,
+            b']' if depth == 0 => return Some((start, index + 1)),
+            b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A masked source with every test-only item blanked (see
+/// [`next_test_attribute`]).
 ///
 /// An item ends at its `;`, its braced body, or — for a struct field or a
 /// struct-literal entry — at the `,` or closing `}` that ends it; separators
@@ -496,9 +552,7 @@ pub(super) fn mask(src: &str) -> String {
 pub(super) fn production(masked: &str) -> String {
     let mut out = masked.as_bytes().to_vec();
     let mut at = 0;
-    while let Some(offset) = masked[at..].find("#[cfg(test)]") {
-        let start = at + offset;
-        let item = start + "#[cfg(test)]".len();
+    while let Some((start, item)) = next_test_attribute(masked, at) {
         let bytes = masked.as_bytes();
         let mut nesting = 0_usize;
         let mut angle = 0_usize;
@@ -831,6 +885,10 @@ const PLAN_CALLS: &[(&str, &str, &str, &str)] = &[
     ("http/internal_media_sessions.rs", "start", "restore_candidate_context_with_deadline", "plan.as_ref()"),
     ("media_pool.rs", "live_tv_worker", "remote_placement_ready", "None"),
     ("media_sessions.rs", "attempt_takeover", "restore_candidate_context_with_deadline", "None"),
+    // A processed upgrade's adoption (0c3eecc92) revalidates the planning
+    // binding its root was prepared under; it is not a create and has no plan
+    // of its own, like `processed_planning_authority` below.
+    ("transcode/adaptive_attempts/processed.rs", "validate_adopt", "validate_candidate_planning_binding", "None"),
     ("transcode/manager/candidates.rs", "restore_candidate_context_with_deadline", "restore_catalog_context_planned", "plan"),
     ("transcode/manager/candidates.rs", "restore_catalog_context", "restore_catalog_context_planned", "None"),
     ("transcode/manager/create.rs", "create_cluster_prepared_session", "create_cluster_session_with_priority", "None"),
@@ -845,6 +903,9 @@ const PLAN_CALLS: &[(&str, &str, &str, &str)] = &[
     ("transcode/manager/create.rs", "prepare_processed_upgrade_with_source", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_source_vod_encoding", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_source_vod_encoding", "refuse_unadmittable_encoding", "None"),
+    // The split copy's soundtrack is prepared independently of the video
+    // start plan. Fresh and resurrected sessions both use this child planner.
+    ("transcode/manager/create.rs", "prepare_vod_split_soundtracks", "prepare_vod_encoding_with_source", "None"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_noting", "prepare_vod_encoding_with_source", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_noting", "refuse_unadmittable_encoding", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_with_preference", "prepare_vod_encoding_noting", "None"),
@@ -1207,11 +1268,23 @@ fn the_save_response_fences_and_admission_stay_quorum_reads() {
             .count(),
         1
     );
+    // The fourth (cb7bc7588) is the legacy capacity patch: a numeric
+    // transcode limit in the general form is folded against the current
+    // Authority settings before its own write.
     assert_eq!(
         update.matches("state.store.settings_snapshot()").count(),
-        3,
-        "the save handler's three pre-mutation snapshots"
+        4,
+        "the save handler's four pre-mutation snapshots"
     );
+    let capacity = body("http/system.rs", "update_resource_capacity");
+    assert_eq!(
+        capacity
+            .matches("settings_dto(&state,SettingsDtoSource::Authority)")
+            .count(),
+        1,
+        "the capacity form answers with the one Authority snapshot"
+    );
+    assert!(!capacity.contains("SettingsDtoSource::View"));
     let dto = body("http/system.rs", "settings_dto");
     assert!(dto.contains(
         "SettingsDtoSource::Authority=>Arc::new(state.store.settings_snapshot().await?)"
@@ -1253,7 +1326,9 @@ fn the_census_masks_literals_and_skips_test_items() {
                   struct S {\n    #[cfg(test)]\n    injected: Arc<Mutex<Vec<u8>>>,\n    kept: u8,\n}\n\
                   #[cfg(test)]\nfn g(a: u8, b: u8) -> Result<(), HashMap<u8, u8>> { state.applied.setting(k); }\n\
                   impl S {\n    fn e() { state.applied.setting(k); }\n}\n\
-                  fn f() { S {\n        #[cfg(test)]\n        injected: Default::default()\n    }; state.applied.setting(k); }\n";
+                  fn f() { S {\n        #[cfg(test)]\n        injected: Default::default()\n    }; state.applied.setting(k); }\n\
+                  #[cfg(all(test, target_os = \"linux\"))]\nimpl S {\n    fn h() { state.applied.setting(k); }\n}\n\
+                  #[cfg(any(test, feature = \"fixtures\"))]\nfn i() { state.applied.setting(k); }\n";
     let text = production(&mask(source));
     let reads = view_reads(&[("x.rs".to_owned(), text)]);
     let expected: BTreeMap<(String, String), usize> = [
@@ -1262,6 +1337,8 @@ fn the_census_masks_literals_and_skips_test_items() {
         // A `#[cfg(test)]` struct field or literal entry blanks only itself.
         (("x.rs".to_owned(), "e".to_owned()), 1),
         (("x.rs".to_owned(), "f".to_owned()), 1),
+        // A `cfg(all(test, ...))` item is test-only; `any(test, ...)` is not.
+        (("x.rs".to_owned(), "i".to_owned()), 1),
     ]
     .into_iter()
     .collect();

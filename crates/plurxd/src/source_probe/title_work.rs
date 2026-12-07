@@ -1,17 +1,29 @@
 //! One owned future inside the existing source-probe scheduler. No new daemon.
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "expected title fixtures and serialized settlement checkpoints"
+)]
+mod m7_settlement_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "title_work_tests.rs"]
 mod tests;
 
 use super::{dv_title::TitleScanError, now_ms, snapshot};
-use crate::{background_jobs::ActiveBackgroundJob, dv_tools::ToolSet, state::AppState};
+use crate::{
+    background_jobs::ActiveBackgroundJob,
+    dv_tools::ToolSet,
+    state::{box_background_work, dv_title_stage, AppState},
+};
 use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::{
             CandidateCursor, CandidateQuery, ClaimJob, ClaimVerdict, EnqueueJob, EnqueueOutcome,
-            JobKind, JobPayload, JobRequest, JobSettlement,
+            JobKind, JobPayload, JobPublishOutcome, JobRequest, JobSettlement,
+            PrioritizedEnhancementJob,
         },
+        dv_m7_outcomes::M7TitleOutcome,
         dv_title_jobs::{TitleDemand, TitleMaintenanceCursor, TitleOutput},
     },
 };
@@ -19,18 +31,84 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) enum TitleDispatch {
+pub(super) enum TitleDispatch<'a> {
     Playback,
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
+    /// title like the prewarm, under maintenance's ordinary admission.
+    Prepared(i64),
+    Prioritized(&'a [PrioritizedEnhancementJob]),
     Maintenance,
+}
+
+impl TitleDispatch<'_> {
+    /// Only live viewer demand takes the companion admission class and
+    /// foreground priority. Prepared and prewarm work never does.
+    pub(super) fn viewer(self) -> bool {
+        self == Self::Playback
+    }
+}
+
+/// Whether an ordinary (non-viewer) turn may take `demand`. Live work is
+/// considered independently; an ordinary turn must not acquire its more
+/// permissive companion class or claim a retained FEL head another node owns.
+fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    !demand.playback_requested
+        && demand
+            .fel_head_target
+            .as_deref()
+            .is_none_or(|node| node == node_id)
+}
+
+/// How long this node leaves a requested title it could not start alone.
+const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Node-local walk over the cluster's Prepare requests, oldest expiry first,
+/// with a short backoff for a title this node could not start (its lane was
+/// busy, another node owns the scan, the index pass reads it next).
+#[derive(Default)]
+pub(super) struct PreparedCursor {
+    after: (i64, i64),
+    deferred: std::collections::HashMap<i64, std::time::Instant>,
+}
+
+impl PreparedCursor {
+    /// The next requested file this node has not deferred.
+    pub(super) async fn next(
+        &mut self,
+        store: &dyn plurx_core::store::Store,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let now = std::time::Instant::now();
+        self.deferred.retain(|_, until| *until > now);
+        let page = store
+            .dv_title_prepared_files(self.after, now_ms, 16)
+            .await?;
+        if page.is_empty() {
+            self.after = (0, 0);
+            return Ok(None);
+        }
+        for title in page {
+            self.after = (title.prepare_until_ms, title.revision);
+            if !self.deferred.contains_key(&title.file_id) {
+                return Ok(Some(title.file_id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn defer(&mut self, file_id: i64) {
+        self.deferred
+            .insert(file_id, std::time::Instant::now() + PREPARED_BACKOFF);
+    }
 }
 
 pub(super) struct TitleTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
-    job_id: String,
+    pub(super) job_id: String,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
     #[cfg(target_os = "linux")]
@@ -58,9 +136,10 @@ impl TitleTask {
         boot: &str,
         maintenance: &mut TitleMaintenanceCursor,
         #[cfg(target_os = "linux")] live_after: &mut i64,
-        dispatch: TitleDispatch,
+        dispatch: TitleDispatch<'_>,
     ) -> Result<Option<Self>, StoreError> {
-        let playback_only = dispatch == TitleDispatch::Playback;
+        let playback_only = dispatch.viewer();
+        let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -151,7 +230,7 @@ impl TitleTask {
         // decides first, so a pass with nothing to carry writes nothing; if
         // the carry cannot be decided, bind nothing this pass rather than
         // rotate.
-        if !playback_only {
+        if !playback_only && !prioritized {
             match state
                 .store
                 .carry_forward_dv_title_verdicts(
@@ -200,6 +279,37 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
+            // Targeted like the prewarm, without its FEL head request.
+            TitleDispatch::Prepared(file_id) => {
+                let demands = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?
+                    .into_iter()
+                    .collect();
+                (demands, None)
+            }
+            TitleDispatch::Prioritized(jobs) => {
+                let mut demands = Vec::new();
+                for job in jobs.iter().filter(|job| job.kind == JobKind::DvTitleScan) {
+                    let demand = state
+                        .store
+                        .dv_title_demand_for_file(&scanner, generation, job.file_id, now_ms())
+                        .await?;
+                    if let Some(demand) = demand.filter(|demand| {
+                        demand.scanner_digest.as_deref() == Some(scanner.as_str())
+                            && demand.scanner_generation == generation
+                            && demand
+                                .active_job_id
+                                .as_ref()
+                                .or(demand.queued_job_id.as_ref())
+                                == Some(&job.id)
+                    }) {
+                        demands.push(demand);
+                    }
+                }
+                (demands, None)
+            }
             TitleDispatch::Maintenance => {
                 let (demands, after) = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
@@ -207,9 +317,14 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
+        // Not gated on an empty page: a helper-bundle change rebuilds the
+        // title backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
-        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
+        if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
             requalify_stale_fel_titles(state, &tools, &scanner).await;
+        }
+        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
+            reopen_stale_m7_titles(state, &tools).await;
         }
         for mut demand in demands {
             if let Some(after) = after.as_deref_mut() {
@@ -225,18 +340,8 @@ impl TitleTask {
                 if !scanner_matches {
                     continue;
                 }
-            } else {
-                // Live work was considered independently above; an ordinary
-                // turn must not acquire its more permissive companion class
-                // or claim a retained FEL head assigned to another node.
-                if demand.playback_requested
-                    || demand
-                        .fel_head_target
-                        .as_deref()
-                        .is_some_and(|node| node != state.node_id)
-                {
-                    continue;
-                }
+            } else if !ordinary_turn_may_take(&demand, &state.node_id) {
+                continue;
             }
             let Some(file) = eligible_file(state, &demand, fel.as_deref()).await? else {
                 continue;
@@ -415,6 +520,11 @@ impl TitleTask {
             let Some(candidate) = state.store.background_job(&id).await? else {
                 continue;
             };
+            if prioritized
+                && candidate.state != plurx_core::store::background_jobs::JobState::Queued
+            {
+                continue;
+            }
             let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
                 state.store.as_ref(),
                 &candidate,
@@ -455,19 +565,23 @@ impl TitleTask {
             let playback_requested = demand.playback_requested;
             #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
-            let work = execute(
-                state.clone(),
-                file,
-                demand,
-                reused,
-                tools,
-                admission,
-                job,
-                active,
-                cancel.clone(),
-            );
+            // Idle admission also pays for stack slots in this branch. Keep
+            // construction of the owned job outside the admission poll frame.
+            let work = box_background_work(|| {
+                execute(
+                    state.clone(),
+                    file,
+                    demand,
+                    reused,
+                    tools,
+                    admission,
+                    job,
+                    active,
+                    cancel.clone(),
+                )
+            });
             return Ok(Some(Self {
-                work: Box::pin(work),
+                work,
                 cancel,
                 job_id: id,
                 probe_pipeline,
@@ -662,7 +776,7 @@ pub(super) async fn initialize_native_fel_backend(state: &AppState) {
 async fn fel_backend(state: &AppState, tools: &ToolSet) -> Option<String> {
     state
         .transcode
-        .fel_identity(&tools.backend_digest())
+        .fel_identity(&tools.fel_reconstruction_identity())
         .await
         .ok()
 }
@@ -723,38 +837,230 @@ async fn eligible_file(
     Ok(Some(file))
 }
 
-/// A renderer, recipe or encoder change leaves every FEL verdict measured
-/// under the old identity. While no title work waits, ask for a bounded batch
-/// of those titles again: their demand is rebound, and the title job rescans
-/// and re-qualifies them. Title demand no longer follows the renderer, so this
-/// is what keeps "a changed renderer re-qualifies every title" true; the
-/// request is throttled per title like a play's.
+/// A settled title's M7 outcome is recorded under the M7 identity (the M7
+/// sources this daemon was built from and the tools it runs) and the fitted
+/// F+ table it saw. While no title work waits, reopen a bounded batch of
+/// titles with no recorded outcome, or refused (`unsupported`) under another
+/// identity or table, each with a queued title job; the next maintenance turn
+/// runs them from their stored aggregate, without rescanning the title. The
+/// store marks each reopen so a title reopens at most once per identity and
+/// table.
+async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
+    if state.m7_experiment_dir.is_none() {
+        return;
+    }
+    let identity = super::m7_title::identity(tools);
+    match state
+        .store
+        .reopen_stale_dv_m7_titles(
+            &identity,
+            plurx_core::transcode::dv_refit::FIT_VERSION,
+            16,
+            now_ms(),
+        )
+        .await
+    {
+        Ok(titles) if !titles.is_empty() => {
+            tracing::info!(?titles, %identity, "reopened stale M7 titles for evaluation");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "listing stale M7 titles"),
+    }
+}
+
+/// A reconstruction, recipe or encoder-class change leaves every FEL verdict
+/// measured under the old identity. Once per stale-FEL interval, whatever
+/// title work waits: retire the pre-v4 verdicts, requests and v1 verdicts no
+/// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
+/// then, only while FEL re-encoding is on, ask for a bounded batch of the
+/// stale titles to be measured on their existing aggregate: no rescan. Each
+/// title is asked at most once per throttle interval on this node; a title
+/// still waiting keeps its queued job and is not listed again.
 #[cfg(target_os = "linux")]
 async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
+    const REQUESTS_PER_PASS: usize = 16;
+    retire_pre_v4_fel(state).await;
     if !state.transcode.fel_qualification_capable() {
         return;
     }
-    let identity = match state.transcode.fel_identity(&tools.backend_digest()).await {
+    let identity = match state
+        .transcode
+        .fel_identity(&tools.fel_reconstruction_identity())
+        .await
+    {
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
             return;
         }
     };
-    match state.store.dv_fel_stale_titles(&identity, 16).await {
-        Ok(titles) => {
-            for file_id in titles {
-                state
-                    .transcode
-                    .request_fel_qualification(file_id, scanner)
-                    .await;
+    match state
+        .store
+        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
+        .await
+    {
+        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
+            return;
+        }
+    }
+    let titles = match state
+        .store
+        .dv_fel_stale_titles(&identity, scanner, 128)
+        .await
+    {
+        Ok(titles) => titles,
+        Err(error) => {
+            tracing::warn!(%error, "listing FEL titles to re-qualify");
+            return;
+        }
+    };
+    let mut requested = 0;
+    for file_id in titles {
+        if requested == REQUESTS_PER_PASS {
+            break;
+        }
+        if !state.transcode.fel_requalification_due(file_id) {
+            continue;
+        }
+        match state
+            .transcode
+            .request_native_fel_measurement(
+                file_id,
+                &state.node_id,
+                tools,
+                scanner,
+                now_ms(),
+                false,
+            )
+            .await
+        {
+            Ok(true) => {
+                requested += 1;
+                tracing::info!(target: "plurxd::dv", file_id, %identity, "FEL measurement requested for a stale verdict");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
             }
         }
-        Err(error) => tracing::warn!(%error, "listing FEL titles to re-qualify"),
     }
 }
 
-/// A job may reuse only an aggregate for the revision it will claim.
+/// Drain the store's pre-v4 FEL rows a bounded page at a time. Every node
+/// runs it; the write is idempotent, so concurrent passes only shorten it.
+#[cfg(target_os = "linux")]
+async fn retire_pre_v4_fel(state: &AppState) {
+    const PAGE: u32 = 64;
+    const PAGES_PER_PASS: usize = 8;
+    for _ in 0..PAGES_PER_PASS {
+        match state.store.retire_pre_v4_dv_fel(PAGE).await {
+            Ok(0) => return,
+            Ok(retired) => {
+                tracing::info!(target: "plurxd::dv", retired, "retired pre-v4 FEL verdicts")
+            }
+            Err(error) => {
+                tracing::warn!(%error, "retiring pre-v4 FEL verdicts");
+                return;
+            }
+        }
+    }
+}
+
+/// The title's settlement after its M7 evaluation: the outcome to publish
+/// with the aggregate (`None`: M7 did not run, record nothing), or a yield
+/// that keeps the aggregate for the retry.
+fn m7_settlement(
+    aggregate: &TitleOutput,
+    evaluation: super::m7_title::Evaluation,
+    identity: &str,
+    interrupted: bool,
+    now: i64,
+) -> Result<Option<M7TitleOutcome>, JobSettlement> {
+    use super::m7_title::EvaluationError;
+    let deferred = match &evaluation {
+        Ok(_) => false,
+        Err(error @ EvaluationError::Deferred(_)) => {
+            tracing::debug!(file_id = aggregate.file_id, %error, "maintenance M7 retry pending");
+            true
+        }
+        Err(error @ (EvaluationError::Unsupported(_) | EvaluationError::Inconclusive(_))) => {
+            tracing::debug!(file_id = aggregate.file_id, %error, "maintenance M7 experiment ended");
+            false
+        }
+    };
+    let (reason, delay) = if interrupted {
+        ("title_interrupted", 5_000)
+    } else if deferred {
+        ("m7_retry_pending", 30_000)
+    } else {
+        return Ok(super::m7_title::outcome_record(&evaluation, identity));
+    };
+    Err(JobSettlement::Yield {
+        error_code: Some(reason.into()),
+        not_before_ms: now.saturating_add(delay),
+        checkpoint: Some(serde_json::json!({"fel_title_aggregate": aggregate})),
+    })
+}
+
+async fn complete_title<E, P>(
+    demand: &TitleDemand,
+    output: TitleOutput,
+    identity: &str,
+    evaluate: E,
+    interrupted: impl FnOnce() -> bool,
+    publish: impl FnOnce(TitleOutput, Option<M7TitleOutcome>) -> P,
+    retry_at: impl FnOnce() -> i64,
+) -> Result<(), JobSettlement>
+where
+    E: Future<Output = (super::m7_title::Evaluation, Option<String>)>,
+    P: Future<Output = Result<JobPublishOutcome, StoreError>>,
+{
+    // The native_fel_head waiter reopens an already-settled title only to
+    // rebuild that node's local prefix: M7 does not run, and the
+    // generation's recorded outcome stays as it was.
+    let (evaluation, observed_fit) = if demand.fel_head_target.is_some() {
+        (Ok(super::m7_title::Evaluated::Skipped), None)
+    } else {
+        evaluate.await
+    };
+    let m7 =
+        m7_settlement(&output, evaluation, identity, interrupted(), now_ms())?.map(|mut m7| {
+            m7.observed_fit_table = observed_fit;
+            m7
+        });
+    match publish(output.clone(), m7).await {
+        Ok(JobPublishOutcome::Published { .. } | JobPublishOutcome::AlreadyPublished { .. }) => {
+            Ok(())
+        }
+        Ok(JobPublishOutcome::ArtifactConflict) => Err(JobSettlement::Yield {
+            error_code: Some("m7_fit_changed".into()),
+            not_before_ms: now_ms().saturating_add(5_000),
+            checkpoint: Some(serde_json::json!({"fel_title_aggregate": output})),
+        }),
+        Ok(JobPublishOutcome::LostOwnership | JobPublishOutcome::SourceChanged) => {
+            Err(JobSettlement::Stop {
+                error_code: "title_publication_fenced".into(),
+            })
+        }
+        Err(error) => {
+            tracing::warn!(%error, "title publication unavailable");
+            Err(JobSettlement::Retry {
+                error_code: "title_publication_failed".into(),
+                not_before_ms: retry_at(),
+            })
+        }
+    }
+}
+
+/// The aggregate this title's job may settle with instead of reading the
+/// file: one stored under the generation the worker's bind left unchanged.
+/// Only a publisher bound to that generation's scanner stores one (an index
+/// pass's ride-along, or an earlier job), and a bind to another scanner
+/// rotates the generation and drops it in the same transaction — so a
+/// generation that moved, or a document read before it moved, reuses nothing.
 pub(super) fn reusable_aggregate(
     demand: &TitleDemand,
     bound_revision: i64,
@@ -780,8 +1086,19 @@ async fn execute(
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
 ) -> bool {
+    // One new Arc allocation shares this SAME moved original admission with
+    // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
+    let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
+    // Stage and elapsed for Activity, keyed by this attempt's job id and
+    // fence. Dropping it on any return (published, failed, yielded, fenced
+    // out, or unwound) removes the row, so no finished attempt reads as
+    // running.
+    let progress = job
+        .token
+        .as_ref()
+        .map(|token| state.jobs.start_title_progress(token, file.id));
     let reused = reused.or_else(|| {
         job.checkpoint
             .as_ref()
@@ -820,7 +1137,7 @@ async fn execute(
             &admission,
             &cancel,
             &shutdown,
-            None,
+            progress.as_ref(),
             &fence,
             || async {
                 source_version.is_some()
@@ -830,25 +1147,34 @@ async fn execute(
                         .ok()
                         == source_version
             },
-            super::dv_title::scan(
-                &file,
-                &demand.probe_json,
-                &tools,
-                state.transcode.runtime_cache_dir(),
-            ),
+            // Reported when the scan first runs: a reused aggregate or a
+            // viewer's qualification-only turn never reaches it.
+            async {
+                report_stage(progress.as_ref(), dv_title_stage::SCANNING);
+                super::dv_title::scan(
+                    &file,
+                    &demand.probe_json,
+                    &tools,
+                    state.transcode.runtime_cache_dir(),
+                )
+                .await
+            },
         ),
         #[cfg(target_os = "linux")]
-        qualify_owned(
-            &state,
-            &file,
-            &demand,
-            &tools,
-            &admission,
-            &cancel,
-            &shutdown,
-            &fence,
-            &source_version,
-        ),
+        box_background_work(|| {
+            qualify_owned(
+                &state,
+                &file,
+                &demand,
+                &tools,
+                &admission,
+                &cancel,
+                &shutdown,
+                &fence,
+                &source_version,
+                progress.as_ref(),
+            )
+        }),
         #[cfg(not(target_os = "linux"))]
         std::future::ready(()),
     )
@@ -917,7 +1243,10 @@ async fn execute(
                 #[cfg(target_os = "linux")]
                 let pending_here = match (
                     state.store.get_file_probe_json(file.id).await,
-                    state.transcode.fel_identity(&tools.backend_digest()).await,
+                    state
+                        .transcode
+                        .fel_identity(&tools.fel_reconstruction_identity())
+                        .await,
                 ) {
                     (Ok(Some(document)), Ok(backend)) => {
                         plurx_core::transcode::dv_fel_qualification::pending_recipes(
@@ -937,27 +1266,38 @@ async fn execute(
                         checkpoint: Some(serde_json::json!({"fel_title_aggregate":output})),
                     })
                 } else {
-                    match fence.publish_dv_title(output).await {
-                        Ok(true) => {
-                            published = true;
-                            None
-                        }
-                        Ok(false) => Some(JobSettlement::Stop {
-                            error_code: "title_publication_fenced".into(),
-                        }),
-                        Err(error) => {
-                            tracing::warn!(%error,"title publication unavailable");
-                            Some(JobSettlement::Retry {
-                                error_code: "title_publication_failed".into(),
-                                not_before_ms: now_ms().saturating_add(
-                                    crate::background_jobs::retry_delay_ms(
-                                        &job.id,
-                                        job.failed_attempts,
-                                    ),
-                                ),
-                            })
-                        }
-                    }
+                    let context = super::m7_comparison::TitleContext {
+                        state: &state,
+                        file: &file,
+                        demand: &demand,
+                        tools: &tools,
+                        admission: &admission,
+                        fence: &fence,
+                        cancel: &cancel,
+                        shutdown: &shutdown,
+                        progress: progress.as_ref(),
+                    };
+                    let identity = super::m7_title::identity(&tools);
+                    let outcome = complete_title(
+                        &demand,
+                        output,
+                        &identity,
+                        super::m7_title::evaluate(&context, &stats),
+                        || cancel.is_cancelled() || shutdown.is_cancelled(),
+                        |output, m7| {
+                            report_stage(progress.as_ref(), dv_title_stage::PUBLISHING);
+                            fence.publish_dv_title(output, m7)
+                        },
+                        || {
+                            now_ms().saturating_add(crate::background_jobs::retry_delay_ms(
+                                &job.id,
+                                job.failed_attempts,
+                            ))
+                        },
+                    )
+                    .await;
+                    published = outcome.is_ok();
+                    outcome.err()
                 }
             }
             Ok(TitleAcquisition::QualificationOnly(_)) => {
@@ -990,11 +1330,12 @@ async fn qualify_owned(
     file: &plurx_core::domain::MediaFile,
     demand: &TitleDemand,
     tools: &ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) {
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
@@ -1002,7 +1343,7 @@ async fn qualify_owned(
         admission,
         &qualification,
         shutdown,
-        None,
+        progress,
         fence,
         || async {
             source_version.is_some()
@@ -1026,6 +1367,7 @@ async fn qualify_owned(
                         .first()
                         .map(String::as_str)
                         .unwrap_or(""),
+                    progress,
                 )
                 .await
             } else {
@@ -1045,17 +1387,25 @@ async fn qualify_owned(
                     admission,
                     &qualification,
                     recipe,
+                    progress,
                 )
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
-                        let prepared = Box::pin(state.transcode.prepare_native_fel_head(
-                            file,
-                            version,
-                            Arc::new(tools.clone()),
-                            admission,
-                            &qualification,
-                        ))
+                        // Only a head target renders; every other title
+                        // returns at once.
+                        if state.transcode.native_fel_head_target_file() == Some(file.id) {
+                            report_stage(progress, dv_title_stage::PREPARING_PLAYBACK);
+                        }
+                        let prepared = box_background_work(|| {
+                            state.transcode.prepare_native_fel_head(
+                                file,
+                                version,
+                                Arc::new(tools.clone()),
+                                admission,
+                                &qualification,
+                            )
+                        })
                         .await;
                         if let Err(reason) = prepared {
                             tracing::debug!(target: "plurxd::dv", file_id = file.id, %reason,
@@ -1080,6 +1430,13 @@ async fn qualify_owned(
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
         }
+    }
+}
+
+/// Report a phase boundary of the running title attempt, when it has a row.
+pub(super) fn report_stage(progress: Option<&crate::state::AnalysisProgressGuard>, stage: &str) {
+    if let Some(progress) = progress {
+        progress.stage(stage);
     }
 }
 

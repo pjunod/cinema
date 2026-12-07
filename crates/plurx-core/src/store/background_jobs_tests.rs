@@ -55,6 +55,190 @@ async fn claimed(store: &SqliteStore, request: ClaimJob) -> BackgroundJob {
 }
 
 #[tokio::test]
+async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
+    let dir = tempfile::tempdir().expect("owned database directory");
+    let path = dir.path().join("jobs.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(path).expect("fixture connection");
+    db.execute_batch(
+        "INSERT INTO libraries (id,name,kind,paths) VALUES (1,'films','movies','[]');
+         INSERT INTO items (id,library_id,kind,title,sort_title) VALUES (1,1,'movie','film','film');
+         INSERT INTO files (id,item_id,path,size,mtime) VALUES (1,1,'/film.mkv',100,1);",
+    )
+    .expect("catalogue fixture");
+
+    let key = "a".repeat(64);
+    let witness = "b".repeat(64);
+    let mut request = enqueue(1000);
+    request.payload = JobPayload::SplitTrueHdPrepare {
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 1,
+        source_object_version: "object-v1".into(),
+        demand_key: key.clone(),
+        target_node_id: "node-a".into(),
+    };
+    request.request.target_node_id = Some("node-a".into());
+    request.dedupe_key = split_truehd_job_key(&key, "node-a");
+    let id = request.id.clone();
+    store.enqueue_job(request).await.expect("enqueue");
+    let mut admission = claim(&id, 0, 1001);
+    admission.kind = JobKind::SplitTrueHdPrepare;
+    let token = claimed(&store, admission).await.token.expect("owned job");
+
+    assert!(!store
+        .publish_split_truehd(&token, "object-v2", &key, &witness, 1002)
+        .await
+        .expect("unrelated source must be refused"));
+    let mut stale = token.clone();
+    stale.revision += 1;
+    assert!(!store
+        .publish_split_truehd(&stale, "object-v1", &key, &witness, 1002)
+        .await
+        .expect("unrelated revision must be refused"));
+    assert!(store
+        .publish_split_truehd(&token, "object-v1", &key, &witness, 1002)
+        .await
+        .expect("exact publication"));
+    assert!(store
+        .publish_split_truehd(&token, "object-v1", &key, &witness, 1003)
+        .await
+        .expect("lost acknowledgement can be resolved"));
+    assert!(!store
+        .publish_split_truehd(&token, "object-v1", &key, &"c".repeat(64), 1003)
+        .await
+        .expect("succeeded attempt cannot change its witness"));
+    let job = store
+        .background_job(&id)
+        .await
+        .expect("job read")
+        .expect("job");
+    assert_eq!(
+        store
+            .latest_split_truehd_job(&key, "node-a")
+            .await
+            .expect("placement lookup")
+            .expect("node soundtrack")
+            .id,
+        id,
+    );
+    assert!(store
+        .latest_split_truehd_job(&key, "node-b")
+        .await
+        .expect("other placement")
+        .is_none());
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(job.result_ref, Some(format!("thd1:{key}:{witness}")));
+    let (state, result): (String, Option<String>) = db
+        .query_row(
+            "SELECT state,result_ref FROM background_job_waiters WHERE job_id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("waiter");
+    assert_eq!((state.as_str(), result), ("succeeded", job.result_ref));
+}
+
+#[tokio::test]
+async fn whole_file_subtitle_retirement_fences_legacy_jobs_and_keeps_other_work() {
+    let dir = tempfile::tempdir().expect("owned database directory");
+    let path = dir.path().join("jobs.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(path).expect("fixture connection");
+    let mut ids = Vec::new();
+    let advanced = JobPayload::SubtitleTranscribe {
+        file_id: 1,
+        audio_index: 0,
+        source_size: 100,
+        source_mtime: 1,
+        language: "en".into(),
+        model_sha256: "b".repeat(64),
+        pipeline_digest: "c".repeat(64),
+    };
+    let managed = JobPayload::SubtitleTranscribeManaged {
+        file_id: 1,
+        audio_index: 0,
+        source_size: 100,
+        source_mtime: 1,
+        language: "en".into(),
+        model_sha256: "b".repeat(64),
+        pipeline_digest: "c".repeat(64),
+        profile: super::background_jobs_transcription::ManagedProfile {
+            model_id: "base.en".into(),
+            catalog_revision: "legacy-catalog".into(),
+            adapter_contract: "legacy-adapter".into(),
+        },
+    };
+    for (n, historical) in [Some(advanced), Some(managed), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut job = enqueue(1000);
+        job.dedupe_key = format!("owned-legacy-fixture:{n}");
+        let id = job.id.clone();
+        store.enqueue_job(job).await.expect("seed candidate");
+        if n == 1 {
+            let row = store
+                .background_job(&id)
+                .await
+                .expect("read row")
+                .expect("row exists");
+            let _ = claimed(&store, claim(&id, row.revision, 1001)).await;
+        }
+        if let Some(payload) = historical {
+            let raw = serde_json::to_string(&payload).expect("historical payload");
+            let kind = serde_json::to_value(payload.kind()).expect("historical job kind");
+            let kind = kind.as_str().expect("string job kind");
+            db.execute(
+                "UPDATE background_jobs SET kind=?1,payload_json=?2 WHERE id=?3",
+                rusqlite::params![kind, raw, id],
+            )
+            .expect("install historical job schema");
+        }
+        ids.push(id);
+    }
+    assert!(store
+        .supersede_whole_file_subtitle_jobs(1002)
+        .await
+        .expect("retire"));
+    for (id, expected) in
+        ids.iter()
+            .zip([JobState::Cancelled, JobState::Cancelling, JobState::Queued])
+    {
+        let row = store
+            .background_job(id)
+            .await
+            .expect("read row")
+            .expect("row exists");
+        assert_eq!(row.state, expected);
+        if expected != JobState::Queued {
+            assert_eq!(row.last_error_code.as_deref(), Some("superseded"));
+        }
+        if expected == JobState::Cancelling {
+            assert!(
+                row.token.is_some(),
+                "physical reader retains its cleanup fence"
+            );
+        }
+    }
+    assert!(!store
+        .supersede_whole_file_subtitle_jobs(1003)
+        .await
+        .expect("repeat"));
+    store
+        .maintain_translation_cache(1004)
+        .await
+        .expect("ordinary cache maintenance");
+    let running = store
+        .background_job(&ids[1])
+        .await
+        .expect("read retained job")
+        .expect("job");
+    assert_eq!(running.state, JobState::Cancelling);
+    assert!(running.token.is_some());
+}
+
+#[tokio::test]
 async fn completed_job_with_unreleased_reader_keeps_origin_and_raises_recovery_gauge() {
     use super::MetricsStore;
     let dir = tempfile::tempdir().expect("directory");
@@ -2699,6 +2883,12 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
     let receipt = q::FelRecipeVerdict {
         request: recipe.clone(),
         verdict: q::FelVerdict::unmeasurable(recipe.identity.clone(), 100, 1, 120_001),
+        encoder: Some(q::EncoderClass {
+            family: "Vaapi".into(),
+            gpu: "0x1002:0x15bf".into(),
+            driver: "Mesa 26.0".into(),
+            ffmpeg: "FFmpeg 8.0".into(),
+        }),
     };
     let racing = ConsumeBeforeRead {
         store: &store,
@@ -2710,4 +2900,109 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
             .await
             .expect("worker finished before observation")
     );
+}
+
+/// Retirement keeps only v4 FEL state on Profile 7 FEL titles: requests below
+/// recipe v4, verdict rows with no encoder class, the v1 verdict and any
+/// entry that is not a JSON object go, and only a title that held a verdict
+/// keeps a variants object. Other titles are never rewritten.
+#[tokio::test]
+async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
+    use crate::{
+        domain::{DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult},
+        store::{LibraryStore, MediaStore},
+    };
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("jobs.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(path).expect("fixture connection");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "pre-v4".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/media".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let mut files = Vec::new();
+    for (name, profile) in [
+        ("requests", 7),
+        ("verdicts", 7),
+        ("clean", 7),
+        ("profile8", 8),
+    ] {
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: name.into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file = store
+            .upsert_file(
+                item,
+                &format!("/media/{name}.mkv"),
+                100,
+                1,
+                &ProbeResult {
+                    video_codec: Some("hevc".into()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(profile),
+                        rpu_present: Some(true),
+                        el_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source");
+        files.push(file);
+    }
+    let documents = [
+        r#"{"plurx_dv_fel_requests_v3":{"old":{"recipe_version":0},"new":{"recipe_version":4},"junk":"x"}}"#,
+        r#"{"plurx_dv_fel_v1":{"admitted":true},"plurx_dv_fel_variants_v3":{"pre":{"request":{}},"v4":{"encoder":{}},"junk":"y"}}"#,
+        r#"{"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
+        r#"{"plurx_dv_fel_v1":{"admitted":true}}"#,
+    ];
+    for (file, document) in files.iter().zip(documents) {
+        db.execute(
+            "UPDATE files SET probe_json=?1 WHERE id=?2",
+            rusqlite::params![document, file],
+        )
+        .expect("probe fixture");
+    }
+    assert!(store.retire_pre_v4_dv_fel(0).await.is_err());
+    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("retire"), 2);
+    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("drained"), 0);
+    let document = |file: i64| -> serde_json::Value {
+        let text: String = db
+            .query_row("SELECT probe_json FROM files WHERE id=?1", [file], |row| {
+                row.get(0)
+            })
+            .expect("probe");
+        serde_json::from_str(&text).expect("json")
+    };
+    assert_eq!(
+        document(files[0]),
+        serde_json::json!({"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}),
+        "a title with only requests gains no once-qualified mark"
+    );
+    assert_eq!(
+        document(files[1]),
+        serde_json::json!({"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}})
+    );
+    for (file, original) in [(files[2], documents[2]), (files[3], documents[3])] {
+        assert_eq!(
+            document(file),
+            serde_json::from_str::<serde_json::Value>(original).expect("original")
+        );
+    }
 }

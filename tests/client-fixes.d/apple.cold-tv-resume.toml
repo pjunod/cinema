@@ -1,0 +1,39 @@
+[[fixes]]
+id = "apple.home-resume-capability-snapshot"
+commits = ["7b4a18531257f80eab590cca640cb41aeb13c242"]
+source = "clients/apple/Sources/TvHomeLayout.swift"
+source_anchor = "func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?)"
+test = "clients/apple/Tests/TvHomeLayoutTests.swift"
+test_anchor = "func testTheaterPlayStartCancelsTheFeaturePreparation()"
+
+[[fixes]]
+id = "apple.resume-first-frame"
+commits = ["91e704be718f48e40df967e9c940ee5217f83494"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func startupVideoFrameMatches(positionMs: Int, clockMs: Int, destinationMs: Int)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testSavedStartupFrameRetiresBlockingAtStationaryClock()"
+
+[[fixes]]
+id = "apple.resume-retry-capability-snapshot"
+commits = ["5bb5dfb9d34b09bd168008f1ab2d1a57fa8c02cf"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "request.quality, request.capabilities)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay()"
+
+[[fixes]]
+id = "apple.resume-dolby-vision-display-switch"
+commits = ["25d7215f15b237023bc61fcfa3e47bd3f5c0dc7c"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func isExternalDisplayFailure(_ error: NSError?)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testDisplaySwitchFailureRecognizesTheExternalDisplayErrorInTheChain()"
+
+[[fixes]]
+id = "apple.resume-display-retry-ownership"
+commits = ["e744f50ba42d00126118a340a6f4e12556ce2b6d"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func recoverDolbyVisionAfterDisplaySwitch("
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testObservedDisplaySwitchRetrySeeksAndReconcilesTracksOnTheReplacement()"

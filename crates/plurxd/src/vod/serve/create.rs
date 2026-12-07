@@ -1,7 +1,40 @@
 use super::shared::AttachmentPurpose;
 use super::*;
-use crate::fragment_index_cluster::HeldSource as _;
 use crate::transcode::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
+use plurx_core::transcode::CopyVideoProbeFacts;
+
+/// In-process preparation provenance, never a native/refund capability.
+#[cfg(target_os = "linux")]
+pub(crate) struct StaticArtifactAdmissionError {
+    message: String,
+    definitely_unreserved: bool,
+    cache_grant: Option<crate::playback_cache::FiniteCacheReservation>,
+    compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
+}
+#[cfg(target_os = "linux")]
+impl StaticArtifactAdmissionError {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        String,
+        bool,
+        Option<crate::playback_cache::FiniteCacheReservation>,
+        Option<crate::vodencode::FiniteSoftwareCompatibility>,
+    ) {
+        (
+            self.message,
+            self.definitely_unreserved,
+            self.cache_grant,
+            self.compatibility,
+        )
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum EncodedCopyVideoProbe<'a> {
+    Stored(&'a str),
+    Projected(CopyVideoProbeFacts),
+}
 
 /// One request's resolved native recipe, before any rendition is attached.
 struct PreparedVodRecipe {
@@ -10,6 +43,128 @@ struct PreparedVodRecipe {
     recipe: Recipe,
     duration_ms: i64,
     incoming_logical: Option<crate::vodserve::retained_manifest::LogicalOutput>,
+}
+
+/// The prepared root credit an attachment transfers to the build of this
+/// exact recipe. Only a root admitted for this same frozen encoding counts;
+/// any other recipe is refused later as a changed preparation and never
+/// spends the root's reservation.
+fn transferred_root_credit(
+    root: Option<&crate::vodserve::PreparedRootAdmission>,
+    recipe: &Recipe,
+) -> Option<crate::vodencode::EncodePermit> {
+    let root = root?;
+    recipe
+        .encoding
+        .as_ref()
+        .is_some_and(|encoding| Arc::ptr_eq(encoding, &root.encoding))
+        .then(|| root.permit.clone())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparedAdaptiveRecipe {
+    key: String,
+    identity: SourceIdentity,
+    index: Option<FragmentIndex>,
+    recipe: Recipe,
+    duration_ms: i64,
+    /// The attempt request's own admission priority, kept for its build.
+    admission_priority: crate::admission::Priority,
+    /// The attempt request's first demand, where its producer starts.
+    start_seconds: f64,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedAdaptiveRecipe {
+    /// Actual requested capacities of the recipe held between P closure and
+    /// R admission. The M handoff partition must fit this with the original
+    /// coordinator envelope before `build_adaptive_recipe` enters native work.
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = std::mem::size_of::<Self>()
+            .checked_add(self.key.capacity())?
+            .checked_add(self.identity.argv_fingerprint.capacity())?
+            .checked_add(crate::vodserve::finite_metadata::recipe_heap_bytes(
+                &self.recipe,
+            )?)?;
+        if let Some(index) = &self.index {
+            bytes = bytes.checked_add(index.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    pub(crate) fn key_capacity(&self) -> usize {
+        self.key.capacity()
+    }
+
+    /// Serialize the locally selected route in the format all existing route
+    /// readers and recovery paths understand. This is a Store equality fact,
+    /// not an authority to acquire a source or prove physical closure.
+    pub(crate) fn selected_recipe_json(
+        &self,
+        envelope: &crate::media_sessions::RemoteStartRequest,
+    ) -> Result<String, String> {
+        let planned_source = self
+            .recipe
+            .encoding
+            .as_ref()
+            .and_then(|encoding| encoding.planning_metadata.as_ref());
+        if !envelope.is_valid()
+            || envelope.request.file_id != self.recipe.file.id
+            || envelope.source_size != self.recipe.file.size
+            || envelope.source_mtime != self.recipe.file.mtime
+            || !planned_source.is_some_and(|source| {
+                source.source_file_id().parse::<i64>() == Ok(self.recipe.file.id)
+                    && source.scanner_size() == self.recipe.file.size
+                    && source.scanner_mtime() == self.recipe.file.mtime
+                    && self.recipe.source_object_version.as_deref()
+                        == Some(source.source_object_version())
+            })
+            || !finite_software::selected_recipe(&self.recipe, false, false)
+            || rendition_key(&self.recipe, &self.identity) != self.key
+        {
+            return Err("adaptive selected route differs from its local finite recipe".into());
+        }
+        bounded_adaptive_selected_recipe(envelope)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bounded_adaptive_selected_recipe(
+    envelope: &crate::media_sessions::RemoteStartRequest,
+) -> Result<String, String> {
+    // The Store's selected-route limit is 32 KiB. Reserve and verify
+    // that one actual backing allocation before serialization; a writer
+    // error refuses an overlong route before Vec can grow past it.
+    struct BoundedRoute(Vec<u8>);
+    impl std::io::Write for BoundedRoute {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > 32 * 1024 - self.0.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "adaptive selected route exceeds Store limit",
+                ));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(32 * 1024)
+        .map_err(|_| "reserving adaptive selected route capacity")?;
+    if bytes.capacity() > 32 * 1024 {
+        return Err("adaptive selected route allocation exceeds its charged limit".into());
+    }
+    let mut writer = BoundedRoute(bytes);
+    serde_json::to_writer(&mut writer, envelope)
+        .map_err(|error| format!("serializing adaptive selected route: {error}"))?;
+    let json = String::from_utf8(writer.0).map_err(|_| "adaptive selected route is not UTF-8")?;
+    plurx_core::store::adaptive_resource_attempts::selected_recipe_digest(&json)
+        .map_err(|error| format!("adaptive selected route exceeds Store bounds: {error}"))?;
+    Ok(json)
 }
 
 /// Private publication/storage identity; the canonical recipe remains the
@@ -173,13 +328,15 @@ impl VodServe {
         .ok_or(PreparationError::Yield("retention_capacity"))?;
         let mut storage_run =
             super::preparation_storage::ConstructionOwner::new(Arc::clone(&allowance));
-        let (attachment, logical) = self
+        let (attachment, logical, _) = self
             .resolve_rendition(
                 &mut prepared,
                 file,
                 settings,
                 None,
                 Some(Arc::clone(&allowance)),
+                None,
+                false,
             )
             .await?;
         let rendition = Arc::clone(&attachment.rendition);
@@ -285,6 +442,7 @@ impl VodServe {
                 release_fence: None,
                 serving_admission: None,
                 viewer: None,
+                expected_attempt: None,
             },
         )
         .await
@@ -313,6 +471,7 @@ impl VodServe {
                 release_fence: None,
                 serving_admission: Some(serving_admission),
                 viewer: None,
+                expected_attempt: None,
             },
         )
         .await
@@ -339,6 +498,7 @@ impl VodServe {
                 release_fence: None,
                 serving_admission: Some(serving_admission),
                 viewer: Some(viewer),
+                expected_attempt: None,
             },
         )
         .await
@@ -363,6 +523,39 @@ impl VodServe {
                 release_fence: None,
                 serving_admission: None,
                 viewer: Some(viewer),
+                expected_attempt: None,
+            },
+        )
+        .await
+    }
+
+    /// Attach the already installed original adaptive attempt after its
+    /// exact Store Adopt. The selected rendition is pinned by Arc identity;
+    /// a changed key or lost owner refuses before any replacement build.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_create_adopted_attempt<'a>(
+        &self,
+        req: VodRecipeRequest<'a>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        attribution: VodAttribution<'_>,
+        session_id: String,
+        serving_admission: VodServingAdmission,
+        viewer: crate::state::PlaybackViewerDemand,
+        pending: &'a shared::PreparedAttemptRendition,
+    ) -> Result<VodStart, String> {
+        self.try_create_with_release_fence(
+            req,
+            file,
+            settings,
+            attribution,
+            session_id,
+            VodCreateFences {
+                release_fence: None,
+                serving_admission: Some(serving_admission),
+                viewer: Some(viewer),
+                expected_attempt: Some((pending.rendition(), pending.adopted_reader()?)),
             },
         )
         .await
@@ -392,6 +585,7 @@ impl VodServe {
                 release_fence: Some(release_fence),
                 serving_admission: None,
                 viewer: None,
+                expected_attempt: None,
             },
         )
         .await
@@ -450,6 +644,10 @@ impl VodServe {
     /// Resolve immutable media without attaching a public playback handle.
     /// The returned build guard protects the lookup/reader-attachment gap;
     /// callers must commit their parent-owned reader graph before dropping it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Only the parent create may capture a retained S before build; its companion, soundtrack and preparation resolves share this frame and must say they do not."
+    )]
     pub(super) async fn resolve_rendition(
         &self,
         prepared: &mut VodRecipeRequest<'_>,
@@ -457,10 +655,13 @@ impl VodServe {
         settings: &VodSettings,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         private_preparation: Option<Arc<super::copy_preparation::PreparationAllowance>>,
+        expected_attempt: Option<&Arc<Rendition>>,
+        capture_before_build: bool,
     ) -> Result<
         (
             RenditionAttachment,
             Option<crate::vodserve::retained_manifest::LogicalOutput>,
+            Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>,
         ),
         String,
     > {
@@ -470,11 +671,53 @@ impl VodServe {
             settings,
             viewer,
             private_preparation,
+            expected_attempt,
+            capture_before_build,
             AttachmentPurpose::Playback,
         )
         .await
     }
 
+    /// The rendition key a parked child will install under: the same
+    /// canonical key `resolve_rendition` derives, without building anything.
+    pub(super) async fn companion_rendition_key(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        viewer: Option<&crate::state::PlaybackViewerDemand>,
+    ) -> Result<String, String> {
+        let PreparedVodRecipe {
+            identity,
+            recipe,
+            duration_ms,
+            ..
+        } = self
+            .prepare_recipe(
+                prepared,
+                file,
+                settings,
+                viewer,
+                AttachmentPurpose::Playback,
+                None,
+            )
+            .await?;
+        #[cfg(target_os = "linux")]
+        let identity = if finite_software::selected_recipe(&recipe, false, false) {
+            recipe
+                .encoding
+                .as_ref()
+                .expect("selected finite recipe has an encoding")
+                .finite_software_identity(&recipe.file, duration_ms as f64 / 1_000.0)?
+        } else {
+            identity
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = duration_ms;
+        Ok(rendition_key(&recipe, &identity))
+    }
+
+    #[allow(clippy::too_many_arguments)] // the exact recipe, adopted attempt, retained capture and purpose
     pub(super) async fn resolve_rendition_for_purpose(
         &self,
         prepared: &mut VodRecipeRequest<'_>,
@@ -482,11 +725,14 @@ impl VodServe {
         settings: &VodSettings,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         private_preparation: Option<Arc<super::copy_preparation::PreparationAllowance>>,
+        expected_attempt: Option<&Arc<Rendition>>,
+        capture_before_build: bool,
         purpose: AttachmentPurpose,
     ) -> Result<
         (
             RenditionAttachment,
-            Option<retained_manifest::LogicalOutput>,
+            Option<crate::vodserve::retained_manifest::LogicalOutput>,
+            Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>,
         ),
         String,
     > {
@@ -498,8 +744,26 @@ impl VodServe {
             duration_ms,
             incoming_logical,
         } = self
-            .prepare_recipe(prepared, file, settings, viewer, purpose)
+            .prepare_recipe(prepared, file, settings, viewer, purpose, None)
             .await?;
+        #[cfg(target_os = "linux")]
+        let identity = if finite_software::selected_recipe(
+            &recipe,
+            private_preparation.is_some(),
+            prepared
+                .root_admission
+                .as_ref()
+                .and_then(|root| root.instance_nonce)
+                .is_some(),
+        ) {
+            recipe
+                .encoding
+                .as_ref()
+                .expect("selected finite recipe has an encoding")
+                .finite_software_identity(&recipe.file, duration_ms as f64 / 1_000.0)?
+        } else {
+            identity
+        };
         let canonical_key = rendition_key(&recipe, &identity);
         if let Some(reuse) = prepared
             .root_admission
@@ -511,7 +775,7 @@ impl VodServe {
             let rendition = Arc::clone(&reuse.rendition);
             let gate = self
                 .shared
-                .rendition_build_gate(&rendition.key)
+                .rendition_build_gate(&rendition.key)?
                 .lock_owned()
                 .await;
             let cached = self.shared.renditions.lock().await;
@@ -533,9 +797,11 @@ impl VodServe {
             return Ok((
                 RenditionAttachment {
                     rendition,
+                    initial_hardware: None,
                     _build_guard: gate,
                 },
                 incoming_logical,
+                None,
             ));
         }
         let processing_instance = prepared
@@ -561,6 +827,59 @@ impl VodServe {
                 },
             )
         };
+        if let Some(expected) = expected_attempt {
+            if expected.key != key || expected.closed.load(Acquire) {
+                return Err(
+                    "adopted adaptive rendition no longer matches its selected recipe".into(),
+                );
+            }
+            let gate = self.shared.rendition_build_gate(&key)?.lock_owned().await;
+            let cached = self.shared.renditions.lock().await;
+            if !cached
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+            {
+                return Err("adopted adaptive rendition is no longer the original owner".into());
+            }
+            drop(cached);
+            return Ok((
+                RenditionAttachment {
+                    rendition: Arc::clone(expected),
+                    initial_hardware: None,
+                    _build_guard: gate,
+                },
+                incoming_logical,
+                None,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if capture_before_build && private_preparation.is_none() && processing_instance.is_none() {
+            // Boxed: every create awaits this frame, captured or not.
+            if let Some((attachment, artifact)) = Box::pin(self.attach_captured_retained_output(
+                prepared,
+                file,
+                &key,
+                &identity,
+                &index,
+                &recipe,
+                duration_ms,
+                settings,
+                &incoming_logical,
+            ))
+            .await?
+            {
+                return Ok((attachment, incoming_logical, Some(artifact)));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = capture_before_build;
+        let finite_admission = crate::vodencode::FiniteAdmissionRequest {
+            priority: prepared.admission_priority,
+            prepared: transferred_root_credit(prepared.root_admission.as_ref(), &recipe),
+            start_seconds: prepared.request.start_seconds,
+            #[cfg(target_os = "linux")]
+            successor: None,
+        };
         let attachment = self
             .shared
             .attach_rendition_with_storage(
@@ -580,7 +899,13 @@ impl VodServe {
                             .and_then(|admission| admission.instance_allowance.clone()),
                     )
                 }),
+                if capture_before_build && processing_instance.is_none() {
+                    initial_hardware_start()
+                } else {
+                    None
+                },
                 purpose,
+                finite_admission,
             )
             .await?
             .ok_or_else(|| {
@@ -589,7 +914,386 @@ impl VodServe {
                     "the fragment index produced an empty VOD plan",
                 )
             })?;
-        Ok((attachment, incoming_logical))
+        Ok((attachment, incoming_logical, None))
+    }
+
+    /// Resolve the ordinary selected recipe without admitting any native
+    /// owner. The caller can now destroy its request/catalogue DTO before
+    /// reserving the producer role; only this exact recipe moves forward.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn resolve_adaptive_recipe(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+    ) -> Result<PreparedAdaptiveRecipe, String> {
+        self.resolve_adaptive_recipe_inner(prepared, file, settings, None)
+            .await
+    }
+
+    /// Reuse the same catalog document already compared to the fresh probe.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn resolve_adaptive_recipe_with_probe(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        stored_probe: Option<&str>,
+        copy_video: Option<CopyVideoProbeFacts>,
+    ) -> Result<PreparedAdaptiveRecipe, String> {
+        let probe = match (copy_video, stored_probe) {
+            (Some(facts), _) => EncodedCopyVideoProbe::Projected(facts),
+            (None, Some(stored)) => EncodedCopyVideoProbe::Stored(stored),
+            (None, None) => {
+                return Err(crate::transcode::vod_refusal_error(
+                    "vod_source_rescan_required",
+                    "this file has no stored probe; reanalyze it before playback",
+                ));
+            }
+        };
+        self.resolve_adaptive_recipe_inner(prepared, file, settings, Some(probe))
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn resolve_adaptive_recipe_inner(
+        &self,
+        prepared: &mut VodRecipeRequest<'_>,
+        file: &MediaFile,
+        settings: &VodSettings,
+        stored_probe: Option<EncodedCopyVideoProbe<'_>>,
+    ) -> Result<PreparedAdaptiveRecipe, String> {
+        if prepared.root_admission.is_some() {
+            return Err("adaptive finite attempt cannot borrow a predecessor root".into());
+        }
+        let PreparedVodRecipe {
+            identity: _,
+            index,
+            recipe,
+            duration_ms,
+            incoming_logical: _,
+        } = self
+            .prepare_recipe(
+                prepared,
+                file,
+                settings,
+                None,
+                AttachmentPurpose::Playback,
+                stored_probe,
+            )
+            .await?;
+        if !finite_software::selected_recipe(&recipe, false, false) {
+            return Err("adaptive attempt requires selected finite software AVC".into());
+        }
+        let identity = recipe
+            .encoding
+            .as_ref()
+            .expect("selected recipe has a frozen encoding")
+            .finite_software_identity(&recipe.file, duration_ms as f64 / 1_000.0)?;
+        let key = rendition_key(&recipe, &identity);
+        Ok(PreparedAdaptiveRecipe {
+            key,
+            identity,
+            index,
+            recipe,
+            duration_ms,
+            admission_priority: prepared.admission_priority,
+            start_seconds: prepared.request.start_seconds,
+        })
+    }
+
+    /// This second phase is entered only by the original registered attempt
+    /// task, after request-only DTOs have been released. It keeps the result
+    /// dormant until the Store's exact Adopt is known committed.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn build_adaptive_recipe(
+        &self,
+        prepared: PreparedAdaptiveRecipe,
+        settings: &VodSettings,
+        application_owner_bytes: usize,
+        continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        trial_claim: Option<&plurx_core::store::adaptive_resource_attempts::AttemptClaim>,
+    ) -> Result<shared::PreparedAttemptRendition, shared::AdaptiveBuildFailure> {
+        let PreparedAdaptiveRecipe {
+            key,
+            identity,
+            index,
+            recipe,
+            duration_ms,
+            admission_priority,
+            start_seconds,
+        } = prepared;
+        self.shared
+            .prepare_adaptive_attempt(
+                key,
+                identity,
+                index,
+                recipe,
+                duration_ms,
+                settings,
+                crate::vodencode::FiniteAdmissionRequest {
+                    priority: admission_priority,
+                    prepared: None,
+                    start_seconds,
+                    #[cfg(target_os = "linux")]
+                    successor: None,
+                },
+                application_owner_bytes,
+                continuous_entry_deadline,
+                trial_claim,
+            )
+            .await
+    }
+
+    /// Resolve the selected background artifact while the original P owner
+    /// still covers pure plan/command allocations. This phase performs no R
+    /// admission and returns no native authority.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn plan_static_artifact(
+        &self,
+        prepared: PreparedAdaptiveRecipe,
+        policy: super::background_artifact::StaticArtifactPolicy,
+        registry_owner_bytes: usize,
+        planning_handoff_limit_bytes: usize,
+        deadline: Instant,
+    ) -> Result<super::background_artifact::StaticArtifactAdmission, String> {
+        // A static artifact is background work whatever its request said;
+        // its own admission below is Background.
+        let PreparedAdaptiveRecipe {
+            key,
+            identity,
+            index,
+            recipe,
+            duration_ms,
+            admission_priority: _,
+            // A static artifact is the complete title, from entry 0.
+            start_seconds: _,
+        } = prepared;
+        if !finite_software::selected_recipe(&recipe, false, false) {
+            return Err("static artifact requires the selected software AVC recipe".into());
+        }
+        let runtime = self
+            .shared
+            .resource_runtime
+            .as_ref()
+            .ok_or("static artifact resource runtime is unavailable")?;
+        let plan = self
+            .shared
+            .stored_plan(&key, &identity, &index, &recipe, duration_ms)
+            .await?;
+        if plan.is_empty() || plan.len() > 8192 {
+            return Err("static artifact has no bounded segment plan".into());
+        }
+        let playlist = plan.playlist().into_bytes();
+        let logical = recipe
+            .retained_logical
+            .as_ref()
+            .ok_or("static artifact has no resolved delivery identity")?
+            .clone();
+        let provenance = {
+            let encoding = recipe
+                .encoding
+                .as_ref()
+                .ok_or("static artifact has no selected encoding")?;
+            super::background_artifact::StaticArtifactProvenance {
+                candidate: recipe.measured_candidate.clone(),
+                executable: encoding.executable.digest.clone(),
+                engine: encoding.engine.digest.clone(),
+                source_metadata: super::retained::manual_source_metadata(&recipe.file)
+                    .ok_or("static artifact source metadata exceeds its bounded identity")?,
+            }
+        };
+        let source_version = finite_profile::source_version(&recipe)?;
+        let workspace = retained_manifest::projected_static_manifest_workspace_bytes(
+            plan.len(),
+            playlist.capacity(),
+            logical
+                .requested_heap_bytes()
+                .ok_or("static delivery identity capacity overflow")?,
+        )
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("static manifest workspace capacity overflow")?;
+        let publication = super::background_artifact::StaticArtifactPublication::new(
+            key.clone(),
+            source_version,
+            plan.clone(),
+            playlist,
+            0,
+        )
+        .map_err(|error| format!("constructing static publication observer: {error}"))?;
+        let application_owner_bytes =
+            super::background_artifact::StaticArtifactRun::projected_application_bytes(
+                &publication,
+                &logical,
+                registry_owner_bytes,
+            )
+            .ok_or("static application owner capacity overflow")?;
+        let (_, software) =
+            plurx_core::resource_settings::admission_pair(self.shared.store.as_ref())
+                .await
+                .map_err(|error| format!("reading static software pool policy: {error}"))?;
+        let software_pool_threads = software
+            .as_deref()
+            .map(str::trim)
+            .map(str::parse::<u64>)
+            .transpose()
+            .map_err(|_| "static software pool policy is invalid")?
+            .unwrap_or_else(|| crate::admission::software_budget() as u64);
+        let epoch = runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .map_err(|error| format!("observing static artifact admission: {error:?}"))?;
+        let accounting = runtime
+            .accounting()
+            .map_err(|error| format!("reading static artifact admission: {error:?}"))?;
+        let mut capacity = accounting.capacity;
+        capacity.cpu_ns_per_second = match capacity.cpu_ns_per_second {
+            plurx_core::process::observation::Metric::Known(cpu) => {
+                plurx_core::process::observation::Metric::Known(
+                    cpu.saturating_sub(accounting.used.cpu_ns_per_second),
+                )
+            }
+            unknown => unknown,
+        };
+        let (mut request, finalized_encoder_threads) = finite_profile::compile(
+            &self.shared,
+            &key,
+            &recipe,
+            index.as_ref(),
+            &plan,
+            epoch,
+            capacity,
+            software_pool_threads,
+            // A static artifact is the complete title.
+            0.0,
+        )?;
+        request = finite_profile::with_static_manifest_file(request)?;
+        request
+            .charge_application_owner_bytes(application_owner_bytes)
+            .map_err(|error| format!("charging the static run owner: {error}"))?;
+        let mut publication = publication;
+        publication.set_epoch(epoch);
+        // Same finalized request/policy as core below, expressed once in the
+        // legacy compatibility pool for ordinary/selected mutual exclusion.
+        // This is an alias, never another physical NodeResourceRuntime role.
+        let compatibility = recipe
+            .encoding
+            .as_ref()
+            .expect("selected static encoding")
+            .admit_finite_compatibility(
+                software_pool_threads,
+                finalized_encoder_threads,
+                &crate::vodencode::FiniteAdmissionRequest {
+                    priority: crate::admission::Priority::Background,
+                    prepared: None,
+                    // A static artifact is the complete title.
+                    start_seconds: 0.0,
+                    #[cfg(target_os = "linux")]
+                    successor: None,
+                },
+                deadline,
+                None,
+            )
+            .await
+            .map_err(|error| format!("static software compatibility admission: {error}"))?;
+        let cache_grant = tokio::time::timeout_at(
+            deadline.into(),
+            crate::playback_cache::reserve_finite(
+                &self.shared.base.join(&request.rendition_id),
+                request.output.reserved_storage_bytes,
+            ),
+        )
+        .await
+        .map_err(|_| "static operator cache quota deadline elapsed".to_owned())?
+        .map_err(|error| format!("reserving static operator cache quota: {error}"))?;
+        let admission = super::background_artifact::StaticArtifactAdmission {
+            request,
+            cache_grant,
+            compatibility,
+            policy,
+            provenance,
+            workspace,
+            publication,
+            logical,
+            application_owner_bytes,
+        };
+        if admission
+            .requested_heap_bytes()
+            .is_none_or(|bytes| bytes > planning_handoff_limit_bytes)
+        {
+            return Err("static artifact plan exceeds the admitted P application partition".into());
+        }
+        Ok(admission)
+    }
+
+    /// Called in the same coordinator poll that positively closes P. There
+    /// is no await or fallible daemon allocation between core R admission and
+    /// installation of its sole original run owner in the manager registry.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admit_static_artifact(
+        &self,
+        planned: super::background_artifact::StaticArtifactAdmission,
+        deadline: Instant,
+    ) -> Result<super::background_artifact::StaticArtifactRun, StaticArtifactAdmissionError> {
+        let runtime =
+            self.shared
+                .resource_runtime
+                .as_ref()
+                .ok_or_else(|| StaticArtifactAdmissionError {
+                    message: "static artifact resource runtime is unavailable".into(),
+                    definitely_unreserved: true,
+                    cache_grant: None,
+                    compatibility: None,
+                })?;
+        let super::background_artifact::StaticArtifactAdmission {
+            request,
+            cache_grant,
+            compatibility,
+            policy,
+            provenance,
+            workspace,
+            publication,
+            logical,
+            application_owner_bytes,
+        } = planned;
+        // Core takes the original application lease before accepted R and
+        // installs its complete cleanup owner before exposing the preparation.
+        let cache_grant = crate::playback_cache::FiniteCacheReservation::enter(cache_grant);
+        let compatibility = compatibility.enter();
+        let (owner, application_lease) = match runtime.prepare_static_software_artifact(
+            request,
+            workspace,
+            application_owner_bytes,
+            deadline,
+        ) {
+            Ok(owners) => owners,
+            Err(error) => {
+                let definitely_unreserved = error.definitely_before_reservation();
+                let (cache_grant, compatibility) = if definitely_unreserved {
+                    cache_grant.known_closed();
+                    compatibility.known_retired();
+                    (None, None)
+                } else {
+                    (Some(cache_grant), Some(compatibility))
+                };
+                return Err(StaticArtifactAdmissionError {
+                    definitely_unreserved,
+                    cache_grant,
+                    compatibility,
+                    message: format!("admitting the static artifact graph: {error}"),
+                });
+            }
+        };
+        Ok(super::background_artifact::StaticArtifactRun::new(
+            owner,
+            cache_grant,
+            compatibility,
+            publication,
+            logical,
+            application_lease,
+            policy,
+            provenance,
+        ))
     }
 
     /// Select the output once for this attachment. New capture and issued
@@ -603,7 +1307,9 @@ impl VodServe {
         file: &MediaFile,
         continuous: bool,
     ) -> Result<Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>, String> {
-        Ok(match capture {
+        #[cfg(target_os = "linux")]
+        let issued_restore = matches!(&capture, RetainedOutputCapture::Restore(_));
+        let selected = match capture {
             RetainedOutputCapture::Restore(Some(ref expected)) => Some(
                 self.shared
                     .retained_artifacts
@@ -641,16 +1347,225 @@ impl VodServe {
                 } else if req.candidate_context.is_some() {
                     self.shared
                         .retained_artifacts
-                        .acquire_prepared_candidate(rendition, incoming_logical, file, req)
+                        .acquire_prepared_candidate(
+                            &rendition.retained_probe(),
+                            incoming_logical,
+                            file,
+                            req,
+                        )
                         .await
                 } else {
                     self.shared
                         .retained_artifacts
-                        .acquire_prepared_manual(rendition, incoming_logical, file)
+                        .acquire_prepared_manual(
+                            &rendition.retained_probe(),
+                            incoming_logical,
+                            file,
+                        )
                         .await
                 }
             }
-        })
+        };
+        #[cfg(target_os = "linux")]
+        let selected = self
+            .retain_current_static_policy(selected, issued_restore)
+            .await?;
+        Ok(selected)
+    }
+
+    /// An obsolete static policy withdraws the selected S before attachment.
+    #[cfg(target_os = "linux")]
+    async fn retain_current_static_policy(
+        &self,
+        selected: Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>,
+        issued_restore: bool,
+    ) -> Result<Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>, String> {
+        if let Some(artifact) = selected.as_ref() {
+            if !artifact
+                .static_policy_current(self.shared.store.as_ref())
+                .await?
+            {
+                self.shared
+                    .retained_artifacts
+                    .withdraw_static_policy(artifact);
+                if issued_restore {
+                    return Err(crate::transcode::vod_refusal_error(
+                        "retained_artifact_unavailable",
+                        "the issued static output policy is obsolete",
+                    ));
+                }
+                return Ok(None);
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Select an exposed retained S for a selected finite software recipe
+    /// BEFORE any R is admitted: a session that S can serve must not reserve,
+    /// install or start its own producer. Only a typed finite S qualifies;
+    /// no capture leaves the ordinary attach-then-capture path unchanged.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The resolved recipe, plan inputs and request capture are borrowed from one resolve frame; nothing is cloned unless an S is captured."
+    )]
+    async fn attach_captured_retained_output(
+        &self,
+        prepared: &VodRecipeRequest<'_>,
+        file: &MediaFile,
+        key: &str,
+        identity: &SourceIdentity,
+        index: &Option<FragmentIndex>,
+        recipe: &Recipe,
+        duration_ms: i64,
+        settings: &VodSettings,
+        incoming_logical: &Option<crate::vodserve::retained_manifest::LogicalOutput>,
+    ) -> Result<
+        Option<(
+            RenditionAttachment,
+            Arc<crate::vodserve::retained::RetainedVodArtifact>,
+        )>,
+        String,
+    > {
+        if !finite_software::selected(key, recipe, false, false)
+            || matches!(
+                prepared.retained_capture,
+                RetainedOutputCapture::Restore(None) | RetainedOutputCapture::ReceiverUnavailable
+            )
+        {
+            return Ok(None);
+        }
+        let gate = self.shared.rendition_build_gate(key)?.lock_owned().await;
+        if self.shared.finite_closing.lock().await.contains_key(key) {
+            return Ok(None);
+        }
+        let existing = self.shared.renditions.lock().await.get(key).cloned();
+        if let Some(existing) = existing {
+            // A registered carrier is reused only when this request's own
+            // capture selects its S; any other registered rendition keeps
+            // today's attach-then-capture.
+            if !existing.dir.borrows_retained_output() || existing.closed.load(Acquire) {
+                return Ok(None);
+            }
+            let Some(artifact) = self
+                .capture_retained_before_build(
+                    &prepared.retained_capture,
+                    &existing.retained_probe(),
+                    incoming_logical,
+                    prepared.request,
+                    file,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((
+                RenditionAttachment {
+                    rendition: existing,
+                    initial_hardware: None,
+                    _build_guard: gate,
+                },
+                artifact,
+            )));
+        }
+        let plan = self
+            .shared
+            .stored_plan(key, identity, index, recipe, duration_ms)
+            .await?;
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        let playlist = plan.playlist().into_bytes();
+        let probe = crate::vodserve::RetainedAttachProbe::finite(key, &playlist, recipe);
+        let Some(artifact) = self
+            .capture_retained_before_build(
+                &prepared.retained_capture,
+                &probe,
+                incoming_logical,
+                prepared.request,
+                file,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(output) = artifact.finite_output.clone() else {
+            return Ok(None);
+        };
+        let rendition = match finite_software::retained_carrier(
+            &self.shared,
+            key,
+            index.clone(),
+            recipe.clone(),
+            plan,
+            settings,
+            output,
+        )
+        .await
+        {
+            Ok(rendition) => rendition,
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", rendition = %key, %error,
+                    "captured retained output cannot carry this session; building its own output");
+                return Ok(None);
+            }
+        };
+        {
+            let closings = self.shared.finite_closing.lock().await;
+            let mut renditions = self.shared.renditions.lock().await;
+            if closings.contains_key(key) || renditions.contains_key(key) {
+                return Ok(None);
+            }
+            renditions.insert(key.to_owned(), Arc::clone(&rendition));
+        }
+        // A finite rendition without a producer registers an empty driver.
+        let _driver = super::driver::spawn_driver(Arc::clone(&self.shared), Arc::clone(&rendition));
+        Ok(Some((
+            RenditionAttachment {
+                rendition,
+                initial_hardware: None,
+                _build_guard: gate,
+            },
+            artifact,
+        )))
+    }
+
+    /// The retained capture for a target that has no rendition yet. A
+    /// finite target has no daemon source fence, so an issued restore is
+    /// decided by the exact fast match alone, as the late path decides it.
+    #[cfg(target_os = "linux")]
+    async fn capture_retained_before_build(
+        &self,
+        capture: &RetainedOutputCapture,
+        probe: &crate::vodserve::RetainedAttachProbe<'_>,
+        incoming_logical: &Option<crate::vodserve::retained_manifest::LogicalOutput>,
+        req: &SessionRequest,
+        file: &MediaFile,
+    ) -> Result<Option<Arc<crate::vodserve::retained::RetainedVodArtifact>>, String> {
+        let registry = &self.shared.retained_artifacts;
+        let (selected, issued_restore) = match capture {
+            RetainedOutputCapture::Restore(Some(expected)) => (
+                registry.acquire_expected_for_request(expected, probe, incoming_logical),
+                true,
+            ),
+            RetainedOutputCapture::Restore(None) | RetainedOutputCapture::ReceiverUnavailable => {
+                (None, true)
+            }
+            RetainedOutputCapture::New if req.candidate_context.is_some() => (
+                registry
+                    .acquire_prepared_candidate(probe, incoming_logical, file, req)
+                    .await,
+                false,
+            ),
+            RetainedOutputCapture::New => (
+                registry
+                    .acquire_prepared_manual(probe, incoming_logical, file)
+                    .await,
+                false,
+            ),
+        };
+        self.retain_current_static_policy(selected, issued_restore)
+            .await
     }
 
     /// Resolve native prerequisites without reserving a reader or attaching a
@@ -668,6 +1583,7 @@ impl VodServe {
             settings,
             viewer,
             AttachmentPurpose::Playback,
+            None,
         )
         .await
         .map(|prepared| prepared.recipe.encoding)
@@ -680,8 +1596,12 @@ impl VodServe {
         settings: &VodSettings,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
+        stored_encoded_probe: Option<EncodedCopyVideoProbe<'_>>,
     ) -> Result<PreparedVodRecipe, String> {
         let req = prepared.request;
+        if stored_encoded_probe.is_some() && prepared.encoding.is_none() {
+            return Err("a held probe requires a resolved encoded recipe".into());
+        }
         let (aac, preserve_dolby_vision, convert_dolby_vision) = match req.kind {
             SessionKind::Copy {
                 aac,
@@ -720,13 +1640,22 @@ impl VodServe {
             ));
         };
         let phase_started = Instant::now();
-        let have_dovi = crate::ffmpeg::has_dovi_rpu().await;
+        // The selected ordinary AVC path has no Dolby Vision work. Avoid an
+        // unrelated first-use FFmpeg probe while an admitted fixed worker is
+        // planning or reattaching its exact retained rendition.
+        let have_dovi = if prepared.encoding.is_some() && file.dolby_vision.is_empty() {
+            false
+        } else {
+            crate::ffmpeg::has_dovi_rpu().await
+        };
         tracing::debug!(target: "plurxd::vodserve", file_id = file.id,
             phase = "pipeline_capability", elapsed_ms = phase_started.elapsed().as_millis(),
             "rendition preparation phase completed");
         // An encoded rendition never carries the source's parameter sets, so
         // only a copy waits on the census.
-        let probe_json = if purpose == AttachmentPurpose::SelectedDetail {
+        let probe_json = if stored_encoded_probe.is_some() {
+            None
+        } else if purpose == AttachmentPurpose::SelectedDetail {
             let probe = self
                 .shared
                 .store
@@ -736,20 +1665,38 @@ impl VodServe {
             if plurx_core::transcode::hevc_census::needs_census(file, probe.as_deref()) {
                 return Err("selected copy needs an HEVC census".into());
             }
-            Ok(probe)
+            probe
         } else if prepared.encoding.is_none() {
-            crate::hevc_census::probe_json_for_copy(self.shared.store.as_ref(), file).await
+            crate::hevc_census::probe_json_for_copy(self.shared.store.as_ref(), file)
+                .await
+                .map_err(|error| format!("reading the file probe: {error}"))?
         } else {
-            self.shared.store.get_file_probe_json(file.id).await
-        }
-        .map_err(|error| format!("reading the file probe: {error}"))?;
-        let video = copy_video_pipeline(
-            file,
-            probe_json.as_deref(),
-            have_dovi,
-            preserve_dolby_vision,
-            convert_dolby_vision,
-        );
+            self.shared
+                .store
+                .get_file_probe_json(file.id)
+                .await
+                .map_err(|error| format!("reading the file probe: {error}"))?
+        };
+        let video = match stored_encoded_probe {
+            Some(EncodedCopyVideoProbe::Projected(facts)) => {
+                plurx_core::transcode::CopyVideoOptions::new(have_dovi, preserve_dolby_vision)
+                    .with_probe_facts(facts)
+                    .with_dolby_vision_conversion(convert_dolby_vision)
+            }
+            probe => {
+                let stored = match probe {
+                    Some(EncodedCopyVideoProbe::Stored(stored)) => Some(stored),
+                    _ => probe_json.as_deref(),
+                };
+                copy_video_pipeline(
+                    file,
+                    stored,
+                    have_dovi,
+                    preserve_dolby_vision,
+                    convert_dolby_vision,
+                )
+            }
+        };
         let (video, dv_refit_gain) = if prepared.encoding.is_none() {
             crate::dv_refit_serving::rendition_refit(
                 self.shared.store.as_ref(),
@@ -762,32 +1709,54 @@ impl VodServe {
         } else {
             (video, None)
         };
-        let identity = match prepared.encoding.as_ref() {
-            Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
-            None => crate::fragindex::identity_for(file, video),
-        };
         let issued_video = match (prepared.encoding.is_none(), req.vod_copy_layout.as_ref()) {
             (true, Some(VodCopyLayout::SplitV1 { video, .. })) => Some(video),
             _ => None,
         };
         let issued_index = issued_video.and_then(|video| video.index_key.as_deref());
+        let video = if prepared.encoding.is_none()
+            && crate::hdr10plus_copy_serving::wants_generated(req)
+            && issued_split_allows_generated_video(
+                issued_video,
+                file,
+                video,
+                prepared
+                    .split_soundtracks
+                    .first()
+                    .map(|(_, soundtrack)| soundtrack.source_object_version.as_str()),
+            ) {
+            generated_copy_video(self.shared.store.as_ref(), file, video, true).await
+        } else {
+            video
+        };
+        let identity = match prepared.encoding.as_ref() {
+            Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
+            None => crate::fragindex::identity_for(file, video),
+        };
         let issued_v3 = issued_index.filter(|key| key.starts_with("copy-index-v3:"));
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && issued_video.map_or(settings.index_cluster_cache, |_| issued_index.is_some());
         // Fresh sessions prefer the best available index. Recovery picks the
         // index generation that owns the already-issued video and audio cuts.
-        let (copy_index, own_source) =
-            if prepared.encoding.is_none() && (issued_video.is_none() || issued_v3.is_some()) {
-                match self
-                    .try_copy_index_v3_matching(file, video, purpose, issued_v3)
-                    .await?
-                {
-                    Some(found) => (found.index, Some(found.own)),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
+        // A copy carrying generated HDR10+ is served only from its own local
+        // index (`generated_copy_video`): the shared v3 and cluster indexes
+        // are built by writers that cannot apply its rewrite.
+        let generated = video.hdr10plus_generated().is_some();
+        let (copy_index, own_source) = if !generated
+            && prepared.encoding.is_none()
+            && (issued_video.is_none() || issued_v3.is_some())
+        {
+            match self
+                .try_copy_index_v3_matching(file, video, purpose, issued_v3)
+                .await?
+            {
+                Some(found) => (found.index, Some(found.own)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         if issued_v3.is_some() && copy_index.is_none() {
             return Err(crate::transcode::vod_refusal_error(
                 "vod_family_invalid",
@@ -811,6 +1780,9 @@ impl VodServe {
         let copy_index_init_contract = copy_index
             .as_ref()
             .map(|found| found.init_contract_sha256.clone());
+        let split_video_index_artifact = copy_index
+            .as_ref()
+            .map(|found| Arc::new(found.artifact.clone()));
         let cluster_index = if let Some(found) = copy_index {
             Ok(Some((
                 found.index,
@@ -1094,6 +2066,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
         Ok(PreparedVodRecipe {
@@ -1145,10 +2118,7 @@ impl VodServe {
         }
         let Ok(Ok((hardware, software))) = tokio::time::timeout(
             Duration::from_secs(1),
-            first.store.get_setting_pair(
-                plurx_core::store::keys::MAX_HW_SESSIONS,
-                plurx_core::store::keys::SW_POOL_THREADS,
-            ),
+            plurx_core::resource_settings::admission_pair(first.store.as_ref()),
         )
         .await
         else {
@@ -1165,12 +2135,16 @@ impl VodServe {
             .map(|encoding| encoding.resources())
             .collect::<Vec<_>>();
         if split
-            && estimates
+            && (encodings.iter().any(|encoding| {
+                encoding
+                    .unadmittable_software_floor(software_budget)
+                    .is_some()
+            }) || estimates
                 .iter()
                 .try_fold(0_usize, |sum, estimate| {
                     sum.checked_add(estimate.cpu_threads)
                 })
-                .is_none_or(|threads| threads > software_budget)
+                .is_none_or(|threads| threads > software_budget))
         {
             return Err(refuse());
         }
@@ -1233,10 +2207,33 @@ impl VodServe {
                     .map(crate::vodencode::EncodePermit::retained_resources)
             })
             .collect::<Vec<_>>();
+        // A selected finite compiler can cap encoder creation above the old
+        // pipeline estimate. Adopt its SAME larger original entitlement, never
+        // silently substitute a smaller old credit or charge another permit.
+        // Keep the existing pool/family/native-shape validation authoritative.
+        if estimates.len() != views.len() || media.len() != views.len() {
+            return None;
+        }
+        let mut actual = estimates.to_vec();
+        for ((estimate, existing), rendition) in actual.iter_mut().zip(&views).zip(media) {
+            if rendition.dir.is_finite() {
+                if let Some(existing) = existing {
+                    let held = existing
+                        .software
+                        .map_or(0, crate::admission::SwPermit::threads);
+                    if existing.hardware.is_some() != estimate.hardware_slot
+                        || held < estimate.cpu_threads
+                    {
+                        return None;
+                    }
+                    estimate.cpu_threads = held;
+                }
+            }
+        }
         let (family, admitted) = admissions.try_admit_family(
             hardware_limit,
             software_budget,
-            estimates,
+            &actual,
             &views,
             priority,
         )?;
@@ -1507,7 +2504,50 @@ impl VodServe {
                 ));
             }
         }
+        // A controlled v2 companion stays dormant until the first presented
+        // primary. It is created parked: no Rendition, reader, credit, R or
+        // compatibility permit exists for it until promotion installs one.
+        let deferred_companion = req
+            .continuous_media
+            .as_ref()
+            .is_some_and(|media| media.controlled && media.version == 2);
+        let mut parked_companion = None;
         let companion_rendition = match prepared.companion.as_ref() {
+            Some((request, encoding)) if deferred_companion => {
+                let rendition_key = self
+                    .companion_rendition_key(
+                        &mut VodRecipeRequest {
+                            split_soundtracks: Vec::new(),
+                            admission_priority,
+                            root_admission: None,
+                            measured_candidate: None,
+                            retained_capture: RetainedOutputCapture::New,
+                            request,
+                            encoding: Some(Arc::clone(encoding)),
+                            soundtrack: None,
+                            companion: None,
+                        },
+                        file,
+                        settings,
+                        fences.viewer.as_ref(),
+                    )
+                    .await?;
+                parked_companion = Some(ParkedMediaReader {
+                    versioned_family: true,
+                    controlled: encoding.shared_audio.is_none(),
+                    candidate_id: req
+                        .continuous_media
+                        .as_ref()
+                        .and_then(|media| media.autonomous_companion),
+                    rendition_key,
+                    request: Box::new(request.clone()),
+                    encoding: Arc::clone(encoding),
+                    settings: settings.clone(),
+                    viewer: fences.viewer.clone(),
+                    admission_priority,
+                });
+                None
+            }
             Some((request, encoding)) => {
                 let attachment = self
                     .resolve_rendition(
@@ -1526,6 +2566,8 @@ impl VodServe {
                         settings,
                         fences.viewer.as_ref(),
                         None,
+                        None,
+                        false,
                     )
                     .await?
                     .0;
@@ -1565,6 +2607,8 @@ impl VodServe {
                         settings,
                         fences.viewer.as_ref(),
                         None,
+                        None,
+                        false,
                     )
                     .await?
                     .0;
@@ -1608,19 +2652,31 @@ impl VodServe {
                 "split soundtracks require an indexed copy video",
             ));
         }
-        let video =
-            self.resolve_rendition(&mut prepared, file, settings, fences.viewer.as_ref(), None);
-        let (attachment, incoming_logical) = before_split_deadline(split_deadline, video)
-            .await
-            .map_err(|error| {
-                if split_deadline.is_some() {
-                    refuse_split(&error)
-                } else {
-                    error
-                }
-            })?;
-        let rendition = Arc::clone(&attachment.rendition);
-        drop(attachment);
+        let video = self.resolve_rendition(
+            &mut prepared,
+            file,
+            settings,
+            fences.viewer.as_ref(),
+            None,
+            fences.expected_attempt.map(|(rendition, _)| rendition),
+            !continuous && !split,
+        );
+        let (attachment, incoming_logical, early_retained) =
+            before_split_deadline(split_deadline, video)
+                .await
+                .map_err(|error| {
+                    if split_deadline.is_some() {
+                        refuse_split(&error)
+                    } else {
+                        error
+                    }
+                })?;
+        let RenditionAttachment {
+            rendition,
+            initial_hardware,
+            _build_guard,
+        } = attachment;
+        let initial_build_guard = initial_hardware.as_ref().map(|_| _build_guard);
 
         if let Some(VodCopyLayout::SplitV1 { video, .. }) = req.vod_copy_layout.as_ref() {
             if rendition.key != video.rendition_id {
@@ -1634,7 +2690,24 @@ impl VodServe {
         // resolving its own identity and storage.
         let mut split_renditions = Vec::with_capacity(prepared.split_soundtracks.len());
         for (request, mut soundtrack) in std::mem::take(&mut prepared.split_soundtracks) {
-            if current_split {
+            #[cfg(unix)]
+            let prepared_truehd = if current_split {
+                self.attach_prepared_truehd_soundtrack(
+                    req,
+                    &request,
+                    file,
+                    &rendition,
+                    &mut soundtrack,
+                    split_deadline,
+                )
+                .await
+                .map_err(|error| refuse_split(&error))?
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let prepared_truehd = false;
+            if current_split && !prepared_truehd {
                 let duration_ms = file.duration_ms.unwrap_or_default();
                 let aligned = Arc::get_mut(&mut soundtrack).and_then(|encoding| {
                     let grid = encoding.grid;
@@ -1676,6 +2749,8 @@ impl VodServe {
                 settings,
                 fences.viewer.as_ref(),
                 None,
+                None,
+                false,
             );
             let attachment = before_split_deadline(split_deadline, audio)
                 .await
@@ -1712,12 +2787,17 @@ impl VodServe {
             ));
         }
         let mut build_guards = Vec::with_capacity(media.len());
-        for child in &media {
-            let gate = self.shared.rendition_build_gate(&child.key);
-            build_guards.push(
-                before_split_deadline(split_deadline, async { Ok(gate.lock_owned().await) })
-                    .await?,
-            );
+        if let Some(guard) = initial_build_guard {
+            debug_assert_eq!(media.len(), 1);
+            build_guards.push(guard);
+        } else {
+            for child in &media {
+                let gate = self.shared.rendition_build_gate(&child.key)?;
+                build_guards.push(
+                    before_split_deadline(split_deadline, async { Ok(gate.lock_owned().await) })
+                        .await?,
+                );
+            }
         }
         {
             let cached = self.shared.renditions.lock().await;
@@ -1751,12 +2831,11 @@ impl VodServe {
             let unreserved = |child: &Arc<Rendition>| {
                 deferred(child)
                     || split
-                        && child.recipe.encoding.as_ref().is_none_or(|encoding| {
-                            encoding
-                                .shared_audio
-                                .as_ref()
-                                .is_some_and(|audio| audio.is_source_copy())
-                        })
+                        && child
+                            .recipe
+                            .encoding
+                            .as_ref()
+                            .is_none_or(|encoding| encoding.is_source_copy())
             };
             let admitted = media
                 .iter()
@@ -1825,15 +2904,19 @@ impl VodServe {
             Vec::new()
         };
 
-        let _split_cache_pins = if current_split && split {
+        let _split_cache_pins = if let Some(deadline) = split_deadline {
             let pins = std::iter::once(&rendition)
                 .chain(&split_renditions)
                 .map(|child| crate::playback_cache::pin(child.dir.path()))
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|error| refuse_split(&format!("pinning private split group: {error}")))?;
-            let verify =
-                self.prepare_split_copy_group(&rendition, &split_renditions, req.audio_index);
-            before_split_deadline(split_deadline, verify)
+            let verify = self.prepare_split_copy_group(
+                &rendition,
+                &split_renditions,
+                req.audio_index,
+                deadline,
+            );
+            before_split_deadline(Some(deadline), verify)
                 .await
                 .map_err(|error| refuse_split(&error))?;
             pins
@@ -1844,13 +2927,13 @@ impl VodServe {
         let vod_copy_layout = if current_split && split {
             let mut soundtracks = Vec::with_capacity(split_renditions.len());
             for child in &split_renditions {
-                let (Some(source_index), Some(audio)) = (
+                let (Some(source_index), Some(encoding)) = (
                     child.recipe.audio_index,
                     child
                         .recipe
                         .encoding
                         .as_ref()
-                        .and_then(|encoding| encoding.shared_audio.as_ref()),
+                        .filter(|encoding| encoding.shared_audio.is_some()),
                 ) else {
                     return Err(refuse_split("soundtrack identity is incomplete"));
                 };
@@ -1866,7 +2949,14 @@ impl VodServe {
                     source_index,
                     rendition_id: child.key.clone(),
                     init_id,
-                    source_copy: audio.is_source_copy(),
+                    source_copy: encoding.is_source_copy(),
+                    #[cfg(unix)]
+                    prepared_truehd: encoding
+                        .prepared_truehd
+                        .as_ref()
+                        .map(|prepared| prepared.witness.clone()),
+                    #[cfg(not(unix))]
+                    prepared_truehd: None,
                 });
             }
             soundtracks.sort_unstable_by_key(|track| track.source_index);
@@ -1941,7 +3031,10 @@ impl VodServe {
             .transpose()?;
 
         let start_entry = entry_containing(&rendition.plan, req.start_seconds);
-        let retained_output = if rendition.ephemeral_processing {
+        let retained_output = if early_retained.is_some() {
+            // Selected before build; this session admitted no R of its own.
+            early_retained
+        } else if rendition.ephemeral_processing {
             None
         } else {
             self.capture_retained_output(
@@ -1997,7 +3090,11 @@ impl VodServe {
         if retained_output.as_ref().is_some_and(|artifact| {
             self.shared
                 .retained_artifacts
-                .acquire_expected_for_request(&artifact.facts(), &rendition, &incoming_logical)
+                .acquire_expected_for_request(
+                    &artifact.facts(),
+                    &rendition.retained_probe(),
+                    &incoming_logical,
+                )
                 .is_none()
         }) {
             return Err(crate::transcode::vod_refusal_error(
@@ -2005,8 +3102,21 @@ impl VodServe {
                 "the exact artifact changed before attachment",
             ));
         }
+        // Only the Linux finite charge below mutates the finished record.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut replacement = Session {
-            children: Vec::new(),
+            original_subtitle_catalog: fences.release_fence.is_none(),
+            adopted_reader: fences
+                .expected_attempt
+                .map(|(_, reader)| Arc::clone(reader)),
+            // In the record before it is charged, so the first finite charge
+            // covers this attachment's own children.
+            children: std::mem::take(&mut private_media),
+            // Parked before the session record is charged, so its finite
+            // slot covers the parked intent. It holds no reader or credit.
+            parked_children: parked_companion.into_iter().collect(),
+            #[cfg(target_os = "linux")]
+            succession: None,
             requested_audio_index: req.audio_index,
             vod_copy_layout: vod_copy_layout.clone(),
             encoded_projection: None,
@@ -2022,6 +3132,7 @@ impl VodServe {
             retained_output,
             rendition: Some(Arc::clone(&rendition)),
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: req.playback_id.clone(),
             user_name: attribution.user_name.to_owned(),
@@ -2063,13 +3174,21 @@ impl VodServe {
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations,
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
             prepared_incarnation: None,
+            #[cfg(target_os = "linux")]
+            finite_session_slot: None,
+            #[cfg(target_os = "linux")]
+            finite_control_slot: None,
             terminal_cleanup: None,
             tombstone: None,
         };
+
+        #[cfg(target_os = "linux")]
+        replacement.reserve_finite_session_state(&session_id)?;
 
         // Acquire every async lock before changing either the reader graph or
         // the registry. Cancellation while resurrecting is therefore a clean
@@ -2085,6 +3204,31 @@ impl VodServe {
                 "vod_session_ended",
                 "the VOD session already has a terminal tombstone",
             ));
+        }
+        if let Some((existing, original)) = sessions.get(&session_id).and_then(|session| {
+            session
+                .adopted_reader
+                .as_ref()
+                .map(|reader| (session, reader))
+        }) {
+            if replacement
+                .adopted_reader
+                .as_ref()
+                .is_some_and(|incoming| Arc::ptr_eq(incoming, original))
+            {
+                return Ok(VodStart {
+                    incarnation: Arc::clone(&existing.incarnation),
+                    session_id,
+                    duration_ms,
+                    split: split
+                        || existing
+                            .vod_copy_layout
+                            .as_ref()
+                            .is_some_and(VodCopyLayout::split),
+                    vod_copy_layout: existing.vod_copy_layout.clone(),
+                });
+            }
+            return Err("the original adopted VOD attachment still owns this session".into());
         }
         let previous_rendition = sessions
             .get(&session_id)
@@ -2136,9 +3280,27 @@ impl VodServe {
         }
         let mut replacement_readers = rendition.readers.lock().await;
         let _serving_transition = if let Some(admission) = fences.serving_admission.as_ref() {
-            Some(admission.commit_guard_before().await.ok_or_else(|| {
-                crate::transcode::serving_fence_error(crate::serving_fence::SERVING_FENCED_MESSAGE)
-            })?)
+            Some(
+                admission
+                    .commit_guard_or_refusal_before()
+                    .await
+                    .map_err(|refusal| {
+                        #[cfg(target_os = "linux")]
+                        if fences.expected_attempt.is_some()
+                            && refusal == crate::serving_fence::CommitGuardRefusal::AuthorityLost
+                        {
+                            return crate::transcode::vod_refusal_error(
+                                crate::transcode::adaptive_attempts::ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                                crate::serving_fence::SERVING_FENCED_MESSAGE,
+                            );
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = refusal;
+                        crate::transcode::serving_fence_error(
+                            crate::serving_fence::SERVING_FENCED_MESSAGE,
+                        )
+                    })?,
+            )
         } else {
             None
         };
@@ -2164,7 +3326,7 @@ impl VodServe {
         }
         if current_split
             && split
-            && private_media.iter().any(|child| {
+            && replacement.children.iter().any(|child| {
                 child.rendition.closed.load(Acquire)
                     || child.rendition.failure().is_some()
                     || self.source_changed(&child.rendition)
@@ -2173,6 +3335,69 @@ impl VodServe {
             return Err(refuse_split(
                 "split media changed before session attachment",
             ));
+        }
+        // A finite private reader is charged to the rendition that will
+        // serve it. The primary and autonomous companion each hold their
+        // exact reader-table guard. Reserve every reader before changing
+        // the predecessor graph.
+        let child_priority = |bootstrap: bool| {
+            if bootstrap {
+                crate::admission::Priority::Speculative
+            } else {
+                admission_priority
+            }
+        };
+        let mut child_readers = Vec::with_capacity(replacement.children.len());
+        let mut primary_keys = vec![&session_id];
+        let mut companion_keys = Vec::new();
+        for child in &replacement.children {
+            #[cfg(target_os = "linux")]
+            let finite = child.rendition.finite_client_lease.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let finite = false;
+            if !finite {
+                child_readers.push(None);
+                continue;
+            }
+            if Arc::ptr_eq(&child.rendition, &rendition) {
+                primary_keys.push(&child.reader_id);
+            } else if companion_rendition
+                .as_ref()
+                .is_some_and(|companion| Arc::ptr_eq(companion, &child.rendition))
+            {
+                companion_keys.push(&child.reader_id);
+            } else {
+                return Err("finite private child has no client-state attachment contract".into());
+            }
+            let entry = media_entry_containing_ms(
+                &child.rendition.plan,
+                (req.start_seconds.max(0.0) * 1000.0) as i64,
+            );
+            child_readers.push(Some(child.rendition.prepare_client_reader(
+                &child.reader_id,
+                entry,
+                child_priority(child.companion_bootstrap),
+            )?));
+        }
+        if !replacement_readers.has_room_for_all(&primary_keys) {
+            return Err("finite reader table has no remaining slot".into());
+        }
+        if !companion_keys.is_empty()
+            && !companion_readers
+                .as_ref()
+                .or(previous_readers.as_ref())
+                .is_some_and(|readers| readers.has_room_for_all(&companion_keys))
+        {
+            return Err("finite companion reader table has no remaining slot".into());
+        }
+        let prepared_authority =
+            rendition.prepare_client_reader(&session_id, start_entry, admission_priority)?;
+        if replacement
+            .adopted_reader
+            .as_ref()
+            .is_some_and(|reader| !reader.attach())
+        {
+            return Err("the original adopted VOD attachment was already spent".into());
         }
         if let Some(previous_readers) = previous_readers.as_mut() {
             previous_readers.remove(&session_id);
@@ -2222,26 +3447,24 @@ impl VodServe {
                     .filter_map(|audio| audio.recipe.audio_index)
                     .min()
             });
-        for child in &private_media {
+        for (child, prepared) in replacement.children.iter().zip(child_readers) {
             let entry = media_entry_containing_ms(
                 &child.rendition.plan,
                 (req.start_seconds.max(0.0) * 1000.0) as i64,
             );
+            let (key, mut reader) = prepared.unwrap_or_else(|| {
+                (
+                    child.reader_id.clone(),
+                    Reader::with_priority(entry, child_priority(child.companion_bootstrap)),
+                )
+            });
+            reader.nonpreemptive_trial = nonpreemptive_trial;
+            reader.companion_bootstrap = child.companion_bootstrap;
+            reader.authority_only = child.companion_bootstrap;
             if Arc::ptr_eq(&child.rendition, &rendition) {
-                replacement_readers.insert(child.reader_id.clone(), {
-                    let mut reader = Reader::with_priority(
-                        entry,
-                        if child.companion_bootstrap {
-                            crate::admission::Priority::Speculative
-                        } else {
-                            admission_priority
-                        },
-                    );
-                    reader.nonpreemptive_trial = nonpreemptive_trial;
-                    reader.companion_bootstrap = child.companion_bootstrap;
-                    reader.authority_only = child.companion_bootstrap;
-                    reader
-                });
+                replacement_readers
+                    .try_insert(key, reader)
+                    .expect("preflighted private-media reader fits its table");
             } else {
                 let split_reader = split_readers
                     .iter_mut()
@@ -2263,31 +3486,24 @@ impl VodServe {
                     previous_readers.as_mut()
                 }
                 .expect("private media reader guard");
-                readers.insert(child.reader_id.clone(), {
-                    let mut reader = Reader::with_priority(
-                        entry,
-                        if child.companion_bootstrap {
-                            crate::admission::Priority::Speculative
-                        } else {
-                            admission_priority
-                        },
-                    );
-                    reader.nonpreemptive_trial = nonpreemptive_trial;
-                    reader.companion_bootstrap = child.companion_bootstrap;
-                    reader.authority_only = child.companion_bootstrap;
-                    reader.on_demand_only = current_split
-                        && split
-                        && child.rendition.recipe.audio_index != default_soundtrack;
-                    reader
-                });
+                reader.on_demand_only = current_split
+                    && split
+                    && child.rendition.recipe.audio_index != default_soundtrack;
+                readers
+                    .try_insert(key, reader)
+                    .expect("preflighted private-media reader fits its table");
                 *child.rendition.dormant_since.lock().expect("dormant lock") = None;
             }
         }
-        replacement.children = std::mem::take(&mut private_media);
-        let mut authority = replacement.attachment_reader(start_entry);
+        let mut authority = prepared_authority.1;
+        authority.authority_only = replacement.retained_output.is_some()
+            || replacement.children.iter().any(|child| child.controlled);
         authority.admission_priority = admission_priority;
         authority.nonpreemptive_trial = nonpreemptive_trial;
-        replacement_readers.insert(session_id.clone(), authority);
+        authority.initial_hardware = initial_hardware.map(|permit| (start_entry, permit));
+        replacement_readers
+            .try_insert(prepared_authority.0, authority)
+            .expect("preflighted authority insertion remains within guarded table");
         *rendition.dormant_since.lock().expect("dormant lock") = None;
         // A live entry with this id is replaced rather than refused, and the
         // replacement carries a fresh `ControlState` — so a staged M6
@@ -2367,7 +3583,7 @@ impl VodServe {
                 if let Some(flight) = obsolete_window_flight {
                     crate::subtitles::abandon_session_window(&cleanup_id, flight).await;
                 }
-                VodServe { shared }.emit_lifecycle(
+                VodServe::callback_handle(shared).emit_lifecycle(
                     &cleanup_id,
                     file_id,
                     file_height,
@@ -2482,6 +3698,18 @@ impl ReservedSourceVodRendition {
             .ok_or_else(|| "Source attachment has already committed".to_owned())?;
         Ok(SourcePendingStartInfo {
             info: crate::transcode::StartInfo {
+                hdr10plus_carried: self
+                    .rendition
+                    .recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: self
+                    .rendition
+                    .recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: self
@@ -2558,7 +3786,8 @@ impl ReservedSourceVodRendition {
     ) -> Result<SourceCopyReadiness, String> {
         let demand = serve
             .shared
-            .arm_materialize_watchdog(&self.rendition, INIT_DEMAND_INDEX);
+            .arm_materialize_watchdog(&self.rendition, INIT_DEMAND_INDEX)
+            .map_err(|error| format!("reserving init demand: {error}"))?;
         self.rendition.kick();
         let mut compared: Option<String> = None;
         loop {
@@ -2574,7 +3803,7 @@ impl ReservedSourceVodRendition {
             if let Some(cause) = self.rendition.failure_cause() {
                 return Err(cause);
             }
-            if self.rendition.source.as_ref().missing_or_changed().await {
+            if self.rendition.source_unverified().await {
                 return Err("Source physical identity changed before readiness".into());
             }
             if let Some(verdict) = demand.expired_verdict().await {
@@ -2688,7 +3917,7 @@ impl AdmittedSourceVodRendition {
         assert!(rendition.readers.lock().await.is_empty());
         assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
         assert!(matches!(
-            rendition.slot.belief().await,
+            rendition.producer_belief().await,
             Producer::Absent { .. }
         ));
     }
@@ -2758,6 +3987,7 @@ impl VodServe {
             VodCreateFences {
                 release_fence: None,
                 serving_admission: None,
+                expected_attempt: None,
                 viewer: Some(crate::state::PlaybackViewerDemand {
                     principal: pending.assignment.binding().principal().clone(),
                     playback_id: pending.request.playback_id.clone(),
@@ -2779,6 +4009,7 @@ impl VodServe {
             release_fence: None,
             serving_admission: None,
             viewer: None,
+            expected_attempt: None,
         };
         Box::pin(self.settle_encoded_split(
             &VodCopyLayout::PendingEncodedV1,
@@ -2964,6 +4195,7 @@ impl VodServe {
         let fences = VodCreateFences {
             release_fence: None,
             serving_admission: None,
+            expected_attempt: None,
             viewer: None,
         };
         let processed_reuse_scope = root_admission.as_ref().and_then(|root| root.reuse_scope);
@@ -3012,6 +4244,7 @@ impl VodServe {
             marker_destinations,
         } = prepared;
         let rendition = Arc::clone(&attachment.rendition);
+        let original_subtitle_catalog = fences.release_fence.is_none();
         let _release_transition = if let Some(release_fence) = fences.release_fence {
             let guard = release_fence.transition.lock_owned().await;
             if release_fence.released.load(Acquire) {
@@ -3045,7 +4278,12 @@ impl VodServe {
             })
             .transpose()?;
         let replacement = Session {
+            original_subtitle_catalog,
+            adopted_reader: None,
             children: Vec::new(),
+            parked_children: Vec::new(),
+            #[cfg(target_os = "linux")]
+            succession: None,
             requested_audio_index: req.audio_index,
             vod_copy_layout: None,
             encoded_projection: None,
@@ -3060,6 +4298,7 @@ impl VodServe {
             retained_output: None,
             rendition: Some(Arc::clone(&rendition)),
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: req.playback_id.clone(),
             user_name: attribution.user_name.to_owned(),
@@ -3101,13 +4340,23 @@ impl VodServe {
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations,
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
             prepared_incarnation: None,
+            #[cfg(target_os = "linux")]
+            finite_session_slot: None,
+            #[cfg(target_os = "linux")]
+            finite_control_slot: None,
             terminal_cleanup: None,
             tombstone: None,
         };
+
+        #[cfg(target_os = "linux")]
+        let mut replacement = replacement;
+        #[cfg(target_os = "linux")]
+        replacement.reserve_finite_session_state(&session_id)?;
 
         // Acquire every async lock before changing either the reader graph or
         // the registry. Cancellation while resurrecting is therefore a clean
@@ -3123,6 +4372,12 @@ impl VodServe {
                 "vod_session_ended",
                 "the VOD session already has a terminal tombstone",
             ));
+        }
+        if sessions
+            .get(&session_id)
+            .is_some_and(|session| session.adopted_reader.is_some())
+        {
+            return Err("the original adopted VOD attachment still owns this session".into());
         }
         let previous_rendition = sessions
             .get(&session_id)
@@ -3148,6 +4403,17 @@ impl VodServe {
         } else {
             None
         };
+        // Construct and charge the new finite reader before removing the
+        // predecessor or committing the session. The guarded Vec cannot grow
+        // during the later synchronous insertion.
+        if !replacement_readers.has_room_for(&session_id) {
+            return Err("finite reader table has no remaining slot".into());
+        }
+        let prepared_reader = rendition.prepare_client_reader(
+            &session_id,
+            start_entry,
+            crate::admission::Priority::Live,
+        )?;
         if let Some(previous_readers) = previous_readers.as_mut() {
             previous_readers.remove(&session_id);
             if previous_readers.is_empty() {
@@ -3182,7 +4448,9 @@ impl VodServe {
             // and the stop is left alone.
             obsolete_window_flight = crate::subtitles::session_window_flight(&session_id);
         }
-        replacement_readers.insert(session_id.clone(), Reader::new(start_entry));
+        replacement_readers
+            .try_insert(prepared_reader.0, prepared_reader.1)
+            .expect("preflighted reader insertion remains within guarded table");
         *rendition.dormant_since.lock().expect("dormant lock") = None;
         // A live entry with this id is replaced rather than refused, and the
         // replacement carries a fresh `ControlState` — so a staged M6
@@ -3335,11 +4603,23 @@ impl VodServe {
         } else {
             (video, None)
         };
+        let video = if prepared.encoding.is_none() {
+            generated_copy_video(
+                self.shared.store.as_ref(),
+                file,
+                video,
+                crate::hdr10plus_copy_serving::wants_generated(prepared.request),
+            )
+            .await
+        } else {
+            video
+        };
         let identity = match prepared.encoding.as_ref() {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
         };
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && self
                 .shared
                 .store
@@ -3354,7 +4634,7 @@ impl VodServe {
                 });
         // The origin's published v3 copy index serves a Source rendition too:
         // reading it queues nothing and joins no local viewer interest.
-        let copy_index = if prepared.encoding.is_none() {
+        let copy_index = if prepared.encoding.is_none() && video.hdr10plus_generated().is_none() {
             self.try_copy_index_v3(file, video, AttachmentPurpose::Playback)
                 .await?
                 .and_then(|found| found.index)
@@ -3608,6 +4888,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
         let canonical_key = source_binding.map_or_else(
@@ -3623,7 +4904,7 @@ impl VodServe {
             let rendition = Arc::clone(&reuse.rendition);
             let gate = self
                 .shared
-                .rendition_build_gate(&rendition.key)
+                .rendition_build_gate(&rendition.key)?
                 .lock_owned()
                 .await;
             let cached = self.shared.renditions.lock().await;
@@ -3673,6 +4954,7 @@ impl VodServe {
                 attachment: RenditionAttachment {
                     rendition,
                     _build_guard: gate,
+                    initial_hardware: None,
                 },
                 start_entry,
                 marker_destinations,
@@ -3686,6 +4968,13 @@ impl VodServe {
             processed_instance_key(&canonical_key, &binding.incarnation_id().to_string(), nonce)
         } else {
             canonical_key.clone()
+        };
+        let finite_admission = crate::vodencode::FiniteAdmissionRequest {
+            priority: prepared.admission_priority,
+            prepared: transferred_root_credit(prepared.root_admission.as_ref(), &recipe),
+            start_seconds: prepared.request.start_seconds,
+            #[cfg(target_os = "linux")]
+            successor: None,
         };
         let attachment = self
             .shared
@@ -3706,7 +4995,9 @@ impl VodServe {
                             .and_then(|root| root.instance_allowance.clone()),
                     )
                 }),
+                None,
                 AttachmentPurpose::Playback,
+                finite_admission,
             )
             .await?
             .ok_or_else(|| {
@@ -3735,6 +5026,68 @@ impl VodServe {
 
 #[cfg(test)]
 impl VodServe {
+    /// Observe the same cached M-backed Encoding only after the actual Source
+    /// assignment's dispatch/child associations and reader demand retired.
+    /// Weak observation adds no metadata/application owner or close witness.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn settled_source_recipe_for_actor_test(
+        &self,
+        assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
+    ) -> (
+        std::path::PathBuf,
+        std::sync::Weak<crate::vodencode::Encoding>,
+    ) {
+        let originals: Vec<_> = self
+            .shared
+            .renditions
+            .lock()
+            .await
+            .values()
+            .filter(|rendition| {
+                rendition
+                    .source_owners
+                    .settled_assignment_for_actor_test(assignment)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(originals.len(), 1, "one original settled Source recipe");
+        let rendition = &originals[0];
+        assert!(rendition.key.starts_with("source-"));
+        assert!(
+            rendition.readers.lock().await.is_empty(),
+            "actual Source readers must retire before cache eviction"
+        );
+        assert!(
+            rendition
+                .dormant_since
+                .lock()
+                .expect("dormant lock")
+                .is_some(),
+            "the original recipe is already dormant"
+        );
+        let encoding = rendition
+            .recipe
+            .encoding
+            .as_ref()
+            .expect("original encoded Source recipe");
+        assert!(
+            encoding.planning_metadata.is_some(),
+            "the cached original Encoding still owns its original M report"
+        );
+        (rendition.dir.path().to_owned(), Arc::downgrade(encoding))
+    }
+
+    /// Exercise the existing actual cache owner's eviction callback. Its
+    /// original gates/readers/pool/producer/refcount/path-identity checks still
+    /// decide eligibility; this fixture does not fabricate capacity pressure.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn pressure_evict_source_recipe_for_actor_test(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        super::cache_budget::pressure_evict_test(&self.shared, path).await
+    }
+
     /// Move only the fixture's actual last-media clock past the existing idle
     /// allowance, then run the unmodified production maintenance/reap path.
     pub(crate) async fn expire_source_viewer_for_actor_test(
@@ -3758,6 +5111,62 @@ impl VodServe {
                 Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
         }
         self.maintain().await;
+    }
+}
+
+pub(super) fn issued_split_allows_generated_video(
+    issued: Option<&VodSplitVideoIdentity>,
+    file: &MediaFile,
+    plain_video: CopyVideoOptions,
+    source_object_version: Option<&str>,
+) -> bool {
+    let Some(issued) = issued else {
+        return true;
+    };
+    // A shared index can only describe plain video. For a local index,
+    // preserve the issued plain rendition even if a carrying index is now
+    // ready. Recovery still checks the selected rendition's exact identity.
+    let Some(source_object_version) = source_object_version.filter(|_| issued.index_key.is_none())
+    else {
+        return false;
+    };
+    split_copy_rendition_key(
+        file,
+        plain_video,
+        &crate::fragindex::identity_for(file, plain_video),
+        Some(source_object_version),
+        None,
+    ) != issued.rendition_id
+}
+
+/// A stripped copy carrying the title's current generated HDR10+, when its
+/// own index is already built on this node; otherwise the plain strip copy,
+/// so a session never waits on the carrying index (the indexer builds it in
+/// the background, `hdr10plus_copy_serving::index_digest`).
+async fn generated_copy_video(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    wanted: bool,
+) -> plurx_core::transcode::CopyVideoOptions {
+    let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
+        store, file, video, wanted,
+    )
+    .await
+    {
+        Ok((carrying, Some(_))) => carrying,
+        Ok(_) => return video.with_hdr10plus_generated(None),
+        Err(error) => {
+            tracing::warn!(target: "plurxd::vodserve", %error, file_id = file.id, "resolving the generated HDR10+ copy");
+            return video.with_hdr10plus_generated(None);
+        }
+    };
+    match store
+        .fragment_index(file.id, &crate::fragindex::identity_for(file, carrying))
+        .await
+    {
+        Ok(Some(_)) => carrying,
+        _ => video.with_hdr10plus_generated(None),
     }
 }
 
@@ -3851,6 +5260,7 @@ mod principal_demand_tests {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             control_sequence: None,
             file_id,
             playback_id: "shared-demand".to_owned(),

@@ -9,6 +9,58 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
+    use std::ffi::OsStr;
+
+    assert!(has_glibc_arena_override(true, None));
+    assert!(!has_glibc_arena_override(false, None));
+    for settings in [
+        "glibc.malloc.arena_max=8",
+        "glibc.malloc.trim_threshold=4096:glibc.malloc.arena_test=2",
+    ] {
+        assert!(has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+    for settings in [
+        "",
+        "glibc.malloc.trim_threshold=4096",
+        "unrelated.glibc.malloc.arena_max=8",
+    ] {
+        assert!(!has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+}
+
+#[test]
+fn owned_cluster_config_keeps_its_ports_bound_for_every_voter_start() {
+    // A fixture that read a port and dropped its listener lost the port to
+    // any socket bound in between, and its voter then failed with "Address
+    // already in use". The owned config's ports stay taken as long as any
+    // clone of the config lives, and every voter start is lent them.
+    let root = crate::test_tempdir().expect("fixture root");
+    let config = crate::owned_cluster_config(&root.path().join("database"));
+    let clone = config.clone();
+    drop(config);
+    let (raft, api) = (clone.cluster.raft_bind, clone.cluster.api_bind);
+    for address in [raft, api] {
+        assert!(address.ip().is_loopback());
+        assert_eq!(
+            TcpListener::bind(address)
+                .expect_err("no other socket can take an owned cluster port")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+    let lent = clone
+        .cluster
+        .listeners
+        .lend(raft, api)
+        .expect("duplicate owned sockets")
+        .expect("a voter start on the configured ports borrows the owned sockets");
+    assert_eq!(lent.raft.local_addr().expect("lent Raft address"), raft);
+    assert_eq!(lent.api.local_addr().expect("lent API address"), api);
+}
+
 #[tokio::test]
 async fn media_runtime_record_uses_the_fragment_cache_engine_identity() {
     let record = media_runtime_identity().await;
@@ -2643,6 +2695,7 @@ fn booted_state(dir: &std::path::Path) -> AppState {
             cluster: Arc::new(logbuf::LogBuffer::new(64)),
             sharing: Arc::new(logbuf::LogBuffer::new(64)),
         },
+        None,
     )
 }
 
@@ -2670,6 +2723,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
         config,
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
@@ -2984,6 +3038,50 @@ async fn the_server_answers_until_it_is_asked_to_stop_and_then_drains() {
     );
 }
 
+/// Starting the daemon does not measure library storage. The measurement
+/// reads media from every library root with no source lease; run at every
+/// start, it read a slow mount through the whole of a viewer's first segment
+/// on 2026-11-28. Only an admin's Measure now may run it.
+#[tokio::test]
+async fn starting_the_daemon_does_not_measure_library_storage() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let tmp = crate::test_tempdir().expect("tempdir");
+    let state = booted_state(tmp.path());
+    let media = tmp.path().join("media");
+    std::fs::create_dir_all(&media).expect("media dir");
+    std::fs::write(media.join("title.mkv"), vec![0_u8; 1 << 20]).expect("media file");
+    state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.clone()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .transcode
+        .initialize_rate_control()
+        .await
+        .expect("rate control");
+    let background_loops = BackgroundLoopGuard::new();
+    spawn_background_loops(&state, background_loops.token());
+
+    // The same root, measured here after the loops were spawned, completes:
+    // a measurement started with the loops has had as long and would have
+    // recorded its report by now.
+    let measured = crate::storeprobe::probe(vec![media], 0.0).await;
+    assert!(measured.ran, "the library's root can be measured");
+    tokio::task::yield_now().await;
+    let report = state.storage.read().await;
+    assert!(
+        !report.ran && report.mounts.is_empty() && report.measured_at.is_none(),
+        "nothing but an admin's request may measure library storage"
+    );
+}
+
 /// A served request carries its socket peer, because the network-priors
 /// handlers read one.
 ///
@@ -3147,16 +3245,27 @@ fn split_children_log_under_their_parent_target() {
                     // These files also emit explicitly routed diagnostic events.
                     // Native FEL qualification uses the DV channel. Segment
                     // publication and confirmed presentation use the HLS channel.
+                    // HDR10+ scan reads and peak measurements use dedicated channels.
                     let relative = path.strip_prefix(&src).expect("split child under src");
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),
                         ("plurxd::dv", "transcode/manager/create.rs"),
                         ("plurxd::dv", "transcode/manager/native_fel.rs"),
+                        ("plurxd::enhanced_hdr10_peak", "transcode/manager/create.rs"),
+                        ("plurxd::hdr10plus", "transcode/manager/start.rs"),
+                        ("plurxd::hdr10plus", "transcode/source_actor/growing.rs"),
                         ("plurxd::http::hls", "transcode/manager/describe.rs"),
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
                         ("plurxd::auto_prepare", "http/hls/preparation.rs"),
+                        // Finite trial startup, kept under the VOD-serve
+                        // filter prefix that the two-node trial enables.
+                        (
+                            "plurxd::vodserve::finite_startup",
+                            "transcode/adaptive_attempts.rs",
+                        ),
+                        ("plurxd::vodserve::finite_startup", "vod/finite_software.rs"),
                     ]
                     .iter()
                     .any(|(channel, owner)| {
@@ -3554,6 +3663,7 @@ async fn boot_serve_and_drain_in_runtime(
         config.clone(),
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,

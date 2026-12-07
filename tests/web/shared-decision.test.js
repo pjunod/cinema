@@ -473,3 +473,41 @@ test("signed bounded origins preserve preroll and prepared replacement title clo
  assert.equal(policy.seekRoute({...window,targetMs:0}).route,'local');
  assert.equal(policy.seekRoute({...window,targetMs:6000}).route,'reopen');
 });
+test("every refusal that offers Convert says so, and a refused source declaration is one of them",()=>{
+ const tiers=fs.readFileSync(WEB+"player/decode-tiers.js","utf8"),line=tiers.split("\n").find(l=>l.includes("const copyRefused="));
+ assert.ok(line);
+ const offered=[...line.matchAll(/error\.code==="([a-z_]+)"/g)].map(m=>m[1]),decision=fs.readFileSync(WEB+"core/shared-decision.js","utf8");
+ assert.ok(offered.includes("source_declaration_unsupported"));
+ for(const code of offered){const m=decision.match(new RegExp(code+':"([^"]+)"'));assert.ok(m,code);assert.ok(m[1].endsWith("Convert it to play."),code);}
+});
+// tests/sharing/protocol-cases.json `start_refusals`, the rows Swift and
+// Kotlin read too: B's typed answers keep their status, a bare or
+// status-only answer keeps no code, and only the shared retry class reaches
+// the create ladder.
+test("fixture start_refusals: only the shared retry class reaches the create ladder",async()=>{
+ const F=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).start_refusals,P=require("../../"+WEB+"playback-policy.js");
+ const retried=new Set(),rows=F.rows.filter(row=>row.layer==="client");
+ assert.ok(rows.length>=10);
+ for(const row of rows){
+  const text=row.body===null?"":typeof row.body==="string"?row.body:JSON.stringify(row.body);
+  const h=harness((u,o)=>response(o.method==='GET'?detail():text,u,o.method==='GET'?200:row.status),{warn(){}});
+  const c=(await h.details(ref)).files[0].context;
+  await assert.rejects(row.route==="decision"?h.decision(c):h.start(c,startBody(h),null,9000),e=>{
+   assert.equal(e.status,row.status,row.id);assert.equal(!!e.streamFailure,row.retry,row.id);
+   if(row.code===null)assert.equal(e.code,undefined,row.id);
+   if(e.streamFailure){retried.add(e.code);assert.equal(P.classifyStreamFailure({status:e.streamFailure.status,code:e.streamFailure.code,context:"start"}),"create_503_not_yet",row.id);}
+   return true;});
+ }
+ assert.deepEqual([...retried].sort(),[...F.retry_codes].sort());
+ // The web's closed table says what the server's own `message` says (both
+ // are held to `sentences`), for every code a shared Start or decision answers.
+ for(const [code,sentence] of Object.entries(F.sentences)){
+  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code,message:"peer text"}),u,o.method==='GET'?200:503),{warn(){}});
+  const c=(await h.details(ref)).files[0].context;
+  await assert.rejects(h.start(c,startBody(h),null,9000),e=>{assert.equal(e.message,sentence,code);return true;});
+ }
+ const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code:"some_future_code",message:"peer text"}),u,o.method==='GET'?200:503),{warn(){}});
+ await assert.rejects(h.start((await h.details(ref)).files[0].context,startBody(h),null,9000),e=>e.message===F.fallback);
+ for(const row of rows)if(row.code!==null&&row.body&&typeof row.body==="object"&&![401,403].includes(row.status))
+  assert.equal(row.body.message,Object.hasOwn(F.sentences,row.code)?F.sentences[row.code]:F.fallback,row.id);
+});

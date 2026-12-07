@@ -55,6 +55,12 @@ impl FromRequestParts<AppState> for PlexUser {
         // state, both unauthenticated. Discovery (`identity`, root) takes no
         // PlexUser, so clients still find the server before authenticating.
         let token = plex_token(parts).ok_or(ApiError::Unauthorized)?;
+        // The Plex mirror carries its token in the query string as often as
+        // in a header, and no Plex client holds a personal access token:
+        // refuse one here rather than let it into URLs.
+        if auth::is_personal_access_token(&token) {
+            return Err(ApiError::Unauthorized);
+        }
         let hash = auth::hash_token(&token);
         state
             .store
@@ -275,7 +281,7 @@ pub async fn children(
 
 /// GET /library/parts/:file_id/:mtime/:name — direct play with range support.
 pub async fn part(
-    _user: PlexUser,
+    PlexUser(user): PlexUser,
     State(state): State<AppState>,
     Path((file_id, _mtime, _name)): Path<(i64, String, String)>,
     method: axum::http::Method,
@@ -286,7 +292,7 @@ pub async fn part(
         .get_file(file_id)
         .await?
         .ok_or(ApiError::NotFound("part"))?;
-    super::stream::serve_original_file_range(&state, &file, &headers, &method).await
+    super::stream::serve_authorized_file_range(&state, user.id, &file, &headers, &method).await
 }
 
 /// GET /library/metadata/:key/thumb  and  /art — serve cached artwork.

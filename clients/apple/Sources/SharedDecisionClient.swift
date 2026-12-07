@@ -42,9 +42,13 @@ struct SharedDecisionClient {
 
     func decision(context: PlaybackFileContext, selection: PrePlaySelection = .none,
                   quality: PlaybackQuality = .auto, audioOffsetMs: Int = 0,
-                  presentationTarget: PresentationTarget? = nil) async throws -> (decision: SharedDecision, caps: DeviceCaps) {
-        var document = Caps.snapshot().document
+                  presentationTarget: PresentationTarget? = nil,
+                  displayPeak: HDRDisplayPeak,
+                  admittedDisplay: DisplayCaps? = nil) async throws -> (decision: SharedDecision, caps: DeviceCaps) {
+        var document = Caps.snapshot(displayPeak: displayPeak).document
         document.display.presentationTarget = presentationTarget
+        // A reopen of the same playback keeps the peak its first decision admitted.
+        document.display = document.display.withPeak(from: admittedDisplay)
         return try await execute(context: context, caps: document,
             query: quality.decisionQueryItems + selection.queryItems + [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))])
     }
@@ -89,7 +93,7 @@ struct SharedDecisionClient {
         if let remaining = PlaybackStartupRequestContext.remainingMs {
             request.setValue(String(max(0, remaining)), forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms")
         }
-        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration) {
+        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true) {
             try requireCurrent(); _ = try context.path("hls/sessions")
         }.read()
         try Task.checkCancellation(); try requireCurrent()
@@ -294,7 +298,7 @@ struct SharedDecisionClient {
         guard let url = URL(string: origin + (try context.path("decision", query: query))) else { throw APIError.badURL }
         var request = URLRequest(url: url); request.httpMethod = "POST"; request.httpBody = body; request.timeoutInterval = 30
         try authorize(&request); request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration) { try requireCurrent(); _ = try context.path("decision") }.read()
+        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true) { try requireCurrent(); _ = try context.path("decision") }.read()
         try Task.checkCancellation(); try requireCurrent()
         let decision = try SharedDecision.decode(data).validated(context); try requireCurrent()
         return (decision, caps)
@@ -312,6 +316,76 @@ struct SharedDecisionClient {
 }
 
 private struct SharedDecisionHTTPResponse { let data: Data; let status: Int }
+
+/// B's typed refusal on a shared decision or Start, kept instead of being
+/// reduced to "Server returned N". B writes these sentences itself (a
+/// Source's own refusal of a title reaches the viewer as a code only), so
+/// the viewer reads B's answer and the code reaches the owners that classify
+/// on it (`SharedStartRetry`). 401 and 403 stay status-based, as everywhere.
+enum SharedRefusal {
+    static let maximumBytes = 16_384
+    static func error(status: Int, body: Data) -> APIError {
+        struct Body: Decodable { let code: String; let message: String; let filmPositionMs: Int? }
+        guard status != 401, status != 403, body.count <= maximumBytes else { return .http(status) }
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let refusal = try? decoder.decode(Body.self, from: body) else { return .http(status) }
+        let code = refusal.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = refusal.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, !message.isEmpty else { return .http(status) }
+        return .refused(status: status, code: String(code.prefix(80)), message: String(message.prefix(512)),
+                        positionMs: refusal.filmPositionMs)
+    }
+}
+
+/// A shared initial Start's "not yet" ladder. B answers a retryable code
+/// only to a Start that sent the viewer's start clock, and keeps the attempt
+/// for a re-post of the same `request_id` to rejoin. This is the Local create
+/// ladder (`PlaybackCreateRetry`: 1, 2, 4 s inside one absolute 60 s) with
+/// the web's shared retry class (`shared-decision.js` `refusal`), which is
+/// narrower than Local's because B relays no other "not yet" code.
+enum SharedStartRetry {
+    static let codes: Set<String> = ["startup_timeout", "media_session_overloaded"]
+
+    static func isNotYet(_ error: Error) -> Bool {
+        guard let code = (error as? APIError)?.refusalCode else { return false }
+        return codes.contains(code)
+    }
+
+    /// Run `attempt` until it answers, fails with anything but a "not yet",
+    /// or the ladder is spent. Every attempt carries the remaining clock. The
+    /// backoff is the fixed rungs, never B's `Retry-After`, so no answer can
+    /// stretch or tighten the sequence.
+    static func run<T>(now: () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) },
+                       sleep: (Int) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0) * 1_000_000) },
+                       _ attempt: () async throws -> T) async throws -> T {
+        let began = now()
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            let remainingMs = max(0, PlaybackCreateRetry.deadlineMs - (now() - began))
+            // A spent clock posts nothing: B would only answer "not yet" at
+            // once and hold the attempt for a rejoin that never comes.
+            guard remainingMs > 0 else { throw SharedStartRetryError.exhausted(reason: "deadline") }
+            do {
+                return try await PlaybackStartupRequestContext.$remainingMs.withValue(remainingMs) { try await attempt() }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                switch PlaybackCreateRetry.step(attempt: retries, elapsedMs: now() - began, isNotYet: isNotYet(error)) {
+                case .fail: throw error
+                case .exhausted(let reason): throw SharedStartRetryError.exhausted(reason: reason)
+                case .retry(let delayMs): try await sleep(delayMs); retries += 1
+                }
+            }
+        }
+    }
+}
+
+/// The ladder is spent: B kept answering "not yet" for the whole start.
+enum SharedStartRetryError: Error, Equatable, LocalizedError {
+    case exhausted(reason: String)
+    var errorDescription: String? { "The sharing host took too long to prepare playback." }
+}
 
 private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegate {
     func urlSession(
@@ -334,17 +408,21 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
     private let statuses: Set<Int>
     private let maxBytes: Int
     private let allowEmpty: Bool
+    private let typedRefusals: Bool
+    /// The status of a refusal whose bounded body is being read for its
+    /// typed `{code, message}`; nil while the answer is an accepted one.
+    private var refusalStatus: Int?
     private var responseStatus = 0
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var observer: UUID?
-    init(request: URLRequest, configuration: URLSessionConfiguration, statuses: Set<Int> = [200], maxBytes: Int = 4_194_304, allowEmpty: Bool = false, current: @escaping () throws -> Void) {
+    init(request: URLRequest, configuration: URLSessionConfiguration, statuses: Set<Int> = [200], maxBytes: Int = 4_194_304, allowEmpty: Bool = false, typedRefusals: Bool = false, current: @escaping () throws -> Void) {
         // Preserve the custom bounded delegate, not URLSession's unbounded
         // data convenience. Account metadata was bound by the captured client.
         let exchange = ReadAfterHTTP.shared.prepare(for: request)
         self.receiptExchange = exchange; self.request = exchange.request
         self.configuration = configuration; self.current = current
-        self.statuses = statuses; self.maxBytes = maxBytes; self.allowEmpty = allowEmpty
+        self.statuses = statuses; self.maxBytes = maxBytes; self.allowEmpty = allowEmpty; self.typedRefusals = typedRefusals
         super.init(); data.reserveCapacity(maxBytes)
     }
     func read() async throws -> Data { try await readResponse().data }
@@ -393,22 +471,37 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
             try current()
             guard let response = response as? HTTPURLResponse, response.url == request.url else { throw APIError.badURL }
             ReadAfterHTTP.shared.received(response, exchange: receiptExchange)
-            guard statuses.contains(response.statusCode) else { throw APIError.http(response.statusCode) }
+            let status = response.statusCode
+            if !statuses.contains(status) {
+                // A refusal: read at most a typed body's worth, then answer
+                // B's `{code, message}`. 401/403 never read a body.
+                guard typedRefusals, (400...599).contains(status), status != 401, status != 403,
+                      response.expectedContentLength <= SharedRefusal.maximumBytes else { throw APIError.http(status) }
+                lock.lock(); let done = completed; refusalStatus = status; responseStatus = status; lock.unlock()
+                completionHandler(done ? .cancel : .allow); return
+            }
             guard response.expectedContentLength < 0 || response.expectedContentLength <= maxBytes else { throw APIError.badURL }
-            lock.lock(); let done = completed; responseStatus = response.statusCode; lock.unlock()
+            lock.lock(); let done = completed; responseStatus = status; lock.unlock()
             completionHandler(done ? .cancel : .allow)
         } catch { completionHandler(.cancel); finish(.failure(error)) }
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive bytes: Data) {
         do { try current() } catch { finish(.failure(error)); return }
         lock.lock(); guard !completed else { lock.unlock(); return }
+        if let refused = refusalStatus {
+            // An overlong refusal body is no typed answer: the status stands.
+            guard bytes.count <= SharedRefusal.maximumBytes - data.count else { lock.unlock(); finish(.failure(APIError.http(refused))); return }
+            data.append(bytes); lock.unlock(); return
+        }
         guard bytes.count <= maxBytes - data.count else { lock.unlock(); finish(.failure(APIError.badURL)); return }
         data.append(bytes); lock.unlock()
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { finish(.failure(error)); return }
         do { try current() } catch { finish(.failure(error)); return }
-        lock.lock(); let result = SharedDecisionHTTPResponse(data: data, status: responseStatus); let valid = allowEmpty || !data.isEmpty; lock.unlock()
+        lock.lock(); let result = SharedDecisionHTTPResponse(data: data, status: responseStatus); let valid = allowEmpty || !data.isEmpty
+        let refused = refusalStatus; lock.unlock()
+        if let refused { finish(.failure(SharedRefusal.error(status: refused, body: result.data))); return }
         if valid { finish(.success(result)) } else { finish(.failure(APIError.badURL)) }
     }
 }

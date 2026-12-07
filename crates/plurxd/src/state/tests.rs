@@ -303,6 +303,155 @@ impl LuminanceFixture {
             .await
             .expect("stamp")
     }
+
+    /// A row catalogued as the stream read classified it: `hdr` and
+    /// `hdr_format` from the same rules, for a signalled PQ or HLG stream.
+    async fn signalled_hdr_row(&self, name: &str, codec: &str, transfer: &str) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let document = serde_json::json!({"streams": [{
+            "codec_type": "video", "codec_name": codec, "pix_fmt": "yuv420p10le",
+            "color_transfer": transfer, "color_primaries": "bt2020"
+        }], "path": path.display().to_string()});
+        let classified = plurx_core::scan::probe::parse_probe_json(&document);
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &ProbeResult {
+                    video_codec: Some(codec.to_owned()),
+                    bit_depth: Some(10),
+                    hdr: classified.hdr,
+                    hdr_format: classified.hdr_format,
+                    raw_json: Some(document.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+
+    async fn run_hdr10plus<F, Fut>(&self, digest: &str, read_frame: F)
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+    {
+        self.jobs
+            .backfill_hdr10plus_frames_with(digest, read_frame, || std::future::ready(true))
+            .await;
+    }
+
+    async fn hdr10plus_cursor(&self) -> Option<String> {
+        let key = self
+            .jobs
+            .local_job_key(keys::JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR);
+        self.store.get_setting(&key).await.expect("cursor")
+    }
+
+    async fn hdr10plus_done(&self) -> Option<String> {
+        self.store
+            .get_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE)
+            .await
+            .expect("stamp")
+    }
+}
+
+fn hdr10plus_frame() -> serde_json::Value {
+    serde_json::json!({"frames": [{
+        "color_transfer": "smpte2084", "color_primaries": "bt2020",
+        "side_data_list": [
+            {"side_data_type": "Content light level metadata", "max_content": 0, "max_average": 0},
+            {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+        ]
+    }]})
+}
+
+/// E-3EDECE2CA6: HDR10+ titles catalogued before the scanner asked their
+/// frames are labelled "HDR10" and never rescanned, so this walk relabels
+/// them, once per pipeline digest, and leaves every other row alone.
+#[tokio::test]
+async fn hdr10plus_backfill_relabels_plain_hdr10_rows_once_per_pipeline_digest() {
+    let fixture = LuminanceFixture::new().await;
+    let (plus_id, plus) = fixture
+        .signalled_hdr_row("plus.mkv", "hevc", "smpte2084")
+        .await;
+    let (plain_id, plain) = fixture
+        .signalled_hdr_row("plain.mkv", "hevc", "smpte2084")
+        .await;
+    let (av1_id, av1) = fixture
+        .signalled_hdr_row("plus.mp4", "av1", "smpte2084")
+        .await;
+    // Not candidates: HLG, and PQ H.264.
+    let (hlg_id, _) = fixture
+        .signalled_hdr_row("hlg.mkv", "hevc", "arib-std-b67")
+        .await;
+    let (h264_id, _) = fixture
+        .signalled_hdr_row("pq264.mkv", "h264", "smpte2084")
+        .await;
+    assert_eq!(
+        fixture.file(plus_id).await.hdr_format.as_deref(),
+        Some("HDR10")
+    );
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_frame = {
+        let reads = Arc::clone(&reads);
+        let (plus, av1) = (plus.clone(), av1.clone());
+        move |path: PathBuf| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == plus || path == av1 {
+                Ok(hdr10plus_frame())
+            } else {
+                Ok(frame_with_transfer("smpte2084"))
+            };
+            async move { answer }
+        }
+    };
+
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![plus.clone(), plain.clone(), av1.clone()],
+        "only plain-HDR10 HEVC and AV1 rows are read, in id order"
+    );
+    for (id, label) in [
+        (plus_id, "HDR10+"),
+        (av1_id, "HDR10+"),
+        (plain_id, "HDR10"),
+        (hlg_id, "HLG"),
+        (h264_id, "HDR10"),
+    ] {
+        let row = fixture.file(id).await;
+        assert_eq!(row.hdr_format.as_deref(), Some(label), "row {id}");
+    }
+    assert_eq!(fixture.file(plus_id).await.hdr.as_deref(), Some("hdr10"));
+    assert_eq!(
+        fixture.hdr10plus_cursor().await,
+        Some(format!("digest-one:{av1_id}"))
+    );
+    assert_eq!(fixture.hdr10plus_done().await, None);
+
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        fixture.hdr10plus_done().await.as_deref(),
+        Some("digest-one")
+    );
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        reads.lock().expect("reads").len(),
+        3,
+        "a completed digest never reads again"
+    );
+
+    // Another digest walks again and reads only the rows still plain HDR10.
+    reads.lock().expect("reads").clear();
+    fixture.run_hdr10plus("digest-two", &read_frame).await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
 }
 
 fn frame_with_transfer(transfer: &str) -> serde_json::Value {
@@ -2007,6 +2156,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         mtime: file.mtime,
         samples: 7,
         differing: 1,
+        index_attempts: 0,
     };
     assert!(store
         .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &verdict.to_json())
@@ -3222,7 +3372,7 @@ async fn copy_and_encoded_preparation_publish_producing_now() {
     assert_eq!(source.matches(call).count(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("empty queue store"));
     store
@@ -3252,23 +3402,26 @@ async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
         .with_decoders(vec!["h264".to_owned()])
         .with_cache(cache_root, "test-ffmpeg".to_owned(), "test-node".to_owned()),
     );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(
-            Arc::clone(&transcode),
-            crate::background_jobs::PreparationLanes {
-                speculative: false,
-                output: crate::vodserve::OutputPreparation::CopyAndEncoded,
-            },
-        )
-        .await;
-    assert!(
-        orphan.exists(),
-        "output preparation alone does not sweep the pre-transcode cache"
-    );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
-        .await;
-    assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    tokio::spawn(async move {
+        Arc::clone(&jobs)
+            .work_pretranscode_queue(
+                Arc::clone(&transcode),
+                crate::background_jobs::PreparationLanes {
+                    speculative: false,
+                    output: crate::vodserve::OutputPreparation::CopyAndEncoded,
+                },
+            )
+            .await;
+        assert!(
+            orphan.exists(),
+            "output preparation alone does not sweep the pre-transcode cache"
+        );
+        jobs.work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
+            .await;
+        assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    })
+    .await
+    .expect("preparation pass on a Tokio worker");
 }
 
 fn targeted_show_tmdb(
@@ -7649,4 +7802,108 @@ async fn reanalyze_reports_a_held_or_ineligible_probe_repair_as_typed_refusals()
         .await
         .expect("a free lease runs the pass");
     assert_eq!(report.attempted, 0);
+}
+
+/// A Dolby Vision title job's Activity row: its plain-language stage, the
+/// elapsed time measured at read, the attempt it belongs to, and nothing a
+/// reader could turn into a percentage. The row leaves with its attempt on
+/// every exit (finish, failure, a panic), and a stale attempt's guard never
+/// removes the row of the attempt that replaced it after a yield or a lost
+/// lease.
+#[test]
+fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
+    use super::dv_title_stage as stage;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let jobs = manager(store, artwork.path());
+    let token = |fence| plurx_core::store::background_jobs::JobToken {
+        job_id: "dv-title-job".into(),
+        node_id: "node".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence,
+        revision: 1,
+        lease_expires_ms: clock_ms() + 30_000,
+    };
+    let probing = || {
+        jobs.analysis_metrics.current_by_stage[AnalysisRuntimeMetrics::stage_index("probing")]
+            .load(Ordering::Relaxed)
+    };
+    let idle = || {
+        jobs.analysis_metrics
+            .current_by_stage
+            .iter()
+            .all(|value| value.load(Ordering::Relaxed) == 0)
+    };
+
+    let first = jobs.start_title_progress(&token(3), 9);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(row.component, "dolby_vision_title");
+    assert_eq!(row.stage, stage::STARTING);
+    assert_eq!(row.durable_job_id.as_deref(), Some("dv-title-job"));
+    assert_eq!(row.durable_fence, Some(3));
+    assert_eq!(row.file_id, 9);
+    assert_eq!((row.total_bytes, row.bytes_read), (0, 0), "no percentage");
+    assert_eq!((row.throughput_bps, row.eta_ms), (0, None));
+    assert_eq!(probing(), 1, "title work counts as source-probe lane work");
+
+    for next in [
+        stage::SCANNING,
+        stage::RENDER_AND_COMPARE,
+        stage::PREPARING_PLAYBACK,
+        stage::FINGERPRINTING,
+        stage::PLANNING,
+        stage::COMPARING,
+        stage::PUBLISHING,
+    ] {
+        first.stage(next);
+        assert_eq!(jobs.analysis_progress_snapshot()[0].stage, next);
+        assert_eq!(probing(), 1, "{next} stays in the probing gauge");
+    }
+
+    // Elapsed is measured when the row is read; keep_fresh refreshes the
+    // observation without touching the stage the owner last reported.
+    let before = jobs.analysis_progress_snapshot().remove(0);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    first.keep_fresh();
+    let after = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(after.stage, stage::PUBLISHING);
+    assert!(
+        after.updated_at_ms >= before.updated_at_ms + 30,
+        "{after:?}"
+    );
+    assert!(after.elapsed_ms >= before.elapsed_ms + 30, "{after:?}");
+    assert_eq!(after.started_at_ms, before.started_at_ms);
+
+    // A reclaimed attempt (after a yield or a lost lease) owns the row; the
+    // old attempt's guard leaving does not take it away.
+    let second = jobs.start_title_progress(&token(4), 9);
+    second.stage(stage::SCANNING);
+    drop(first);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(
+        (row.durable_fence, row.stage.as_str()),
+        (Some(4), stage::SCANNING)
+    );
+    assert_eq!(probing(), 1);
+    drop(second);
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
+    // The replaced attempt was discarded, the second finished: one wall-time
+    // sample and no zero byte samples.
+    let metrics = &jobs.analysis_metrics;
+    assert_eq!(metrics.wall_seconds.count.load(Ordering::Relaxed), 1);
+    for histogram in [&metrics.bytes, &metrics.media_seconds, &metrics.throughput] {
+        assert_eq!(histogram.count.load(Ordering::Relaxed), 0);
+    }
+
+    // An attempt that unwinds leaves no running row behind either.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = jobs.start_title_progress(&token(5), 9);
+        guard.stage(stage::RENDER_AND_COMPARE);
+        panic!("title attempt failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
 }

@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-async fn oversized_scheduler_fixture() -> (
+pub(super) async fn oversized_scheduler_fixture() -> (
     Arc<LiveTvManager>,
     LiveTvConfig,
     DvrConfig,
@@ -244,7 +244,7 @@ async fn a_late_reminder_is_not_moved_when_only_the_full_guide_contains_it() {
 }
 
 #[derive(Clone, Default)]
-struct MemoryWriter {
+pub(super) struct MemoryWriter {
     bytes: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
@@ -343,7 +343,7 @@ fn test_sink_at(
     test_sink_attempt_at(id, 1, base, writer, delivered, metrics)
 }
 
-fn test_sink_attempt_at(
+pub(super) fn test_sink_attempt_at(
     id: &str,
     attempt: i64,
     base: PathBuf,
@@ -353,7 +353,7 @@ fn test_sink_attempt_at(
 ) -> Arc<DvrSink> {
     let now = unix_seconds();
     let sink = Arc::new(DvrSink {
-        _restart_admission: None,
+        capture: None,
         recording_id: id.to_owned(),
         channel_id: "7.1".to_owned(),
         airing_start: now,
@@ -362,18 +362,18 @@ fn test_sink_attempt_at(
         window: (now - 60, now + 60),
         base,
         writer: std::sync::Mutex::new(None),
-        writer_task: std::sync::Mutex::new(None),
+        writer_task: OriginalTask::default(),
         bytes: AtomicU64::new(0),
         prior_attempt_bytes: None,
         observation: std::sync::Mutex::new(DvrSinkObservation::new(attempt)),
-        metrics,
+        metrics: Arc::downgrade(&metrics),
         cancel: CancellationToken::new(),
     });
     start_sink_writer(&sink, writer, delivered);
     sink
 }
 
-fn test_transport(
+pub(super) fn test_transport(
     sinks: Vec<Arc<DvrSink>>,
     _delivered: Arc<AtomicU64>,
     serving_generation: u64,
@@ -458,6 +458,66 @@ fn tuner_input(
         queued,
         remainder: stream,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_service_tracks_original_write_slack_and_masks_retiring_queue() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (writer, mut reader) = tokio::io::duplex(1);
+    let sink = test_sink_attempt_at(
+        "service",
+        2,
+        PathBuf::from("/unused/service"),
+        Box::new(writer),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(LiveTvMetrics::default()),
+    );
+    let queue = sink
+        .writer
+        .lock()
+        .expect("sink writer")
+        .clone()
+        .expect("queue");
+    for bytes in [
+        bytes::Bytes::from_static(b"a"),
+        bytes::Bytes::from_static(b"bc"),
+    ] {
+        assert!(reserve_sink_queue_bytes(&queue.queued_bytes, bytes.len()));
+        queue.tx.try_send(bytes).expect("enqueue fixture write");
+    }
+    let mut first = [0];
+    reader
+        .read_exact(&mut first)
+        .await
+        .expect("first write reached its sink");
+    assert_eq!(&first, b"a");
+    {
+        let now = tokio::time::Instant::now().into_std();
+        let mut observation = sink.observation.lock().expect("write observation");
+        let sample = observation.service.snapshot(now).expect("completed write");
+        assert_eq!(sample.generation, 2);
+        assert_eq!(sample.phase, WorkPhase::InputPaced);
+        assert_eq!(sample.unit, ServiceUnit::Bytes);
+        assert_eq!(
+            sample.units_per_second,
+            Metric::Unknown(UnknownReason::InsufficientEvidence)
+        );
+        let service = observation.capture_service(now).expect("write service");
+        assert_eq!(service.acknowledged_bytes, 1);
+        assert_eq!(service.write_deadline_slack_ms, Some(30_000));
+        assert_eq!(service.queued_write_bytes, Some(2));
+        assert_eq!(sink.bytes.load(Ordering::Acquire), 1);
+
+        observation.begin_finishing(unix_millis());
+        let finishing = observation.capture_service(now).expect("historical write");
+        assert_eq!(finishing.acknowledged_bytes, 1);
+        assert_eq!(finishing.write_deadline_slack_ms, None);
+        assert_eq!(finishing.queued_write_bytes, None);
+    }
+    drop(reader);
+    drop(queue);
+    assert_eq!(settle_sink(&sink).await, SinkStopResult::Settled);
 }
 
 #[tokio::test(start_paused = true)]
@@ -966,7 +1026,7 @@ async fn a_join_crosses_a_settings_generation_but_not_a_device_or_serving_change
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_ready_tuner_burst_does_not_evict_a_reading_viewer() {
-    let chunk_count = VIEWER_QUEUE_CHUNKS * 3;
+    let chunk_count = 1_536;
     let chunk = bytes::Bytes::from_static(&[0x47; 188]);
     assert!(chunk_count * chunk.len() < VIEWER_QUEUE_BYTES as usize);
     assert_ready_tuner_burst_is_fair(chunk_count, chunk).await;
@@ -976,7 +1036,6 @@ async fn a_ready_tuner_burst_does_not_evict_a_reading_viewer() {
 async fn a_ready_large_chunk_burst_does_not_evict_a_reading_viewer() {
     let chunk = bytes::Bytes::from(vec![0x47; 64 * 1024]);
     let chunk_count = VIEWER_QUEUE_BYTES as usize / chunk.len() + 1;
-    assert!(chunk_count < VIEWER_QUEUE_CHUNKS);
     assert_ready_tuner_burst_is_fair(chunk_count, chunk).await;
 }
 
@@ -995,9 +1054,8 @@ async fn assert_ready_tuner_burst_is_fair(chunk_count: usize, chunk: bytes::Byte
     let (stalled, _stalled_feed, _stalled_cancel) = attach_test_viewer(&transport, "stalled");
     let drained = tokio::spawn(async move {
         let mut total = 0;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
@@ -1022,12 +1080,82 @@ async fn assert_ready_tuner_burst_is_fair(chunk_count: usize, chunk: bytes::Byte
         "a runnable reader must get CPU before its chunk queue is called stalled"
     );
     assert_eq!(received, expected_bytes, "the reader receives every byte");
-    assert_eq!(
-        stalled.evicted(),
-        Some("backlog"),
-        "fair scheduling must not remove the stalled reader's chunk bound"
-    );
+    let expected_eviction = (expected_bytes as u64 > VIEWER_QUEUE_BYTES).then_some("backlog");
+    assert_eq!(stalled.evicted(), expected_eviction);
     assert!(matches!(result, Err(LiveTvError::StreamFailed(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fragmented_start_survives_an_in_flight_prefix_write() {
+    use futures_util::StreamExt as _;
+
+    let serving = super::super::LiveTvAuthority::always_ready();
+    let transport = test_transport_with(
+        Vec::new(),
+        serving.admit().expect("serving generation"),
+        Arc::new(LiveTvMetrics::default()),
+        0,
+    );
+    let (viewer, mut feed, _cancel) = attach_test_viewer(&transport, "opener");
+    let prefix = bytes::Bytes::from(vec![0x47; 6 * 1024 * 1024]);
+    let fragments = (0..1_536)
+        .map(|i| bytes::Bytes::from(vec![(i % 251) as u8; 188]))
+        .collect::<Vec<_>>();
+    let expected = [prefix.as_ref(), &fragments.concat()].concat();
+    let (write_started, wait_for_write) = tokio::sync::oneshot::channel();
+    let input = LiveTunerInput {
+        prefix,
+        queued: None,
+        remainder: futures_util::stream::once(async move {
+            wait_for_write.await.expect("prefix write started");
+            futures_util::stream::iter(fragments.into_iter().map(Ok))
+        })
+        .flatten()
+        .boxed(),
+    };
+    let fanout = tokio::spawn(pump_tuner_fanout(
+        input,
+        serving,
+        Arc::clone(&transport),
+        None,
+    ));
+
+    // Hold the first dequeued block in flight until all the small fragments
+    // have been offered. A per-fragment channel evicts this viewer at 512
+    // pending fragments even though the total is below its byte budget.
+    let first_write = tokio::time::timeout(std::time::Duration::from_secs(5), feed.recv())
+        .await
+        .expect("prefix available")
+        .expect("prefix");
+    write_started.send(()).expect("fan-out waiting");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), fanout)
+        .await
+        .expect("fan-out ends")
+        .expect("fan-out");
+    assert!(matches!(result, Err(LiveTvError::StreamFailed(_))));
+    assert_eq!(viewer.evicted(), None);
+    transport.finish(&result);
+
+    let mut received = first_write.to_vec();
+    feed.written(first_write.len());
+    while let Some(bytes) = feed.recv().await {
+        received.extend_from_slice(&bytes);
+        feed.written(bytes.len());
+    }
+    assert!(received == expected, "prefix and fragments arrive in order");
+}
+
+#[tokio::test]
+async fn an_in_flight_block_counts_against_the_viewer_byte_limit() {
+    let (viewer, mut feed) = ViewerConsumer::new("viewer".to_owned(), CancellationToken::new());
+    let limit = 16;
+    viewer.enqueue(&[0; 12], limit).expect("first write");
+    let writing = feed.recv().await.expect("first block");
+    viewer.enqueue(&[1; 4], limit).expect("fits exactly");
+    assert_eq!(viewer.enqueue(&[2], limit), Err(limit));
+    feed.written(writing.len());
+    viewer.enqueue(&[2], limit).expect("room after write");
+    assert_eq!(feed.recv().await.as_deref(), Some(&[1, 1, 1, 1, 2][..]));
 }
 
 #[tokio::test]
@@ -1044,9 +1172,8 @@ async fn a_stalled_viewer_is_evicted_and_its_sibling_continues() {
     let (stalled, _stalled_feed, _stalled_cancel) = attach_test_viewer(&transport, "stalled");
     let drained = tokio::spawn(async move {
         let mut total = 0usize;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
@@ -1227,7 +1354,17 @@ async fn closing_a_shared_transport_ends_every_viewer_and_joins_its_reader() {
         Arc::clone(&transport),
         None,
     ));
-    *transport.worker.lock().expect("worker slot") = Some(worker);
+    let cell = manager
+        .capture_owners
+        .reserve_transport(
+            &transport,
+            &manager.registry,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .expect("original tuner slot");
+    *transport.worker.lock().expect("worker slot") = Some(Arc::downgrade(&cell));
+    cell.install(worker);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     manager.close_all_transports().await;
@@ -1239,7 +1376,9 @@ async fn closing_a_shared_transport_ends_every_viewer_and_joins_its_reader() {
     );
     for feed in [&mut a_feed, &mut b_feed] {
         let ended = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while feed.rx.recv().await.is_some() {}
+            while let Some(bytes) = feed.recv().await {
+                feed.written(bytes.len());
+            }
         })
         .await;
         assert!(ended.is_ok(), "every viewer's feed ends with the transport");
@@ -1619,9 +1758,8 @@ async fn the_opener_of_a_full_rate_channel_takes_its_whole_prefix() {
         .collect::<Vec<_>>();
     let reader = tokio::spawn(async move {
         let mut total = 0usize;
-        while let Some(bytes) = feed.rx.recv().await {
-            feed.queued_bytes
-                .fetch_sub(bytes.len() as u64, Ordering::AcqRel);
+        while let Some(bytes) = feed.recv().await {
+            feed.written(bytes.len());
             total += bytes.len();
         }
         total
@@ -1981,11 +2119,23 @@ fn queue_byte_reservations_never_exceed_the_bound() {
 fn write_rate_uses_successful_samples_from_one_five_second_window() {
     let mut sample = DvrSinkObservation::new(1);
     let start = std::time::Instant::now();
-    sample.successful_write(start, 1_000, 100);
+    sample.successful_write(start, 1_000, 100, 500, Some(0));
     assert_eq!(sample.write_bps(), None, "one write is not a rate");
-    sample.successful_write(start + std::time::Duration::from_secs(1), 2_000, 1_100);
+    sample.successful_write(
+        start + std::time::Duration::from_secs(1),
+        2_000,
+        1_100,
+        500,
+        Some(0),
+    );
     assert_eq!(sample.write_bps(), Some(1_000));
-    sample.successful_write(start + std::time::Duration::from_secs(7), 8_000, 2_100);
+    sample.successful_write(
+        start + std::time::Duration::from_secs(7),
+        8_000,
+        2_100,
+        500,
+        Some(0),
+    );
     assert_eq!(
         sample.write_bps(),
         None,
@@ -1999,7 +2149,7 @@ fn finishing_is_latched_before_late_writes_can_relabel_the_sink() {
     let mut sample = DvrSinkObservation::new(2);
     assert_eq!(sample.phase, "reconnecting");
     sample.begin_finishing(2_000);
-    sample.successful_write(std::time::Instant::now(), 2_001, 512);
+    sample.successful_write(std::time::Instant::now(), 2_001, 512, 500, Some(0));
     assert_eq!(sample.phase, "finishing");
     assert_eq!(
         sample.pending_events.front().map(|event| event.kind),
@@ -2007,7 +2157,7 @@ fn finishing_is_latched_before_late_writes_can_relabel_the_sink() {
     );
 
     sample.settling();
-    sample.successful_write(std::time::Instant::now(), 2_002, 1_024);
+    sample.successful_write(std::time::Instant::now(), 2_002, 1_024, 500, Some(0));
     assert_eq!(sample.phase, "settling");
 }
 
@@ -2216,4 +2366,198 @@ fn a_full_webhook_queue_drops_the_oldest_event() {
         Some("rec-3"),
         "the three oldest went, not the three newest"
     );
+}
+
+#[derive(Default)]
+struct FlushGate {
+    entered: AtomicBool,
+    released: AtomicBool,
+    waker: futures_util::task::AtomicWaker,
+}
+struct GateWriter(Arc<FlushGate>);
+impl tokio::io::AsyncWrite for GateWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(bytes.len()))
+    }
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0.waker.register(cx.waker());
+        self.0.entered.store(true, Ordering::Release);
+        if self.0.released.load(Ordering::Acquire) {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+impl SinkWriter for GateWriter {
+    fn sync_all<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+#[tokio::test]
+async fn cancelled_and_concurrent_settle_observers_keep_the_original_writer() {
+    use futures_util::FutureExt;
+    let gate = Arc::new(FlushGate::default());
+    let sink = test_sink(
+        "cancelled-observer",
+        Box::new(GateWriter(Arc::clone(&gate))),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(LiveTvMetrics::default()),
+    );
+    let original = sink.writer_task.identity();
+    let observed = Arc::clone(&sink);
+    let first = tokio::spawn(async move { settle_sink(&observed).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !gate.entered.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original writer reached flush");
+    first.abort();
+    assert!(first
+        .await
+        .expect_err(
+            "expected refusal: cancelled and concurrent settle observers keep the original writer"
+        )
+        .is_cancelled());
+    assert_eq!(sink.writer_task.identity(), original);
+    let second = settle_sink(&sink);
+    tokio::pin!(second);
+    assert!(
+        second.as_mut().now_or_never().is_none(),
+        "cancelled first observer cannot make a live original appear Settled"
+    );
+    let third = settle_sink(&sink);
+    tokio::pin!(third);
+    assert!(
+        third.as_mut().now_or_never().is_none(),
+        "concurrent observation cannot steal original custody"
+    );
+    assert_eq!(sink.writer_task.identity(), original);
+    gate.released.store(true, Ordering::Release);
+    gate.waker.wake();
+    assert_eq!(second.await, SinkStopResult::Settled);
+    assert_eq!(third.await, SinkStopResult::Settled);
+    assert!(
+        sink.writer_task.identity().is_none(),
+        "positive original join and header drop"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_transport_close_keeps_original_worker_and_closed_false() {
+    use futures_util::FutureExt;
+    let dir = tempfile::tempdir().expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false");
+    let manager = transport_test_manager(dir.path());
+    let transport = test_transport(vec![], Arc::new(AtomicU64::new(0)), 0);
+    register(&manager, "7.1", &transport);
+    let cell = manager
+        .capture_owners
+        .reserve_transport(
+            &transport,
+            &manager.registry,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false");
+    *transport.worker.lock().expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false") = Some(Arc::downgrade(&cell));
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    cell.install(tokio::spawn(async move {
+        let _ = blocked.await;
+        Ok(())
+    }));
+    let original = cell.identity();
+    {
+        let close = manager.close_transport_arc(Arc::clone(&transport));
+        tokio::pin!(close);
+        assert!(close.as_mut().now_or_never().is_none());
+    }
+    assert_eq!(cell.identity(), original);
+    assert!(!transport.is_closed());
+    assert!(manager
+        .registry
+        .lock()
+        .expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false")
+        .transports
+        .get("7.1")
+        .is_some_and(|t| Arc::ptr_eq(t, &transport)));
+    release.send(()).expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false");
+    manager.close_transport_arc(Arc::clone(&transport)).await;
+    assert!(transport.is_closed());
+    manager
+        .capture_owners
+        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await
+        .expect("fixture operation succeeds: cancelled transport close keeps original worker and closed false");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_tuner_close_waits_for_registered_probe() {
+    let dir = tempfile::tempdir().expect("transport fixture");
+    let manager = transport_test_manager(dir.path());
+    let transport = DvrTransport::new(TransportInit {
+        channel: test_channel(),
+        generation: 3,
+        owner_serving_generation: 0,
+        device_id: "fixture-device".to_owned(),
+        address: std::net::Ipv4Addr::LOCALHOST,
+        origin: TransportOrigin::Viewer,
+        scratch: dir.path().join("original-probe"),
+        metrics: Arc::new(LiveTvMetrics::default()),
+        seats: 0,
+    });
+    register(&manager, "7.1", &transport);
+    std::fs::create_dir(&transport.scratch).expect("create original probe scratch");
+    let sample = std::fs::File::create(transport.scratch.join("source.ts"))
+        .expect("open original probe file");
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let owner = OriginalTask::default();
+    owner.install(tokio::spawn(async move {
+        blocked.await.expect("release original probe");
+        drop(sample);
+    }));
+    let original = owner.identity();
+    *transport.probe_owner.lock().expect("original probe owner") = Some(owner);
+
+    close_transport_original(Arc::downgrade(&manager.registry), Arc::clone(&transport)).await;
+    assert!(!transport.is_closed());
+    assert!(transport.scratch.is_dir());
+    assert_eq!(
+        transport
+            .probe_owner
+            .lock()
+            .expect("same registered probe")
+            .as_ref()
+            .and_then(OriginalTask::identity),
+        original,
+    );
+
+    release.send(()).expect("let original file close");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !transport.is_closed() {
+            close_transport_original(Arc::downgrade(&manager.registry), Arc::clone(&transport))
+                .await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("join original probe before scratch cleanup");
+    assert!(!transport.scratch.exists());
 }

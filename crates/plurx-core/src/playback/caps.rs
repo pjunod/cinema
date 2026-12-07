@@ -159,6 +159,12 @@ pub struct DisplayCaps {
     pub dolby_vision: bool,
     #[serde(default)]
     pub max_nits: Option<i64>,
+    /// The display applies HDR10+ (ST 2094-40) dynamic metadata. Absent when
+    /// the client cannot ask its display, which is most platforms: browsers
+    /// and Apple expose no such signal. Diagnostic only; it never changes
+    /// route selection, because every HDR10+ stream is also valid HDR10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr10plus: Option<bool>,
     /// Provenance is diagnostic only; it never changes bucket selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_source: Option<DisplayPeakSource>,
@@ -269,6 +275,17 @@ pub struct DeviceCaps {
     /// route. Empty preserves the legacy codec-only behavior.
     #[serde(default)]
     pub audio_sinks: Vec<AudioSink>,
+    /// Version of the `audio_sinks` claim. Absent is the legacy claim and
+    /// keeps the legacy contract exactly. `2` states that every sink carries
+    /// separate decode, offload, passthrough and object evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sink_version: Option<u8>,
+    /// Qualified muxed HLS audio sample entries and object type identifiers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hls_audio_sample_entries: Vec<String>,
+    /// Encoded receiver routes for the muxed HLS claim. Rates are source rates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hls_audio_sinks: Vec<AudioSink>,
     #[serde(default)]
     pub containers: Vec<String>,
     #[serde(default)]
@@ -283,6 +300,9 @@ pub struct DeviceCaps {
     /// is independent of original progressive-file decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_hevc_sample_entries: Option<Vec<String>>,
+    /// TrueHD sample entry proved on this client's split fMP4 HLS route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_truehd_sample_entry: Option<String>,
     /// Bitmap-subtitle overlay protocols this client can draw, by name —
     /// `pgs-v1` today.
     ///
@@ -412,6 +432,7 @@ impl DeviceCaps {
             })
             .collect();
         Self {
+            audio_sink_version: None,
             decoder_compaction: None,
             // A legacy query has no slot for an overlay claim, so this is
             // empty — but a reader must not take that as a refusal. The
@@ -430,6 +451,7 @@ impl DeviceCaps {
                 .into_iter()
                 .flat_map(|max_channels| {
                     legacy.audio_codecs.iter().map(move |codec| AudioSink {
+                        evidence: None,
                         codec: codec.clone(),
                         max_channels,
                         passthrough: false,
@@ -437,15 +459,19 @@ impl DeviceCaps {
                     })
                 })
                 .collect(),
+            hls_audio_sample_entries: Vec::new(),
+            hls_audio_sinks: Vec::new(),
             containers: legacy.containers.clone(),
             transports: Vec::new(),
             progressive_hevc_sample_entries: None,
             hls_hevc_sample_entries: None,
+            hls_truehd_sample_entry: None,
             dv_transport: legacy.dvhls.then(|| "hls".to_owned()),
             display: Some(DisplayCaps {
                 hdr: legacy.hdr,
                 dolby_vision: legacy.dv || !legacy.dv_profiles.is_empty(),
                 max_nits: None,
+                hdr10plus: None,
                 peak_source: None,
                 presentation_target: None,
             }),
@@ -479,9 +505,12 @@ impl DeviceCaps {
         self.video.is_empty()
             && self.audio.is_empty()
             && self.audio_sinks.is_empty()
+            && self.hls_audio_sample_entries.is_empty()
+            && self.hls_audio_sinks.is_empty()
             && self.containers.is_empty()
             && self.progressive_hevc_sample_entries.is_none()
             && self.hls_hevc_sample_entries.is_none()
+            && self.hls_truehd_sample_entry.is_none()
     }
 
     /// Validate bounded HEVC packaging claims at the common admission seam.
@@ -491,6 +520,7 @@ impl DeviceCaps {
     /// that would otherwise turn a restrictive claim into a different one.
     pub fn validate_progressive_hevc_sample_entries(&self) -> Result<(), &'static str> {
         self.validate_hls_hevc_sample_entries()?;
+        self.validate_hls_audio()?;
         let Some(entries) = self.progressive_hevc_sample_entries.as_ref() else {
             return Ok(());
         };
@@ -529,20 +559,91 @@ impl DeviceCaps {
         Ok(())
     }
 
+    pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
+        let mut entries = BTreeSet::new();
+        for entry in &self.hls_audio_sample_entries {
+            if !matches!(entry.as_str(), "mlpa" | "mp4a.A9") || !entries.insert(entry) {
+                return Err("hls_audio_sample_entries contains an unsupported or duplicate entry");
+            }
+        }
+        if self.hls_audio_sinks.iter().any(|sink| {
+            !matches!(sink.codec.as_str(), "truehd" | "dts" | "dts-hd-ma")
+                || !sink.passthrough
+                || sink.sample_rates_hz.is_empty()
+                || sink.evidence.is_some()
+        }) {
+            return Err(
+                "hls_audio_sinks requires a supported passthrough codec and source sample rates",
+            );
+        }
+        Self::validate_audio_sink_list(&self.hls_audio_sinks, true)
+    }
+
     /// Validate the bounded, unambiguous audio-sink vocabulary before it can
     /// influence a playback decision.
     pub fn validate_audio_sinks(&self) -> Result<(), &'static str> {
-        if self.audio_sinks.len() > 16 {
+        if self
+            .hls_truehd_sample_entry
+            .as_deref()
+            .is_some_and(|entry| entry != "mlpa")
+        {
+            return Err("hls_truehd_sample_entry must be mlpa when present");
+        }
+        Self::validate_audio_sink_list(&self.audio_sinks, false)?;
+        self.validate_audio_sink_evidence()
+    }
+
+    /// The only `audio_sink_version` this server reads.
+    pub const AUDIO_SINK_EVIDENCE_VERSION: u8 = 2;
+
+    /// A versioned claim is all-or-nothing: every sink states its evidence,
+    /// the evidence names a way to reproduce the codec, objects need a codec
+    /// that carries them, and the legacy `passthrough` flag agrees with it so
+    /// readers that predate the evidence reach the same answer. Evidence
+    /// without the version is refused rather than half-read.
+    fn validate_audio_sink_evidence(&self) -> Result<(), &'static str> {
+        let versioned = match self.audio_sink_version {
+            None => false,
+            Some(Self::AUDIO_SINK_EVIDENCE_VERSION) => true,
+            Some(_) => return Err("audio_sink_version is not supported"),
+        };
+        for sink in &self.audio_sinks {
+            let Some(evidence) = sink.evidence else {
+                if versioned {
+                    return Err("audio_sinks entries require evidence under audio_sink_version");
+                }
+                continue;
+            };
+            if !versioned {
+                return Err("audio_sinks evidence requires audio_sink_version");
+            }
+            if !evidence.any() {
+                return Err("audio_sinks evidence must name decode, offload or passthrough");
+            }
+            if evidence.passthrough != sink.passthrough {
+                return Err("audio_sinks passthrough must match its evidence");
+            }
+            let codec = sink.codec.trim().to_ascii_lowercase();
+            if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
+                return Err("audio_sinks objects require a codec that carries object audio");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_audio_sink_list(sinks: &[AudioSink], muxed_hls: bool) -> Result<(), &'static str> {
+        if sinks.len() > 16 {
             return Err("audio_sinks must contain at most 16 entries");
         }
         let mut seen = BTreeSet::new();
-        for sink in &self.audio_sinks {
+        for sink in sinks {
             let codec = sink.codec.trim().to_ascii_lowercase();
             if codec.is_empty()
                 || codec.len() > 16
                 || !codec
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                    && !(muxed_hls && codec == "dts-hd-ma")
             {
                 return Err("audio_sinks contains an invalid codec");
             }

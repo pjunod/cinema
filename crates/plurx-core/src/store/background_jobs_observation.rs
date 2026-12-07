@@ -178,7 +178,7 @@ ORDER BY job.id
 "#;
 
 /// Closed metric labels: persisted unknown kinds never become labels.
-pub const JOB_METRIC_KINDS: [&str; 23] = [
+pub const JOB_METRIC_KINDS: [&str; 25] = [
     "transcode_prepare",
     "fragment_index_build",
     "artifact_hydrate",
@@ -202,6 +202,8 @@ pub const JOB_METRIC_KINDS: [&str; 23] = [
     "subtitle_text_translate_artifact",
     "fragment_index_publish",
     "dv_refit",
+    "split_true_hd_prepare",
+    "dv_levels_scan",
 ];
 pub const JOB_METRIC_STATES: [&str; 6] = [
     "queued",
@@ -286,4 +288,767 @@ pub(crate) fn background_job_metrics(
         }
     }
     Ok(metrics)
+}
+
+// ---------------------------------------------------------------------------
+// Activity groups, pause, and the Activity page's queue observations.
+// ---------------------------------------------------------------------------
+
+/// The Activity page's job groups, in display order.
+pub const JOB_GROUPS: [&str; 6] = [
+    "library",
+    "analysis",
+    "dv",
+    "prep",
+    "subtitles",
+    "housekeeping",
+];
+
+/// The group a stored job kind belongs to. This is the one mapping: its SQL
+/// form, `job_group_sql!`, spells the same rules for statements, and a test
+/// holds the two equal for every kind. A kind this binary does not know is
+/// housekeeping.
+#[must_use]
+pub fn job_group(kind: &str) -> &'static str {
+    match kind {
+        "library_scan" | "metadata_refresh" => "library",
+        "fragment_index_build"
+        | "fragment_index_publish"
+        | "media_probe"
+        | "semantic_embedding" => "analysis",
+        "transcode_prepare"
+        | "encoded_output_prepare"
+        | "copy_output_prepare"
+        | "split_true_hd_prepare"
+        | "artifact_hydrate"
+        | "artifact_verify" => "prep",
+        kind if kind.starts_with("dv_") => "dv",
+        kind if kind.starts_with("subtitle_") => "subtitles",
+        _ => "housekeeping",
+    }
+}
+
+/// Kinds whose failed or cancelled jobs the administrator retry accepts.
+#[must_use]
+pub fn kind_supports_retry(kind: &str) -> bool {
+    matches!(
+        kind,
+        "transcode_prepare" | "fragment_index_build" | "artifact_hydrate" | "dv_refit"
+    )
+}
+
+/// [`job_group`] as a SQL expression over the kind column `$kind`.
+macro_rules! job_group_sql {
+    ($kind:literal) => {
+        concat!(
+            "(CASE WHEN ", $kind, " IN ('library_scan','metadata_refresh') THEN 'library'",
+            " WHEN ", $kind, " IN ('fragment_index_build','fragment_index_publish','media_probe','semantic_embedding') THEN 'analysis'",
+            " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
+            " WHEN substr(", $kind, ",1,3) = 'dv_' THEN 'dv'",
+            " WHEN substr(", $kind, ",1,9) = 'subtitle_' THEN 'subtitles'",
+            " ELSE 'housekeeping' END)"
+        )
+    };
+}
+pub(crate) use job_group_sql;
+
+/// The replicated pause switch of a group, or of all background work
+/// (`None`). A switch is on while its setting holds `true`.
+#[must_use]
+pub fn job_pause_key(group: Option<&str>) -> String {
+    format!("jobs.paused.{}", group.unwrap_or("all"))
+}
+
+/// The waiter consumer kinds that are a viewer waiting on playback; the
+/// `playback` requester of [`REQUESTED_BY_SQL`].
+macro_rules! playback_consumer_kinds_sql {
+    () => {
+        "('media_session','playback_fragment','playback_qualification','native_fel_head')"
+    };
+}
+pub(crate) use playback_consumer_kinds_sql;
+
+/// True while the group of the job `$job` (a table alias), or all
+/// background work, is paused. Every claim refuses such a job; work already
+/// running finishes.
+///
+/// A pause never holds up playback: a job at urgent priority (3 or more) or
+/// one a viewer is waiting on (a pending playback waiter) is never paused.
+macro_rules! job_paused_sql {
+    ($job:literal, $kind:literal) => {
+        concat!(
+            "(", $job, ".priority < 3 AND NOT EXISTS (SELECT 1 FROM background_job_waiters paused_viewer",
+            " WHERE paused_viewer.job_id = ", $job, ".id AND paused_viewer.state = 'pending'",
+            " AND paused_viewer.consumer_kind IN ",
+            $crate::store::background_jobs_observation::playback_consumer_kinds_sql!(),
+            ") AND EXISTS (SELECT 1 FROM settings WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.' || ",
+            $crate::store::background_jobs_observation::job_group_sql!($kind),
+            ") AND settings.value = 'true'))"
+        )
+    };
+}
+pub(crate) use job_paused_sql;
+
+/// The analysis lane (`analysis_requests`, alias `request`) is the
+/// `analysis` group: its claims refuse while that group, or all work, is
+/// paused, except a request a viewer is waiting on (a live playback-analysis
+/// waiter, or `foreground` priority). Every analysis claim path uses this.
+pub(crate) fn analysis_lane_unpaused_sql(request: &str, now: &str) -> String {
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM settings \
+           WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.analysis') AND settings.value = 'true') \
+         OR {request}.priority = 'foreground' \
+         OR ({request}.component = 'fragment_index' AND EXISTS (SELECT 1 FROM background_job_waiters paused_viewer \
+           WHERE paused_viewer.request_scope = 'playback-analysis' AND paused_viewer.job_id = {request}.request_id \
+             AND paused_viewer.state = 'pending' AND paused_viewer.deadline_ms > {now})))"
+    )
+}
+
+/// Pace looks back this far: a group's succeeded attempts in the last 15
+/// minutes, divided by 15, is its pace per minute.
+pub const JOB_PACE_WINDOW_MS: i64 = 15 * 60 * 1000;
+/// Churn looks back this far (the processing window).
+pub const JOB_CHURN_WINDOW_MS: i64 = JOB_PROCESSING_WINDOW_MS;
+/// "Finished recently" looks back this far.
+pub const JOB_FINISHED_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// Failure causes look back this far over failed jobs.
+pub const JOB_CAUSE_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Live and recently failed jobs of one kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindQueueObservation {
+    pub kind: String,
+    /// Running and cancelling.
+    pub running: i64,
+    pub queued: i64,
+    /// Queued jobs the blocked definition ([`BlockedFacts`]) holds.
+    pub blocked: i64,
+    /// Failed jobs last updated inside [`JOB_CAUSE_WINDOW_MS`].
+    pub failed_24h: i64,
+    /// `created_at_ms` of the oldest queued job.
+    pub oldest_queued_ms: Option<i64>,
+}
+
+/// The newest finished attempt of a kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedAttempt {
+    pub job_id: String,
+    pub node_id: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+}
+
+/// One kind's attempts that finished inside [`JOB_FINISHED_WINDOW_MS`]:
+///
+/// - `paced`: attempts with outcome `succeeded` finished inside
+///   [`JOB_PACE_WINDOW_MS`].
+/// - `retries`, `yields`, `lost_leases` (the churn): attempts with outcome
+///   `retry` (requeued and charged), `yielded` (requeued uncharged) and
+///   `lease_expired` (abandoned, swept or taken over) finished inside
+///   [`JOB_CHURN_WINDOW_MS`].
+/// - `succeeded`, `failed`, `cancelled`: terminal attempts in the whole
+///   window; `last` and `nodes` describe only those.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindAttemptWindow {
+    pub kind: String,
+    pub paced: i64,
+    pub retries: i64,
+    pub yields: i64,
+    pub lost_leases: i64,
+    pub succeeded: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub last: Option<FinishedAttempt>,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+/// Failed jobs of one kind and last error code inside [`JOB_CAUSE_WINDOW_MS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureCause {
+    pub kind: String,
+    /// `last_error_code`; `unknown` when none was recorded.
+    pub code: String,
+    pub count: i64,
+    pub last_ms: i64,
+    /// Distinct owners of those jobs' last attempts.
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+/// The Activity overview's history reads, each bounded by its window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOverviewObservation {
+    pub kinds: Vec<KindQueueObservation>,
+    pub attempts: Vec<KindAttemptWindow>,
+    pub causes: Vec<FailureCause>,
+    /// Per-node counts (not capped rows).
+    #[serde(default)]
+    pub nodes: Vec<NodeJobCount>,
+}
+
+/// One node's share of the queue: jobs it is running (by owner), and queued
+/// jobs pinned or targeted to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeJobCount {
+    pub node_id: String,
+    pub running: i64,
+    pub queued_pinned: i64,
+}
+
+/// Where the next page of an `updated_at_ms DESC, id` listing starts: the
+/// last row of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobListCursor {
+    pub updated_at_ms: i64,
+    pub id: String,
+}
+
+/// One group's queue and pace. `pace_per_min` is `completed_window`, the
+/// group's succeeded attempts finished in the last [`JOB_PACE_WINDOW_MS`],
+/// divided by the window's minutes; `eta_ms` is the queued count at that
+/// pace (`None` while the pace is zero).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GroupActivity {
+    pub id: &'static str,
+    pub running: i64,
+    pub queued: i64,
+    pub blocked: i64,
+    pub failed_24h: i64,
+    pub completed_window: i64,
+    pub pace_window_ms: i64,
+    pub pace_per_min: f64,
+    pub eta_ms: Option<i64>,
+    pub last_finished_ms: Option<i64>,
+    pub oldest_queued_ms: Option<i64>,
+}
+
+/// Requeues in the last [`JOB_CHURN_WINDOW_MS`], by attempt outcome:
+/// `retry` (charged), `yielded` (uncharged), `lease_expired` (lost lease).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct JobChurn {
+    pub window_ms: i64,
+    pub retries: i64,
+    pub yields: i64,
+    pub lost_leases: i64,
+}
+
+/// Failed jobs of one group and code; `retryable` when any of their kinds
+/// takes the administrator retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CauseActivity {
+    pub group: &'static str,
+    pub code: String,
+    pub count: i64,
+    pub nodes: Vec<String>,
+    pub retryable: bool,
+    pub last_ms: i64,
+}
+
+/// A kind's terminal attempts in the last [`JOB_FINISHED_WINDOW_MS`].
+/// `last` is the newest (its job, node and duration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FinishedActivity {
+    pub group: &'static str,
+    pub kind: String,
+    pub count: i64,
+    pub succeeded: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub last_ms: Option<i64>,
+    pub nodes: Vec<String>,
+    pub last: Option<FinishedAttempt>,
+}
+
+/// The overview's server-side arithmetic over [`JobOverviewObservation`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActivitySummary {
+    pub groups: Vec<GroupActivity>,
+    pub churn: JobChurn,
+    pub causes: Vec<CauseActivity>,
+    pub finished: Vec<FinishedActivity>,
+    pub oldest_queued_ms: Option<i64>,
+}
+
+/// Group the per-kind observations: pace, ETA, churn, causes and finished.
+#[must_use]
+pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySummary {
+    let mut groups = JOB_GROUPS.map(|id| GroupActivity {
+        id,
+        running: 0,
+        queued: 0,
+        blocked: 0,
+        failed_24h: 0,
+        completed_window: 0,
+        pace_window_ms: JOB_PACE_WINDOW_MS,
+        pace_per_min: 0.0,
+        eta_ms: None,
+        last_finished_ms: None,
+        oldest_queued_ms: None,
+    });
+    let slot = |kind: &str| {
+        JOB_GROUPS
+            .iter()
+            .position(|group| *group == job_group(kind))
+            .unwrap_or(JOB_GROUPS.len() - 1)
+    };
+    let earliest = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    for row in &observation.kinds {
+        let group = &mut groups[slot(&row.kind)];
+        group.running += row.running;
+        group.queued += row.queued;
+        group.blocked += row.blocked;
+        group.failed_24h += row.failed_24h;
+        group.oldest_queued_ms = earliest(group.oldest_queued_ms, row.oldest_queued_ms);
+    }
+    let mut churn = JobChurn {
+        window_ms: JOB_CHURN_WINDOW_MS,
+        retries: 0,
+        yields: 0,
+        lost_leases: 0,
+    };
+    let mut finished = Vec::new();
+    for row in &observation.attempts {
+        let group = &mut groups[slot(&row.kind)];
+        group.completed_window += row.paced;
+        let last_ms = row.last.as_ref().map(|last| last.finished_at_ms);
+        group.last_finished_ms = group.last_finished_ms.max(last_ms);
+        churn.retries += row.retries;
+        churn.yields += row.yields;
+        churn.lost_leases += row.lost_leases;
+        let count = row.succeeded + row.failed + row.cancelled;
+        if count > 0 {
+            finished.push(FinishedActivity {
+                group: job_group(&row.kind),
+                kind: row.kind.clone(),
+                count,
+                succeeded: row.succeeded,
+                failed: row.failed,
+                cancelled: row.cancelled,
+                last_ms,
+                nodes: row.nodes.clone(),
+                last: row.last.clone(),
+            });
+        }
+    }
+    finished.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| a.kind.cmp(&b.kind)));
+    let window_minutes = JOB_PACE_WINDOW_MS / 60_000;
+    for group in &mut groups {
+        #[allow(clippy::cast_precision_loss)]
+        let pace = group.completed_window as f64 / window_minutes as f64;
+        group.pace_per_min = pace;
+        group.eta_ms = (group.completed_window > 0)
+            .then(|| group.queued.saturating_mul(JOB_PACE_WINDOW_MS) / group.completed_window);
+    }
+    let mut causes: Vec<CauseActivity> = Vec::new();
+    for row in &observation.causes {
+        let group = job_group(&row.kind);
+        let retryable = kind_supports_retry(&row.kind);
+        if let Some(cause) = causes
+            .iter_mut()
+            .find(|cause| cause.group == group && cause.code == row.code)
+        {
+            cause.count += row.count;
+            cause.retryable |= retryable;
+            cause.last_ms = cause.last_ms.max(row.last_ms);
+            for node in &row.nodes {
+                if !cause.nodes.contains(node) {
+                    cause.nodes.push(node.clone());
+                }
+            }
+            cause.nodes.sort();
+        } else {
+            let mut nodes = row.nodes.clone();
+            nodes.sort();
+            causes.push(CauseActivity {
+                group,
+                code: row.code.clone(),
+                count: row.count,
+                nodes,
+                retryable,
+                last_ms: row.last_ms,
+            });
+        }
+    }
+    causes.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.last_ms.cmp(&a.last_ms))
+    });
+    let oldest_queued_ms = groups.iter().fold(None, |oldest, group| {
+        earliest(oldest, group.oldest_queued_ms)
+    });
+    ActivitySummary {
+        groups: groups.to_vec(),
+        churn,
+        causes,
+        finished,
+        oldest_queued_ms,
+    }
+}
+
+/// Yield codes that say the node was interrupted or busy for the moment,
+/// not that it cannot run the job; they never make a job blocked.
+macro_rules! transient_yield_sql {
+    ($code:literal) => {
+        concat!(
+            "(", $code, " LIKE '%interrupted' OR ", $code, " LIKE '%preempted' OR ",
+            $code, " LIKE '%busy' OR ", $code,
+            " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
+            "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
+            "'library_turn_limit'))"
+        )
+    };
+}
+
+/// The oldest pending library request's scan sidecar `waiting_on`, over
+/// the alias `job`.
+const WAITING_ON_SQL: &str = r#"(SELECT scan.waiting_on FROM background_library_requests request
+      JOIN background_job_waiters waiter ON waiter.request_scope = 'library' AND waiter.request_id = request.request_id
+      JOIN background_scan_request_v2 scan ON scan.request_id = request.request_id
+      WHERE job.kind = 'library_scan' AND request.job_id = job.id AND waiter.state = 'pending'
+      ORDER BY waiter.created_at_ms, request.request_id LIMIT 1)"#;
+
+/// Why a queued job cannot start as things are, as [`BlockedFacts`] JSON,
+/// or NULL. Over the alias `job`; only queued rows are examined.
+///
+/// - `root_unreadable`: a library scan whose oldest pending request waits on
+///   a library folder a node could not read (`waiting_on`
+///   `root_unreadable:<path>`; `detail` is the path).
+/// - `target_removed`: the job is pinned to a node membership has removed
+///   (`refused_by` is that node).
+/// - `refused`: its last two attempts both yielded (a node-local refusal:
+///   requeued without being charged) on the same node with the same code,
+///   and that code is not a transient interruption. `refused_by` is that
+///   node, `detail` the code, `suggested_node` the newest other node that
+///   succeeded a job of the same kind in the last 30 minutes.
+pub(super) fn blocked_sql() -> String {
+    format!(
+        r#"(CASE WHEN job.state != 'queued' THEN NULL
+  WHEN {WAITING_ON_SQL} LIKE 'root_unreadable:%'
+    THEN json_object('code', 'root_unreadable', 'detail', substr({WAITING_ON_SQL}, 17))
+  WHEN job.target_node_id IS NOT NULL AND EXISTS (SELECT 1 FROM settings
+      WHERE settings.key = 'internal.cluster_job_owner_removed.' || job.target_node_id)
+    THEN json_object('code', 'target_removed', 'refused_by', job.target_node_id)
+  ELSE (SELECT CASE WHEN facts.refused
+      THEN json_object('code', 'refused', 'refused_by', facts.node_id, 'detail', facts.code,
+        'suggested_node', (SELECT other.owner_node_id FROM background_job_attempts other
+          JOIN background_jobs sibling ON sibling.id = other.job_id
+          WHERE other.finished_at_ms > json_extract($1, '$.now_ms') - 1800000
+            AND other.outcome = 'succeeded' AND sibling.kind = job.kind
+            AND other.owner_node_id != facts.node_id
+          ORDER BY other.finished_at_ms DESC LIMIT 1)) END
+    FROM (SELECT COUNT(*) = 2 AND COUNT(DISTINCT recent.owner_node_id) = 1
+        AND COUNT(DISTINCT recent.error_code) = 1 AND SUM(recent.error_code IS NULL) = 0
+        AND SUM(recent.outcome IS NOT 'yielded') = 0 AND SUM({transient}) = 0 AS refused,
+        MAX(recent.owner_node_id) AS node_id, MAX(recent.error_code) AS code
+      FROM (SELECT owner_node_id, error_code, outcome FROM background_job_attempts
+        WHERE job_id = job.id ORDER BY fence DESC LIMIT 2) recent) facts) END)"#,
+        transient = transient_yield_sql!("recent.error_code"),
+    )
+}
+
+/// Live jobs and recently failed ones per kind; see [`KindQueueObservation`].
+pub(super) fn kind_queue_sql() -> String {
+    format!(
+        r#"SELECT json_object('kind', kind, 'running', SUM(state IN ('running','cancelling')),
+    'queued', SUM(state = 'queued'), 'blocked', SUM(blocked IS NOT NULL),
+    'failed_24h', SUM(state = 'failed'),
+    'oldest_queued_ms', MIN(CASE WHEN state = 'queued' THEN created_at_ms END)) AS result_json
+FROM (SELECT job.kind, job.state, job.created_at_ms, {blocked} AS blocked
+  FROM background_jobs job
+  WHERE job.state IN ('queued','running','cancelling')
+     OR (job.state = 'failed' AND job.updated_at_ms > json_extract($1, '$.failed_after_ms')))
+GROUP BY kind ORDER BY kind LIMIT 128"#,
+        blocked = blocked_sql(),
+    )
+}
+
+/// Attempts finished in the window, per kind; see [`KindAttemptWindow`].
+/// `background_job_attempts_retention` orders `finished_at_ms`.
+pub(super) const ATTEMPT_WINDOW_SQL: &str = r#"
+SELECT json_object('kind', job.kind,
+    'paced', SUM(attempt.outcome = 'succeeded' AND attempt.finished_at_ms > json_extract($1, '$.pace_after_ms')),
+    'retries', SUM(attempt.outcome = 'retry' AND attempt.finished_at_ms > json_extract($1, '$.churn_after_ms')),
+    'yields', SUM(attempt.outcome = 'yielded' AND attempt.finished_at_ms > json_extract($1, '$.churn_after_ms')),
+    'lost_leases', SUM(attempt.outcome = 'lease_expired' AND attempt.finished_at_ms > json_extract($1, '$.churn_after_ms')),
+    'succeeded', SUM(attempt.outcome = 'succeeded'), 'failed', SUM(attempt.outcome = 'failed'),
+    'cancelled', SUM(attempt.outcome = 'cancelled'),
+    'last', json((SELECT json_object('job_id', latest.job_id, 'node_id', latest.owner_node_id,
+        'started_at_ms', latest.started_at_ms, 'finished_at_ms', latest.finished_at_ms)
+      FROM background_job_attempts latest JOIN background_jobs latest_job ON latest_job.id = latest.job_id
+      WHERE latest.finished_at_ms > json_extract($1, '$.finished_after_ms')
+        AND latest.finished_at_ms <= json_extract($1, '$.now_ms')
+        AND latest.outcome IN ('succeeded','failed','cancelled') AND latest_job.kind = job.kind
+      ORDER BY latest.finished_at_ms DESC, latest.job_id DESC LIMIT 1)),
+    'nodes', json((SELECT json_group_array(node) FROM (SELECT DISTINCT finished.owner_node_id AS node
+      FROM background_job_attempts finished JOIN background_jobs finished_job ON finished_job.id = finished.job_id
+      WHERE finished.finished_at_ms > json_extract($1, '$.finished_after_ms')
+        AND finished.finished_at_ms <= json_extract($1, '$.now_ms')
+        AND finished.outcome IN ('succeeded','failed','cancelled') AND finished_job.kind = job.kind
+      ORDER BY node LIMIT 64)))) AS result_json
+FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
+WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
+  AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
+GROUP BY job.kind ORDER BY job.kind LIMIT 128
+"#;
+
+/// Failed jobs last updated in the cause window, by kind and last error
+/// code; see [`FailureCause`].
+pub(super) const CAUSES_SQL: &str = r#"
+SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
+    'nodes', json((SELECT json_group_array(node) FROM (SELECT DISTINCT
+        (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = failed.id
+          ORDER BY attempt.fence DESC LIMIT 1) AS node
+      FROM background_jobs failed WHERE failed.state = 'failed'
+        AND failed.updated_at_ms > json_extract($1, '$.failed_after_ms')
+        AND failed.kind = cause.kind AND COALESCE(failed.last_error_code, 'unknown') = cause.code
+      ORDER BY node LIMIT 64) WHERE node IS NOT NULL))) AS result_json
+FROM (SELECT kind, COALESCE(last_error_code, 'unknown') AS code, updated_at_ms FROM background_jobs
+  WHERE state = 'failed' AND updated_at_ms > json_extract($1, '$.failed_after_ms')) cause
+GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code LIMIT 128
+"#;
+
+/// The Activity list's state filter: the stored states and four unions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobListState {
+    Queued,
+    Running,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// Queued, running and cancelling.
+    Active,
+    /// Queued jobs the blocked definition ([`BlockedFacts`]) holds.
+    Blocked,
+    /// Succeeded, failed and cancelled.
+    Finished,
+    All,
+}
+
+impl JobListState {
+    /// Queued work lists in claim order; everything else newest first.
+    #[must_use]
+    pub const fn claim_ordered(self) -> bool {
+        matches!(self, Self::Queued | Self::Active | Self::Blocked)
+    }
+}
+
+/// One page of the Activity list. Every filter is optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobListQuery {
+    pub state: Option<JobListState>,
+    pub kind: Option<super::background_jobs::JobKind>,
+    pub group: Option<String>,
+    /// Current owner or execution destination, as `JobQuery::node_id`.
+    pub node_id: Option<String>,
+    /// Case-insensitive substring of the title, library name or job id.
+    pub q: Option<String>,
+    /// Normalized `requested_by`.
+    pub by: Option<String>,
+    /// Exact `last_error_code` (`unknown` matches none recorded).
+    pub error_code: Option<String>,
+    /// Only rows last updated after this time.
+    pub updated_after_ms: Option<i64>,
+    /// Keyset continuation for listings ordered by `updated_at_ms DESC, id`
+    /// (every state but the claim-ordered ones); rows strictly after it.
+    #[serde(default)]
+    pub after: Option<JobListCursor>,
+    /// Leave out jobs that an administrator retry is already replacing: a
+    /// pending `admin_retry` interest whose job is queued or running.
+    #[serde(default)]
+    pub without_live_retry: bool,
+    pub offset: usize,
+    pub limit: usize,
+    pub now_ms: i64,
+}
+
+/// Why a queued row cannot start: `code` is `root_unreadable`,
+/// `target_removed` or `refused` (see `blocked_sql`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedFacts {
+    pub code: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub refused_by: Option<String>,
+    #[serde(default)]
+    pub suggested_node: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobListRow {
+    pub job: super::background_jobs::BackgroundJob,
+    pub title: Option<String>,
+    pub library: Option<String>,
+    pub item_id: Option<i64>,
+    pub group: String,
+    pub requested_by: String,
+    pub front: bool,
+    /// The node every claim of this job is placed on: the payload's own
+    /// execution node or an administrator's pin.
+    #[serde(default)]
+    pub target_node_id: Option<String>,
+    /// A library scan's oldest pending request's sidecar `waiting_on`.
+    pub waiting_on: Option<String>,
+    pub blocked: Option<BlockedFacts>,
+    /// 1-based claim position among the queued rows matching the filters,
+    /// in claim-ordered listings only.
+    pub position: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobListPage {
+    pub rows: Vec<JobListRow>,
+    /// Rows matching the filters, across all pages.
+    pub total: i64,
+    pub next_offset: Option<usize>,
+}
+
+/// Who asked for a job, from its oldest waiter: `playback` (a viewer's
+/// session or playback qualification), `manual` (a user or administrator,
+/// or a manual library scan), `schedule` (a scheduled or startup library
+/// scan), `discovery` (producers that find work themselves: probes,
+/// pre-transcodes, artwork, verification, enhancement scans, targeted
+/// library scans), else the waiter's consumer kind as stored.
+const REQUESTED_BY_SQL: &str = r#"(SELECT CASE
+    WHEN waiter.consumer_kind IN ('media_session','playback_fragment','playback_qualification','native_fel_head') THEN 'playback'
+    WHEN waiter.request_scope LIKE 'user:%' OR waiter.consumer_kind = 'admin_retry'
+      OR json_extract(intent.input_json, '$.trigger') = 'manual' THEN 'manual'
+    WHEN json_extract(intent.input_json, '$.trigger') IN ('scheduled','startup') THEN 'schedule'
+    WHEN waiter.consumer_kind IN ('library_work','probe','pretranscode','hot_copy','semantic','artwork',
+      'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','dv_refit','metadata','scan')
+      THEN 'discovery'
+    ELSE waiter.consumer_kind END
+  FROM background_job_waiters waiter
+  LEFT JOIN background_library_requests intent ON waiter.request_scope = 'library' AND intent.request_id = waiter.request_id
+  WHERE waiter.job_id = job.id ORDER BY waiter.created_at_ms, waiter.request_id LIMIT 1)"#;
+
+/// The claim order every node's candidate listing shares: administrator
+/// front first, then due before deferred, then rank (priority 3 is urgent),
+/// then age. Per-node fairness and scope rotation are left out: they
+/// differ by node.
+const CLAIM_ORDER_SQL: &str =
+    "x_front DESC, (not_before_ms <= json_extract($1, '$.now_ms')) DESC, \
+     CASE WHEN priority = 3 THEN 6 ELSE priority * 2 END DESC, created_at_ms, id";
+
+/// The Activity list statement. `front` is the admin-priority membership
+/// expression over `job` (`0` while that table is not installed).
+pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
+    let job_json = super::background_jobs::JOB_JSON;
+    let states = match state {
+        None | Some(JobListState::All) => "1",
+        Some(JobListState::Queued | JobListState::Blocked) => "job.state = 'queued'",
+        Some(JobListState::Running) => "job.state = 'running'",
+        Some(JobListState::Cancelling) => "job.state = 'cancelling'",
+        Some(JobListState::Succeeded) => "job.state = 'succeeded'",
+        Some(JobListState::Failed) => "job.state = 'failed'",
+        Some(JobListState::Cancelled) => "job.state = 'cancelled'",
+        Some(JobListState::Active) => "job.state IN ('queued','running','cancelling')",
+        Some(JobListState::Finished) => "job.state IN ('succeeded','failed','cancelled')",
+    };
+    let blocked_only = if state == Some(JobListState::Blocked) {
+        "x_blocked IS NOT NULL"
+    } else {
+        "1"
+    };
+    let (order, position) = if state.is_some_and(JobListState::claim_ordered) {
+        (
+            format!("(state = 'queued'), {CLAIM_ORDER_SQL}"),
+            format!(
+                "CASE WHEN state = 'queued' THEN ROW_NUMBER() OVER \
+                 (PARTITION BY state = 'queued' ORDER BY {CLAIM_ORDER_SQL}) END"
+            ),
+        )
+    } else {
+        ("updated_at_ms DESC, id".to_owned(), "NULL".to_owned())
+    };
+    let group = job_group_sql!("job.kind");
+    let blocked = blocked_sql();
+    format!(
+        r#"WITH listed AS (
+  SELECT job.*, {front} AS x_front, item.title AS x_title, library.name AS x_library, item.id AS x_item_id,
+    {group} AS x_group, {REQUESTED_BY_SQL} AS x_by, {blocked} AS x_blocked, {WAITING_ON_SQL} AS x_waiting_on
+  FROM background_jobs job
+  LEFT JOIN cluster_fragment_index_artifacts artifact ON job.kind = 'artifact_hydrate'
+    AND 'fragment:' || artifact.cache_key = json_extract(job.payload_json, '$.artifact_key')
+  LEFT JOIN files file ON file.id = COALESCE(json_extract(job.payload_json, '$.file_id'), artifact.file_id)
+  LEFT JOIN items item ON item.id = file.item_id
+  LEFT JOIN libraries library ON library.id = COALESCE(item.library_id, json_extract(job.payload_json, '$.library_id'))
+  WHERE {states}
+    AND (json_extract($1, '$.kind') IS NULL OR job.kind = json_extract($1, '$.kind'))
+    AND (json_extract($1, '$.node_id') IS NULL OR job.owner_node_id = json_extract($1, '$.node_id')
+      OR job.target_node_id = json_extract($1, '$.node_id'))
+    AND (json_extract($1, '$.error_code') IS NULL
+      OR COALESCE(job.last_error_code, 'unknown') = json_extract($1, '$.error_code'))
+    AND (json_extract($1, '$.updated_after_ms') IS NULL
+      OR job.updated_at_ms > json_extract($1, '$.updated_after_ms'))
+    AND (json_extract($1, '$.after') IS NULL
+      OR job.updated_at_ms < json_extract($1, '$.after.updated_at_ms')
+      OR (job.updated_at_ms = json_extract($1, '$.after.updated_at_ms')
+        AND job.id > json_extract($1, '$.after.id')))
+    AND (json_extract($1, '$.without_live_retry') = 0 OR NOT EXISTS (
+      SELECT 1 FROM background_job_waiters retry JOIN background_jobs successor ON successor.id = retry.job_id
+      WHERE retry.consumer_kind = 'admin_retry' AND retry.consumer_ref = job.id
+        AND retry.state IN ('pending','awaiting_hydration')
+        AND successor.state IN ('queued','running','cancelling')))
+), matching AS (
+  SELECT listed.*, COUNT(*) OVER () AS x_total, {position} AS x_position FROM listed
+  WHERE {blocked_only}
+    AND (json_extract($1, '$.group') IS NULL OR x_group = json_extract($1, '$.group'))
+    AND (json_extract($1, '$.by') IS NULL OR x_by = json_extract($1, '$.by'))
+    AND (json_extract($1, '$.q') IS NULL OR instr(lower(id), lower(json_extract($1, '$.q'))) > 0
+      OR instr(lower(COALESCE(x_title, '')), lower(json_extract($1, '$.q'))) > 0
+      OR instr(lower(COALESCE(x_library, '')), lower(json_extract($1, '$.q'))) > 0)
+)
+SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'item_id', x_item_id,
+    'group', x_group, 'requested_by', COALESCE(x_by, 'unknown'),
+    'front', json(CASE WHEN x_front THEN 'true' ELSE 'false' END), 'target_node_id', target_node_id,
+    'waiting_on', x_waiting_on, 'blocked', json(x_blocked), 'position', x_position, 'total', x_total) AS result_json
+FROM matching ORDER BY {order}
+LIMIT json_extract($1, '$.limit') + 1 OFFSET json_extract($1, '$.offset')"#
+    )
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::{job_group, JOB_GROUPS, JOB_METRIC_KINDS};
+
+    /// The SQL group expression and [`job_group`] agree for every kind,
+    /// and an unknown kind is housekeeping in both.
+    #[test]
+    fn group_sql_matches_the_rust_mapping_for_every_kind() {
+        let connection = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let sql = format!("SELECT {}", job_group_sql!("?1"));
+        for kind in
+            JOB_METRIC_KINDS
+                .iter()
+                .copied()
+                .chain(["future_kind", "dv_future", "subtitle_future"])
+        {
+            let group: String = connection
+                .query_row(&sql, [kind], |row| row.get(0))
+                .expect("group");
+            assert_eq!(group, job_group(kind), "{kind}");
+            assert!(JOB_GROUPS.contains(&group.as_str()), "{kind}");
+        }
+        assert_eq!(job_group("future_kind"), "housekeeping");
+    }
+
+    /// Every stored kind of this binary is a metric kind, so the test above
+    /// covers the whole closed registry.
+    #[test]
+    fn metric_kinds_are_every_job_kind() {
+        for kind in JOB_METRIC_KINDS {
+            serde_json::from_value::<crate::store::background_jobs::JobKind>(
+                serde_json::Value::String(kind.to_owned()),
+            )
+            .expect(kind);
+        }
+    }
 }

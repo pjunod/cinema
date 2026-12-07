@@ -328,20 +328,24 @@ pub(crate) fn supervise_streaming_helper(
 ) -> HelperCompletion {
     let (completed, completion) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
-        tokio::pin!(helper);
         let retirement = registration.retirement();
-        let result = tokio::select! {
-            result = &mut helper => result,
-            _ = cancel.cancelled() => {
-                helper_cancel.cancel();
-                // Retire the encoder before joining a helper that may be
-                // blocked writing into it. The original slot still owns reap.
-                if let Some(slot) = slot.upgrade() {
-                    let _ = slot.request_registered_retirement(&registration).await;
-                }
-                helper.await
-            },
-            _ = retirement.cancelled() => { helper_cancel.cancel(); helper.await },
+        let result = {
+            // The actual helper future's captures die before we publish its
+            // result. The remaining supervisor can only forward retirement.
+            tokio::pin!(helper);
+            tokio::select! {
+                result = &mut helper => result,
+                _ = cancel.cancelled() => {
+                    helper_cancel.cancel();
+                    // Retire the encoder before joining a helper that may be
+                    // blocked writing into it. The original slot still owns reap.
+                    if let Some(slot) = slot.upgrade() {
+                        let _ = slot.request_registered_retirement(&registration).await;
+                    }
+                    helper.await
+                },
+                _ = retirement.cancelled() => { helper_cancel.cancel(); helper.await },
+            }
         };
         let outcome = if cancel.is_cancelled() || retirement.is_cancelled() {
             HelperOutcome::Cancelled
@@ -869,7 +873,7 @@ pub(crate) async fn spawn(request: SegmentRequest) -> Result<SegmentProducer, St
     let work_cancel = cancel.clone();
     let receiver_cancel = cancel.clone();
     tokio::spawn(async move {
-        let result = run(request, work_cancel).await;
+        let result = plurx_core::process::observation::graph_scope(run(request, work_cancel)).await;
         // A refused oneshot handoff drops SegmentProducer: its cancellation
         // token retires the registered encoder and its abandoned pipes settle.
         let _ = sender.send(result);
@@ -1161,6 +1165,8 @@ pub(crate) struct StreamingSegmentRequest {
     pub(crate) background: bool,
     /// Renderer completion must be bounded even after encoder handoff.
     pub(crate) renderer_deadline: Instant,
+    /// An owned rolling candidate keeps the same cutoff across its windows.
+    pub(crate) rolling_deadline: Option<Instant>,
     pub(crate) window: Option<SegmentWindow>,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode its layers. It decides the
@@ -1265,7 +1271,13 @@ async fn spawn_launch(
     let cancel = request.request.cancel.child_token();
     let owner_cancel = cancel.clone();
     tokio::spawn(async move {
-        let _ = sender.send(launch_streaming(request, owner_cancel, run).await);
+        let result = plurx_core::process::observation::graph_scope(launch_streaming(
+            request,
+            owner_cancel,
+            run,
+        ))
+        .await;
+        let _ = sender.send(result);
     });
     struct CancelOnDrop(Option<CancellationToken>);
     impl Drop for CancelOnDrop {
@@ -1652,7 +1664,10 @@ async fn launch_streaming(
         }
     };
     let encoded = check_source(&resources.source).and_then(|()| {
-        if cancel.is_cancelled() || Instant::now() >= request.preparation_deadline {
+        let deadline = stream
+            .rolling_deadline
+            .unwrap_or(request.preparation_deadline);
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             return Err("streaming segment cancelled before encoder".into());
         }
         spawn_streaming_encoder(
@@ -1932,6 +1947,7 @@ async fn probe_spawn(request: SegmentRequest, streaming: bool) -> Result<Segment
             decode: RendererDecode::Software,
             request,
             renderer_deadline: Instant::now() + Duration::from_secs(30),
+            rolling_deadline: None,
             window: std::env::var("PLURX_DV_SEGMENT_WINDOW_START")
                 .ok()
                 .map(|start| {

@@ -904,6 +904,8 @@ impl TranscodeManager {
             return None;
         }
         let session = Arc::new(Session {
+            #[cfg(target_os = "linux")]
+            playback_lane: std::sync::Mutex::new(None),
             dir,
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
@@ -913,6 +915,16 @@ impl TranscodeManager {
             rolling_collection: None,
             rolling_artifact: None,
             copy_output_measurement: std::sync::Mutex::new(None),
+            copy_reader_task: Mutex::new(CopyReaderTask::default()),
+            #[cfg(target_os = "linux")]
+            core_copy: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_close: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_quota: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_refresh_gate: Mutex::new(()),
+            selected_core_copy: false,
             actor_managed_response_publication: true,
             actor_managed_prepublication_process: false,
             actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
@@ -946,6 +958,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
@@ -1003,6 +1016,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover: None,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -1034,6 +1048,8 @@ impl TranscodeManager {
         )
         .await;
         Some(StartInfo {
+            hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
             processed_dv_profile: None,

@@ -75,7 +75,8 @@ impl VodSourceClock {
         }
     }
 
-    fn input_offset(self) -> String {
+    /// The `-itsoffset` that puts this origin at film zero.
+    pub fn input_offset(self) -> String {
         let value = -i128::from(self.origin_microseconds());
         let sign = if value < 0 { "-" } else { "" };
         let value = value.abs();
@@ -294,7 +295,9 @@ impl VodFrameGrid {
         u64::from(self.frames_per_segment) * u64::from(self.denominator)
     }
 
-    fn duration_ticks(self, duration_ms: i64) -> u64 {
+    /// End of the last advertised video frame, in ticks of this grid.
+    /// Computing the boundary does not require building segment entries.
+    pub fn duration_ticks(self, duration_ms: i64) -> u64 {
         let frames = (duration_ms.max(0) as u64)
             .saturating_mul(u64::from(self.numerator))
             .div_ceil(1_000 * u64::from(self.denominator));
@@ -598,6 +601,44 @@ impl VodSharedAudioRendition {
                 .map(|alignment| alignment.plan.clone()),
         })
     }
+    /// Describe the sample table from its exact prepared TrueHD manifest.
+    /// The caller has matched init bytes to that witness and pins its spool.
+    pub fn from_prepared_truehd(
+        init: &crate::fmp4::Init,
+        rendition_id: &str,
+        source_object_version: &str,
+        witness: &str,
+        aligned_plan: std::sync::Arc<SegmentPlan>,
+    ) -> Result<Self, crate::fmp4::Fmp4Error> {
+        use sha2::{Digest, Sha256};
+        if rendition_id.len() != 64
+            || source_object_version.is_empty()
+            || source_object_version.len() > 512
+            || witness.len() != 134
+            || !witness.starts_with("thd1:")
+            || aligned_plan.timescale != 48_000
+        {
+            return Err(crate::fmp4::Fmp4Error::Unsupported(
+                "invalid prepared TrueHD soundtrack identity".into(),
+            ));
+        }
+        let channels = crate::fmp4::truehd_audio_channels(init)?;
+        Ok(Self {
+            rendition_id: rendition_id.to_owned(),
+            init_id: hex::encode(Sha256::digest(&init.bytes)),
+            recipe_id: hex::encode(Sha256::digest(witness)),
+            source_object_version: source_object_version.to_owned(),
+            facts: VodAudioSampleEntryFacts {
+                codec: "mlpa",
+                channels,
+                sample_rate: 48_000,
+                samples_per_frame: 40,
+            },
+            bitrate_kbps: 18_000,
+            aligned_plan: Some(aligned_plan),
+        })
+    }
+
     pub fn rendition_id(&self) -> &str {
         &self.rendition_id
     }
@@ -1437,6 +1478,10 @@ struct CopySoundtrackAlignment {
 pub const VOD_SHARED_AUDIO_CPU_THREADS: usize = 3;
 
 impl VodSharedAudioRecipe {
+    pub fn requested_heap_bytes(&self) -> usize {
+        self.digest.capacity()
+    }
+
     pub fn from_plan(plan: &ResolvedTranscode) -> Option<Self> {
         use sha2::{Digest, Sha256};
         let media = plan.options();
@@ -3500,6 +3545,10 @@ mod tests {
         assert_eq!(routed_plan.plan_digest(), continuous_plan.plan_digest());
         let mut audio_source = source.clone();
         audio_source.audio_streams.push(crate::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 0,
             codec: "aac".into(),
             channels: Some(2),
@@ -3949,6 +3998,13 @@ mod tests {
             .all(|entry| { entry.start_ticks % 1_001 == 0 && entry.duration_ticks % 1_001 == 0 }));
         assert_eq!(plan.target_duration, 3);
         assert!(plan.entries[0].est_bytes >= 250_000);
+        for duration in [-1, 0, 1, 1_999, 2_000, 4_300, 96_000] {
+            let plan = grid.plan(duration, 0);
+            assert_eq!(
+                grid.duration_ticks(duration),
+                plan.entries.last().map_or(0, PlanEntry::end_ticks)
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import retained_lane_commands as native
@@ -86,10 +87,14 @@ WORKFLOW = 'ci.yml'
 # Re-reviewed for the bounded legacy Store deadline (120 -> 150 minutes).
 # Resource bounds, retained evidence and test commands are unchanged.
 # The source-lease workflow uses the consolidated reader and rollout checks.
-# Re-reviewed for official image Store validation: exact shards and lineage
-# are required on direct main dispatches. Promotion source evidence stays serial.
-# Official Rust target partitions preserve the reviewed legacy continuation recipe.
-WORKFLOW_SHA256 = '67942cbb14e5716a5a9b752d290403d661e87337b436bfc7c8ac53a2c8e0a2ed'
+# Package smoke uses a per-architecture deadline and a stable runner group.
+# Direct main image dispatches and fresh native promotions require complete
+# Store shards and schema lineage. Retained Store units use the legacy path.
+# Official Rust partitions leave the reviewed legacy continuation recipe intact.
+# Native ARM smoke allows the measured FFmpeg startup time.
+# Cluster daemon CI gives the complete serial activity suite time to finish.
+# The empty legacy matrix preserves the job name used by retained receipts.
+WORKFLOW_SHA256 = '1b5917a7df4b0fa4c8a404aeeb628e92b3385c86a48754a84f3c95ee2f2ade92'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
@@ -656,8 +661,8 @@ def android_device_source_projection(prior, candidate):
 
     def projected(source, path):
         raw = retention.git_bytes(source, path)
-        if path == '.github/workflows/ci.yml':
-            receipts.require(raw is not None and retention.digest(raw) == WORKFLOW_SHA256
+        if path in {'.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'}:
+            receipts.require(raw is not None and retention.digest(mirror_guard.historical_recipe(raw)) == WORKFLOW_SHA256
                              and raw.count(header) == 1 and raw.count(guard) == 2,
                              'Unknown continuation Android workflow projection')
             return raw.replace(header, b'').replace(guard, b'')
@@ -786,7 +791,8 @@ def repair_event(api, number, candidate, base, root, run_id, states):
                      and run['workflow_id'] == WORKFLOW and run['status'] in states
                      and run['trigger_event'] == 'workflow_dispatch' and run['commit_sha'] == candidate
                      and run['prettyref'] == branch and event['ref'] == 'refs/heads/' + branch
-                     and retention.digest(retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW))
+                     and retention.digest(mirror_guard.historical_recipe(
+                         retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW)))
                      == WORKFLOW_SHA256
                      and api.get('/branches/main')['commit']['id'] == base
                      and [row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch] == [candidate]

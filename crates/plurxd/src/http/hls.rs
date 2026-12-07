@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use plurx_core::domain::{
     MediaFile, MediaSessionActivation, MediaSessionActivationOutcome,
@@ -193,7 +192,7 @@ use context::*;
 
 // split: begin hls-subtitle-names
 #[path = "hls/subtitle_names.rs"]
-mod subtitle_names;
+pub(crate) mod subtitle_names;
 use subtitle_names::*;
 // split: end hls-subtitle-names
 

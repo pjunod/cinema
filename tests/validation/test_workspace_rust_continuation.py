@@ -1,5 +1,7 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
 from validation import mirror_guard
+import json
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +45,31 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         with self.assertRaises(receipts.ReceiptError):
             native.workspace_targets(self.original('running 1 test\ntest x ... ok'))
 
+    def test_failed_jobs_can_keep_closed_targets_before_an_unfinished_final_target(self):
+        raw = self.original('''   Running unittests src/lib.rs (target/debug/deps/core-0123456789abcdef)
+running 1 test
+test closed ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+   Running unittests src/main.rs (target/debug/deps/daemon-0123456789abcdef)
+running 4 tests
+test partial ... ok
+test broken ... FAILED
+test deliberately_skipped ... ignored
+''')
+        with self.assertRaises(receipts.ReceiptError):
+            native.workspace_targets(raw)
+        rows = native.workspace_targets(raw, allow_unfinished_final_target=True)
+        self.assertEqual(rows['core@src/lib.rs']['outcomes'], {'closed': 'pass'})
+        self.assertEqual(rows['daemon@src/main.rs']['outcomes'], {'broken': 'fail'})
+        self.assertFalse(rows['daemon@src/main.rs']['complete'])
+        pending = b'   Running unittests src/bin.rs (target/debug/deps/later-0123456789abcdef)\n'
+        for invalid in (raw[:-1], raw + b'test truncated ...\n',
+                        raw.replace(b'running 4 tests\n', b'running 3 tests\n'),
+                        raw.replace(b'test partial ... ok\n', pending + b'test partial ... ok\n'),
+                        raw.replace(b'1 passed;', b'2 passed;')):
+            with self.assertRaises(receipts.ReceiptError):
+                native.workspace_targets(invalid, allow_unfinished_final_target=True)
+
     def test_reviewed_changes_require_every_path_and_exact_prior_byte_identity(self):
         row = {'prior':'a'*40,'changes':{'widget.rs':{'before':proof.retention.digest(b'old'),
             'after':proof.retention.digest(b'new'),'affected':['bin@src/lib.rs::a'],'reason':'logic repaired'}}}
@@ -74,7 +101,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     def test_changed_native_environment_or_global_compiler_flags_cannot_reuse_passes(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         proof.check_workflow_environment(current,proof.CURRENT_JOB)
         for changed in (current.replace('CARGO_TERM_COLOR: always','CARGO_TERM_COLOR: always\n  RUSTFLAGS: -Copt-level=3'),
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
@@ -84,6 +111,33 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
+
+    def test_coverage_qualification_cannot_supply_native_passes(self):
+        for enabled in (True, 'true'):
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(receipts.ReceiptError, 'Coverage qualification'):
+                proof.authenticate_native_inputs(None, {'measure_coverage': enabled}, {}, 13, 'a' * 40)
+
+    def test_workspace_executor_requires_the_authenticated_job_stack(self):
+        candidate = 'a' * 40
+        env = {'RUST_TEST_THREADS': '2', 'CARGO_BUILD_JOBS': '1', 'RUST_MIN_STACK': '8388608'}
+        selected = SimpleNamespace(read_text=lambda: json.dumps({'candidate': candidate}))
+        with patch.object(execute, 'SELECTION', selected), \
+                patch.object(execute.sys, 'argv', ['workspace-rust']), \
+                patch.object(execute.sys, 'platform', 'linux'), \
+                patch.object(execute.os, 'geteuid', return_value=0), \
+                patch.object(execute.os, 'uname', return_value=SimpleNamespace(machine='x86_64')), \
+                patch.object(execute.subprocess, 'check_output', return_value=candidate), \
+                patch('validation.qualification_unit_continuation.require_unmodified_cargo_environment',
+                      side_effect=RuntimeError('checking Cargo environment')) as check_cargo:
+            with patch.dict(execute.os.environ, env, clear=True):
+                with self.assertRaisesRegex(RuntimeError, 'checking Cargo environment'):
+                    execute.main()
+                check_cargo.assert_called_once()
+                for stack in ('', '16777216'):
+                    with patch.dict(execute.os.environ, {'RUST_MIN_STACK': stack}):
+                        with self.assertRaisesRegex(RuntimeError, 'runtime or frozen source differs'):
+                            execute.main()
+                check_cargo.assert_called_once()
 
     def test_reviewed_current_native_job_is_a_historical_source_with_no_adopted_inputs(self):
         original = '7069cc0684b6c669023a901cfd0f767bcb3cf11e'
@@ -110,9 +164,45 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             with self.subTest(change=changed[-80:]), self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed, proof.HISTORICAL_JOBS)
 
+    def test_historical_promotion_accepts_only_authenticated_android_retention(self):
+        api = object()
+        prior, old_base, current_base = 'a' * 40, 'b' * 40, 'c' * 40
+        binding = {'schema': 1, 'pull_request': 2011, 'base_sha': current_base,
+                   'head_ref': 'effort/subtitles'}
+        inputs = {'retained_units_sha256': 'd' * 64, 'retained_units_attachment_id': '191',
+                  'retained_units_attachment_uuid': '00000000-0000-0000-0000-000000000001',
+                  'promotion_base_sha': old_base}
+        android = {'version': 1, 'source_commit': prior, 'base_sha': old_base,
+                   'repository': 13, 'pr': 2011, 'branch': 'effort/subtitles', 'windows_waiver': None,
+                   'lanes': {'android_device': [], 'android_jvm': []}}
+        with patch.object(proof.subprocess, 'run') as git, \
+             patch.object(proof.retention, 'attachment_bytes', return_value=json.dumps(android).encode()) as fetch, \
+             patch.object(proof.retention, 'verify_attachment_attestation') as attest, \
+             patch.object(proof.retention, 'validate') as validate:
+            git.return_value.returncode = 0
+            proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
+            self.assertEqual(git.call_args.args[0],
+                             ['git', 'merge-base', '--is-ancestor', old_base, current_base])
+            fetch.assert_called_once_with(api, 2011, 191, inputs['retained_units_attachment_uuid'],
+                                          inputs['retained_units_sha256'])
+            attest.assert_called_once_with(api, 13, 2011, inputs['retained_units_sha256'],
+                                           191, inputs['retained_units_attachment_uuid'])
+            validate.assert_called_once_with(android, prior)
+            with self.assertRaises(receipts.ReceiptError):
+                proof.authenticate_native_inputs(api, dict(inputs, workspace_rust_evidence='other'),
+                                                 binding, 13, prior)
+            for invalid in (dict(android, lanes={'rust': []}), dict(android, base_sha=current_base),
+                            dict(android, source_commit=current_base)):
+                fetch.return_value = json.dumps(invalid).encode()
+                with self.assertRaises(receipts.ReceiptError):
+                    proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
+            attest.side_effect = receipts.ReceiptError('unattested proof')
+            with self.assertRaisesRegex(receipts.ReceiptError, 'unattested proof'):
+                proof.authenticate_native_inputs(api, inputs, binding, 13, prior)
+
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         self.assertEqual(proof.HISTORICAL_JOBS, (proof.ORIGINAL_JOB, proof.PRE_NONVOTER_JOB, proof.NONVOTER_JOB, proof.CGROUP_PARSE_JOB, proof.TIMEOUT_180_JOB, proof.IMAGE_6A989B4D_JOB, proof.STACK_8M_JOB, proof.CURRENT_JOB))
         self.assertEqual(len(set(proof.HISTORICAL_JOBS)), 8)
         for identity in proof.HISTORICAL_JOBS:
@@ -124,3 +214,48 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         with patch.object(proof.retention, 'digest', return_value='f' * 64):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
+
+    def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
+        previous = proof.retention.git_bytes(
+            '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
+        )
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        guard = b'/(?:var/lib/docker|docker)/volumes/'
+        self.assertEqual(current.count(guard), 4)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
+            )
+
+    def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        projected = proof.selected_preflight_projection(raw)
+        baseline = proof.retention.git_bytes(
+            proof.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml',
+        )
+        fixture = proof.job_body(baseline, 'cluster_daemon', 'web_layout')
+        self.assertIn(b'TMPDIR="$scratch" make cluster-daemon-check', fixture)
+        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), fixture)
+
+        instrumented = proof.job_body(raw, 'cluster_daemon', 'web_layout').split(
+            b'      - name: Run real-daemon contracts with coverage\n', 1,
+        )[1]
+        self.assertIn(b'export TMPDIR="$scratch"\n', instrumented)
+        self.assertIn(b"stat -f -c '%t %T' -- \"$scratch\"", instrumented)
+
+        for old, new in (
+            (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
+            (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
+            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
+                proof.selected_preflight_projection(raw.replace(old, new, 1))
+
+        for invalid_baseline in (None, b'changed coverage-off recipe'):
+            with self.subTest(baseline=invalid_baseline), patch.object(
+                proof.retention, 'git_bytes', return_value=invalid_baseline,
+            ), self.assertRaisesRegex(receipts.ReceiptError, 'Reviewed uninstrumented coverage baseline'):
+                proof.selected_preflight_projection(raw)

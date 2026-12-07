@@ -156,7 +156,7 @@ CI passes the tag name automatically when it publishes an image.
 
 Releases are cut **weekly, by a scheduled run** — the cadence Paul
 chose on 2026-09-23 ([LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
-§3.5 option (a)). `.github/workflows/release-readiness.yml` runs every Monday
+§3.5 option (a)). `.forgejo/workflows/release-readiness.yml` runs every Monday
 at 06:00 UTC and starts from `main`'s tip:
 
 - `scripts/release-cut --pending` asks whether a release is waiting: the
@@ -214,7 +214,8 @@ builds and publishes the GitHub release for that tag:
 |---|---|---|
 | `plurxd_X.Y.Z-1_amd64.deb`, `_arm64.deb` | Debian 12+, Ubuntu 24.04+ | installed, started as `plurx` to `/readyz`, force-reinstalled while installed, then removed on Debian 12 and Ubuntu 24.04 |
 | `plurxd-X.Y.Z-1.x86_64.rpm`, `.aarch64.rpm` | Fedora, RHEL 9+ (ffmpeg from RPM Fusion) | the same on Fedora 42; scriptlets and binary on AlmaLinux 9 |
-| `plurxd-X.Y.Z-macos-arm64.tar.gz` | macOS on Apple Silicon (no Intel Macs) | the build reports its version on an Apple Silicon runner; complete closure, Developer ID, notarization, stapled ticket and Gatekeeper checks |
+| `Cinema-X.Y.Z-macos-arm64.dmg` | Finder installation on Apple Silicon | Developer ID signature, notarization, stapled ticket, disk image integrity and Gatekeeper |
+| `plurxd-X.Y.Z-macos-arm64.tar.gz` | Native updates and command-line installation on Apple Silicon | complete runtime closure, Developer ID, notarization, stapled app ticket and Gatekeeper |
 | `plurxd-X.Y.Z-windows-x86_64.zip` | Windows x64 | `scripts/package-windows`; `plurxd.exe --version` on Windows Server 2022 |
 | `SHA256SUMS` | all of the above | computed over exactly the files published |
 
@@ -233,19 +234,20 @@ restarts it only if it is running; removing stops and disables it and keeps
 the state. With a retained managed installation record, installing again after
 removal requires restoring the trusted package guard first; preinstall refuses
 to unpack a new payload when that guard is absent. The workflow tests forced
-reinstallation while the guard remains installed, followed by removal. The macOS archive is the
-universal runtime, desktop app and controllers beside `deploy/install`. Its
-architecture-neutral WASM source parser is built once and shared unchanged by
-both native media slices; independent host SDK builds can emit slightly
-different floating-point constants, and universal assembly requires identical
-parser bytes and ABI. The complete parser provenance travels with that shared
-artifact. Thus
-`./install` in the unpacked folder is the whole install. Actual startup, login,
-reboot and rollback behavior remain separate native qualification evidence.
+reinstallation while the guard remains installed, followed by removal.
+
+The macOS disk image opens in Finder. Double-click **Install Cinema** to
+install or update the server and menu bar app for the current login account.
+The installer verifies its signed resources and runs the same native
+bootstrap as the command-line archive. That bootstrap checks the runtime
+closure and retains the installation's existing startup policy during an
+upgrade. Startup, login, reboot and rollback are covered by native
+qualification. The archive also remains the payload used for authenticated
+in-app updates.
 
 The build jobs hold a read-only token and pass their output on as
 workflow artifacts retained for seven days. Only the last job can write, and
-it compiles nothing: it checks the exact twelve native assets (plus the
+it compiles nothing: it checks the exact thirteen native assets (plus the
 manifest/signature pair only when in-app upgrades are qualified), computes
 `SHA256SUMS`, and
 creates the release in one `gh release create`, which publishes only once
@@ -387,8 +389,8 @@ already compiled into an installed controller. The initial Linux Compose tray
 download uses GitHub HTTPS plus release checksums, independently of this signed
 native upgrade path.
 
-**GitHub setup:** require an operator reviewer on `desktop-release-signing`,
-restrict deployment branches/tags to `main` and `v*`, and upload the private PEM
+**GitHub setup:** restrict `desktop-release-signing` to protected `main` and
+`v*` tags and upload the private PEM
 with `gh secret set PLURX_UPDATE_ED25519_PRIVATE_KEY --env desktop-release-signing
 --repo pjunod/cinema < /protected/path/key.pem`. Keep private bytes out of command
 arguments, logs, pull requests and build artifacts. Set the trusted packaging
@@ -442,8 +444,15 @@ checks the existing Developer ID/team/notarization/Gatekeeper policy. The final
 closure and component hashes describe the signed, stapled bytes; the original
 build manifests remain in `provenance/apple-signing.json`.
 
-Create the `macos-release-signing` GitHub environment with required reviewers
-and trusted branch/tag restrictions. Add these environment secrets (private
+Restrict `macos-release-signing` to protected `main` and `v*` tags. The
+repository rulesets restrict who can create or change those refs. The
+protected tag push authorizes the release, and both signing environments
+check the exact reviewed packaging commit before using their credentials.
+Keep **Required reviewers** off in both signing environments to avoid a
+second approval. Manual backfills use a reviewed protected `main` dispatch
+or the selected tag, and still require the exact packaging commit pin.
+
+Add these environment secrets (private
 bytes belong in GitHub's secret UI or files passed to `gh secret set`, never
 shell arguments or repository files):
 
@@ -473,11 +482,12 @@ authenticated in-app upgrades; they do not gate manual installer downloads.
 
 A dry run needs neither Apple credentials nor environment approval. It uploads
 an ad-hoc `release-macos` workflow artifact without publishing a GitHub release.
-A tag publication uploads only the verified archive under that artifact name;
-the unsigned intermediate is `macos-candidate`. Dispatch the reviewed workflow
-with an existing `release_tag` to publish that tag, or push a new annotated
-release tag. The artifact is `plurxd-X.Y.Z-macos-arm64.tar.gz`; unpack it and
-run `./install`. Existing published releases are never overwritten.
+A tag publication uploads the verified archive under that artifact name and
+the signed, notarized DMG as `macos-installer-dmg`. The build intermediate is
+`macos-candidate`. Push a new annotated release tag, or dispatch the reviewed
+workflow from protected `main` with the existing `release_tag` to backfill a
+release. Finder users download `Cinema-X.Y.Z-macos-arm64.dmg`. Existing
+published releases are immutable.
 
 macOS releases are Apple Silicon only (from 2026-11-12). Releases before that
 shipped `plurxd-X.Y.Z-macos-universal.tar.gz`. An install from one of those

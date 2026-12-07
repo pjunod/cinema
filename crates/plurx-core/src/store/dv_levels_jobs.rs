@@ -1,0 +1,64 @@
+//! Publish the metadata-only scan under its running job fence. Both stores
+//! apply the catalogue graft, job completion and waiting consumers atomically.
+use sha2::{Digest, Sha256};
+
+use super::background_jobs::{encode, file_job_ownership_sql, JobToken, QueueSql};
+use crate::{error::StoreError, scan::dv_levels::DvLevelsRecord};
+
+pub(super) async fn publish<T: QueueSql>(
+    store: &T,
+    token: JobToken,
+    record: &DvLevelsRecord,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    token.validate()?;
+    let digest = hex::encode(Sha256::digest(encode(record)?.as_bytes()));
+    let reference = format!("dv-levels:{}:{digest}", token.claim_id);
+    let body = encode(&serde_json::json!({
+        "token":token, "record":record, "reference":reference, "now_ms":now_ms,
+    }))?;
+    let owns = file_job_ownership_sql(
+        "dv_levels_scan",
+        "$1",
+        "json_extract(job.payload_json,'$.file_id')",
+    );
+    let finish = format!("UPDATE background_jobs AS job SET state='succeeded',
+        result_ref=json_extract($1,'$.reference'), owner_node_id=NULL, owner_boot_id=NULL,
+        claim_id=NULL, lease_expires_ms=NULL, revision=revision+1, updated_at_ms=json_extract($1,'$.now_ms')
+        WHERE id=json_extract($1,'$.token.job_id') AND {owns} AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id=json_extract(job.payload_json,'$.file_id')
+          AND f.dv_rpu_present=1 AND f.dv_profile IN (5,7,8) AND f.video_codec='hevc'
+          AND json_extract(f.probe_json,'$.plurx_dv_levels_v1')=json_extract($1,'$.record'))");
+    // Test the running fence before completing the job. A replay that observes
+    // an earlier success cannot graft onto a later fresh probe of the same file.
+    let graft = format!("UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_levels_v1',json_extract($1,'$.record'))
+        WHERE id=(SELECT json_extract(job.payload_json,'$.file_id') FROM background_jobs job
+            WHERE job.id=json_extract($1,'$.token.job_id') AND {owns})
+          AND video_codec='hevc' AND dv_rpu_present=1 AND dv_profile IN (5,7,8)
+          AND probe_json IS NOT NULL AND {needs_read}",
+        needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"));
+    let succeeded = "id=json_extract($1,'$.token.job_id') AND state='succeeded'
+      AND fence=json_extract($1,'$.token.fence') AND result_ref=json_extract($1,'$.reference')";
+    let waiters = format!(
+        "UPDATE background_job_waiters SET state='succeeded',
+        result_ref=json_extract($1,'$.reference'),updated_at_ms=json_extract($1,'$.now_ms')
+        WHERE job_id=json_extract($1,'$.token.job_id') AND state='pending'
+          AND EXISTS (SELECT 1 FROM background_jobs WHERE {succeeded})"
+    );
+    store
+        .queue_transaction(vec![
+            (graft, body.clone()),
+            (finish, body.clone()),
+            (waiters, body.clone()),
+        ])
+        .await?;
+    let rows = store
+        .queue_sql(
+            format!("SELECT 'true' AS result_json FROM background_jobs WHERE {succeeded}"),
+            body,
+            false,
+            true,
+        )
+        .await?;
+    Ok(!rows.is_empty())
+}

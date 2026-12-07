@@ -145,8 +145,9 @@ fn metrics_encoder_inventory_has_closed_labels_and_records_successful_starts() {
     );
     assert!(rendered
         .contains("plurx_tone_map_pipeline_sessions_total{pipeline=\"libplacebo_vaapi\"} 1\n"));
-    assert!(rendered
-        .contains("plurx_tone_map_pipeline_sessions_total{pipeline=\"tonemap_cuda\"} 1\n"));
+    assert!(
+        rendered.contains("plurx_tone_map_pipeline_sessions_total{pipeline=\"tonemap_cuda\"} 1\n")
+    );
     assert!(rendered.contains("plurx_encoder_available{family=\"software\"} 1\n"));
     assert!(rendered.contains("plurx_encoder_available{family=\"qsv\"} 1\n"));
     assert!(rendered.contains("plurx_encoder_available{family=\"nvenc\"} 0\n"));
@@ -1534,8 +1535,8 @@ async fn accepted_rolling_control_end_returns_and_replays_terminal_status() {
         .wait()
         .await
         .expect("second recovered terminal response");
-    assert_eq!(committed_a, committed_b);
-    assert_eq!(committed_a.server_time_unix_ms, 1);
+    assert_eq!(committed_a.response, committed_b.response);
+    assert_eq!(committed_a.response.server_time_unix_ms, 1);
     assert!(matches!(
         fixture
             .state
@@ -2263,6 +2264,7 @@ async fn the_blocked_get_cap_setting_is_read_and_bounded() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2338,6 +2340,7 @@ fn snapshot_probe_request() -> SessionRequest {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2466,7 +2469,10 @@ async fn a_planned_chain_answers_one_revision_while_a_setting_changes() {
         .await
         .expect("rolling inputs");
     assert_eq!(
-        rolling.settings.get(keys::VOD_BLOCK_BUDGET_SECS).map(String::as_str),
+        rolling
+            .settings
+            .get(keys::VOD_BLOCK_BUDGET_SECS)
+            .map(String::as_str),
         Some("8")
     );
     assert_eq!(rolling.item_title.as_deref(), Some("planned"));
@@ -2475,7 +2481,10 @@ async fn a_planned_chain_answers_one_revision_while_a_setting_changes() {
         .await
         .expect("rolling inputs");
     assert_eq!(
-        rolling.settings.get(keys::VOD_BLOCK_BUDGET_SECS).map(String::as_str),
+        rolling
+            .settings
+            .get(keys::VOD_BLOCK_BUDGET_SECS)
+            .map(String::as_str),
         Some("20")
     );
 }
@@ -2785,9 +2794,21 @@ async fn manager_routes_misflagged_heavy_source_from_resolved_interlace_verdict(
     )
     .expect("facts");
     for (verdict, pipeline, deinterlace) in [
-        (InterlaceVerdict::FlagOverruled, Pipeline::VppQsv, Deinterlace::None),
-        (InterlaceVerdict::FlagConfirmed, Pipeline::Cpu, Deinterlace::BwdifSendFrame),
-        (InterlaceVerdict::IdetUnavailable, Pipeline::Cpu, Deinterlace::BwdifSendFrame),
+        (
+            InterlaceVerdict::FlagOverruled,
+            Pipeline::VppQsv,
+            Deinterlace::None,
+        ),
+        (
+            InterlaceVerdict::FlagConfirmed,
+            Pipeline::Cpu,
+            Deinterlace::BwdifSendFrame,
+        ),
+        (
+            InterlaceVerdict::IdetUnavailable,
+            Pipeline::Cpu,
+            Deinterlace::BwdifSendFrame,
+        ),
     ] {
         let plan = manager
             .resolve_movie_plan_with_facts(
@@ -2864,7 +2885,7 @@ async fn media_offer_reports_resolved_pipeline_without_gating_unresolved_candida
         "unverified interlace declines GPU"
     );
     let offer = manager
-        .media_offer_probe(&file, 1080, 0.0, None, None, false)
+        .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
         .await
         .expect("offer");
     assert_eq!(
@@ -2901,7 +2922,7 @@ async fn media_offer_reports_resolved_pipeline_without_gating_unresolved_candida
         .await
         .is_err());
     let unresolved = manager
-        .media_offer_probe(&file, 1080, 0.0, None, None, false)
+        .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
         .await
         .expect("existing fallback still offers");
     assert!(unresolved.pipeline.is_empty());
@@ -2913,6 +2934,70 @@ async fn media_offer_reports_resolved_pipeline_without_gating_unresolved_candida
         !file.path.exists(),
         "offer fanout never opens the absent source"
     );
+}
+
+#[tokio::test]
+async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
+    let mut state = crate::http::source_actor_test_state();
+    let root = crate::test_tempdir().expect("offer fixture");
+    let source = root.path().join("source.mkv");
+    std::fs::write(&source, b"source presence fixture").expect("source fixture");
+    let file_id = seed_file_with_probe_at(
+        &state.store,
+        source.to_str().expect("UTF-8 source path"),
+        plurx_core::domain::ProbeResult {
+            container: Some("mkv".into()),
+            video_codec: Some("h264".into()),
+            width: Some(1280),
+            height: Some(720),
+            duration_ms: Some(60_000),
+            ..Default::default()
+        },
+    )
+    .await;
+    let file = state
+        .store
+        .get_file(file_id)
+        .await
+        .expect("file read")
+        .expect("file");
+    assert!(state.availability.is_present(file_id, &source).await);
+    let manager = TranscodeManager::new(
+        Arc::clone(&state.store),
+        root.path().join("scratch"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_decoders(vec!["h264".into()]);
+    manager.scratch_bytes_free.store(1_000_000_000, Relaxed);
+    manager.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
+    state.transcode = Arc::new(manager);
+    let request =
+        crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
+            .expect("valid offer request");
+
+    let idle = crate::media_pool::local_offer(&state, &request).await;
+    assert!(idle.eligible, "fixture must offer: {:?}", idle.refusal_code);
+    state
+        .transcode
+        .active_session_count
+        .store(usize::MAX, Relaxed);
+    let occupied = crate::media_pool::local_offer(&state, &request).await;
+    assert!(
+        occupied.eligible,
+        "active sessions refused the offer: {:?}",
+        occupied.refusal_code
+    );
+    assert_eq!(occupied.refusal_code, None);
+    assert_eq!(
+        occupied
+            .io_pressure
+            .expect("worker pressure observation")
+            .egress_pressure,
+        None
+    );
+    let snapshot = crate::media_pool::local_snapshot(&state).await;
+    assert_eq!(crate::media_pool::placement_refusal(&snapshot), None);
 }
 
 #[test]
@@ -3531,7 +3616,10 @@ async fn the_first_profile5_reshape_on_a_hardware_node_spawns_no_capability_prob
     let probes = || {
         crate::process_control::priority::spawns_of(crate::ffmpeg::DOVI_RESHAPE_CAPABILITY_PROBE)
     };
-    for (proved, expected) in [(Vec::new(), Encoder::Software), (vec![Encoder::Qsv], Encoder::Qsv)] {
+    for (proved, expected) in [
+        (Vec::new(), Encoder::Software),
+        (vec![Encoder::Qsv], Encoder::Qsv),
+    ] {
         let manager = TranscodeManager::new(
             Arc::clone(&store),
             dir.path().join(expected.label()),
@@ -3555,7 +3643,11 @@ async fn the_first_profile5_reshape_on_a_hardware_node_spawns_no_capability_prob
                 .await,
             expected
         );
-        assert_eq!(probes(), before, "a session start spawns no capability probe");
+        assert_eq!(
+            probes(),
+            before,
+            "a session start spawns no capability probe"
+        );
     }
 }
 
@@ -3580,7 +3672,10 @@ async fn an_unfinished_profile5_pixel_proof_is_transient_and_not_remembered() {
     )
     .with_dovi_reshape(true);
     let file = profile5_file();
-    assert!(!file.path.exists(), "the stand-in source must be unreadable");
+    assert!(
+        !file.path.exists(),
+        "the stand-in source must be unreadable"
+    );
     let key = TranscodeManager::dovi_proof_key(&file);
     let hooks = manager.test_hooks();
 
@@ -3593,7 +3688,11 @@ async fn an_unfinished_profile5_pixel_proof_is_transient_and_not_remembered() {
         "an unfinished proof is the transient start class: {error}"
     );
     assert!(unsupported_build_reason(&error).is_none(), "{error}");
-    assert_eq!(manager.dovi_proofs.verdict(&key), None, "nothing remembered");
+    assert_eq!(
+        manager.dovi_proofs.verdict(&key),
+        None,
+        "nothing remembered"
+    );
     assert_eq!(hooks.dovi_pixel_proofs_run.load(Ordering::SeqCst), 1);
 
     hooks
@@ -3710,18 +3809,33 @@ async fn the_ladder_ceiling_never_starts_a_dovi_pixel_proof() {
 fn dovi_pixel_verdict_never_turns_a_probe_error_into_a_verdict() {
     use crate::ffmpeg::{dovi_pixel_verdict, DoviPixelProof};
     let frames = |hash: &str| Ok(vec![hash.to_owned()]);
-    assert_eq!(dovi_pixel_verdict(frames("a"), frames("b")), DoviPixelProof::Proved);
-    assert_eq!(dovi_pixel_verdict(frames("a"), frames("a")), DoviPixelProof::Refuted);
+    assert_eq!(
+        dovi_pixel_verdict(frames("a"), frames("b")),
+        DoviPixelProof::Proved
+    );
+    assert_eq!(
+        dovi_pixel_verdict(frames("a"), frames("a")),
+        DoviPixelProof::Refuted
+    );
     for (enabled, disabled) in [
-        (Err("Dolby Vision pixel probe timed out".to_owned()), frames("a")),
-        (frames("a"), Err("starting Dolby Vision pixel probe: ENOENT".to_owned())),
+        (
+            Err("Dolby Vision pixel probe timed out".to_owned()),
+            frames("a"),
+        ),
+        (
+            frames("a"),
+            Err("starting Dolby Vision pixel probe: ENOENT".to_owned()),
+        ),
         (
             Err("Dolby Vision pixel probe exited 1".to_owned()),
             Err("Dolby Vision pixel probe timed out".to_owned()),
         ),
     ] {
         let proof = dovi_pixel_verdict(enabled, disabled);
-        assert!(matches!(proof, DoviPixelProof::Inconclusive(_)), "{proof:?}");
+        assert!(
+            matches!(proof, DoviPixelProof::Inconclusive(_)),
+            "{proof:?}"
+        );
         assert_eq!(proof.verdict(), None);
     }
     assert_eq!(DoviPixelProof::Proved.verdict(), Some(true));
@@ -4117,6 +4231,7 @@ fn the_grade_is_part_of_a_request_identity() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -4147,6 +4262,7 @@ fn the_grade_is_part_of_a_request_identity() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -4396,41 +4512,110 @@ async fn profile5_hdr10_keeps_the_proved_vaapi_encoder_and_grade() {
         (true, true, true, "60/1", false),
         (true, true, false, "24000/1001", false),
     ] {
-        let store: Arc<dyn Store> = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let work = crate::test_tempdir().expect("work");
         let mut file = profile5_file();
         let probe = serde_json::json!({"streams":[{"index":0,"codec_type":"video",
             "codec_name":"hevc","profile":"Main 10","width":3840,"height":2160,
             "pix_fmt":"yuv420p10le","field_order":"progressive",
             "avg_frame_rate":rate,"r_frame_rate":rate,"disposition":{"attached_pic":0}}]});
-        file.id = seed_file_with_probe_at(&store, "/media/p5-vaapi.mkv", plurx_core::domain::ProbeResult {
-            raw_json: Some(probe.to_string()), ..Default::default()
-        }).await;
-        let manager = TranscodeManager::new(store, work.path().to_owned(),
-            EncoderCaps { vaapi: true, ..EncoderCaps::default() }, Pipeline::Cpu)
-            .with_dovi_reshape(true).with_dovi_passthrough(renderer)
-            .with_hdr10_passthrough_vaapi(hardware);
-        manager.dovi_proofs.record(TranscodeManager::dovi_proof_key(&file), source_proved);
+        file.id = seed_file_with_probe_at(
+            &store,
+            "/media/p5-vaapi.mkv",
+            plurx_core::domain::ProbeResult {
+                raw_json: Some(probe.to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let manager = TranscodeManager::new(
+            store,
+            work.path().to_owned(),
+            EncoderCaps {
+                vaapi: true,
+                ..EncoderCaps::default()
+            },
+            Pipeline::Cpu,
+        )
+        .with_dovi_reshape(true)
+        .with_dovi_passthrough(renderer)
+        .with_hdr10_passthrough_vaapi(hardware);
+        manager
+            .dovi_proofs
+            .record(TranscodeManager::dovi_proof_key(&file), source_proved);
         if !source_proved {
-            assert!(manager.hdr10_grade_for_with_preference(&file, true, HDR10_HEIGHT,
-                Encoder::Vaapi, false, Encoder::Vaapi).await.is_err(), "unproved source is refused");
-            assert!(manager.encoder_and_grade_for_with_preference(&file, true, HDR10_HEIGHT,
-                false, "vaapi").await.is_err(), "the complete route cannot borrow another source's proof");
+            assert!(
+                manager
+                    .hdr10_grade_for_with_preference(
+                        &file,
+                        true,
+                        HDR10_HEIGHT,
+                        Encoder::Vaapi,
+                        false,
+                        Encoder::Vaapi
+                    )
+                    .await
+                    .is_err(),
+                "unproved source is refused"
+            );
+            assert!(
+                manager
+                    .encoder_and_grade_for_with_preference(
+                        &file,
+                        true,
+                        HDR10_HEIGHT,
+                        false,
+                        "vaapi"
+                    )
+                    .await
+                    .is_err(),
+                "the complete route cannot borrow another source's proof"
+            );
             continue;
         }
-        let grade = manager.hdr10_grade_for_with_preference(&file, true, HDR10_HEIGHT,
-            Encoder::Vaapi, false, Encoder::Vaapi).await.expect("grade");
-        assert_eq!(grade == OutputGrade::Hdr10, hdr, "renderer={renderer}, hardware={hardware}, rate={rate}");
-        let (encoder, grade) = manager.encoder_and_grade_for_with_preference(
-            &file, true, HDR10_HEIGHT, false, "vaapi").await.expect("route");
+        let grade = manager
+            .hdr10_grade_for_with_preference(
+                &file,
+                true,
+                HDR10_HEIGHT,
+                Encoder::Vaapi,
+                false,
+                Encoder::Vaapi,
+            )
+            .await
+            .expect("grade");
+        assert_eq!(
+            grade == OutputGrade::Hdr10,
+            hdr,
+            "renderer={renderer}, hardware={hardware}, rate={rate}"
+        );
+        let (encoder, grade) = manager
+            .encoder_and_grade_for_with_preference(&file, true, HDR10_HEIGHT, false, "vaapi")
+            .await
+            .expect("route");
         assert_eq!(grade == OutputGrade::Hdr10, hdr, "full preferred resolver");
         if hdr {
             assert_eq!((encoder, grade), (Encoder::Vaapi, OutputGrade::Hdr10));
-            let options = manager.options_for_tone_map(encoder, &file, HDR10_HEIGHT, 0.0,
-                None, None, None, ToneMap::None, grade);
+            let options = manager.options_for_tone_map(
+                encoder,
+                &file,
+                HDR10_HEIGHT,
+                0.0,
+                None,
+                None,
+                None,
+                ToneMap::None,
+                grade,
+            );
             assert_eq!(options.pipeline, Pipeline::DoviPassthrough);
             assert!(options.pipeline.pairs_with(encoder));
-            assert_eq!(manager.capability_height_ceiling_for_preference(Some(&file), true, "vaapi").await, HDR10_HEIGHT);
+            assert_eq!(
+                manager
+                    .capability_height_ceiling_for_preference(Some(&file), true, "vaapi")
+                    .await,
+                HDR10_HEIGHT
+            );
         }
     }
 }
@@ -4438,32 +4623,67 @@ async fn profile5_hdr10_keeps_the_proved_vaapi_encoder_and_grade() {
 #[tokio::test]
 async fn recovered_vod_copy_keeps_hdr_grade_without_a_processed_profile_marker() {
     for hdr in [None, Some("hdr10"), Some("hlg")] {
-        let store: Arc<dyn Store> = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let base = crate::test_tempdir().expect("session");
-        let file_id = seed_file_with_probe_at(&store, "/media/recovered.mkv", plurx_core::domain::ProbeResult {
-            duration_ms: Some(4000), width: Some(1920), height: Some(1080),
-            video_codec: Some("hevc".into()), hdr: hdr.map(str::to_owned),
-            ..Default::default()
-        }).await;
-        let manager = TranscodeManager::new(store, base.path().to_owned(), EncoderCaps::default(), Pipeline::Cpu);
-        manager.install_vod_http_test_session("recovered-hdr", file_id, base.path()).await;
-        let recovered = manager.recover("recovered-hdr").await.expect("attached session");
-        assert_eq!(recovered.grade, if hdr.is_some() { OutputGrade::Hdr10 } else { OutputGrade::Sdr });
+        let file_id = seed_file_with_probe_at(
+            &store,
+            "/media/recovered.mkv",
+            plurx_core::domain::ProbeResult {
+                duration_ms: Some(4000),
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some("hevc".into()),
+                hdr: hdr.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await;
+        let manager = TranscodeManager::new(
+            store,
+            base.path().to_owned(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        manager
+            .install_vod_http_test_session("recovered-hdr", file_id, base.path())
+            .await;
+        let recovered = manager
+            .recover("recovered-hdr")
+            .await
+            .expect("attached session");
+        assert_eq!(
+            recovered.grade,
+            if hdr.is_some() {
+                OutputGrade::Hdr10
+            } else {
+                OutputGrade::Sdr
+            }
+        );
         assert_eq!(recovered.processed_dv_profile, None);
         assert_eq!(recovered.encoder, "vod");
     }
 }
 
-
 #[tokio::test]
 async fn macos_manager_freezes_selected_identity_and_keeps_saved_choice_on_probe_failure() {
-    use plurx_core::transcode::{MacosProcessingAvailability as Availability,
-        MacosProcessingContext, MacosProcessingIdentity};
-    let store: Arc<dyn Store> = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    use plurx_core::transcode::{
+        MacosProcessingAvailability as Availability, MacosProcessingContext,
+        MacosProcessingIdentity,
+    };
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let dir = crate::test_tempdir().expect("work");
-    let manager = TranscodeManager::new(store.clone(), dir.path().to_owned(), EncoderCaps {
-        videotoolbox: true, ..EncoderCaps::default()
-    }, Pipeline::Cpu).with_decoders(vec!["hevc".to_owned()]);
+    let manager = TranscodeManager::new(
+        store.clone(),
+        dir.path().to_owned(),
+        EncoderCaps {
+            videotoolbox: true,
+            ..EncoderCaps::default()
+        },
+        Pipeline::Cpu,
+    )
+    .with_decoders(vec!["hevc".to_owned()]);
     let mut file = profile5_file();
     file.hdr = None;
     file.hdr_format = None;
@@ -4475,38 +4695,103 @@ async fn macos_manager_freezes_selected_identity_and_keeps_saved_choice_on_probe
         "color_space":"bt709","color_range":"tv","field_order":"progressive",
         "sample_aspect_ratio":"1:1","avg_frame_rate":"24/1","r_frame_rate":"24/1",
         "disposition":{"attached_pic":0}}]});
-    file.id = seed_file_with_probe_at(&store, "/media/mac-manager.mkv", plurx_core::domain::ProbeResult {
-        raw_json: Some(probe.to_string()), ..Default::default()
-    }).await;
-    let identity = MacosProcessingIdentity::new("1".repeat(64),"2".repeat(64),"3".repeat(64),
-        "4".repeat(64),"test-os".into(),"arm64".into(),"Apple test SoC".into()).expect("identity");
-    let context = MacosProcessingContext::new(false, identity.clone(), Availability::Available,
-        Availability::Available);
+    file.id = seed_file_with_probe_at(
+        &store,
+        "/media/mac-manager.mkv",
+        plurx_core::domain::ProbeResult {
+            raw_json: Some(probe.to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let identity = MacosProcessingIdentity::new(
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+        "4".repeat(64),
+        "test-os".into(),
+        "arm64".into(),
+        "Apple test SoC".into(),
+    )
+    .expect("identity");
+    let context = MacosProcessingContext::new(
+        false,
+        identity.clone(),
+        Availability::Available,
+        Availability::Available,
+    );
     manager.macos_video_probe.publish_context_for_test(&context);
-    manager.apply_macos_video_processing_setting(true).await.expect("save independent of probe preference");
-    let options = TranscodeOptions { target_height:1080, pipeline:Pipeline::Cpu, ..Default::default() };
-    let selected = manager.resolve_movie_plan(&file, &options, Encoder::VideoToolbox).await.expect("plan");
+    manager
+        .apply_macos_video_processing_setting(true)
+        .await
+        .expect("save independent of probe preference");
+    let options = TranscodeOptions {
+        target_height: 1080,
+        pipeline: Pipeline::Cpu,
+        ..Default::default()
+    };
+    let selected = manager
+        .resolve_movie_plan(&file, &options, Encoder::VideoToolbox)
+        .await
+        .expect("plan");
     assert_eq!(selected.options().pipeline, Pipeline::VtScaleSdr);
     let frozen_digest = selected.plan_digest();
-    manager.macos_video_probe.publish_context_for_test(&MacosProcessingContext::new(false,
-        identity, Availability::Unavailable, Availability::Unavailable));
-    let fallback = manager.resolve_movie_plan(&file, &options, Encoder::VideoToolbox).await.expect("fallback");
+    manager
+        .macos_video_probe
+        .publish_context_for_test(&MacosProcessingContext::new(
+            false,
+            identity,
+            Availability::Unavailable,
+            Availability::Unavailable,
+        ));
+    let fallback = manager
+        .resolve_movie_plan(&file, &options, Encoder::VideoToolbox)
+        .await
+        .expect("fallback");
     assert_eq!(fallback.options().pipeline, Pipeline::Cpu);
     assert!(fallback.macos_processing_identity().is_none());
-    assert!(manager.macos_video_processing_enabled(), "probe failure must not rewrite saved true");
-    assert_eq!(selected.options().pipeline, Pipeline::VtScaleSdr, "in-flight plan stays frozen");
+    assert!(
+        manager.macos_video_processing_enabled(),
+        "probe failure must not rewrite saved true"
+    );
+    assert_eq!(
+        selected.options().pipeline,
+        Pipeline::VtScaleSdr,
+        "in-flight plan stays frozen"
+    );
     assert_eq!(selected.plan_digest(), frozen_digest);
-    assert_ne!(fallback.plan_digest(), frozen_digest, "new CPU work cannot reuse native identity");
+    assert_ne!(
+        fallback.plan_digest(),
+        frozen_digest,
+        "new CPU work cannot reuse native identity"
+    );
     manager.macos_video_probe.publish_context_for_test(&context);
-    let retry = manager.resolve_movie_processing_retry(&file, &options, Encoder::VideoToolbox,
-        Pipeline::VtScaleSdr).await.expect("existing retry fallback");
-    assert_eq!(retry.options().pipeline, Pipeline::Cpu, "failed processing must not be reselected");
+    let retry = manager
+        .resolve_movie_processing_retry(
+            &file,
+            &options,
+            Encoder::VideoToolbox,
+            Pipeline::VtScaleSdr,
+        )
+        .await
+        .expect("existing retry fallback");
+    assert_eq!(
+        retry.options().pipeline,
+        Pipeline::Cpu,
+        "failed processing must not be reselected"
+    );
     assert!(retry.macos_processing_identity().is_none());
     assert!(manager.macos_video_processing_enabled());
-    let next = manager.resolve_movie_plan(&file, &options, Encoder::VideoToolbox).await.expect("new independent plan");
-    assert_eq!(next.options().pipeline, Pipeline::VtScaleSdr, "retry exclusion is attempt-local");
+    let next = manager
+        .resolve_movie_plan(&file, &options, Encoder::VideoToolbox)
+        .await
+        .expect("new independent plan");
+    assert_eq!(
+        next.options().pipeline,
+        Pipeline::VtScaleSdr,
+        "retry exclusion is attempt-local"
+    );
 }
-
 
 #[cfg(unix)]
 #[tokio::test]
@@ -4683,37 +4968,75 @@ async fn macos_launch_binds_frozen_plan_to_canonical_encoder_across_alias_retarg
     // with the identical shape, and force bounded cleanup to fail.
     std::fs::remove_file(&alias).expect("restore configured alias");
     symlink(&encoder_a, &alias).expect("configured alias restored to A");
-    let part_dir = output_directory.open_child_directory(&crate::produce::part_dir(0))
-        .await.expect("retained part capability");
-    part_dir.atomic_write_child("index.m3u8", b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.000,\nseg00000.ts\n#EXT-X-ENDLIST\n")
-        .await.expect("valid retained playlist");
-    part_dir.atomic_write_child("seg00000.ts", b"old A bytes")
-        .await.expect("old part bytes");
+    let part_dir = output_directory
+        .open_child_directory(&crate::produce::part_dir(0))
+        .await
+        .expect("retained part capability");
+    part_dir
+        .atomic_write_child(
+            "index.m3u8",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.000,\nseg00000.ts\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .expect("valid retained playlist");
+    part_dir
+        .atomic_write_child("seg00000.ts", b"old A bytes")
+        .await
+        .expect("old part bytes");
     let shape = read_validated_part(&part_dir, MAX_PRETRANSCODE_PART_PLAYLIST_BYTES)
-        .await.expect("valid old part").shape;
+        .await
+        .expect("valid old part")
+        .shape;
     let receipt = crate::decoder_health::ProducerHealthReceipt::unobserved(
-        plan.plan_digest(), crate::decoder_health::ExitDisposition::CleanEnd);
+        plan.plan_digest(),
+        crate::decoder_health::ExitDisposition::CleanEnd,
+    );
     retain_part_health_checked(&part_dir, &shape, &receipt, Some(&captured_a.digest))
-        .await.expect("old positive completion");
-    invalidate_mac_part_completion(&part_dir).await.expect("invalidate before replacement child");
-    part_dir.atomic_write_child("seg00000.ts", b"bad B bytes")
-        .await.expect("same-shaped rejected part bytes");
+        .await
+        .expect("old positive completion");
+    invalidate_mac_part_completion(&part_dir)
+        .await
+        .expect("invalidate before replacement child");
+    part_dir
+        .atomic_write_child("seg00000.ts", b"bad B bytes")
+        .await
+        .expect("same-shaped rejected part bytes");
     std::fs::create_dir_all(resumed_part.join("too/deep/for/cleanup"))
         .expect("deterministic bounded cleanup failure");
-    assert!(remove_staged_child(&output_directory, &crate::produce::part_dir(0)).await.is_err());
+    assert!(
+        remove_staged_child(&output_directory, &crate::produce::part_dir(0))
+            .await
+            .is_err()
+    );
     assert!(quarantine_remove_cache_tree(&output_path, 1).await.is_err());
-    assert!(output_path.is_dir(), "failed outer cleanup restores the staging name");
+    assert!(
+        output_path.is_dir(),
+        "failed outer cleanup restores the staging name"
+    );
     for _ in 0..2 {
-        let retained_refusal = manager.produce_into(&output_directory, "mac-portable-A", &request, None)
-            .await.expect_err("restored A cannot resume rejected bytes after failed cleanup");
+        let retained_refusal = manager
+            .produce_into(&output_directory, "mac-portable-A", &request, None)
+            .await
+            .expect_err("restored A cannot resume rejected bytes after failed cleanup");
         assert!(retained_refusal.contains("removing retained directory"));
-        assert_eq!(std::fs::read(resumed_part.join("seg00000.ts")).expect("rejected bytes remain"), b"bad B bytes");
+        assert_eq!(
+            std::fs::read(resumed_part.join("seg00000.ts")).expect("rejected bytes remain"),
+            b"bad B bytes"
+        );
     }
     std::fs::remove_dir_all(resumed_part.join("too")).expect("allow normal cleanup");
-    let repaired = manager.produce_into(&output_directory, "mac-portable-A", &request, None)
-        .await.expect("owner discards incomplete bytes once cleanup succeeds");
-    assert!(matches!(repaired, ProductionProgress::Yielded("production_deadline")));
-    assert!(!resumed_part.exists(), "rejected bytes are never adopted as a completed part");
+    let repaired = manager
+        .produce_into(&output_directory, "mac-portable-A", &request, None)
+        .await
+        .expect("owner discards incomplete bytes once cleanup succeeds");
+    assert!(matches!(
+        repaired,
+        ProductionProgress::Yielded("production_deadline")
+    ));
+    assert!(
+        !resumed_part.exists(),
+        "rejected bytes are never adopted as a completed part"
+    );
     manager.set_macos_video_processing_enabled(false);
     let ordinary = manager
         .resolve_movie_plan_with_facts(
@@ -4735,13 +5058,23 @@ async fn macos_launch_binds_frozen_plan_to_canonical_encoder_across_alias_retarg
 
 #[tokio::test]
 async fn local_vod_text_plan_uses_retained_engine_font_authority() {
-    use plurx_core::transcode::{MacosProcessingAvailability as Availability,
-        MacosProcessingContext, MacosProcessingGraph, MacosProcessingIdentity, SubtitleBurn};
-    let store: Arc<dyn Store> = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    use plurx_core::transcode::{
+        MacosProcessingAvailability as Availability, MacosProcessingContext, MacosProcessingGraph,
+        MacosProcessingIdentity, SubtitleBurn,
+    };
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let dir = crate::test_tempdir().expect("work");
-    let manager = TranscodeManager::new(store, dir.path().to_owned(), EncoderCaps {
-        videotoolbox: true, ..EncoderCaps::default()
-    }, Pipeline::Cpu).with_decoders(vec!["hevc".to_owned()]);
+    let manager = TranscodeManager::new(
+        store,
+        dir.path().to_owned(),
+        EncoderCaps {
+            videotoolbox: true,
+            ..EncoderCaps::default()
+        },
+        Pipeline::Cpu,
+    )
+    .with_decoders(vec!["hevc".to_owned()]);
     let mut file = profile5_file();
     file.hdr = None;
     file.hdr_format = None;
@@ -4753,28 +5086,79 @@ async fn local_vod_text_plan_uses_retained_engine_font_authority() {
         "color_space":"bt709","color_range":"tv","field_order":"progressive",
         "sample_aspect_ratio":"1:1","avg_frame_rate":"24/1","r_frame_rate":"24/1",
         "disposition":{"attached_pic":0}}]});
-    let facts = DecodeFacts::from_ffprobe_json(&probe,
-        TranscodeManager::plan_source_identity(&file).expect("source")).expect("facts");
-    let identity = MacosProcessingIdentity::new("1".repeat(64),"2".repeat(64),"3".repeat(64),
-        "4".repeat(64),"test-os".into(),"arm64".into(),"Apple test SoC".into()).expect("identity");
+    let facts = DecodeFacts::from_ffprobe_json(
+        &probe,
+        TranscodeManager::plan_source_identity(&file).expect("source"),
+    )
+    .expect("facts");
+    let identity = MacosProcessingIdentity::new(
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+        "4".repeat(64),
+        "test-os".into(),
+        "arm64".into(),
+        "Apple test SoC".into(),
+    )
+    .expect("identity");
     let digest = "a".repeat(64);
-    let context = MacosProcessingContext::new(false, identity.clone(), Availability::Available,
-        Availability::Available).with_graph(MacosProcessingGraph::SdrTextBurn, Availability::Available);
-    manager.macos_video_probe.publish_context_with_fonts_for_test(&context, Some(digest.clone()));
-    manager.apply_macos_video_processing_setting(true).await.expect("saved preference");
-    let options = TranscodeOptions { target_height:1080, pipeline:Pipeline::Cpu,
-        subtitle_burn: Some(SubtitleBurn { subtitle_index:0, bitmap:false }),
-        subtitle_file:Some("/dev/fd/5".into()), ..Default::default() };
-    let selected = manager.resolve_held_movie_plan_facts_with_fonts(&file, &options,
-        Encoder::VideoToolbox, Ok(facts.clone()), Some(&digest)).await.expect("held font plan");
+    let context = MacosProcessingContext::new(
+        false,
+        identity.clone(),
+        Availability::Available,
+        Availability::Available,
+    )
+    .with_graph(MacosProcessingGraph::SdrTextBurn, Availability::Available);
+    manager
+        .macos_video_probe
+        .publish_context_with_fonts_for_test(&context, Some(digest.clone()));
+    manager
+        .apply_macos_video_processing_setting(true)
+        .await
+        .expect("saved preference");
+    let options = TranscodeOptions {
+        target_height: 1080,
+        pipeline: Pipeline::Cpu,
+        subtitle_burn: Some(SubtitleBurn {
+            subtitle_index: 0,
+            bitmap: false,
+        }),
+        subtitle_file: Some("/dev/fd/5".into()),
+        ..Default::default()
+    };
+    let selected = manager
+        .resolve_held_movie_plan_facts_with_fonts(
+            &file,
+            &options,
+            Encoder::VideoToolbox,
+            Ok(facts.clone()),
+            Some(&digest),
+        )
+        .await
+        .expect("held font plan");
     assert_eq!(selected.options().pipeline, Pipeline::VtScaleSdr);
-    assert_eq!(selected.macos_processing_identity(), Some(&identity.with_text_fonts(digest.clone())));
+    assert_eq!(
+        selected.macos_processing_identity(),
+        Some(&identity.with_text_fonts(digest.clone()))
+    );
     let frozen = selected.plan_digest();
     for authority in [None, Some("b".repeat(64))] {
-        let refused = manager.resolve_held_movie_plan_facts_with_fonts(&file, &options,
-            Encoder::VideoToolbox, Ok(facts.clone()), authority.as_deref()).await.expect("CPU plan");
+        let refused = manager
+            .resolve_held_movie_plan_facts_with_fonts(
+                &file,
+                &options,
+                Encoder::VideoToolbox,
+                Ok(facts.clone()),
+                authority.as_deref(),
+            )
+            .await
+            .expect("CPU plan");
         assert_eq!(refused.options().pipeline, Pipeline::Cpu);
         assert_ne!(refused.plan_digest(), frozen);
     }
-    assert_eq!(selected.plan_digest(), frozen, "new font decisions cannot mutate the retained recipe");
+    assert_eq!(
+        selected.plan_digest(),
+        frozen,
+        "new font decisions cannot mutate the retained recipe"
+    );
 }

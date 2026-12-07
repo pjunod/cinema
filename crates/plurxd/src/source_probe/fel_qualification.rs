@@ -28,7 +28,7 @@ const YUV420P10_EXPORT: &str = q::FelRecipeOutput::EXPORT;
 /// One render, encode or decode of one 2 s window. A 4K FEL window renders in
 /// well under 30 s on the measured worker; a stuck child must not hold the
 /// node's reconstruction slot for the job's whole lease.
-const STAGE_DEADLINE: Duration = Duration::from_secs(240);
+const STAGE_DEADLINE: Duration = super::FEL_WINDOW_STAGE_DEADLINE;
 /// The helper's bounded seek preroll, as in the streaming route.
 const MAX_PREROLL: u16 = 512;
 /// CPU threads one window stage's FFmpeg child runs, debited with the
@@ -998,7 +998,16 @@ pub(crate) fn default_native_request(
         clock.native_raster.1,
         clock.rate,
         true,
-        Default::default(),
+        // The same source-level preference playback planning applies, so the
+        // canonical recipe matches what a viewer of this title would request.
+        plurx_core::transcode::EnhancementRateLimits {
+            preferred_hevc_level: plurx_core::transcode::source_hevc_level_idc(
+                document,
+                u32::from(clock.video_index),
+            )
+            .and_then(plurx_core::transcode::EnhancementRateEnvelope::hevc_level_name),
+            ..Default::default()
+        },
     )
     .map_err(str::to_owned)?;
     Ok(q::FelRecipeRequest::new(
@@ -1063,6 +1072,7 @@ pub(super) async fn qualify_if_due(
         admission,
         cancel,
         MaintenanceRecipe::PendingOrNative,
+        None,
     )
     .await
 }
@@ -1076,6 +1086,7 @@ pub(super) async fn qualify_maintenance_if_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     maintenance: MaintenanceRecipe<'_>,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1085,12 +1096,14 @@ pub(super) async fn qualify_maintenance_if_due(
         admission,
         cancel,
         (None, maintenance),
+        progress,
     )
     .await
 }
 
 /// A live successor may only measure an explicit, still-pending recipe.
 /// It must not create opportunistic maintenance work after a competing receipt.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_requested_if_due(
     state: &crate::state::AppState,
     file: &plurx_core::domain::MediaFile,
@@ -1099,6 +1112,7 @@ pub(super) async fn qualify_requested_if_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     recipe_identity: &str,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1108,10 +1122,12 @@ pub(super) async fn qualify_requested_if_due(
         admission,
         cancel,
         (Some(recipe_identity), MaintenanceRecipe::PendingOrNative),
+        progress,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn qualify_due(
     state: &crate::state::AppState,
     file: &plurx_core::domain::MediaFile,
@@ -1120,6 +1136,7 @@ async fn qualify_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     (requested_recipe, maintenance): (Option<&str>, MaintenanceRecipe<'_>),
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     let live_recipes = if let Some(recipe) = requested_recipe {
         state
@@ -1141,7 +1158,7 @@ async fn qualify_due(
         return Ok(Qualification::NotDue);
     }
     let renderer = Renderer {
-        scanner: tools.backend_digest(),
+        scanner: tools.fel_reconstruction_identity(),
         path: &tools.renderer,
         tools: Some(tools),
         env: tools.renderer_env.clone(),
@@ -1162,6 +1179,7 @@ async fn qualify_due(
             requested_recipe.map(|_| live_recipes.as_slice()),
             maintenance,
         ),
+        progress,
     )
     .await
 }
@@ -1195,6 +1213,7 @@ pub(crate) async fn qualify_with(
         cancel,
         measurer,
         (None, MaintenanceRecipe::PendingOrNative),
+        None,
     )
     .await
 }
@@ -1209,6 +1228,7 @@ async fn qualify_with_mode(
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
     (requested_recipes, maintenance): (Option<&[String]>, MaintenanceRecipe<'_>),
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     let dv = file.dolby_vision;
     if dv.profile != Some(7)
@@ -1247,6 +1267,11 @@ async fn qualify_with_mode(
             return Ok(Qualification::NotDue);
         }
     };
+    let encoder_class = state
+        .transcode
+        .fel_encoder_class(encoder)
+        .await
+        .map_err(|reason| format!("FEL qualification has no encoder class: {reason}"))?;
     // Read the latest durable request set, not only the title job's enqueue snapshot.
     let current_document = state
         .store
@@ -1266,12 +1291,7 @@ async fn qualify_with_mode(
         if expected.is_some_and(|identity| identity != native.identity) {
             return Err("the scheduled native FEL recipe changed".into());
         }
-        match q::verdict_state(
-            Some(&current_document),
-            file.size,
-            file.mtime,
-            &native.identity,
-        ) {
+        match q::verdict_for(Some(&current_document), &native) {
             q::VerdictState::Missing => native,
             q::VerdictState::Current(_) => pending_here.cloned().unwrap_or(native),
         }
@@ -1294,11 +1314,10 @@ async fn qualify_with_mode(
         .validate_picture(clock.raster.0, clock.raster.1, clock.rate)
         .map_err(str::to_owned)?;
     let identity = request.identity.clone();
-    if let q::VerdictState::Current(verdict) =
-        q::verdict_state(Some(&current_document), file.size, file.mtime, &identity)
-    {
-        // An identical late/idempotent request is satisfied by this exact
-        // receipt; consume only that request without re-running a renderer.
+    if let q::VerdictState::Current(verdict) = q::verdict_for(Some(&current_document), &request) {
+        // A late/idempotent request is satisfied by the receipt that answers
+        // it (its own, or a measurement on the right side of its rate);
+        // consume only that request without re-running a renderer.
         if pending.iter().any(|r| r.identity == identity) {
             state
                 .store
@@ -1306,8 +1325,12 @@ async fn qualify_with_mode(
                     file.id,
                     file.size,
                     file.mtime,
-                    &serde_json::to_value(q::FelRecipeVerdict { request, verdict })
-                        .map_err(|e| e.to_string())?,
+                    &serde_json::to_value(q::FelRecipeVerdict {
+                        request,
+                        verdict,
+                        encoder: Some(encoder_class),
+                    })
+                    .map_err(|e| e.to_string())?,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1338,6 +1361,9 @@ async fn qualify_with_mode(
             return Ok(Qualification::Busy);
         }
     };
+    // A render slot is held: the measurement starts here, not at the due
+    // checks above, which settle most titles without rendering anything.
+    super::title_work::report_stage(progress, crate::state::dv_title_stage::RENDER_AND_COMPARE);
     let extension = Extension(admission);
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
     let mut environment = renderer.env.clone();
@@ -1417,6 +1443,7 @@ async fn qualify_with_mode(
             &serde_json::to_value(q::FelRecipeVerdict {
                 request,
                 verdict: verdict.clone(),
+                encoder: Some(encoder_class),
             })
             .map_err(|e| e.to_string())?,
         )
@@ -2194,7 +2221,7 @@ mod tests {
             .expect("deployed helper bundle");
         let backend = state
             .transcode
-            .fel_identity_for_encoder(&tools.backend_digest(), encoder)
+            .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), encoder)
             .await
             .expect("physical encoder identity");
         let admission = state
@@ -2359,11 +2386,13 @@ mod tests {
             .put_setting(plurx_core::store::keys::DV_HDR_PROCESSING, "0")
             .await
             .expect("HDR10 processing disabled independently");
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = std::sync::Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let renderer_path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -2493,6 +2522,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             slow_measurement,
             (Some(&[]), MaintenanceRecipe::PendingOrNative),
+            None,
         )
         .await
         .expect("no request is not due");
@@ -2581,6 +2611,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             current_measurement,
             (Some(&allowed), MaintenanceRecipe::PendingOrNative),
+            None,
         )
         .await
         .expect("exact live measurement");
@@ -2849,7 +2880,13 @@ mod tests {
                 file.mtime,
                 &serde_json::to_value(q::FelRecipeVerdict {
                     request: native.clone(),
-                    verdict
+                    verdict,
+                    encoder: Some(q::EncoderClass {
+                        family: "Vaapi".into(),
+                        gpu: "0x1002:0x15bf".into(),
+                        driver: "Mesa 26.0".into(),
+                        ffmpeg: "FFmpeg 8.0".into(),
+                    }),
                 })
                 .expect("receipt JSON"),
             )
@@ -2889,6 +2926,7 @@ mod tests {
                 None,
                 MaintenanceRecipe::Native(Some(native.identity.as_str())),
             ),
+            None,
         )
         .await
         .expect("ordinary turn with native receipt");
@@ -2981,6 +3019,7 @@ mod tests {
                 Some(std::slice::from_ref(&request.identity)),
                 MaintenanceRecipe::PendingOrNative,
             ),
+            None,
         )
         .await
         .expect("foreign live recipe is not due");

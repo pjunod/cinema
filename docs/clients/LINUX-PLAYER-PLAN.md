@@ -128,8 +128,13 @@ this table says otherwise.
 | `display` | `{hdr:true, dolby_vision:true}`, no `max_nits` | On the preserved route the player maps locally, so the server never needs the peak. Sending none means Unknown, so the server never display-targets this client. Sending a guess would be the over-claim the peak contract forbids. |
 | `hls_hevc_sample_entries` | `["hvc1","hev1"]` | The P8.1 route uses `hvc1` plus `dvvC`, and mpv's demuxer reads `dvvC`. |
 | `dv_transport` | `"hls"` | The same as Apple. |
-| audio / sinks | every codec mpv decodes, `passthrough:false`, `max_channels:8` | mpv decodes and downmixes to the real sink. Reading the PipeWire channel count needs more than the standard library, and passthrough is out of scope. |
+| audio / sinks | every codec mpv decodes, `max_channels:8` and `passthrough:false`, under `audio_sink_version:2` with per-sink `evidence` (`decode:true`, `offload:false`, `passthrough` equal to the legacy flag, `objects:false`) | The server plans delivery against stable decoder claims. The default PipeWire sink’s effective encoded formats set mpv’s local `audio-spdif` before load. When the list changes, mpv updates its audio decoder within the existing direct or HLS playback. The launcher uses PCM if the PipeWire route monitor becomes unavailable. The distro project mpv PCM fallback is a release dependency. Only scoped Cinema claims passthrough from the route; when a settled route changes its claim, it replaces the server session once at the current position, as a quality change does. |
 | `subtitle_overlays` | `[]` in v1 | Text subtitles load as sidecar tracks. PGS is in §6. |
+
+The November 28 private DTS-HD MA bench preserved all eight PCM channels
+through the policy update with the paired mpv continuity fix. The live
+Cinema route monitor kept the same track and returned to bit-exact
+passthrough. Attended HDMI testing remains deferred.
 
 ### 3.3 Profile 7 FEL in v1 — composed in the player
 
@@ -517,7 +522,8 @@ whole delivery project.
 
 - **No browsing UI in the player.** The web app is the browser, and a second
   library UI would drift from it.
-- **No HDMI passthrough or bitstreaming,** of either audio or DV. The laptop
+- **No Dolby Vision bitstreaming over HDMI.** (Audio passthrough was added
+  on 2026-11-27 at the owner's request: §3.2.) The laptop
   panel is the target, and compositor-managed HDR is the only correct
   output path.
 - **No PGS overlays.** Image subtitles use the server's existing burn route.

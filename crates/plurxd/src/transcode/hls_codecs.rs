@@ -18,7 +18,9 @@ fn copied_audio_codec(
     file: &plurx_core::domain::MediaFile,
     selected: Option<i64>,
 ) -> Option<&'static str> {
-    super::ladder::audio_sample_type(audio_track(file, selected).map(|track| track.codec.as_str()))
+    let codec = audio_track(file, selected).map(|track| track.codec.as_str());
+    // TrueHD and DTS need a frozen typed delivery to establish the muxed entry.
+    super::ladder::audio_sample_type(codec.filter(|codec| !matches!(*codec, "truehd" | "dts")))
 }
 
 /// What a copy with no post-mux converter can actually deliver, given what

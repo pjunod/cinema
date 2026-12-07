@@ -9,30 +9,89 @@ import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.DynamicRange
 import tv.plurx.app.data.HdrType
 import tv.plurx.app.data.MediaFileDto
-import tv.plurx.app.data.PlaysOnDto
 import tv.plurx.app.player.renderedRange
 
 class MediaFactsTest {
     @Test
-    fun eachDeviceSaysHowTheVersionPlaysAndAFallbackIsACaution() {
+    fun videoFactsAreLabelledValuesNeverADottedString() {
         val file = MediaFileDto(
-            id = 6_200,
-            filename = "fel.mkv",
-            plays_on = listOf(
-                PlaysOnDto(id = "a", device = "Living room", label = "Full FEL", full_quality = true, el_dropped = false),
-                PlaysOnDto(id = "b", device = "Phone", label = "EL dropped · plays as 8.1", full_quality = false, el_dropped = true),
-                PlaysOnDto(id = "c", client = "plurx-android", label = "HDR10 base layer", full_quality = false),
-            ),
+            id = 1, filename = "movie.mkv", video_codec = "hevc", width = 3840, height = 2160,
+            hdr = "hdr10", bit_depth = 10, bitrate = 58_400_000,
         )
         assertEquals(
             listOf(
-                PlaysOnLine("Living room", "Full FEL", caution = false),
-                PlaysOnLine("Phone", "EL dropped · plays as 8.1", caution = true),
-                PlaysOnLine("plurx-android", "HDR10 base layer", caution = true),
+                LabelledFact("HEVC", "codec"),
+                LabelledFact("3840×2160", "2160P"),
+                LabelledFact("HDR10", "dynamic range"),
+                LabelledFact("10-bit", "depth"),
+                LabelledFact("58.4 Mbps", "bitrate"),
             ),
-            playsOnLines(file),
+            videoFacts(file),
         )
-        assertEquals(emptyList<PlaysOnLine>(), playsOnLines(MediaFileDto(id = 1, filename = "sdr.mkv")))
+        assertTrue(videoFacts(file).none { "·" in it.value })
+        // Dolby Vision names itself in its own section; SDR names nothing.
+        assertTrue(videoFacts(file.copy(dv_profile = 7)).none { it.label == "dynamic range" })
+        assertTrue(videoFacts(file.copy(hdr = "sdr")).none { it.label == "dynamic range" })
+        // Unknown values are left out, not shown as a dash.
+        assertEquals(listOf(LabelledFact("H264", "codec")), videoFacts(MediaFileDto(id = 2, filename = "a", video_codec = "h264")))
+    }
+
+    @Test
+    fun dolbyVisionFactsKeepEveryFactAsItsOwnCell() {
+        val fel = MediaFileDto(
+            id = 1, filename = "fel.mkv", dv_profile = 7, dv_level = 6, dv_bl_compat_id = 6,
+            dv_el_present = true, dv_el_kind = "fel",
+        )
+        assertEquals(
+            listOf(
+                LabelledFact("Profile 7", "profile", FactStyle.DolbyVision),
+                LabelledFact("Dual layer", "layers"),
+                LabelledFact("FEL", "full enhancement"),
+                LabelledFact("HDR10", "base layer"),
+                LabelledFact("6", "level"),
+            ),
+            dolbyVisionFacts(fel),
+        )
+        assertEquals("MEL", dolbyVisionFacts(fel.copy(dv_el_kind = "mel"))[2].value)
+        assertEquals(LabelledFact("Not yet scanned", "enhancement layer"), dolbyVisionFacts(fel.copy(dv_el_kind = null))[2])
+        val single = dolbyVisionFacts(MediaFileDto(id = 2, filename = "p8.mkv", dv_profile = 8, dv_el_present = false, dv_bl_compat_id = 1))
+        assertEquals(listOf("Profile 8", "Single layer", "HDR10"), single.map { it.value })
+        assertEquals(emptyList<LabelledFact>(), dolbyVisionFacts(MediaFileDto(id = 3, filename = "sdr.mkv")))
+    }
+
+    @Test
+    fun fileFactsCarryContainerSizeDurationAndTheFilename() {
+        val facts = fileFacts(MediaFileDto(
+            id = 1, filename = "The Movie (2020).mkv", container = "matroska", size = 2_147_483_648, duration_ms = 5_400_000,
+        ))
+        assertEquals(
+            listOf(
+                LabelledFact("MATROSKA", "container"),
+                LabelledFact("2.0 GB", "size"),
+                LabelledFact("1:30:00", "duration"),
+                LabelledFact("The Movie (2020).mkv", "filename", FactStyle.Wide),
+            ),
+            facts,
+        )
+    }
+
+    @Test
+    fun theEnhancementTimelineFollowsTheStageAndNamesWhatItWaitsOn() {
+        fun status(stage: String, blocking: tv.plurx.app.data.EnhancementBlocking? = null) =
+            tv.plurx.app.data.EnhancementStatus("g", stage, null, null, blocking)
+        val job = tv.plurx.app.data.EnhancementBlocking("job", "dv_title_scan", "job-1")
+        val qualifying = enhancementTimeline(status("qualifying", job))
+        assertEquals(listOf("First frame", "Qualifying", "Preparing", "Active"), qualifying.map { it.label })
+        assertEquals(listOf("done", "current", "todo", "todo"), qualifying.map { it.state })
+        assertEquals("Waiting for the title scan", qualifying[1].detail)
+        assertEquals("job-1", qualifying[1].jobId)
+        val trial = enhancementTimeline(status("preparing", tv.plurx.app.data.EnhancementBlocking("slot_trial", null, null)))
+        assertEquals(listOf("done", "done", "current", "todo"), trial.map { it.state })
+        assertEquals("A short trial in a processing slot, not a job", trial[2].detail)
+        val first = enhancementTimeline(status("first_frame"))
+        assertEquals(listOf("current", "todo", "todo", "todo"), first.map { it.state })
+        assertEquals("Waiting for the first frame", first[0].detail)
+        assertNull(first[1].jobId)
     }
 
     @Test

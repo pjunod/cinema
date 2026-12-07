@@ -401,6 +401,8 @@ pub(crate) struct PreStartRequest {
     pub(crate) decode: RendererDecode,
     /// How long the encoder may wait for the helper to begin its window.
     pub(crate) wait: Duration,
+    /// The whole rolling candidate's cutoff, when this encoder belongs to one.
+    pub(crate) cutoff: Option<Instant>,
 }
 
 /// Asks a pre-start task for its encoder: the run sends where to hand it over.
@@ -561,10 +563,19 @@ fn spawn_prestart(
     let (settled_sender, settled) = watch::channel(false);
     let task_settled = settled.clone();
     tokio::spawn(async move {
-        let deadline = Instant::now() + request.wait;
+        let deadline = request
+            .cutoff
+            .unwrap_or_else(|| Instant::now() + request.wait);
         let started = async {
             wait_for_output(&fifo, &mut exit, &cancel, deadline).await?;
             set_blocking(&fifo)?;
+            if cancel.is_cancelled()
+                || request
+                    .cutoff
+                    .is_some_and(|cutoff| Instant::now() >= cutoff)
+            {
+                return Err("DV encoder pre-start cancelled before spawn".into());
+            }
             spawn_streaming_encoder(
                 &request.encoder,
                 &request.encoder_args,
@@ -597,10 +608,19 @@ fn spawn_prestart(
         let mut output_sender = Some(output_sender);
         let drain = drain_bounded_output(stdout, stderr);
         tokio::pin!(drain);
+        let wait_for_cutoff = async {
+            match request.cutoff {
+                Some(cutoff) => tokio::time::sleep_until(cutoff).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(wait_for_cutoff);
         let reply = loop {
             tokio::select! {
-                reply = &mut taken => break reply.ok(),
+                biased;
                 () = cancel.cancelled() => break None,
+                () = &mut wait_for_cutoff => break None,
+                reply = &mut taken => break reply.ok(),
                 result = &mut drain, if output_sender.is_some() => {
                     // Finished, or over its bound, before a window took it.
                     if let Some(sender) = output_sender.take() {
@@ -719,7 +739,7 @@ impl WindowRunSlot {
         }
     }
     /// Wait until every run ended without waiting has released what it held.
-    async fn settle_pending(&self) {
+    pub(crate) async fn settle_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().expect("DV window run settlements"));
         for settlement in pending {
             settlement.wait().await;
@@ -981,8 +1001,10 @@ impl WindowRun {
         )
     }
     /// Arm the idle bound: the run is killed unless a window claims it first.
-    pub(crate) fn rest(&self, idle: Duration) {
-        let _ = self.helper.idle.send_replace(Some(Instant::now() + idle));
+    pub(crate) fn rest(&self, idle: Duration, cutoff: Option<Instant>) {
+        let idle_deadline = Instant::now() + idle;
+        let deadline = cutoff.map_or(idle_deadline, |cutoff| cutoff.min(idle_deadline));
+        let _ = self.helper.idle.send_replace(Some(deadline));
     }
     /// Claim the run for the window just accepted by [`Self::continues`] and
     /// wait until the helper has begun that window. `Ok(false)` means the run
@@ -1075,12 +1097,17 @@ impl WindowRun {
             &output.fifo,
             &mut exit,
             &cancel,
-            request.preparation_deadline,
+            stream
+                .rolling_deadline
+                .unwrap_or(request.preparation_deadline),
         )
         .await?;
         set_blocking(&output.fifo)?;
         check_source(&request.source)?;
-        if cancel.is_cancelled() || Instant::now() >= request.preparation_deadline {
+        let deadline = stream
+            .rolling_deadline
+            .unwrap_or(request.preparation_deadline);
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             return Err("streaming segment cancelled before encoder".into());
         }
         let encoded = spawn_streaming_encoder(
@@ -1498,6 +1525,7 @@ mod tests {
             mode: plurx_core::transcode::dv_processing::DvProcessingMode::BaseRpu,
             decode: RendererDecode::Software,
             wait: Duration::from_secs(5),
+            cutoff: None,
         }
     }
 
