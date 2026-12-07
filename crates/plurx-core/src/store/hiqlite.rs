@@ -2553,6 +2553,7 @@ impl HiqliteAuthStore {
         store.install_dv_m7_attempt_schema(None).await?;
         store.install_dv_m7_outcome_schema(None).await?;
         store.install_dv_m7_supersession_schema(None).await?;
+        store.install_apply_indexes_schema(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
@@ -2790,6 +2791,7 @@ impl HiqliteAuthStore {
                     self.install_dv_m7_attempt_schema(admission).await?;
                     self.install_dv_m7_outcome_schema(admission).await?;
                     self.install_dv_m7_supersession_schema(admission).await?;
+                    self.install_apply_indexes_schema(admission).await?;
                     return self.install_source_leases_schema(admission, false).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
@@ -5434,6 +5436,66 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "access token schema install did not settle".into(),
+        ))
+    }
+
+    async fn apply_indexes_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed apply-index shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "apply_indexes_schema_version",
+                super::apply_indexes::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::apply_indexes::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "apply_indexes_schema_version",
+                    super::apply_indexes::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "apply index schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Indexes for lookups replicated applies make on every node. They read
+    /// tables the frozen ladder already installed, so they come after every
+    /// other extension except the source-lease step.
+    async fn install_apply_indexes_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::apply_indexes::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "apply index schema install did not settle".into(),
         ))
     }
 

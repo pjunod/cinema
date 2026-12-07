@@ -106,6 +106,7 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub(crate) mod apply_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;

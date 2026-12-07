@@ -1413,6 +1413,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v153: a job's required resources are searched per job, not rebuilt for
     // every job on each correlated background-job write.
     super::source_leases::JOB_RESOURCES_MIGRATION,
+    // v154: indexes for lookups that replicated applies make on every node.
+    super::apply_indexes::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2114,6 +2116,7 @@ impl SqliteStore {
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
+        super::apply_indexes::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;
