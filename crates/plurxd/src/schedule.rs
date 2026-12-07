@@ -75,6 +75,20 @@ pub(crate) fn due(now: i64, last: Option<i64>, interval_mins: i64) -> bool {
     }
 }
 
+/// When a job with this interval next becomes due, by the same rule as `due`:
+/// `None` when the interval is off, `now` when it is already due. Activity uses
+/// it to say when the next pass will start, so the page and the scheduler
+/// cannot disagree.
+pub(crate) fn next_due(now: i64, last: Option<i64>, interval_mins: i64) -> Option<i64> {
+    if interval_mins <= 0 {
+        return None;
+    }
+    Some(match last {
+        Some(last) if last <= now => (last + interval_mins * 60).max(now),
+        _ => now,
+    })
+}
+
 /// Everything that should start right now. Libraries currently scanning are the
 /// caller's problem to filter — `trigger_scan` already refuses a second run, and
 /// deciding that here would mean threading live state into a pure function.
@@ -196,6 +210,39 @@ mod tests {
         // Never scanned, interval set → run now.
         let libs = [lib(1, 60, None, 0, None)];
         assert_eq!(due_jobs(NOW, &libs, quiet(NOW)), [DueJob::Scan(1)]);
+    }
+
+    #[test]
+    fn next_due_agrees_with_due() {
+        let now = 1_000_000;
+        for interval in [0, 1, 15, 60] {
+            for last in [
+                None,
+                Some(now + 30),
+                Some(now),
+                Some(now - 59),
+                Some(now - 60),
+                Some(now - 900),
+                Some(now - 4000),
+            ] {
+                let next = next_due(now, last, interval);
+                assert_eq!(
+                    due(now, last, interval),
+                    next == Some(now),
+                    "interval {interval}, last {last:?}: due now exactly when next_due is now"
+                );
+                if let (Some(next), Some(last)) = (next, last) {
+                    if next > now {
+                        assert!(
+                            !due(next - 1, Some(last), interval),
+                            "not due a second early"
+                        );
+                        assert!(due(next, Some(last), interval), "due at the time it names");
+                    }
+                }
+            }
+        }
+        assert_eq!(next_due(now, Some(now - 120), 15), Some(now - 120 + 900));
     }
 
     #[test]

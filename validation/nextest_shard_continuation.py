@@ -146,8 +146,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
 # the container overlay that resource custody refuses; its nextest command, filters, image
 # and bounds are unchanged.
+# main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
+# and its comments leave the job (paperwork, scripts/land and main's landing check run the
+# audit now); every compile and test command, image and resource bound is unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
+ '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
  '.github/workflows/rust-units.yml': '4a35d81caab9f1f98974bd94648e40869fbcd744c9bd9c85aff2406688e45e30',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',

@@ -1470,6 +1470,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "1"
+      # The pinned CI image has the static parser required for held-source planning.
+      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1566,13 +1568,16 @@ jobs:
         with:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
-      - name: Verify the cluster fixture generator
+      - name: Verify the cluster fixture media tools
         run: |
           command -v ffmpeg
           ffmpeg -version
+          test -x "$PLURX_BOUND_FFPROBE"
       - name: Run real-daemon activation and activity contracts
         if: needs.scope.outputs.measure_coverage != 'true'
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           # The real custody store needs a durable filesystem. The container's
@@ -1760,6 +1765,8 @@ jobs:
         with:
           version: "1.62.0"
       - name: Check every affected web layout
+        env:
+          RUST_MIN_STACK: "8388608"
         run: make ui-check
       # Cheap (one page, no server, no media) and it covers the one thing the
       # Node web tests structurally cannot: that the shipped reporter actually
@@ -1788,6 +1795,8 @@ jobs:
         run: make library-rows-browser-check
       - name: Test Activity keeps what is open through refreshes in a real browser
         run: make activity-browser-check
+      - name: Test a Library channel play keeps its page stage in a real browser
+        run: make library-channel-stage-browser-check
       - name: Test Shared library layouts and enriched metadata in a real browser
         run: make web-shared-library-browser-check
       - name: Test subtitle model setup and generated-caption completion in a real browser
@@ -2357,6 +2366,7 @@ jobs:
           - arch: amd64
             concurrency_group: plurx-package-{0}-amd64
             timeout_minutes: 90
+            compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
             kernel_machine: x86_64
@@ -2365,6 +2375,8 @@ jobs:
           - arch: arm64
             concurrency_group: plurx-apple-silicon-heavy
             timeout_minutes: 150
+            # The native 8-GiB guest needs a serial Cargo job budget for ThinLTO.
+            compile_build_arg: CARGO_BUILD_JOBS=1
             # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
             ready_timeout_seconds: 120
             target: aarch64-unknown-linux-gnu
@@ -2451,6 +2463,13 @@ jobs:
           # Bound its sibling container independently of the runner service.
           docker update --memory 20g --memory-swap 20g --pids-limit 4096 --cpuset-cpus 0-3 --cpu-period 100000 --cpu-quota 400000 "$container"
           test "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.CpusetCpus}} {{.HostConfig.PidsLimit}}' "$container")" = '21474836480 21474836480 400000 100000 0-3 4096'
+      - name: Report ARM package builder memory
+        if: matrix.arch == 'arm64'
+        env:
+          BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: |
+          grep -E '^(MemTotal|SwapTotal):' /proc/meminfo
+          docker inspect --format 'BuildKit memory={{.HostConfig.Memory}} memory-swap={{.HostConfig.MemorySwap}}' "buildx_buildkit_${BUILDER}0"
       - name: Derive the binary-only Bookworm build
         id: binary-build
         run: |
@@ -2469,6 +2488,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=binary-export
           build-args: |
+            ${{ matrix.compile_build_arg }}
             PLURX_BUILD_REF=${{ github.sha }}
             PLURX_BUILD_SHA=${{ github.sha }}
             SOURCE_DATE_EPOCH=${{ steps.binary-build.outputs.source_date_epoch }}

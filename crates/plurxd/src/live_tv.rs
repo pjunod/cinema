@@ -1144,6 +1144,12 @@ pub(crate) struct LiveTvStartRequest {
     /// Established only by local public ingress or the split-aware signed route.
     #[serde(skip)]
     pub(crate) split_ingress: bool,
+    /// The viewer's device for Activity, set only by the public start on the
+    /// node the viewer reached. Skipped like `playback`, so the signed v1/v2
+    /// bodies stay exact; the owner of a relayed start is told nothing, and
+    /// Activity joins that node's note onto the owner's row instead.
+    #[serde(skip)]
+    pub(crate) client: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1184,6 +1190,7 @@ impl From<LiveTvStartRequestV2> for LiveTvStartRequest {
             source_serving_generation: request.source_serving_generation,
             playback: Some(request.playback),
             split_ingress: false,
+            client: None,
         }
     }
 }
@@ -1381,6 +1388,15 @@ pub(crate) struct LiveTvActivity {
     /// a peer that predates it; that row then has no Stop.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) stop_id: String,
+    /// The viewer's device ("Android TV", ...) when this owner took the start
+    /// itself; a relayed start's row is named from the ingress's note. A
+    /// peer's value outside the closed vocabulary is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::http::internal_activity::known_client_label"
+    )]
+    pub(crate) client: Option<String>,
 }
 
 /// Stop-id prefix for a live-TV viewer on the Activity page.
@@ -5768,6 +5784,7 @@ impl LiveTvManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 LiveTvActivity {
+                    client: session.request.client.clone(),
                     stop_id: live_stop_id(capability),
                     channel_number: session.channel.guide_number.clone(),
                     channel_name: session.channel.guide_name.clone(),

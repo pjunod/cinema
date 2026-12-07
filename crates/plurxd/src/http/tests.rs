@@ -11072,6 +11072,46 @@ async fn tone_map_census_routes_are_admin_only_and_report_idle() {
 }
 
 #[tokio::test]
+async fn activity_names_when_this_node_next_looks_for_new_files() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let discovery = |detail: &Value| detail["analysis"]["discovery"].clone();
+
+    let before = crate::state::clock_ms() / 1000 * 1000;
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let after = crate::state::clock_ms();
+    let fresh = discovery(&detail);
+    assert_eq!(
+        fresh["every_mins"], 15,
+        "an absent cadence is the 15 min default: {fresh}"
+    );
+    assert!(
+        fresh["last_ms"].is_null(),
+        "this node has not looked yet: {fresh}"
+    );
+    let next = fresh["next_ms"]
+        .as_i64()
+        .expect("a pass that never ran is due now");
+    assert!(
+        (before..=after).contains(&next),
+        "due now, not later: {next} in {before}..={after}"
+    );
+
+    state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .await
+        .expect("pause the pass");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let paused = discovery(&detail);
+    assert_eq!(paused["every_mins"], 0);
+    assert!(
+        paused["next_ms"].is_null(),
+        "a paused pass names no next time: {paused}"
+    );
+}
+
+#[tokio::test]
 async fn activity_requires_auth_and_reports_idle() {
     let app = test_app();
     let (status, _) = call(&app, get("/api/v1/activity", None)).await;

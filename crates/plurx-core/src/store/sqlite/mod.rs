@@ -1410,6 +1410,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: personal access tokens and API-key end dates.
     super::access_tokens::SCHEMA,
+    // v153: a job's required resources are searched per job, not rebuilt for
+    // every job on each correlated background-job write.
+    super::source_leases::JOB_RESOURCES_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1962,6 +1965,20 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
+            if version == 153 {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue; damage there is reported as what it is.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
+            }
             tx.execute_batch(sql)
                 .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
@@ -2073,6 +2090,11 @@ impl SqliteStore {
         if !Self::contracted_source_lease_schema_matches(conn, true)? {
             return Err(StoreError::Migration(
                 "source lease AI authority schema is incomplete".into(),
+            ));
+        }
+        if !super::source_leases::job_resources_installed(&catalogue(conn)?)? {
+            return Err(StoreError::Migration(
+                "per-job required resources view is missing".into(),
             ));
         }
         super::ai_subtitle_compat::verify_sqlite(conn)?;

@@ -675,6 +675,9 @@ fn cli_exit(code: i32, message: impl Into<String>) -> anyhow::Error {
 
 #[cfg(not(plurx_dv_segment_probe))]
 fn main() -> anyhow::Result<()> {
+    // First: nothing may be spawned while the launch lock is still inheritable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    desktop_control::confine_launch_lock()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(result) = transcode::planner_worker::dispatch() {
         return result.context("running owned planner worker");

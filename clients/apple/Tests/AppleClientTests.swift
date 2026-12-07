@@ -65,12 +65,22 @@ private final class PeakTestTokenStore: TokenStoring {
 
 /// Records each POSTed `/decision` body and answers with the smallest valid decision.
 private final class DecisionCaptureHTTP: URLProtocol {
+    static let progressReported = Notification.Name("DecisionCaptureHTTP.progressReported")
     static var bodies: [Data] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        guard request.httpMethod == "POST", request.url?.lastPathComponent == "decision" else {
+            let progress = request.httpMethod == "POST" && request.url?.path == "/api/v1/items/1/progress"
+            let response = HTTPURLResponse(url: request.url!, statusCode: progress ? 204 : 404,
+                                           httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            if progress { NotificationCenter.default.post(name: Self.progressReported, object: nil) }
+            return
+        }
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
             stream.open()
@@ -94,6 +104,20 @@ private final class DecisionCaptureHTTP: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class DecisionCaptureTransport {
+    let session: URLSession
+
+    init() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        session = URLSession(configuration: configuration)
+    }
+
+    // The model retains this fixture while the controller reports its final
+    // progress asynchronously. Do not invalidate it in the test's defer.
+    deinit { session.finishTasksAndInvalidate() }
 }
 
 private struct LayoutWidthPreferenceKey: PreferenceKey {
@@ -8615,13 +8639,11 @@ final class AppleClientTests: XCTestCase {
     func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [DecisionCaptureHTTP.self]
-        let transport = URLSession(configuration: configuration)
+        let transport = DecisionCaptureTransport()
         let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
         settings.hdrDisplayPeak = .nits1000
         let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
-            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport; return api
+            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport.session; return api
         })
         let controller = PlayerController()
         DecisionCaptureHTTP.bodies = []
@@ -8629,7 +8651,6 @@ final class AppleClientTests: XCTestCase {
             controller.stop()
             model.discovery.stop()
             defaults.removePersistentDomain(forName: suite)
-            transport.invalidateAndCancel()
             DecisionCaptureHTTP.bodies = []
         }
         controller.start(
@@ -8655,6 +8676,10 @@ final class AppleClientTests: XCTestCase {
             return try XCTUnwrap(display["max_nits"] as? Int)
         }
         XCTAssertEqual(peaks, [600, 600])
+
+        let finalProgress = expectation(forNotification: DecisionCaptureHTTP.progressReported, object: nil)
+        controller.stop()
+        await fulfillment(of: [finalProgress], timeout: 3)
     }
 
     /// One `playbackDecision` through a stubbed transport; returns the caps it

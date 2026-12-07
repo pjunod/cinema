@@ -299,6 +299,61 @@ fn shipped_marker_prewarm_placeholder_is_correlatable_without_a_session_id() {
 }
 
 #[test]
+fn clustered_activity_names_the_client_from_the_node_the_viewer_reached() {
+    let stop_id = crate::live_tv::live_stop_id("relayed-capability");
+    let session = crate::transcode::session_log_id("peer-placed-session");
+    let snapshot = |value: serde_json::Value| {
+        PeerActivityOutcome::Answered(Box::new(
+            serde_json::from_value::<crate::http::internal_activity::ActivitySnapshot>(value)
+                .expect("peer snapshot"),
+        ))
+    };
+    // node-b runs the stream and owns the tuner; node-c took both requests.
+    let peers = PeerActivityRead::Peers(
+        vec![
+            (
+                "node-b".to_owned(),
+                snapshot(serde_json::json!({
+                    "node_id": "node-b",
+                    "deliveries": [{"method": "hls-transcode", "user": "viewer", "file_id": 3,
+                        "item_id": 103, "title": "Placed title", "session_id": session,
+                        "started_unix": 3, "idle_seconds": 0,
+                        "ingress_node_id": "node-c", "worker_node_id": "node-b",
+                        "via": "remote_placement"}],
+                    "live_tv": [{"stop_id": stop_id, "channel_number": "7.1",
+                        "channel_name": "KXTV", "user": "viewer", "owner_node_id": "node-b",
+                        "encoder": "copy", "age_seconds": 1, "output_height": 1080,
+                        "state": "active"}],
+                })),
+            ),
+            (
+                "node-c".to_owned(),
+                snapshot(serde_json::json!({
+                    "node_id": "node-c",
+                    "deliveries": [],
+                    "placements": [{"session_id": session, "worker_node_id": "node-b",
+                        "attempts": [], "client": "Apple TV"}],
+                    "live_clients": [{"stop_id": stop_id, "client": "Android TV"}],
+                })),
+            ),
+        ]
+        .into(),
+    );
+    let live_tv = clustered_live_tv(Vec::new(), &peers);
+    assert_eq!(live_tv.len(), 1);
+    assert_eq!(live_tv[0].client.as_deref(), Some("Android TV"));
+    let rows = serde_json::to_value(clustered_deliveries("node-a", Vec::new(), &peers))
+        .expect("cluster deliveries serialize");
+    let placed = rows
+        .as_array()
+        .expect("delivery array")
+        .iter()
+        .find(|row| row["session_id"] == session.as_str())
+        .expect("the placed stream");
+    assert_eq!(placed["client"], "Apple TV", "{placed}");
+}
+
+#[test]
 fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
     let peers = PeerActivityRead::Peers(
         vec![
@@ -329,6 +384,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         receiver_processed: Vec::new(),
                         analysis: Vec::new(),
                         live_tv: vec![crate::live_tv::LiveTvActivity {
+                            client: None,
                             stop_id: String::new(),
                             channel_number: "7.1".into(),
                             channel_name: "Remote TV".into(),
@@ -349,6 +405,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         }],
                         dvr: None,
                         placements: Vec::new(),
+                        live_clients: Vec::new(),
                         node_work: None,
                     },
                 )),
