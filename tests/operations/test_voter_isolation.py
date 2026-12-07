@@ -243,12 +243,48 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     EFFECTIVE = {"memory.max": "21474836480", "memory.swap.max": "0",
                  "cpu.max": "400000 100000", "cpuset.cpus.effective": "0-3",
                  "pids.max": "4096"}
+    # The Rust unit archive job has two routes, and a repository variable picks one: the compile
+    # pool with the bounds above, or a VM the AWS overflow scaler launches for that one job, with
+    # its own. The job's runner label, its container, the bounds it checks and the runner pool it
+    # insists on all read that variable, from `vars` (a needed job's output in `runs-on` would
+    # make the forge fail the whole run when that job fails).
+    ARCHIVE_JOB = (".forgejo/workflows/rust-units.yml", "rust_units_archive")
+    ARCHIVE_SWITCH = "vars.RUST_UNITS_ARCHIVE == 'aws'"
+    ARCHIVE_RUNS_ON = ("${{ fromJSON(" + ARCHIVE_SWITCH + " && '[\"ci-nonvoter-archive-amd64\"]'"
+                       " || '[\"ci-nonvoter-compile-amd64\"]') }}")
+    ARCHIVE_ROUTE = "[ci-nonvoter-archive-amd64]"
+    ARCHIVE_CAPS = {"--memory": "56g", "--memory-swap": "56g", "--cpus": "16",
+                    "--cpuset-cpus": "0-15", "--pids-limit": "8192"}
+    ARCHIVE_EFFECTIVE = {"memory.max": "60129542144", "memory.swap.max": "0",
+                         "cpu.max": "1600000 100000", "cpuset.cpus.effective": "0-15",
+                         "pids.max": "8192"}
 
-    def job(self, path, name):
+    def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
         matches = re.findall(r"(?ms)^  " + name + r":\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
         self.assertEqual(len(matches), 1)
+        if (path, name) == self.ARCHIVE_JOB:
+            return self.archive_route(matches[0], archive_vm)
+        self.assertNotIn("RUST_UNITS_ARCHIVE", matches[0])
         return matches[0]
+
+    def archive_route(self, block, archive_vm):
+        """The archive job as its runner reads it on one route: each choice the workflow leaves to
+        the variable, resolved the way the expression evaluator resolves it."""
+        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", block), [self.ARCHIVE_RUNS_ON])
+        block = block.replace("    runs-on: " + self.ARCHIVE_RUNS_ON,
+                              "    runs-on: " + (self.ARCHIVE_ROUTE if archive_vm else self.COMPILE_ROUTE))
+        choice = re.compile(r"\$\{\{ " + re.escape(self.ARCHIVE_SWITCH)
+                            + r" && '((?:[^'\n]|'')*)' \|\| '((?:[^'\n]|'')*)' \}\}")
+        # Three choices besides the runner: the container's options, the bounds the first step
+        # checks, and the runner pool the second step insists on.
+        self.assertEqual(len(choice.findall(block)), 3)
+        block = choice.sub(lambda match: match[1 if archive_vm else 2].replace("''", "'"), block)
+        # No executable line reads the variable any other way, and none reads another job's word for it.
+        code = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("RUST_UNITS_ARCHIVE", code)
+        self.assertNotIn("outputs.archive", code)
+        return block
 
     def guarded_jobs(self):
         jobs = [(path, "rust_compile", self.job(path, "rust_compile")) for path in self.WORKFLOWS]
@@ -303,7 +339,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
             return result, marker.exists()
 
-    def assert_bounded_container_options(self, header, *, daemon_identity_mounts=False):
+    def assert_bounded_container_options(self, header, *, daemon_identity_mounts=False, caps=None):
+        caps = self.CAPS if caps is None else caps
         options = re.findall(r"(?m)^      options: ([^\n]+)((?:\n        [^\n]+)*)", header)
         self.assertEqual(len(options), 1)
         inline, folded = options[0]
@@ -318,8 +355,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         else:
             self.assertFalse(folded)
         argv = shlex.split(inline)
-        cap_end = 2 * len(self.CAPS)
-        self.assertEqual(dict(zip(argv[:cap_end:2], argv[1:cap_end:2])), self.CAPS)
+        cap_end = 2 * len(caps)
+        self.assertEqual(dict(zip(argv[:cap_end:2], argv[1:cap_end:2])), caps)
         self.assertEqual(argv[cap_end:], expected_mounts)
 
     def test_every_compile_pool_job_runs_in_an_exactly_bounded_container(self):
@@ -330,6 +367,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             text = path.read_text()
             for match in re.finditer(r"(?ms)^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text):
                 name, block = match.groups()
+                if (".forgejo/workflows/" + path.name, name) == self.ARCHIVE_JOB:
+                    block = self.archive_route(match.group(0), False).split("\n", 1)[1]
                 header = block.split("    steps:\n", 1)[0]
                 if "ci-nonvoter-compile-amd64" not in header:
                     continue
@@ -373,13 +412,75 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
+                        profile = " --profile archive" if (path, name) == self.ARCHIVE_JOB else ""
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
-                                      "        run: python3 scripts/ci-cargo-jobs >> \"$GITHUB_ENV\"\n", job)
+                                      f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:
                         self.assertIn('      CARGO_BUILD_JOBS: "1"\n', header)
                 scripts.append(self.verifier(job, name in {"package_smoke", "image", "platform"}))
         self.assertEqual(len(scripts), 18)
         self.assertEqual(len(set(scripts)), 1, "all eighteen routes must execute the same actual cgroup checks")
+
+    def test_the_archive_vm_route_has_its_own_exact_bounds_and_the_same_check(self):
+        path, name = self.ARCHIVE_JOB
+        home, job = self.job(path, name), self.job(path, name, archive_vm=True)
+        header = job.split("    steps:\n", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.ARCHIVE_ROUTE])
+        self.assert_bounded_container_options(header, caps=self.ARCHIVE_CAPS)
+        # The two routes differ in the runner, the container's options, the checked values and
+        # the runner pool the second step insists on, and in nothing else: the check itself is the
+        # one every bounded job runs.
+        differing = [(a, b) for a, b in zip(home.splitlines(), job.splitlines(), strict=True) if a != b]
+        self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
+        # Each route's checked values are its container's options, not a second set of numbers.
+        for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
+            self.assertEqual(effective, {
+                "memory.max": str(int(caps["--memory"].removesuffix("g")) * 1024**3), "memory.swap.max": "0",
+                "cpu.max": caps["--cpus"] + "00000 100000", "cpuset.cpus.effective": caps["--cpuset-cpus"],
+                "pids.max": caps["--pids-limit"]})
+            self.assertEqual(caps["--memory-swap"], caps["--memory"])
+            self.assertEqual(caps["--cpuset-cpus"], "0-" + str(int(caps["--cpus"]) - 1))
+        script = self.verifier(job)
+        for relative in ("/", "/system.slice/docker-abc.scope"):
+            with self.subTest(cgroup=relative):
+                result, started = self.run_verifier(script, values=self.ARCHIVE_EFFECTIVE, relative=relative)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(started)
+        # A compile-pool container is not the archive VM's, and the reverse: a route that
+        # reached the wrong runner stops before any tool runs.
+        for script_, values in ((script, self.EFFECTIVE), (self.verifier(home), self.ARCHIVE_EFFECTIVE)):
+            result, started = self.run_verifier(script_, values=values)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(started)
+        for name_, value in (("memory.max", "max"), ("memory.swap.max", "max"), ("cpu.max", "max 100000"),
+                             ("cpuset.cpus.effective", "0-31"), ("pids.max", "max")):
+            with self.subTest(effective=name_):
+                result, started = self.run_verifier(script, values={**self.ARCHIVE_EFFECTIVE, name_: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(started)
+        # Sixteen Cargo jobs in 56 GiB are for the archive VM alone, and the compile pool's one-job
+        # build is not for the VM. The VM's runner config names its pool and no other runner's does;
+        # the second step, which always runs, stops the job on a runner that is not its route's.
+        # The forge fixes the label when the run is created and the runner reads the variable when
+        # it takes the job, so a variable switched in between (or before a rerun) lands here.
+        for route, vm_route in ((home, False), (job, True)):
+            guard = route.split("\n      - ")[2]
+            self.assertTrue(guard.startswith("name: Refuse a runner that is not this route's\n"
+                                             "        shell: sh\n"
+                                             "        run: |\n"), guard)
+            guard_script = textwrap.dedent(guard.split("        run: |\n", 1)[1])
+            for pool in ("archive", "heavy", "general", "none", "", None):
+                with self.subTest(vm_route=vm_route, pool=pool):
+                    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+                    if pool is not None:
+                        env["CI_FLEET_OVERFLOW_POOL"] = pool
+                    result = subprocess.run(["sh", "-c", guard_script], text=True, capture_output=True,
+                                            timeout=3, env=env)
+                    passes = pool == "archive" if vm_route else pool in ("none", "", None)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+        # The run's other jobs do not carry the decision: a failed select must only skip this job.
+        select = (ROOT / path).read_text().split("\n  select:\n", 1)[1].split("\n  rust_units_archive:\n", 1)[0]
+        self.assertNotIn("RUST_UNITS_ARCHIVE", select)
 
     def test_actual_posix_verifier_accepts_private_and_host_service_cgroups(self):
         for path, name, job in self.guarded_jobs():
@@ -538,8 +639,13 @@ class ForgejoRoleRoutingTests(unittest.TestCase):
         rows = dict(fleet.rostered_runners({"runners": [old, new]}))
         self.assertEqual(rows["old"], frozenset({"lab", "self-hosted", "Linux", "X64"}))
         self.assertEqual(rows["dedicated"], frozenset(roles))
-        for labels in fleet.FORGEJO_ROLE_LABEL_SETS:
+        for labels in fleet.FORGEJO_ROLE_LABEL_SETS - fleet.SCALER_LABEL_SETS:
             self.assertTrue(fleet.eligible(rows["dedicated"], labels))
+        # A scaler pool's label is carried only by the VM launched for its job: no runner row may.
+        for labels in fleet.SCALER_LABEL_SETS:
+            self.assertFalse(fleet.eligible(rows["dedicated"], labels))
+            with self.assertRaises(ValueError):
+                fleet.rostered_runners({"runners": [{**new, "labels": list(labels)}]})
         for label in ("self-hosted", "Linux", "X64", "lab", "general", "high-cpu", "ci-store", "ci-topology"):
             self.assertFalse(fleet.eligible(rows["dedicated"], {label}), label)
         for invalid in (None, 0, 1, "false", [], {}):

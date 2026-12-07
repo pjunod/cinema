@@ -112,6 +112,23 @@ job = "cluster_wal"
 label = "ci-fleet-plurx-wal-v1"
 trust = "content"
 
+# Labels no machine carries until a job asks. ci-fleet's AWS overflow scaler
+# launches one VM for each waiting job that asks for exactly these labels,
+# registers it as a runner with them, and terminates it after that one job
+# (noirr/ci-fleet's AWS overflow guide, "The archive pool"). There is no home
+# runner to fall back to, so each pool names the only job that may ask, and
+# that job must also have a rostered route (tests/operations/test_contracts.py
+# holds this repository's workflows to both; the scaler itself serves any job
+# of this repository that asks for the labels): `rust_units_archive` goes here only
+# while the repository variable `RUST_UNITS_ARCHIVE` is `aws`, and to the
+# compile pool otherwise. The VM is 16 CPUs and 64 GiB; the job's container
+# takes 56 GiB and all 16 (`plurx-archive.slice` on the VM is the outer bound).
+[[scaler_pools]]
+name = "archive"
+labels = ["ci-nonvoter-archive-amd64"]
+workflow = ".forgejo/workflows/rust-units.yml"
+job = "rust_units_archive"
+
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
 name = "gha-lab1-general-01"

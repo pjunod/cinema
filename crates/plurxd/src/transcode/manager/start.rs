@@ -16,6 +16,24 @@ use super::*;
 pub(super) struct PreparedNativeFelStart {
     head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
     scratch: crate::scratch_ledger::ScratchPermit,
+    requires_cra_proof: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_cra_media_origin(
+    resume: Option<&crate::copyseg::NativeCraResume>,
+    requires_cra_proof: bool,
+) -> Result<Option<f64>, String> {
+    match resume {
+        Some(proof) => Ok(Some(proof.media_origin_us as f64 / 1_000_000.0)),
+        // The preferred rolling attempt has exposed no media. Leave the
+        // ordinary indexed VOD route in charge of the initial response.
+        None if requires_cra_proof => Err(vod_refusal_error(
+            NATIVE_FEL_START_UNAVAILABLE,
+            "native CRA Resume could not prove the opening clock",
+        )),
+        None => Ok(None),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2877,6 +2895,7 @@ impl TranscodeManager {
         &self,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
         head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
+        requires_cra_proof: bool,
     ) -> Option<PreparedNativeFelStart> {
         if !copyseg::supports(planning.file.video_codec.as_deref()) {
             return None;
@@ -2892,7 +2911,11 @@ impl TranscodeManager {
             RollingScratchSizing::Startup(startup_bytes.saturating_mul(2))
         };
         let scratch = self.reserve_rolling_scratch_with(sizing, limits).ok()?;
-        Some(PreparedNativeFelStart { head, scratch })
+        Some(PreparedNativeFelStart {
+            head,
+            scratch,
+            requires_cra_proof,
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // one stream's worth of knobs
@@ -2967,6 +2990,10 @@ impl TranscodeManager {
         let preferred_native = prepared_native_fel.is_some();
         #[cfg(not(target_os = "linux"))]
         let preferred_native = false;
+        #[cfg(target_os = "linux")]
+        let requires_cra_proof = prepared_native_fel
+            .as_ref()
+            .is_some_and(|start| start.requires_cra_proof);
         #[cfg(target_os = "linux")]
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
@@ -3512,9 +3539,8 @@ impl TranscodeManager {
             None
         };
         #[cfg(target_os = "linux")]
-        let proved_cra_origin = native_cra_resume
-            .as_ref()
-            .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
+        let proved_cra_origin =
+            native_cra_media_origin(native_cra_resume.as_ref(), requires_cra_proof)?;
         #[cfg(target_os = "linux")]
         let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]

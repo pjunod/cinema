@@ -999,8 +999,7 @@ mod title_scanner_identity_tests {
     }
 
     /// Every title-demand reader and writer uses the scanner key, and every
-    /// FEL verdict the reconstruction key. The whole-backend key appears only
-    /// as the v3 identity a node carries its own old verdicts over from.
+    /// FEL verdict the reconstruction key; neither names the whole backend.
     #[test]
     fn title_demand_call_sites_use_the_scanner_key() {
         for (name, source) in [
@@ -1008,13 +1007,7 @@ mod title_scanner_identity_tests {
             ("dv_title.rs", include_str!("source_probe/dv_title.rs")),
         ] {
             assert!(source.contains("title_scanner_digest()"), "{name}");
-            assert_eq!(
-                source.matches("backend_digest()").count(),
-                source
-                    .matches("fel_legacy_v3_identity(&tools.backend_digest())")
-                    .count(),
-                "{name}"
-            );
+            assert_eq!(source.matches("backend_digest()").count(), 0, "{name}");
         }
         let create = include_str!("transcode/manager/create.rs");
         assert!(create.contains("self.fel_identity(&tools.fel_reconstruction_identity())"));
