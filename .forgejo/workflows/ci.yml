@@ -2602,7 +2602,9 @@ jobs:
   # Merging allocates no runtime sweep or image build (P-01 option (a)); the
   # dispatch proves that exact main tree before moving the fleet image alias.
   # Build on one X64 runner because every deployed voter is X64; versioned
-  # release tags keep their separate multi-architecture publisher.
+  # release tags keep their separate multi-architecture publisher. The release
+  # label has exactly one carrier, so an image never changes build host with
+  # queue order (validation/runner-fleet.toml).
   publish_main:
     name: publish merged image (Forgejo registry)
     needs:
@@ -2628,7 +2630,7 @@ jobs:
       github.ref == 'refs/heads/main' && inputs.promotion_pr == '' &&
       inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' &&
       needs.scope.outputs.qualification != 'true' )
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-nonvoter-release-amd64]
     timeout-minutes: 90
     concurrency:
       group: publish-main-image

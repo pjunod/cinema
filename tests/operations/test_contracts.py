@@ -3694,12 +3694,13 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
             # Every heavy slot also serves the bounded compile pool.
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
-        # Exactly one heavy worker shares the Store role, on lab1.
-        primary = [row for row in carriers if "ci-nonvoter-store" in row["labels"]]
-        self.assertEqual(len(primary), 1, "one capacity-one worker must share heavy and Store roles")
-        self.assertEqual(primary[0]["host"], "lab1", "the heavy Store worker is bound to its verified physical nonvoter")
-        self.assertEqual(set(primary[0]["labels"]),
-                         {"ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"})
+        # Exactly one release carrier, on lab1, which also carries Store and incus.
+        release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
+        self.assertEqual(len(release), 1, "exactly one fixed build host may carry the release label")
+        self.assertEqual(release[0]["host"], "lab1", "the release worker is bound to its verified physical nonvoter")
+        self.assertEqual(set(release[0]["labels"]),
+                         {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64",
+                          "ci-nonvoter-store", "incus"})
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
@@ -3715,7 +3716,8 @@ assert.equal(context.ACT_TIMER, null);
         # Unit fixtures exercise the new aliases' affirmative host boundary;
         # they are not enrollment evidence for an actually registered worker.
         heavy = {"name": "fixture-heavy", "host": "lab1", "os": "Linux", "arch": "X64",
-                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"],
+                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+                            "ci-nonvoter-release-amd64"],
                  "implicit_labels": False}
         compile_carrier = {"name": "fixture-compile", "host": "lab5", "os": "Linux", "arch": "X64",
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
@@ -3733,6 +3735,37 @@ assert.equal(context.ACT_TIMER, null);
                               (heavy, {**store, "host": "lab1"})):
             with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
                 check_carriers(first, second)
+
+    def test_every_publishing_job_runs_on_the_one_release_host(self):
+        # A release image must not change build host with queue order. The
+        # heavy test pool may span hosts, so the publishing jobs that ran on
+        # heavy ask for the release label instead, and exactly one rostered
+        # runner carries it. Publishers on the general pools are not pinned yet.
+        release = ("ci-nonvoter-release-amd64",)
+        publishing = {
+            (".forgejo/workflows/ci.yml", "publish_main"),
+            (".forgejo/workflows/publish-release.yml", "image"),
+            (".forgejo/workflows/media-runtime.yml", "platform"),
+            (".forgejo/workflows/linux-player-apt.yml", "package"),
+            (".forgejo/workflows/linux-player-apt.yml", "release"),
+            (".forgejo/workflows/linux-player-jellyfin-apt.yml", "release"),
+        }
+        asking = set()
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            relative = path.relative_to(ROOT).as_posix()
+            if "\njobs:\n" not in read(relative):
+                continue
+            for name, block in workflow_job_blocks(relative).items():
+                label_sets = self_hosted_label_sets(block)
+                if any(release[0] in labels for labels in label_sets):
+                    asking.add((relative, name))
+                if (relative, name) in publishing:
+                    with self.subTest(workflow=relative, job=name):
+                        amd64 = [labels for labels in label_sets if "ARM64" not in labels]
+                        self.assertEqual(amd64, [release])
+        self.assertEqual(asking, publishing)
+        carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
+        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
@@ -4091,7 +4124,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_publisher_bounds_and_binds_all_four_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/publish-release.yml")["image"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD publisher builder before compilation"]
@@ -4116,7 +4149,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_media_runtime_bounds_and_binds_both_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/media-runtime.yml")["platform"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD media builder before compilation"]
@@ -4142,7 +4175,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_manual_main_publisher_binds_its_actual_docker_build(self):
         publisher = workflow_job_blocks(".forgejo/workflows/ci.yml")["publish_main"]
-        self.assertIn("    runs-on: [ci-nonvoter-heavy-amd64]", publisher)
+        self.assertIn("    runs-on: [ci-nonvoter-release-amd64]", publisher)
         self.assertTrue(publisher.split("    steps:\n", 1)[1].startswith(
             "      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the main publisher builder before compilation"]
@@ -5264,7 +5297,7 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name == "package_smoke":
                     expected = "    runs-on: ${{ fromJSON(matrix.runs_on) }}"
                 elif path == ".forgejo/workflows/ci.yml" and name == "publish_main":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                    expected = "    runs-on: [ci-nonvoter-release-amd64]"
                 elif (
                     path == ".forgejo/workflows/ci.yml"
                     and name == "cluster_store_legacy"
@@ -5348,7 +5381,7 @@ assert.equal(context.ACT_TIMER, null);
                     )
                     self.assertEqual(
                         {
-                            ("ci-nonvoter-heavy-amd64",),
+                            ("ci-nonvoter-release-amd64",),
                             ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
                         },
                         set(self_hosted_label_sets(block)),
