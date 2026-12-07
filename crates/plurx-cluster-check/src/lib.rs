@@ -5375,12 +5375,17 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     let root = tempfile::tempdir().context("degraded four-voter leave data root")?;
     let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 4).await?;
 
-    cluster.request(1, Request::Bootstrap).await?.require_ok()?;
+    cluster
+        .request(1, Request::Bootstrap)
+        .await?
+        .require_ok()
+        .context("bootstrap the four-voter leave fixture")?;
     for node_id in 2..=4 {
         cluster
             .request(node_id, Request::Open)
             .await?
-            .require_ok()?;
+            .require_ok()
+            .with_context(|| format!("open voter {node_id} for the degraded leave"))?;
     }
     cluster.wait_for_voters(&[1, 2, 3, 4]).await?;
 
@@ -5397,28 +5402,11 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .request(departed, Request::LeaveVoter)
         .await?
-        .require_ok()?;
-    cluster
-        .request(
-            departed,
-            Request::HeartbeatPreservesTombstone {
-                node_id: harness_node_identity(departed),
-            },
-        )
-        .await?
-        .require_ok()?;
-    require_membership_error(
-        cluster
-            .request(
-                departed,
-                Request::ClaimArtworkRepair {
-                    item_id: 9_004,
-                    lease_ms: 100,
-                },
-            )
-            .await?,
-        "local_node_not_active",
-    )?;
+        .require_ok()
+        .context("commit the degraded leader's self-leave")?;
+
+    // The leave commits before the surviving quorum elects. Wait for the
+    // new leader before forcing a subsequent heartbeat from the removed node.
     cluster.wait_for_voters(&remaining).await?;
 
     let live_survivors = remaining
@@ -5440,6 +5428,28 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .wait_for_membership_roster(observer, &remaining, successor)
         .await?;
+    cluster
+        .request(
+            departed,
+            Request::HeartbeatPreservesTombstone {
+                node_id: harness_node_identity(departed),
+            },
+        )
+        .await?
+        .require_ok()
+        .context("confirm the removed leader's heartbeat preserves its tombstone")?;
+    require_membership_error(
+        cluster
+            .request(
+                departed,
+                Request::ClaimArtworkRepair {
+                    item_id: 9_004,
+                    lease_ms: 100,
+                },
+            )
+            .await?,
+        "local_node_not_active",
+    )?;
     cluster.shutdown_all().await?;
     Ok(())
 }
