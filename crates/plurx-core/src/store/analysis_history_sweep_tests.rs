@@ -114,6 +114,10 @@ fn seed_mixed_history(conn: &Connection, count: u64) {
     }
 }
 
+/// The sweep's age gate: 30 days by the firing transition's clock, the age
+/// arm of `prune_analysis_requests` (ANALYSIS_RETENTION_MS in plurxd).
+const AGE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
 fn ids(conn: &Connection, sql: &str) -> BTreeSet<String> {
     conn.prepare(sql)
         .expect("id query")
@@ -138,6 +142,22 @@ fn legacy_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
     ids(conn, &query)
 }
 
+/// The legacy candidates that are also older than the age gate when
+/// `fired` transitions at its own `updated_at_ms`.
+fn aged_legacy_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
+    let old_enough = ids(
+        conn,
+        &format!(
+            "SELECT request_id FROM analysis_requests WHERE updated_at_ms < \
+               (SELECT updated_at_ms FROM analysis_requests WHERE request_id = '{fired}') - {AGE_MS}"
+        ),
+    );
+    legacy_candidates(conn, fired)
+        .intersection(&old_enough)
+        .cloned()
+        .collect()
+}
+
 fn fire(conn: &Connection, request: &str) -> i32 {
     let mut statement = conn
         .prepare_cached("UPDATE analysis_requests SET state = state WHERE request_id = ?1")
@@ -158,8 +178,9 @@ fn cursor(conn: &Connection) -> (String, String, Option<String>) {
 }
 
 /// Enough firings to complete one cursor cycle delete exactly the set the
-/// replaced trigger's predicate defines (without its 8192 floor), never the
-/// request that fired, and never anything outside that set along the way.
+/// replaced trigger's predicate defines (without its 8192 floor) that is
+/// older than 30 days by the firing clock, never the request that fired,
+/// never a younger candidate, and never anything outside that set.
 #[test]
 fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
     let conn = current();
@@ -180,13 +201,24 @@ fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
             target: "node-a",
             force: 1,
             state: "ready",
-            updated: 5,
+            // History is stamped 0..12: rows before 8 are past the age gate
+            // when this request transitions, rows from 8 on are not.
+            updated: AGE_MS + 8,
         },
     );
     let fired = "8000000000000000-fired";
     let all = ids(&conn, "SELECT request_id FROM analysis_requests");
-    let expected = legacy_candidates(&conn, fired);
+    let expected = aged_legacy_candidates(&conn, fired);
+    let young = legacy_candidates(&conn, fired)
+        .difference(&expected)
+        .cloned()
+        .collect::<BTreeSet<_>>();
     assert!(!expected.contains(fired));
+    assert!(
+        young.len() > 30,
+        "the fixture has candidates the age gate keeps: {}",
+        young.len()
+    );
     let forced_fired = ids(
         &conn,
         "SELECT request_id FROM analysis_requests WHERE force_rebuild=1 AND state='ready' AND request_id LIKE '%-fired'",
@@ -210,7 +242,13 @@ fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
     ] {
         assert!(ids(&conn, sql).len() > 10, "fixture lacks {what} requests");
     }
-    assert!(expected.len() > 100 && all.len() - expected.len() > 100);
+    assert!(
+        expected.len() > 100 && all.len() - expected.len() > 100,
+        "fixture balance: {} candidates past the gate, {} kept, {} young",
+        expected.len(),
+        all.len() - expected.len(),
+        young.len()
+    );
 
     let firings = all.len().div_ceil(WINDOW) + 1;
     let mut wraps = 0;
@@ -253,16 +291,23 @@ fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
         "one cycle removes exactly the candidates"
     );
     assert!(remaining.contains(fired));
+    assert!(remaining.is_superset(&young), "a young candidate is kept");
     assert_eq!(wraps, 1, "the firings made exactly one cycle");
 }
 
-/// A request deleted by the sweep takes its attempts with it, and a short
-/// table is swept whole by one firing.
+/// A request deleted by the sweep takes its attempts with it, a short table
+/// is swept whole by one firing, and a candidate younger than 30 days by
+/// the firing clock stays.
 #[test]
 fn a_swept_request_takes_its_attempt_history() {
     let conn = current();
     seed_files(&conn);
-    for (id, updated) in [("a-old", 1), ("b-new", 2)] {
+    for (id, updated, force) in [
+        ("a-old", 1, 0),
+        // A forced rebuild that finished one millisecond inside the gate.
+        ("c-young-force", 2, 1),
+        ("b-new", AGE_MS + 2, 0),
+    ] {
         insert(
             &conn,
             &Request {
@@ -274,7 +319,7 @@ fn a_swept_request_takes_its_attempt_history() {
                 pipeline: "p1",
                 generation: "g".into(),
                 target: "node-a",
-                force: 0,
+                force,
                 state: "ready",
                 updated,
             },
@@ -289,12 +334,105 @@ fn a_swept_request_takes_its_attempt_history() {
     fire(&conn, "b-new");
     assert_eq!(
         ids(&conn, "SELECT request_id FROM analysis_requests"),
-        BTreeSet::from(["b-new".to_owned()])
+        BTreeSet::from(["b-new".to_owned(), "c-young-force".to_owned()])
     );
     assert_eq!(
         ids(&conn, "SELECT DISTINCT request_id FROM analysis_attempts"),
         BTreeSet::from(["b-new".to_owned()])
     );
+}
+
+/// A coordination-contract request whose role still holds custody is a
+/// candidate the sweep cannot delete: its BEFORE DELETE guard ignores that
+/// one row, and the rest of the window is still swept.
+#[test]
+fn a_protected_coordination_row_is_skipped_alone() {
+    let conn = current();
+    seed_files(&conn);
+    for (id, pipeline, updated) in [
+        ("a-stale", "p1", 1),
+        ("b-protected", "coordination-contract:1", 1),
+        ("c-stale", "p1", 1),
+        ("d-fired", "p1", AGE_MS + 2),
+    ] {
+        insert(
+            &conn,
+            &Request {
+                id: id.into(),
+                // File 21 does not exist: every row but the firing one is a
+                // stale-source candidate past the gate.
+                file_id: if id == "d-fired" { 1 } else { 21 },
+                size: 10,
+                mtime: 1,
+                component: "fragment_index",
+                pipeline,
+                generation: format!("g-{id}"),
+                target: "node-a",
+                force: 0,
+                state: "ready",
+                updated,
+            },
+        );
+    }
+    conn.execute(
+        "INSERT INTO analysis_coordination_roles(request_id,file_id,source_size,source_mtime,origin_node_id,
+           object_version,video_identity,contract_version,requested_generation,active_custody_id,
+           physical_node_id,physical_fence)
+         VALUES('b-protected',21,10,1,'node-a','v1','',1,'g-b-protected','custody-1','node-a',1)",
+        [],
+    )
+    .expect("live coordination role");
+    fire(&conn, "d-fired");
+    assert_eq!(
+        ids(&conn, "SELECT request_id FROM analysis_requests"),
+        BTreeSet::from(["b-protected".to_owned(), "d-fired".to_owned()])
+    );
+}
+
+/// One UPDATE that moves several requests to a terminal state fires the
+/// sweep once per row. Each firing spares its own row, and a row the same
+/// statement just finished is younger than the gate, so it stays too.
+#[test]
+fn a_multi_row_transition_fires_once_per_row() {
+    let conn = current();
+    seed_files(&conn);
+    for (id, file_id, state, updated) in [
+        ("a-old", 21, "failed", 1),
+        // x has a deleted source: a candidate the moment it is terminal.
+        ("x-active", 22, "queued", 1),
+        ("y-active", 2, "queued", 1),
+    ] {
+        insert(
+            &conn,
+            &Request {
+                id: id.into(),
+                file_id,
+                size: 10 * file_id,
+                mtime: file_id,
+                component: "fragment_index",
+                pipeline: "p1",
+                generation: format!("g-{id}"),
+                target: "node-a",
+                force: 0,
+                state,
+                updated,
+            },
+        );
+    }
+    let changed = conn
+        .execute(
+            "UPDATE analysis_requests SET state = 'cancelled', updated_at_ms = ?1
+              WHERE request_id IN ('x-active', 'y-active')",
+            [AGE_MS + 10],
+        )
+        .expect("bulk cancel");
+    assert_eq!(changed, 2);
+    assert_eq!(
+        ids(&conn, "SELECT request_id FROM analysis_requests"),
+        BTreeSet::from(["x-active".to_owned(), "y-active".to_owned()])
+    );
+    // Two firings over a three-row table: two short windows, two wraps.
+    assert_eq!(cursor(&conn).0, "");
 }
 
 /// Terminal requests that are all current: none is a candidate.
@@ -417,6 +555,9 @@ fn assert_sweep_plans(conn: &Connection, stats: &str) {
 fn the_sweep_seeks_under_any_statistics() {
     let conn = current();
     assert!(SCHEMA.contains(&format!("LIMIT 1 OFFSET {}", WINDOW - 1)));
+    assert!(SCHEMA.contains(&format!(
+        "AND +updated_at_ms < NEW.updated_at_ms - {AGE_MS}"
+    )));
     assert_sweep_plans(&conn, "no statistics");
     with_stats(&conn, PRODUCTION_STATS);
     assert_sweep_plans(&conn, "production statistics");

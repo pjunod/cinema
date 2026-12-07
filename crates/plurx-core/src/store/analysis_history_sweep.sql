@@ -14,9 +14,15 @@
 -- `request_id`) carries the same identity. Each firing examines only the
 -- next 64 requests in `request_id` order after a replicated cursor, wrapping
 -- to the start when fewer remain, so a request that becomes a candidate goes
--- within one full cycle of the cursor. Retention is defined by candidacy
--- alone; the old 8192 floor is gone. The request whose transition fired the
--- trigger is never deleted by it.
+-- within one full cycle of the cursor once it is old enough. The old 8192
+-- floor is gone, and with it the de facto retention small installs had:
+-- retention is now a candidate older than 30 days by the firing
+-- transition's clock (`NEW.updated_at_ms`, the replicated value), the same
+-- age arm `prune_analysis_requests` applies (ANALYSIS_RETENTION_MS). Enqueue
+-- admission reads recent terminal rows (a ready forced rebuild refuses a
+-- second blank force), so a young candidate must survive. The prune's
+-- other arm, more than 20 generations of one file, stays with the prune.
+-- The request whose transition fired the trigger is never deleted by it.
 --
 -- The cursor moves first, from the window as it stands before any delete,
 -- and the delete reads the window the cursor recorded. Every statement is
@@ -66,12 +72,14 @@ BEGIN
                WHERE request_id > analysis_history_sweep.after_request_id
                ORDER BY request_id LIMIT 1 OFFSET 63), '')
      WHERE id = 1;
-    -- The candidates in that window, found by primary key: the unary plus
-    -- keeps the state and rebuild terms off every other index.
+    -- The candidates in that window older than 30 days, found by primary
+    -- key: the unary plus keeps the state, age and rebuild terms off every
+    -- other index.
     DELETE FROM analysis_requests
      WHERE request_id > (SELECT window_after FROM analysis_history_sweep WHERE id = 1)
        AND request_id <= (SELECT window_through FROM analysis_history_sweep WHERE id = 1)
        AND +state IN ('ready', 'failed', 'cancelled')
+       AND +updated_at_ms < NEW.updated_at_ms - 2592000000
        AND request_id <> NEW.request_id
        AND (+force_rebuild = 1
          OR NOT EXISTS (SELECT 1 FROM files

@@ -16001,7 +16001,8 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         )
     };
     rewind.push(request("sweep-old", 1));
-    rewind.push(request("sweep-new", 2));
+    // Thirty days and 1 ms later: the older request is past the age gate.
+    rewind.push(request("sweep-new", 2_592_000_002));
     client
         .txn(
             rewind
@@ -16046,7 +16047,7 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
     require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 1).await;
 
     // The upgraded trigger sweeps: the older of two ready requests with one
-    // identity goes when the newer one transitions.
+    // identity goes when the newer one, 30 days on, transitions.
     client
         .execute(
             "UPDATE analysis_requests SET state = state WHERE request_id = 'sweep-new'",
