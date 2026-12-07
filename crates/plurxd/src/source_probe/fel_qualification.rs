@@ -1326,6 +1326,11 @@ async fn qualify_with_mode(
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| document.to_owned());
+    // A minimal (or undeclared) layer has nothing to reconstruct: the
+    // renderer refuses its RPUs, so measuring it can only fail, every time.
+    if plurx_core::scan::dv_title::title_scan_rules_out_fel(&current_document) {
+        return Ok(Qualification::NotDue);
+    }
     let pending = q::pending_recipes(&current_document, file.size, file.mtime);
     let document: serde_json::Value = serde_json::from_str(document).map_err(|e| e.to_string())?;
     let mut clock = Clock::from_document(&document)?;

@@ -3736,9 +3736,11 @@ pub trait BackgroundJobStore: Send + Sync {
         scanner: &str,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError>;
-    /// Retire the pre-v4 FEL verdicts, requests and v1 verdict of up to
-    /// `limit` titles; the number rewritten (zero once none remain).
-    async fn retire_pre_v4_dv_fel(&self, limit: u32) -> Result<u64, StoreError>;
+    /// Retire the FEL state no lookup reads on up to `limit` titles: every
+    /// FEL key on a title whose complete-title scan rules out a full layer
+    /// (MEL), else pre-v4 verdicts, requests and the v1 verdict. The number
+    /// rewritten (zero once none remain).
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError>;
     /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
     /// missing, or `unsupported` under another M7 `identity` or fitted table
     /// (under `fit_version`), marking each reopen `pending` for both.
@@ -5271,8 +5273,8 @@ LIMIT 1
     ) -> Result<Vec<i64>, StoreError> {
         super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
     }
-    async fn retire_pre_v4_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
-        super::dv_title_jobs::retire_pre_v4_fel(self, limit).await
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
+        super::dv_title_jobs::retire_obsolete_fel(self, limit).await
     }
     async fn reopen_stale_dv_m7_titles(
         &self,
