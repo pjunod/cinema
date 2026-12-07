@@ -3589,9 +3589,12 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
         // own (a fresh voter's preflight); anything else fails at once.
         let ready_by = Instant::now() + Duration::from_secs(90);
         loop {
+            // Longer than node A's 120 s forward deadline, so a slow entry
+            // comes back as A's typed answer, not a client timeout.
             let response = client
                 .post(format!("{a_base}/api/v1/cluster/nodes/{b_id}/intake"))
                 .bearer_auth(&token)
+                .timeout(Duration::from_secs(150))
                 .json(&json!({"accepting": accepting}))
                 .send()
                 .await

@@ -9231,6 +9231,146 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
 }
 
+/// A cause retry stopped by its cap hands back a cursor, and the next call
+/// goes on past the failures already acted on, so failures that can never
+/// be retried (their source changed) do not hold back the one behind them.
+/// `more` is true only while a next failure exists.
+#[tokio::test]
+async fn retry_cause_cursor_goes_past_failures_that_cannot_be_retried() {
+    let (_app, state) = test_state();
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    // Two failures of another file under a pipeline that no longer exists:
+    // always skipped.
+    let other_path = file.path.with_file_name("Heat-extras.mp4");
+    let other_id = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &other_path.to_string_lossy(),
+            file.size,
+            file.mtime,
+            &Default::default(),
+        )
+        .await
+        .expect("other file");
+    let other = state
+        .store
+        .get_file(other_id)
+        .await
+        .expect("read other")
+        .expect("other");
+    for _ in 0..2 {
+        failed_fragment_build(&state, &other, "a".repeat(64)).await;
+    }
+    failed_fragment_build(&state, &file, digest).await;
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the retry queued");
+
+    let (mut cursor, mut calls, mut retried, mut skipped) = (Value::Null, 0, 0, 0);
+    loop {
+        calls += 1;
+        assert!(calls <= 3, "each call goes on where the last one stopped");
+        let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
+            json!({"group": "analysis", "code": "worker_failed", "cursor": cursor.clone()}),
+        )
+        .expect("body");
+        let reply = super::background_jobs::retry_cause_up_to(&state, 1, &body, 1)
+            .await
+            .expect("retry cause");
+        assert_eq!(
+            reply["retried"].as_u64().unwrap_or(0) + reply["skipped"].as_u64().unwrap_or(0),
+            1,
+            "one failure per call: {reply}"
+        );
+        retried += reply["retried"].as_u64().unwrap_or(0);
+        skipped += reply["skipped"].as_u64().unwrap_or(0);
+        if reply["more"] == false {
+            assert_eq!(reply["cursor"], Value::Null, "{reply}");
+            break;
+        }
+        assert!(reply["cursor"].is_string(), "{reply}");
+        cursor = reply["cursor"].clone();
+    }
+    assert_eq!((calls, retried, skipped), (3, 1, 2));
+    let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
+        json!({"group": "analysis", "code": "worker_failed", "cursor": "x"}),
+    )
+    .expect("body");
+    assert!(matches!(
+        super::background_jobs::retry_cause_up_to(&state, 1, &body, 1).await,
+        Err(super::error::ApiError::BadRequest(_))
+    ));
+}
+
+/// Pause and drain of one scope are one switch: whichever request lands
+/// last wins, and the two are never both on or (after both requests) both
+/// off.
+#[tokio::test]
+async fn pause_and_drain_of_one_scope_stay_exclusive() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    for _ in 0..8 {
+        let pause = call(
+            &app,
+            post(
+                "/api/v1/cluster/jobs/pause",
+                Some(&admin),
+                json!({"group": "analysis", "paused": true}),
+            ),
+        );
+        let drain = call(
+            &app,
+            post(
+                "/api/v1/cluster/jobs/drain",
+                Some(&admin),
+                json!({"group": "analysis", "draining": true}),
+            ),
+        );
+        let ((paused, _), (drained, _)) = tokio::join!(pause, drain);
+        assert_eq!((paused, drained), (StatusCode::OK, StatusCode::OK));
+        let keys = [
+            plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            plurx_core::store::background_jobs::job_drain_key(Some("analysis")),
+        ];
+        let settings = state
+            .store
+            .get_settings(&[keys[0].as_str(), keys[1].as_str()])
+            .await
+            .expect("settings");
+        let on = keys
+            .iter()
+            .filter(|key| {
+                settings
+                    .get(key.as_str())
+                    .is_some_and(|value| value == "true")
+            })
+            .count();
+        assert_eq!(on, 1, "exactly one of pause and drain: {settings:?}");
+    }
+}
+
 /// Drain: new analysis work is declined with `group_draining` (a request,
 /// a single retry and a cause retry) while work already queued is still
 /// claimed; pausing clears the drain.
@@ -23760,6 +23900,55 @@ async fn desktop_drain_accounts_internal_proxy_and_post_relay_bodies() {
     drop(read);
     drop(relay);
     assert!(fence.commit_desktop_shutdown(token, 0).await);
+}
+
+/// The forwarded intake change enters maintenance on the node it reaches,
+/// and entry waits for that node's admissions to settle. Counted as one,
+/// the request waited on itself until the preparation expired.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn forwarded_intake_is_not_an_admission_maintenance_waits_on() {
+    use tower::ServiceExt;
+    let state = test_state_without_router();
+    let fence = state.cluster.test_fence().clone();
+    let observed = fence.clone();
+    let app = Router::new()
+        .route(
+            activity_controls::INTAKE_PATH,
+            axum::routing::post(move || {
+                let fence = observed.clone();
+                async move {
+                    fence
+                        .restart_drain_status(0)
+                        .await
+                        .admissions_in_flight
+                        .to_string()
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            desktop_http_admission_gate,
+        ))
+        .with_state(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(activity_controls::INTAKE_PATH)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("forwarded intake");
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = response
+        .into_body()
+        .collect()
+        .await
+        .expect("intake body")
+        .to_bytes();
+    assert_eq!(&seen[..], b"0", "the intake request counted itself");
 }
 
 #[tokio::test]

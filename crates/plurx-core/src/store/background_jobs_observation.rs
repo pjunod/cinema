@@ -919,6 +919,37 @@ WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
 "#;
 
+/// The indexes the later-run lookups seek on: SQLite migration v153, and on
+/// the replicated store an extension install (`IF NOT EXISTS`, indexes
+/// only) checked by [`LATER_RUN_INDEXES_SQL`].
+pub(crate) const LATER_RUN_INDEXES_SCHEMA: &str =
+    include_str!("background_jobs_activity_indexes.sql");
+
+/// The number of indexes [`LATER_RUN_INDEXES_SCHEMA`] creates.
+#[cfg(feature = "hiqlite-store")]
+pub(crate) const LATER_RUN_INDEX_COUNT: i64 = 2;
+
+/// How many of the [`LATER_RUN_INDEXES_SCHEMA`] indexes exist (`count`).
+#[cfg(feature = "hiqlite-store")]
+pub(crate) const LATER_RUN_INDEXES_SQL: &str = "SELECT COUNT(*) AS count FROM sqlite_master \
+     WHERE type = 'index' AND name IN ('background_jobs_later_run', 'analysis_requests_later_run')";
+
+/// [`LATER_RUN_INDEXES_SCHEMA`] one statement at a time.
+#[cfg(feature = "hiqlite-store")]
+pub(crate) fn later_run_index_statements() -> Vec<&'static str> {
+    LATER_RUN_INDEXES_SCHEMA
+        .split("-- next statement\n")
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+        .collect()
+}
+
+/// A later run counts as superseding its failure, for the counts and the
+/// cause list, when it `succeeded` (fixed) or `failed` (the newer failure
+/// stands for the work, so one piece of work is counted once however often
+/// a retry fails). Either way the older failure is not retried.
+pub(crate) const SUPERSEDING_RUN_STATES_SQL: &str = "('succeeded','failed')";
+
 /// The newest later run of each failed or cancelled job: the one predicate
 /// for "has a retry". `originals` names a CTE or table of those jobs with
 /// the `background_jobs` columns `id, kind, dedupe_key, created_at_ms,
@@ -928,20 +959,32 @@ GROUP BY job.kind ORDER BY job.kind LIMIT 128
 ///
 /// A later run is the same work started again after this job, by any path:
 ///
-/// - Most kinds: a newer job of the same kind and `dedupe_key`. The
+/// - Every kind: a newer job of the same kind and `dedupe_key`. The
 ///   administrator retry (`retry_background_job`) enqueues under the
 ///   original key, so it is one, and so is discovery or a viewer starting
 ///   the work again, which a retry would have joined. A cancelling run is
-///   still live (`running`).
-/// - `fragment_index_build`: its retry is an analysis request
+///   still live (`running`). A `fragment_index_build` is keyed
+///   `fragment:<cache_key>`, the exact artifact, whichever node asked.
+/// - `fragment_index_build` also: its retry is an analysis request
 ///   (`enqueue_analysis_request_with`), as is every other start of the
-///   work, so a later run is a `fragment_index` analysis request for the
-///   same source created since this job last changed. Its job is the one
-///   the request's `analysis` waiter names, once it has one; `submitted`
-///   reads `running` and `ready` reads `succeeded`.
+///   work, and a request has no job until it is submitted (or never, when
+///   an existing artifact satisfies it). Such a request created since this
+///   job last changed is a later run when it is for the same work: either
+///   it resolved to the same artifact (`result_cache_key` is the job's
+///   `cache_key`), or it is unresolved and repeats the video identity and
+///   pipeline (which fix the job's `pipeline_digest`) of a request this job
+///   served, read through the job's `analysis` waiters. A request for
+///   another video identity or pipeline is other work. The target node is
+///   not compared: the build is node-independent (every node's request
+///   joins the one `fragment:<cache_key>` job, and the administrator retry
+///   targets the node that takes it). Only when the job's own requests are
+///   no longer known (no `analysis` waiter) does the source alone decide.
+///   `submitted` reads `running`, `ready` reads `succeeded`; once a request
+///   has a job, that job is the later run.
 ///
 /// A job whose newest later run succeeded is superseded; one whose newest
-/// later run is queued or running has a live retry.
+/// later run is queued or running has a live retry. Both lookups seek on
+/// [`LATER_RUN_INDEXES_SCHEMA`].
 pub(super) fn later_run_ctes(originals: &str) -> String {
     format!(
         r#"run_of AS (
@@ -952,10 +995,8 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
     AND run.dedupe_key = original.dedupe_key
     AND (run.created_at_ms > original.created_at_ms
       OR (run.created_at_ms = original.created_at_ms AND run.id > original.id))
-  WHERE original.kind != 'fragment_index_build'
   UNION ALL
-  SELECT original.id, (SELECT waiter.job_id FROM background_job_waiters waiter
-      WHERE waiter.request_scope = 'analysis' AND waiter.request_id = request.request_id),
+  SELECT original.id, NULL,
     CASE request.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE request.state END,
     request.created_at_ms
   FROM {originals} original JOIN analysis_requests request ON request.component = 'fragment_index'
@@ -964,14 +1005,27 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
     AND request.source_mtime = json_extract(original.payload_json, '$.source_mtime')
     AND request.created_at_ms >= original.updated_at_ms
   WHERE original.kind = 'fragment_index_build'
+    AND NOT EXISTS (SELECT 1 FROM background_job_waiters linked
+      WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
+    AND (request.result_cache_key = json_extract(original.payload_json, '$.cache_key')
+      OR (COALESCE(request.result_cache_key, '') = '' AND (EXISTS (
+          SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
+            ON own.request_id = served.request_id
+          WHERE served.job_id = original.id AND served.request_scope = 'analysis'
+            AND own.component = 'fragment_index' AND own.video_identity = request.video_identity
+            AND own.pipeline_version = request.pipeline_version)
+        OR NOT EXISTS (SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
+            ON own.request_id = served.request_id
+          WHERE served.job_id = original.id AND served.request_scope = 'analysis'))))
 ), newest_run AS (
   SELECT original_id, job_id, run_state, MAX(at_ms) AS at_ms FROM run_of GROUP BY original_id
 )"#
     )
 }
 
-/// Every retained failed job no later run has superseded, by kind and last
-/// error code, at most `$.cause_limit` rows; see [`FailureCause`].
+/// Every retained failed job no later run has superseded (see
+/// [`SUPERSEDING_RUN_STATES_SQL`]), by kind and last error code, at most
+/// `$.cause_limit` rows; see [`FailureCause`].
 pub(super) fn causes_sql() -> String {
     let runs = later_run_ctes("originals");
     format!(
@@ -984,7 +1038,7 @@ pub(super) fn causes_sql() -> String {
     (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = originals.id
       ORDER BY attempt.fence DESC LIMIT 1) AS node
   FROM originals LEFT JOIN newest_run run ON run.original_id = originals.id
-  WHERE run.run_state IS NOT 'succeeded'
+  WHERE run.run_state IS NULL OR run.run_state NOT IN {SUPERSEDING_RUN_STATES_SQL}
 )
 SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
@@ -996,34 +1050,41 @@ LIMIT json_extract($1, '$.cause_limit')"#
 
 /// Failed analysis requests that never had a job (no `analysis` waiter
 /// names them): skip markers, and requests that failed before admission.
-/// Defines the CTE `request_failure(request_id, component, code,
-/// target_node_id, updated_at_ms, run_state)`, where `run_state` is that of
-/// the newest later request for the same source, component and target node
+/// `subtitle_source` requests are left out: each has its own
+/// `subtitle_extract` job (counted under Subtitles), and the analysis
+/// reopen refuses that component. Defines the CTE
+/// `request_failure(request_id, component, code, target_node_id,
+/// updated_at_ms, run_state)`, where `run_state` is that of the newest later
+/// request for the same source, component, video identity and target node
 /// created since the failure (`retry_analysis_request_admin` makes one, as
-/// does any later request), mapped as in [`later_run_ctes`]; superseded
-/// failures (`succeeded`) are left out.
+/// does any later request), mapped as in [`later_run_ctes`]; failures a
+/// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
+/// or failed and is counted itself) are left out.
 const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
-    request.component, request.target_node_id, request.updated_at_ms,
+    request.component, request.video_identity, request.target_node_id, request.updated_at_ms,
     COALESCE(request.last_error_code, 'unknown') AS code
   FROM analysis_requests request WHERE request.state = 'failed'
+    AND request.component != 'subtitle_source'
     AND NOT EXISTS (SELECT 1 FROM background_job_waiters linked
       WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
 ), request_run AS (
   SELECT failed.request_id AS original_id,
     CASE later.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE later.state END AS run_state,
     later.created_at_ms AS at_ms
-  FROM failed_request failed JOIN analysis_requests later ON later.file_id = failed.file_id
+  FROM failed_request failed JOIN analysis_requests later ON later.component = failed.component
+    AND later.file_id = failed.file_id
     AND later.source_size = failed.source_size AND later.source_mtime = failed.source_mtime
-    AND later.component = failed.component AND later.target_node_id = failed.target_node_id
-    AND later.created_at_ms >= failed.updated_at_ms AND later.request_id != failed.request_id
+    AND later.created_at_ms >= failed.updated_at_ms
+    AND later.video_identity = failed.video_identity AND later.target_node_id = failed.target_node_id
+    AND later.request_id != failed.request_id
 ), newest_request_run AS (
   SELECT original_id, run_state, MAX(at_ms) AS at_ms FROM request_run GROUP BY original_id
 ), request_failure AS (
   SELECT failed.request_id, failed.component, failed.code, failed.target_node_id, failed.updated_at_ms,
     run.run_state
   FROM failed_request failed LEFT JOIN newest_request_run run ON run.original_id = failed.request_id
-  WHERE run.run_state IS NOT 'succeeded'
+  WHERE run.run_state IS NULL OR run.run_state NOT IN ('succeeded','failed')
 )"#;
 
 /// [`REQUEST_FAILURES_CTE`] by component and code, as request-only
@@ -1041,7 +1102,8 @@ LIMIT json_extract($1, '$.cause_limit')"#
 }
 
 /// One page of [`REQUEST_FAILURES_CTE`] rows with code `$.code` and no live
-/// later request, oldest first, strictly after the keyset `$.after`.
+/// later request, oldest first, strictly after the keyset `$.after`; with
+/// `$.node_id`, only requests for that target node.
 pub(super) fn request_failures_page_sql() -> String {
     format!(
         r#"WITH {REQUEST_FAILURES_CTE}
@@ -1049,6 +1111,7 @@ SELECT json_object('request_id', request_id, 'updated_at_ms', updated_at_ms) AS 
 FROM request_failure
 WHERE code = json_extract($1, '$.code')
   AND (run_state IS NULL OR run_state NOT IN ('queued','running'))
+  AND (json_extract($1, '$.node_id') IS NULL OR target_node_id = json_extract($1, '$.node_id'))
   AND (json_extract($1, '$.after') IS NULL
     OR updated_at_ms > json_extract($1, '$.after.updated_at_ms')
     OR (updated_at_ms = json_extract($1, '$.after.updated_at_ms')
@@ -1146,7 +1209,8 @@ pub struct JobListQuery {
     #[serde(default)]
     pub without_live_retry: bool,
     /// Leave out failed or cancelled jobs a later run has superseded: their
-    /// newest later run succeeded.
+    /// newest later run succeeded, or failed and is listed itself
+    /// ([`SUPERSEDING_RUN_STATES_SQL`]).
     #[serde(default)]
     pub without_superseded: bool,
     /// Only kinds the administrator retry takes ([`kind_supports_retry`]).
@@ -1232,7 +1296,15 @@ const CLAIM_ORDER_SQL: &str =
 
 /// The Activity list statement. `front` is the admin-priority membership
 /// expression over `job` (`0` while that table is not installed).
-pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
+/// `run_filters` says the query filters on later runs
+/// (`without_live_retry` or `without_superseded`).
+///
+/// Only a listing that can hold failed or cancelled rows reads their later
+/// runs ([`later_run_ctes`]), and only for the rows it needs: with run
+/// filters, the failed and cancelled rows that pass every other filter;
+/// without them, the failed and cancelled rows of the returned page alone.
+/// The live listings (running, queued, blocked) never pay for it.
+pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters: bool) -> String {
     let job_json = super::background_jobs::JOB_JSON;
     let states = match state {
         None | Some(JobListState::All) => "1",
@@ -1263,8 +1335,6 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
     };
     let group = job_group_sql!("job.kind");
     let blocked = blocked_sql();
-    // Only a listing that can hold failed or cancelled rows reads their later
-    // runs; the live listings (running, queued, blocked) never pay for it.
     let finished_rows = matches!(
         state,
         None | Some(
@@ -1274,30 +1344,52 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
                 | JobListState::Finished
         )
     );
-    let (runs, run_join, run_columns) = if finished_rows {
-        (
-            format!(
-                "originals AS (SELECT id, kind, dedupe_key, created_at_ms, updated_at_ms, payload_json \
-                 FROM background_jobs WHERE state IN ('failed','cancelled')), {},",
-                later_run_ctes("originals")
-            ),
-            "LEFT JOIN newest_run run ON run.original_id = job.id",
-            "run.job_id AS x_retry_job, run.run_state AS x_retry_state",
+    let originals = |from: &str| {
+        format!(
+            "originals AS (SELECT id, kind, dedupe_key, created_at_ms, updated_at_ms, payload_json \
+             FROM {from} WHERE state IN ('failed','cancelled')), {}",
+            later_run_ctes("originals")
+        )
+    };
+    let page = "LIMIT json_extract($1, '$.limit') + 1 OFFSET json_extract($1, '$.offset')";
+    // `matching` holds every row the filters keep, with the total and claim
+    // position; `paged` is the returned page with its later-run columns.
+    let tail = if finished_rows && run_filters {
+        format!(
+            r#"{originals}, matching AS (
+  SELECT filtered.*, run.job_id AS x_retry_job, run.run_state AS x_retry_state,
+    COUNT(*) OVER () AS x_total, {position} AS x_position
+  FROM filtered LEFT JOIN newest_run run ON run.original_id = filtered.id
+  WHERE (json_extract($1, '$.without_live_retry') = 0 OR run.run_state IS NULL
+      OR run.run_state NOT IN ('queued','running'))
+    AND (json_extract($1, '$.without_superseded') = 0 OR run.run_state IS NULL
+      OR run.run_state NOT IN {SUPERSEDING_RUN_STATES_SQL})
+), paged AS (SELECT * FROM matching ORDER BY {order} {page})"#,
+            originals = originals("filtered"),
+        )
+    } else if finished_rows {
+        format!(
+            r#"matching AS (
+  SELECT filtered.*, COUNT(*) OVER () AS x_total, {position} AS x_position FROM filtered
+), page AS (SELECT * FROM matching ORDER BY {order} {page}), {originals}, paged AS (
+  SELECT page.*, run.job_id AS x_retry_job, run.run_state AS x_retry_state
+  FROM page LEFT JOIN newest_run run ON run.original_id = page.id
+)"#,
+            originals = originals("page"),
         )
     } else {
-        (
-            String::new(),
-            "",
-            "NULL AS x_retry_job, NULL AS x_retry_state",
+        format!(
+            r#"matching AS (
+  SELECT filtered.*, NULL AS x_retry_job, NULL AS x_retry_state,
+    COUNT(*) OVER () AS x_total, {position} AS x_position FROM filtered
+), paged AS (SELECT * FROM matching ORDER BY {order} {page})"#
         )
     };
     format!(
-        r#"WITH {runs} listed AS (
+        r#"WITH listed AS (
   SELECT job.*, {front} AS x_front, item.title AS x_title, library.name AS x_library, item.id AS x_item_id,
-    {group} AS x_group, {REQUESTED_BY_SQL} AS x_by, {blocked} AS x_blocked, {WAITING_ON_SQL} AS x_waiting_on,
-    {run_columns}
+    {group} AS x_group, {REQUESTED_BY_SQL} AS x_by, {blocked} AS x_blocked, {WAITING_ON_SQL} AS x_waiting_on
   FROM background_jobs job
-  {run_join}
   LEFT JOIN cluster_fragment_index_artifacts artifact ON job.kind = 'artifact_hydrate'
     AND 'fragment:' || artifact.cache_key = json_extract(job.payload_json, '$.artifact_key')
   LEFT JOIN files file ON file.id = COALESCE(json_extract(job.payload_json, '$.file_id'), artifact.file_id)
@@ -1316,26 +1408,22 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
       OR (job.updated_at_ms = json_extract($1, '$.after.updated_at_ms')
         AND job.id > json_extract($1, '$.after.id')))
     AND (json_extract($1, '$.retryable_only') = 0 OR job.kind IN {RETRYABLE_KINDS_SQL})
-), matching AS (
-  SELECT listed.*, COUNT(*) OVER () AS x_total, {position} AS x_position FROM listed
+), filtered AS (
+  SELECT * FROM listed
   WHERE {blocked_only}
-    AND (json_extract($1, '$.without_live_retry') = 0 OR x_retry_state IS NULL
-      OR x_retry_state NOT IN ('queued','running'))
-    AND (json_extract($1, '$.without_superseded') = 0 OR x_retry_state IS NOT 'succeeded')
     AND (json_extract($1, '$.group') IS NULL OR x_group = json_extract($1, '$.group'))
     AND (json_extract($1, '$.by') IS NULL OR x_by = json_extract($1, '$.by'))
     AND (json_extract($1, '$.q') IS NULL OR instr(lower(id), lower(json_extract($1, '$.q'))) > 0
       OR instr(lower(COALESCE(x_title, '')), lower(json_extract($1, '$.q'))) > 0
       OR instr(lower(COALESCE(x_library, '')), lower(json_extract($1, '$.q'))) > 0)
-)
+), {tail}
 SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'item_id', x_item_id,
     'group', x_group, 'requested_by', COALESCE(x_by, 'unknown'),
     'front', json(CASE WHEN x_front THEN 'true' ELSE 'false' END), 'target_node_id', target_node_id,
     'waiting_on', x_waiting_on, 'blocked', json(x_blocked), 'position', x_position, 'total', x_total,
     'retry', json(CASE WHEN x_retry_state IS NOT NULL
       THEN json_object('job_id', x_retry_job, 'state', x_retry_state) END)) AS result_json
-FROM matching ORDER BY {order}
-LIMIT json_extract($1, '$.limit') + 1 OFFSET json_extract($1, '$.offset')"#
+FROM paged ORDER BY {order}"#
     )
 }
 

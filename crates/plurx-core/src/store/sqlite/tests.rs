@@ -884,8 +884,9 @@ async fn v6_rebuild_preserves_everything() {
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 adds personal access tokens and API-key end dates.
+    // v153 indexes the Activity view's later-run lookups.
     assert_eq!(
-        version, 152,
+        version, 153,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
