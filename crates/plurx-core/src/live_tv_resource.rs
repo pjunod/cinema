@@ -203,6 +203,12 @@ pub enum Command {
         epoch: i64,
         worker: Worker,
     },
+    /// Reconcile the fresh UUID proposed by one original viewer Reserve.
+    /// The local owner has fenced opening, but did not receive its epoch.
+    ReconcileUnopenedViewer {
+        ingest_id: String,
+        worker: Worker,
+    },
     ClaimCapture {
         capture: Capture,
         ingest_id: String,
@@ -262,9 +268,9 @@ impl Command {
                 request_id,
                 ..
             } => start_key(*user_id, request_id),
-            Self::Renew { ingest_id, .. } | Self::Release { ingest_id, .. } => {
-                format!("ingest:{ingest_id}")
-            }
+            Self::Renew { ingest_id, .. }
+            | Self::Release { ingest_id, .. }
+            | Self::ReconcileUnopenedViewer { ingest_id, .. } => format!("ingest:{ingest_id}"),
             Self::ClaimCapture { capture, .. } => format!("capture:{}", capture.recording_id),
             Self::StopCapture { recording_id, .. }
             | Self::DetachCapture { recording_id, .. }
@@ -344,6 +350,8 @@ pub(crate) struct Changes {
     pub publish: Option<(String, String, i64, i64, Option<i64>)>,
     pub progress: Option<(String, i64)>,
     pub claim: Option<(String, String, i64, String)>,
+    pub capture_closed: Option<(String, i64, Worker)>,
+    pub transport_closed: Option<(String, Option<i64>, Worker)>,
 }
 
 #[async_trait]
@@ -682,14 +690,29 @@ pub(crate) fn transition(
             Outcome::Record(Record::Ingest(next))
         }
         Command::Release {
-            ingest_id,
-            epoch,
-            worker,
-        } => {
+            ingest_id, worker, ..
+        }
+        | Command::ReconcileUnopenedViewer { ingest_id, worker } => {
+            let epoch = match command {
+                Command::Release { epoch, .. } => Some(*epoch),
+                _ => None,
+            };
+            if epoch.is_none() {
+                if !worker_valid(worker) || ingest_id.len() != 32 || !valid_request_id(ingest_id) {
+                    return Err(error("invalid original viewer ingest identity"));
+                }
+            } else if epoch.is_some_and(|epoch| epoch <= 0) || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The exact tuner body is closed or never opened. In the
+            // ambiguous viewer case, even absence must commit: it invalidates
+            // the original Reserve's outstanding revision CAS. A committed
+            // Reserve may also have expired and left only its physical receipt.
+            changes.transport_closed = Some((ingest_id.clone(), epoch, worker.clone()));
             let Some(Record::Ingest(i)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
-            if i.epoch != *epoch || i.worker != *worker {
+            if epoch.is_some_and(|epoch| i.epoch != epoch) || i.worker != *worker {
                 return Ok((Outcome::Fenced, changes));
             }
             // Only the exact worker may report its HTTP body closed. Pending
@@ -699,6 +722,8 @@ pub(crate) fn transition(
                 match record {
                     Record::Start(start)
                         if start.ingest_id.as_deref() == Some(ingest_id)
+                            && start.epoch == i.epoch
+                            && start.worker.as_ref() == Some(worker)
                             && !start.phase.terminal() =>
                     {
                         let mut next = start.clone();
@@ -707,7 +732,7 @@ pub(crate) fn transition(
                     }
                     Record::Capture(c)
                         if c.ingest_id == *ingest_id
-                            && c.ingest_epoch == *epoch
+                            && c.ingest_epoch == i.epoch
                             && c.finalizer.is_none() =>
                     {
                         let mut next = c.clone();
@@ -870,6 +895,12 @@ pub(crate) fn transition(
             epoch,
             worker,
         } => {
+            if *epoch <= 0 || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The original writer has closed. A successor may already own
+            // the canonical row, but its custody is a different journal key.
+            changes.capture_closed = Some((recording_id.clone(), *epoch, worker.clone()));
             let Some(Record::Capture(c)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
@@ -1037,7 +1068,7 @@ pub(crate) fn transition(
 
 /// One consistent SQL snapshot: active rows and the requested terminal row,
 /// plus history counts. The 24-hour history is not downloaded on heartbeats.
-pub(crate) const SNAPSHOT_SQL: &str = "WITH input(user_id, request_key, now_ms) AS (VALUES($1,$2,$3))
+const SNAPSHOT_SQL: &str = "WITH input(user_id, request_key, now_ms) AS (VALUES($1,$2,$3))
 SELECT json_object(
  'revision', revision,
  'generation', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='live_tv.config_generation'),0),
@@ -1054,6 +1085,27 @@ SELECT json_object(
         (SELECT substr(id,9) FROM live_tv_resource_records WHERE kind='capture' AND live=1)))
 ) AS payload FROM live_tv_resource_revision WHERE singleton=1";
 
+/// Capture approval needs the trial observation from the same snapshot as
+/// the ledger revision. Other Live TV operations keep their existing query.
+pub(crate) fn snapshot_sql(check_trial: bool) -> std::borrow::Cow<'static, str> {
+    if !check_trial {
+        return SNAPSHOT_SQL.into();
+    }
+    let guard = crate::store::adaptive_resource_attempts::trial_domain::dvr_capture_unheld_guard();
+    format!(
+        "SELECT json_set(payload,'$.dvr_trial_blocked',json(CASE WHEN ({guard})          THEN 'false' ELSE 'true' END)) AS payload FROM ({SNAPSHOT_SQL})"
+    )
+    .into()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LedgerSnapshot {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(default)]
+    dvr_trial_blocked: bool,
+}
+
 pub(crate) enum Value {
     Text(String),
     Integer(i64),
@@ -1065,7 +1117,13 @@ pub(crate) struct Statement {
 
 #[async_trait]
 pub(crate) trait Backend: Send + Sync {
-    async fn read_ledger(&self, user_id: i64, key: &str, now: i64) -> Result<Snapshot, StoreError>;
+    async fn read_ledger(
+        &self,
+        user_id: i64,
+        key: &str,
+        now: i64,
+        check_trial: bool,
+    ) -> Result<LedgerSnapshot, StoreError>;
     async fn commit_ledger(&self, statements: Vec<Statement>) -> Result<bool, StoreError>;
 }
 
@@ -1077,8 +1135,9 @@ impl<T: Backend> LiveTvResourceStore for T {
         now_ms: i64,
     ) -> Result<Option<Record>, StoreError> {
         Ok(self
-            .read_ledger(0, key, now_ms)
+            .read_ledger(0, key, now_ms, false)
             .await?
+            .snapshot
             .records
             .into_iter()
             .find(|r| r.id() == key))
@@ -1089,18 +1148,32 @@ impl<T: Backend> LiveTvResourceStore for T {
         request_id: &str,
         now_ms: i64,
     ) -> Result<Snapshot, StoreError> {
-        self.read_ledger(user_id, &start_key(user_id, request_id), now_ms)
-            .await
+        Ok(self
+            .read_ledger(user_id, &start_key(user_id, request_id), now_ms, false)
+            .await?
+            .snapshot)
     }
     async fn live_tv_resource_command(
         &self,
         command: Command,
         now_ms: i64,
     ) -> Result<Outcome, StoreError> {
+        let check_trial = matches!(command, Command::ClaimCapture { .. });
         for _ in 0..16 {
-            let mut snapshot = self
-                .read_ledger(command.user_id(), &command.lookup_key(), now_ms)
+            let LedgerSnapshot {
+                mut snapshot,
+                dvr_trial_blocked,
+            } = self
+                .read_ledger(
+                    command.user_id(),
+                    &command.lookup_key(),
+                    now_ms,
+                    check_trial,
+                )
                 .await?;
+            if dvr_trial_blocked {
+                return Ok(Outcome::Conflict);
+            }
             let mut changes = expire(&mut snapshot, command.user_id(), now_ms);
             let (outcome, mut mutation) = transition(&snapshot, &command, now_ms)?;
             // The operation's later mutation takes precedence over expiry.
@@ -1112,11 +1185,24 @@ impl<T: Backend> LiveTvResourceStore for T {
             changes.publish = mutation.publish;
             changes.progress = mutation.progress;
             changes.claim = mutation.claim;
-            if changes.upsert.is_empty() && changes.remove.is_empty() && changes.progress.is_none()
+            changes.capture_closed = mutation.capture_closed;
+            changes.transport_closed = mutation.transport_closed;
+            if changes.upsert.is_empty()
+                && changes.remove.is_empty()
+                && changes.progress.is_none()
+                && changes.capture_closed.is_none()
+                && changes.transport_closed.is_none()
             {
                 return Ok(outcome);
             }
-            let statements = statements(&snapshot, changes, now_ms, command.admitting_worker())?;
+            let mut statements =
+                statements(&snapshot, changes, now_ms, command.admitting_worker())?;
+            if check_trial {
+                // The snapshot ignored Closed attempts' holds; remove them in
+                // the same transaction before the capture trigger checks.
+                let purge = purge_closed_trial_holds(&statements[0], snapshot.revision)?;
+                statements.insert(1, purge);
+            }
             if self.commit_ledger(statements).await? {
                 return Ok(outcome);
             }
@@ -1203,6 +1289,24 @@ fn detach_start(s: &Snapshot, start: &Start, changes: &mut Changes) {
     }
 }
 
+/// Guarded by the ledger revision this commit claims, like every other
+/// statement after the compare-and-set.
+fn purge_closed_trial_holds(claim: &Statement, revision: i64) -> Result<Statement, StoreError> {
+    let Some(Value::Text(nonce)) = claim.values.first() else {
+        return Err(error("Live TV ledger claim has no nonce"));
+    };
+    let next = revision
+        .checked_add(1)
+        .ok_or_else(|| error("Live TV ledger exhausted"))?;
+    let purge = crate::store::adaptive_resource_attempts::trial_domain::closed_hold_purge();
+    Ok(Statement {
+        sql: format!(
+            "{purge} AND EXISTS (SELECT 1 FROM live_tv_resource_revision WHERE singleton=1 AND revision=$1 AND nonce=$2)"
+        ),
+        values: vec![Value::Integer(next), Value::Text(nonce.clone())],
+    })
+}
+
 fn statements(
     snapshot: &Snapshot,
     changes: Changes,
@@ -1240,6 +1344,34 @@ fn statements(
         (SELECT id FROM live_tv_resource_records WHERE live=0 AND expires_at_ms<=$1 ORDER BY expires_at_ms LIMIT 64)
         AND EXISTS (SELECT 1 FROM live_tv_resource_revision WHERE singleton=1 AND revision=$2 AND nonce=$3)".into(),
         values:vec![I(now),I(next),T(nonce.clone())]});
+    if let Some((recording, epoch, worker)) = changes.capture_closed {
+        out.push(Statement {
+            sql: "DELETE FROM dvr_capture_custody_grants
+                WHERE recording_id=$1 AND capture_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                AND legacy_unknown=0 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"
+                .into(),
+            values: vec![T(recording), I(epoch), T(worker.node_id), T(worker.boot_id), I(next), T(nonce.clone())],
+        });
+    }
+    if let Some((ingest, epoch, worker)) = changes.transport_closed {
+        out.push(Statement {
+            sql: "DELETE FROM dvr_capture_custody_transports
+                WHERE ingest_id=$1 AND ($2=0 OR ingest_epoch=$2)
+                AND worker_node_id=$3 AND worker_boot_id=$4
+                AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"
+                .into(),
+            values: vec![
+                T(ingest),
+                I(epoch.unwrap_or(0)),
+                T(worker.node_id),
+                T(worker.boot_id),
+                I(next),
+                T(nonce.clone()),
+            ],
+        });
+    }
     if let Some((id, worker, epoch, path)) = changes.claim {
         append_event(
             &mut out,
@@ -1326,4 +1458,78 @@ fn append_event(
         next_sequence=next_sequence+1 WHERE recording_id=$3 AND EXISTS
         (SELECT 1 FROM dvr_events WHERE event_id=$4)".into(),
         values: vec![I(i64::from(actionable)),I(now),T(id.into()),T(event_id)] });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{SettingsStore, SqliteStore};
+
+    #[tokio::test]
+    async fn absent_viewer_reconciliation_fences_a_late_reserve_cas() {
+        let store = SqliteStore::open_in_memory().expect("viewer store");
+        store
+            .put_settings(&[("live_tv.enabled", "1"), ("live_tv.config_generation", "1")])
+            .await
+            .expect("allow Live TV reservation");
+        let id = "aebe00195a954abd8bafb8a46725d93e";
+        let worker = Worker {
+            node_id: "owner".into(),
+            boot_id: "boot-owner".into(),
+        };
+        let reserve = Command::Reserve(Reserve {
+            start: Start {
+                user_id: 1,
+                request_id: "11111111111111111111111111111111".into(),
+                digest: "viewer".into(),
+                generation: 1,
+                device_id: "tuner".into(),
+                channel_id: "2.1".into(),
+                issued_at_ms: 1000,
+                admission_until_ms: 1000 + INTENT_MS,
+                epoch: 0,
+                worker: None,
+                ingest_id: None,
+                phase: StartPhase::Issued,
+                response: None,
+            },
+            ingest_id: id.into(),
+            worker: worker.clone(),
+            limit: 1,
+        });
+        // Construct the real delayed Reserve transaction from its old read.
+        let snapshot = store
+            .read_ledger(reserve.user_id(), &reserve.lookup_key(), 1000, false)
+            .await
+            .expect("original Reserve read")
+            .snapshot;
+        let (outcome, changes) =
+            transition(&snapshot, &reserve, 1000).expect("original Reserve plan");
+        assert!(matches!(outcome, Outcome::Record(Record::Start(_))));
+        let delayed = statements(&snapshot, changes, 1000, reserve.admitting_worker())
+            .expect("original Reserve commit statements");
+
+        assert_eq!(
+            store
+                .live_tv_resource_command(
+                    Command::ReconcileUnopenedViewer {
+                        ingest_id: id.into(),
+                        worker
+                    },
+                    1001,
+                )
+                .await
+                .expect("absent reconciliation committed"),
+            Outcome::Absent
+        );
+        assert!(!store
+            .commit_ledger(delayed)
+            .await
+            .expect("delayed Reserve is fenced"));
+        assert!(store
+            .live_tv_resource_lookup(&format!("ingest:{id}"), 1001)
+            .await
+            .expect("read the exact abandoned ingest")
+            .is_none());
+    }
 }

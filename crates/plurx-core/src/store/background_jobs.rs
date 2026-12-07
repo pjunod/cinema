@@ -1637,7 +1637,7 @@ async fn clear_front<T: QueueSql + ?Sized>(store: &T, job_id: &str) {
     }
 }
 
-const RENEW_SQL: &str = r#"
+pub(super) const RENEW_SQL: &str = r#"
 WITH inputs AS (
   SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms
   FROM json_each($1, '$.tokens') token
@@ -3759,20 +3759,9 @@ pub trait BackgroundJobStore: Send + Sync {
         scanner: &str,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError>;
-    /// Pre-v4 verdicts on current sources measured under exactly the v3
-    /// `legacy_identity`, with their file ids: what a node whose own v3
-    /// identity that is may carry over to its v4 identity. Bounded.
-    async fn dv_fel_legacy_verdicts(
-        &self,
-        legacy_identity: &str,
-        limit: u32,
-    ) -> Result<
-        Vec<(
-            i64,
-            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-        )>,
-        StoreError,
-    >;
+    /// Retire the pre-v4 FEL verdicts, requests and v1 verdict of up to
+    /// `limit` titles; the number rewritten (zero once none remain).
+    async fn retire_pre_v4_dv_fel(&self, limit: u32) -> Result<u64, StoreError>;
     /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
     /// missing, or `unsupported` under another M7 `identity` or fitted table
     /// (under `fit_version`), marking each reopen `pending` for both.
@@ -5327,18 +5316,8 @@ LIMIT 1
     ) -> Result<Vec<i64>, StoreError> {
         super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
     }
-    async fn dv_fel_legacy_verdicts(
-        &self,
-        legacy_identity: &str,
-        limit: u32,
-    ) -> Result<
-        Vec<(
-            i64,
-            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-        )>,
-        StoreError,
-    > {
-        super::dv_title_jobs::legacy_fel_verdicts(self, legacy_identity, limit).await
+    async fn retire_pre_v4_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
+        super::dv_title_jobs::retire_pre_v4_fel(self, limit).await
     }
     async fn reopen_stale_dv_m7_titles(
         &self,

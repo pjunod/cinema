@@ -7,15 +7,63 @@ use crate::adaptive_resources::physical_graph::{
     fixed_probe::{FixedProbeKnownClosed, FixedProbeNativeClosure, FixedProbeReportData},
 };
 use crate::process::fixed_planning_engine::{
-    FixedEngineNativeCompletion, FixedEngineNativeFailure,
+    package::FixedEnginePackage, FixedEngineNativeCompletion, FixedEngineNativeFailure,
+    FixedEnginePrelaunchClose,
 };
 use crate::process::fixed_probe::{
     AdmittedProbeCompletion, AdmittedProbeNativeFailure, DecodeFactError,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::{
+    adaptive_resources::runtime::finite_native::NativeFactoryRef,
+    process::fixed_planning_engine::native::{RawProbePlanner, SealedPlannerWorker},
+};
+
+#[cfg(target_arch = "x86_64")]
+pub(in crate::adaptive_resources::runtime) struct PlannedPlannerWorker {
+    factory: NativeFactoryRef,
+    deadline: Instant,
+    pipe_ids: [(Uuid, Uuid); 2],
+    requires_recipe: bool,
+    attempted: bool,
+    original: Option<Box<SealedPlannerWorker>>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PlannedPlannerWorker {
+    pub(in crate::adaptive_resources::runtime) fn new(
+        factory: NativeFactoryRef,
+        deadline: Instant,
+        requires_recipe: bool,
+    ) -> Self {
+        Self {
+            factory,
+            deadline,
+            pipe_ids: std::array::from_fn(|_| (Uuid::new_v4(), Uuid::new_v4())),
+            requires_recipe,
+            attempted: false,
+            original: None,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+enum PostProbeReply {
+    Comparison([u8; super::super::planning_probe::PLANNER_WORKER_REPLY_BYTES]),
+    Recipe(Vec<u8>),
+}
 
 pub(super) struct PlanningTasks {
+    sealed_engine_package: Option<Arc<FixedEnginePackage>>,
+    #[cfg(target_arch = "x86_64")]
+    native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    planner_worker: Option<PlannedPlannerWorker>,
+    #[cfg(target_arch = "x86_64")]
+    raw_probe_planner: Option<RawProbePlanner>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     pub(super) probe_plan: v2::FixedProbeDiscoverTaskV1,
+    pub(super) refinement_arm: Option<v2::FixedProbeRefinementArmV2>,
     pub(super) engine_plan: v2::FixedPlanningEngineTaskV1,
     pub(super) source_member: Uuid,
     source_spec: Option<source_files::SourceOpenSpec>,
@@ -33,6 +81,7 @@ pub(super) struct PlanningTasks {
     engine_report: Option<FixedEngineReportData>,
     pub(super) probe_closed: Option<FixedProbeNativeClosure>,
     pub(super) engine_closed: Option<FixedEngineNativeClosure>,
+    pub(super) engine_prelaunch_close: Option<FixedEnginePrelaunchClose>,
     /// Bounded audit observations captured at join, before report data
     /// moves to M. They stay charged under P until its settlement.
     pub(super) probe_observed: Option<v2::FixedProbeDiscoverTaskObservedV1>,
@@ -41,6 +90,7 @@ pub(super) struct PlanningTasks {
     /// probe document, engine version, engine dependency roots; then the
     /// probe and engine task observations.
     pub(super) root_observations: [PlanningObservation; 4],
+    pub(super) refinement_root_observation: Option<PlanningObservation>,
     pub(super) probe_task_observation: PlanningObservation,
     pub(super) engine_task_observation: PlanningObservation,
     /// One durable settlement operation ID for the whole P role.
@@ -70,11 +120,50 @@ pub(super) enum PlanningNativeState {
     Uncertain,
     /// Both original closures and their audit observations are retained.
     Joined,
+    /// The probe joined and the original engine closed after preflight refused.
+    EnginePrelaunchRefused,
     /// Entered and nothing pending, but a closure is missing (bookkeeping
     /// defect). Refused without a durable hold.
     Incomplete,
 }
 impl PlanningTasks {
+    #[cfg(target_arch = "x86_64")]
+    fn planner_worker_pending(&self) -> bool {
+        self.planner_worker
+            .as_ref()
+            .is_some_and(|worker| worker.original.is_some())
+            || self
+                .raw_probe_planner
+                .as_ref()
+                .is_some_and(RawProbePlanner::native_pending)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) async fn retry_planner_worker_cleanup(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        // The shell can become ready only after its input is transferred to
+        // the original probe task. A join error must leave these same slots
+        // in the book even when there is no AdmittedProbeNativeFailure.
+        if let Some(raw) = self
+            .raw_probe_planner
+            .as_ref()
+            .filter(|_| self.probe.is_none())
+        {
+            raw.retry_cleanup(deadline).await?;
+        }
+        let Some(worker) = self.planner_worker.as_mut() else {
+            return Ok(());
+        };
+        let Some(original) = worker.original.as_mut() else {
+            return Ok(());
+        };
+        original.retry_cleanup(deadline).await?;
+        worker.original = None;
+        Ok(())
+    }
+
     /// The retained pure inputs, rather than a task status flag, prove that
     /// neither original collector was handed its source/image/native work.
     pub(super) fn never_entered_members(&self) -> Result<[Uuid; 6], OperationError> {
@@ -93,6 +182,7 @@ impl PlanningTasks {
             || self.engine_report.is_some()
             || self.probe_closed.is_some()
             || self.engine_closed.is_some()
+            || self.engine_prelaunch_close.is_some()
             || self.probe_observed.is_some()
             || self.engine_observed.is_some()
             || self.source.is_some()
@@ -131,6 +221,7 @@ impl PlanningTasks {
             || self.engine_report.is_some()
             || self.probe_closed.is_some()
             || self.engine_closed.is_some()
+            || self.engine_prelaunch_close.is_some()
             || self.probe_observed.is_some()
             || self.engine_observed.is_some()
             || self.root_observations.iter().any(|o| o.committed)
@@ -171,6 +262,10 @@ impl PlanningTasks {
         self.source_spec.is_some()
     }
     pub(super) fn native_state(&self) -> PlanningNativeState {
+        #[cfg(target_arch = "x86_64")]
+        if self.planner_worker_pending() {
+            return PlanningNativeState::Pending;
+        }
         if let Some(proof) = &self.probe_never_entered {
             if self.registered_unentered_members(proof.0.binding).is_ok() {
                 return PlanningNativeState::RegisteredNeverEntered;
@@ -187,6 +282,13 @@ impl PlanningTasks {
             || self.source.is_some()
         {
             PlanningNativeState::Pending
+        } else if self.probe_closed.is_some()
+            && self.probe_observed.is_some()
+            && self.engine_prelaunch_close.is_some()
+            && self.engine_closed.is_none()
+            && self.engine_observed.is_none()
+        {
+            PlanningNativeState::EnginePrelaunchRefused
         } else if self.probe_closed.is_some()
             && self.engine_closed.is_some()
             && self.probe_observed.is_some()
@@ -255,6 +357,8 @@ enum EngineTaskOutcome {
     NeverEntered(PlanningTaskNeverEntered),
 }
 struct EngineTaskInput {
+    package: Option<Arc<FixedEnginePackage>>,
+    native_factory: Option<super::super::finite_native::NativeFactoryRef>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     plan: v2::FixedPlanningEngineTaskV1,
     boot: Option<Uuid>,
@@ -264,6 +368,10 @@ struct EngineTaskInput {
 }
 
 struct ProbeTaskInput {
+    #[cfg(target_arch = "x86_64")]
+    native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    raw_probe_planner: Option<RawProbePlanner>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     binding: ReservationBinding,
     member: Uuid,
@@ -273,6 +381,7 @@ struct ProbeTaskInput {
     request: FixedPlanningProbeRequest,
     version_close: Uuid,
     document_close: Uuid,
+    refinement_close: Option<Uuid>,
     deadline: Instant,
 }
 async fn original_probe_task(
@@ -337,7 +446,12 @@ async fn original_probe_task(
             input.deadline,
             input.version_close,
             input.document_close,
+            input.refinement_close,
             input.continuous_entry_deadline,
+            #[cfg(target_arch = "x86_64")]
+            input.native_version,
+            #[cfg(target_arch = "x86_64")]
+            input.raw_probe_planner,
         )
         .await
     }
@@ -386,6 +500,8 @@ async fn original_engine_task(
             .into());
         }
         let EngineTaskInput {
+            package,
+            native_factory,
             plan,
             boot,
             deadline,
@@ -396,9 +512,15 @@ async fn original_engine_task(
         tests::stages::before_engine_native(plan.member_id.uuid()).await;
         #[cfg(any(test, feature = "fixtures"))]
         let original_version_close = plan.version_close_operation_id.uuid();
-        let result =
-            planning_collector::run_fixed_engine(plan, boot, deadline, continuous_entry_deadline)
-                .await;
+        let result = planning_collector::run_fixed_engine(
+            plan,
+            boot,
+            deadline,
+            continuous_entry_deadline,
+            package.as_deref(),
+            native_factory.as_ref(),
+        )
+        .await;
         // A genuine JoinError/lost result AFTER the actual collector returns.
         // This does not inject a kernel wait failure or construct any close proof.
         #[cfg(any(test, feature = "fixtures"))]
@@ -477,6 +599,27 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(in crate::adaptive_resources::runtime) async fn fixture_joined_probe_identities(
+        &self,
+        original: &OwnedPreparation,
+    ) -> Option<[crate::process::observation::ProcessIdentity; 3]> {
+        self.validate_preparation(original).ok()?;
+        let bundle = original.state.lock().await;
+        let closure = bundle
+            .roles
+            .first()?
+            .planning_tasks
+            .as_ref()?
+            .probe_closed
+            .as_ref()?;
+        Some([
+            closure.version_identity(),
+            closure.document_identity(),
+            closure.refinement_identity()?.1,
+        ])
+    }
+
     pub(in crate::adaptive_resources::runtime) fn read_planning_ownership_diagnostics(
         &self,
     ) -> Option<super::super::PlanningOwnershipDiagnostics> {
@@ -512,6 +655,12 @@ impl NodeResourceRuntime {
                     .original_tasks_pending
                     .checked_add(usize::from(tasks.probe.is_some()))?
                     .checked_add(usize::from(tasks.engine.is_some()))?;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    counts.original_tasks_pending = counts
+                        .original_tasks_pending
+                        .checked_add(usize::from(tasks.planner_worker_pending()))?;
+                }
                 counts.uncertain_native_owners =
                     counts.uncertain_native_owners.checked_add(usize::from(
                         native.phase == Phase::UnknownHeld
@@ -544,15 +693,28 @@ impl PreparedPlanningTasks {
         ];
         let probe_task_observation = PlanningObservation::new(probe.member_id.uuid());
         let engine_task_observation = PlanningObservation::new(engine.member_id.uuid());
+        let refinement_root_observation = planned
+            .refinement_arm
+            .as_ref()
+            .map(|arm| PlanningObservation::new(arm.root_member_id.uuid()));
         Self(PlanningTasks {
+            sealed_engine_package: planned.sealed_engine_package,
+            #[cfg(target_arch = "x86_64")]
+            native_version: planned.native_version,
+            #[cfg(target_arch = "x86_64")]
+            planner_worker: planned.planner_worker,
+            #[cfg(target_arch = "x86_64")]
+            raw_probe_planner: planned.raw_probe_planner,
             continuous_entry_deadline: None,
             probe_observed: None,
             engine_observed: None,
             root_observations,
+            refinement_root_observation,
             probe_task_observation,
             engine_task_observation,
             settlement_operation_id: Uuid::new_v4(),
             probe_plan: planned.probe_plan,
+            refinement_arm: planned.refinement_arm,
             engine_plan: planned.engine_plan,
             source_member: planned.source_member,
             source_spec: Some(planned.source_spec),
@@ -567,6 +729,7 @@ impl PreparedPlanningTasks {
             engine_report: None,
             probe_closed: None,
             engine_closed: None,
+            engine_prelaunch_close: None,
             unknown: false,
             entered: false,
             probe_join_operation: None,
@@ -688,6 +851,7 @@ impl NodeResourceRuntime {
         if !bundle.installed || bundle.roles.len() != 2 {
             return Err(OperationError::State);
         }
+        tracing::debug!("original planning joined its installed reservation");
         // Epoch/drain/overage gates new entry, never the join of tasks that
         // this SAME original P already registered and may have released.
         let registered = bundle.roles[0]
@@ -720,7 +884,11 @@ impl NodeResourceRuntime {
             task.engine_plan.dependency_root_member_id.uuid(),
             task.engine_plan.member_id.uuid(),
         ];
-        for member in members {
+        let refinement_member = task
+            .refinement_arm
+            .as_ref()
+            .map(|arm| arm.root_member_id.uuid());
+        for member in members.into_iter().chain(refinement_member) {
             if !role.armed.contains(&member) {
                 if role.transition.is_none() {
                     start_transition(
@@ -739,7 +907,14 @@ impl NodeResourceRuntime {
                 {
                     return Err(OperationError::State);
                 }
-                self.finish_transition(bundle_id, role).await?;
+                self.finish_transition(bundle_id, role)
+                    .await
+                    .inspect_err(|_| {
+                        tracing::debug!(
+                            armed_members = role.armed.len(),
+                            "original planning root arm did not settle"
+                        );
+                    })?;
             }
         }
         let binding = role.binding;
@@ -748,9 +923,18 @@ impl NodeResourceRuntime {
         // either latch, so a closed window settles RegisteredNeverEntered
         // instead of reaching the tasks and becoming retained uncertainty.
         if super::entry_window_closed(task.continuous_entry_deadline.as_ref(), deadline) {
+            tracing::debug!("original planning cutoff closed before native entry");
             return Err(OperationError::Deadline);
         }
         if !task.entered {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(worker) = task.planner_worker.as_mut() {
+                worker.deadline = worker.deadline.min(deadline);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(raw) = task.raw_probe_planner.as_ref() {
+                raw.retain_cutoff(deadline, task.continuous_entry_deadline.clone())?;
+            }
             let source = role
                 .sources
                 .get_mut(&task.source_member)
@@ -769,7 +953,19 @@ impl NodeResourceRuntime {
             let engine_join = Uuid::new_v4();
             task.probe_join_operation = Some(probe_join);
             task.engine_join_operation = Some(engine_join);
+            let package = task.sealed_engine_package.take();
+            #[cfg(target_arch = "x86_64")]
+            let native_factory = task
+                .native_version
+                .as_ref()
+                .and_then(|selected| package.as_ref().map(|_| selected.factory.clone()));
+            #[cfg(not(target_arch = "x86_64"))]
+            let native_factory = None;
             let input = ProbeTaskInput {
+                #[cfg(target_arch = "x86_64")]
+                native_version: task.native_version.take(),
+                #[cfg(target_arch = "x86_64")]
+                raw_probe_planner: task.raw_probe_planner.clone(),
                 continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                 binding,
                 member: task.probe_plan.member_id.uuid(),
@@ -779,6 +975,10 @@ impl NodeResourceRuntime {
                 request,
                 version_close: task.probe_plan.version_close_operation_id.uuid(),
                 document_close: task.probe_plan.document_close_operation_id.uuid(),
+                refinement_close: task
+                    .refinement_arm
+                    .as_ref()
+                    .map(|arm| arm.root_close_operation_id.uuid()),
                 deadline,
             };
             task.probe = Some(tokio::spawn(original_probe_task(
@@ -792,6 +992,8 @@ impl NodeResourceRuntime {
             let (engine_start, engine_wait) = tokio::sync::oneshot::channel();
             task.engine = Some(tokio::spawn(original_engine_task(
                 Some(EngineTaskInput {
+                    package,
+                    native_factory,
                     continuous_entry_deadline: task.continuous_entry_deadline.clone(),
                     plan: task.engine_plan.clone(),
                     boot,
@@ -822,6 +1024,11 @@ impl NodeResourceRuntime {
                     engine_start,
                 )
                 .is_ok();
+            tracing::debug!(
+                probe_released,
+                engine_released,
+                "original planning native latches resolved"
+            );
             if !probe_released || !engine_released {
                 // Each failed release drops only its own unopened sender.
                 // An earlier sibling may already own native work: retain and
@@ -836,7 +1043,10 @@ impl NodeResourceRuntime {
         if let Some(original) = task.probe.as_mut() {
             let joined = tokio::time::timeout_at(deadline.into(), original)
                 .await
-                .map_err(|_| OperationError::Deadline)?;
+                .map_err(|_| {
+                    tracing::debug!("original planning probe join timed out");
+                    OperationError::Deadline
+                })?;
             task.probe = None;
             let native = match joined {
                 Ok(ProbeTaskOutcome::Native(Ok(native))) => Some(native),
@@ -879,11 +1089,13 @@ impl NodeResourceRuntime {
                 let known = FixedProbeKnownClosed::from_joined_original(
                     native,
                     &task.probe_plan,
+                    task.refinement_arm.as_ref(),
                     task.observed_source
                         .as_deref()
                         .ok_or(OperationError::State)?,
                 )
                 .inspect_err(|error| {
+                    tracing::debug!("original planning probe closure did not verify");
                     #[cfg(all(test, feature = "fixtures"))]
                     eprintln!("original planning probe completion proof refused: {error:?}");
                     #[cfg(not(all(test, feature = "fixtures")))]
@@ -909,7 +1121,10 @@ impl NodeResourceRuntime {
             let plan_sha256 = v2::engine_task_plan_sha256(&task.engine_plan)?;
             let joined = tokio::time::timeout_at(deadline.into(), original)
                 .await
-                .map_err(|_| OperationError::Deadline)?;
+                .map_err(|_| {
+                    tracing::debug!("original planning engine join timed out");
+                    OperationError::Deadline
+                })?;
             task.engine = None;
             let native = match joined {
                 Ok(EngineTaskOutcome::Native(Ok(native))) => Some(native),
@@ -921,18 +1136,30 @@ impl NodeResourceRuntime {
                     task.engine_never_entered = Some(JoinedPlanningTaskNeverEntered(absent));
                     None
                 }
-                Ok(EngineTaskOutcome::Native(Err(failure))) => {
+                Ok(EngineTaskOutcome::Native(Err(mut failure))) => {
+                    tracing::debug!(
+                        phase = ?failure.phase,
+                        kind = ?failure.error.kind(),
+                        "original planning engine failed; retaining native owners for cleanup"
+                    );
                     #[cfg(all(test, feature = "fixtures"))]
                     eprintln!(
                         "original planning engine native failure: phase={:?}, error={:?}",
                         failure.phase, failure.error
                     );
-                    task.engine_failure = Some(failure);
-                    task.unknown = true;
-                    hold_error = self
-                        .retain_planning_uncertainty(binding)
-                        .err()
-                        .or(hold_error);
+                    if let Some(close) = failure
+                        .take_prelaunch_close()
+                        .filter(|_| task.probe_closed.is_some() && task.probe_observed.is_some())
+                    {
+                        task.engine_prelaunch_close = Some(close);
+                    } else {
+                        task.engine_failure = Some(failure);
+                        task.unknown = true;
+                        hold_error = self
+                            .retain_planning_uncertainty(binding)
+                            .err()
+                            .or(hold_error);
+                    }
                     None
                 }
                 _ => {
@@ -946,7 +1173,10 @@ impl NodeResourceRuntime {
             };
             if let Some(native) = native {
                 let known =
-                    FixedEngineKnownClosed::from_joined_original(native, task.engine_plan.clone())?;
+                    FixedEngineKnownClosed::from_joined_original(native, task.engine_plan.clone())
+                        .inspect_err(|_| {
+                            tracing::debug!("original planning engine closure did not verify");
+                        })?;
                 let (report, closure) = known.split();
                 task.engine_observed = Some(v2::FixedPlanningEngineTaskObservedV2 {
                     member_id: task.engine_plan.member_id,
@@ -965,6 +1195,12 @@ impl NodeResourceRuntime {
         if task.unknown {
             return Err(hold_error.unwrap_or(OperationError::State));
         }
+        if task.engine_prelaunch_close.is_some() {
+            // A positively closed probe alone cannot publish a planning report.
+            task.probe_report = None;
+            task.source = None;
+            return Err(OperationError::State);
+        }
         let probe = task.probe_report.take().ok_or(OperationError::State)?;
         let engine = task.engine_report.take().ok_or(OperationError::State)?;
         let source = task.source.take().ok_or(OperationError::State)?;
@@ -973,6 +1209,148 @@ impl NodeResourceRuntime {
             .as_mut()
             .ok_or(OperationError::State)?;
         metadata.install(probe, engine, source)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) async fn run_planning_worker(
+        &self,
+        owner: &OwnedPreparation,
+        input: std::fs::File,
+        deadline: Instant,
+    ) -> Result<[u8; super::super::planning_probe::PLANNER_WORKER_REPLY_BYTES], OperationError>
+    {
+        type NoRecipeWriter = fn(&mut dyn std::io::Write) -> std::io::Result<()>;
+        match self
+            .run_post_probe_planner(owner, deadline, Some(input), None::<NoRecipeWriter>)
+            .await?
+        {
+            PostProbeReply::Comparison(reply) => Ok(reply),
+            PostProbeReply::Recipe(_) => Err(OperationError::State),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) async fn run_planning_recipe(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+        write_recipe: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    ) -> Result<Vec<u8>, OperationError> {
+        match self
+            .run_post_probe_planner(owner, deadline, None, Some(write_recipe))
+            .await?
+        {
+            PostProbeReply::Recipe(reply) => Ok(reply),
+            PostProbeReply::Comparison(_) => Err(OperationError::State),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    async fn run_post_probe_planner<W>(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+        input: Option<std::fs::File>,
+        write_recipe: Option<W>,
+    ) -> Result<PostProbeReply, OperationError>
+    where
+        W: FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    {
+        self.validate_preparation(owner)?;
+        let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
+            .await
+            .map_err(|_| OperationError::Deadline)?;
+        if !bundle.installed || bundle.roles.len() != 2 {
+            return Err(OperationError::State);
+        }
+        let metadata = bundle.roles[1]
+            .planning_metadata
+            .as_ref()
+            .ok_or(OperationError::State)?;
+        if !metadata.has_live_payload()
+            || metadata
+                .release
+                .cleanup_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(OperationError::State);
+        }
+        let role = &mut bundle.roles[0];
+        if role.refunded || role.phase != Phase::AcquisitionPossible || role.transition.is_some() {
+            return Err(OperationError::State);
+        }
+        let tasks = role.planning_tasks.as_mut().ok_or(OperationError::State)?;
+        // In the existing journal the original native roots are already
+        // durably armed and LiveOnly. Keep their observations uncommitted
+        // until this additional live-only custody has positively closed.
+        if tasks.native_state() != PlanningNativeState::Joined
+            || tasks
+                .root_observations
+                .iter()
+                .any(|observation| observation.committed)
+            || tasks
+                .refinement_root_observation
+                .is_some_and(|observation| observation.committed)
+            || tasks.probe_task_observation.committed
+            || tasks.engine_task_observation.committed
+        {
+            return Err(OperationError::State);
+        }
+        if write_recipe.is_some()
+            && !tasks
+                .raw_probe_planner
+                .as_ref()
+                .is_some_and(RawProbePlanner::document_replied)
+        {
+            return Err(OperationError::State);
+        }
+        let worker = tasks.planner_worker.as_mut().ok_or(OperationError::State)?;
+        if worker.attempted || worker.requires_recipe != write_recipe.is_some() {
+            return Err(OperationError::State);
+        }
+        let continuous = tasks.continuous_entry_deadline.as_ref();
+        let mut deadline = deadline.min(worker.deadline);
+        if let Some(continuous) = continuous {
+            deadline = deadline.min(
+                continuous
+                    .monotonic_cutoff()
+                    .map_err(|_| OperationError::Deadline)?,
+            );
+        }
+        if super::entry_window_closed(continuous, deadline) {
+            return Err(OperationError::Deadline);
+        }
+
+        // Registration and gate are synchronous under the original P lock.
+        // Everything after that borrows the original slot; a dropped waiter
+        // cannot take a live child or inherited file out of the supervisor.
+        worker.attempted = true;
+        worker.original = Some(Box::new(SealedPlannerWorker::new(input, worker.pipe_ids)));
+        let (enter, mut entry) = tokio::sync::oneshot::channel();
+        self.release_native_entry(role.binding, continuous, enter)?;
+        entry.try_recv().map_err(|_| OperationError::State)?;
+        let original = worker.original.as_mut().ok_or(OperationError::State)?;
+        let result = if let Some(write_request) = write_recipe {
+            original
+                .run_recipe(&worker.factory, deadline, continuous, write_request)
+                .await
+                .map(PostProbeReply::Recipe)
+        } else {
+            original
+                .run(&worker.factory, deadline, continuous)
+                .await
+                .map(PostProbeReply::Comparison)
+        };
+        match result {
+            Ok(reply) => {
+                worker.original = None;
+                Ok(reply)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Err(OperationError::Deadline)
+            }
+            Err(error) => Err(OperationError::Physical(error)),
+        }
     }
 
     async fn retry_planning_native_failures(

@@ -332,7 +332,7 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
 }
 
 #[tokio::test]
-async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
+async fn a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url() {
     let dir = crate::test_tempdir().expect("state dir");
     let (fixture, session_id, route) = staging_fixture(dir.path()).await;
     let gate = fixture
@@ -431,6 +431,15 @@ async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
         .await
         .expect("stage hostile row"));
 
+    let staged_incarnation_id = fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger read")
+        .expect("the hostile row is staged")
+        .staged_incarnation_id;
+
     let mut request = control_request(route.incarnation_id.clone());
     request.supported_actions = Some(vec!["prepare_replacement".to_owned()]);
     let (status, body) = control_body(
@@ -443,8 +452,35 @@ async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
         .await,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "control_unavailable");
+    // Never offered, and declined on this exchange rather than answered 503:
+    // the durable row cannot change, so a 503 held the client for its whole
+    // offer bound before it reopened.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["action"]["type"], "none");
+    assert_eq!(body["delivery"]["preparation"], "none");
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger after decline")
+        .is_none());
+    let aborted = fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&staged_incarnation_id)
+        .await
+        .expect("aborted successor route")
+        .expect("the aborted successor remains readable");
+    assert_eq!(aborted.state, "ended");
+    let current = fixture
+        .state
+        .store
+        .media_session_route_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("current route")
+        .expect("the incumbent stays current");
+    assert_eq!(current.incarnation_id, route.incarnation_id);
 }
 
 #[tokio::test]
@@ -1816,12 +1852,31 @@ async fn acknowledge_rolling_preparation(
     state: crate::playback_control::AcknowledgementState,
     transient_failures: usize,
 ) -> (serde_json::Value, String) {
+    acknowledge_rolling_preparation_of(
+        fixture,
+        session_id,
+        route,
+        &staged_candidate_request(),
+        state,
+        transient_failures,
+    )
+    .await
+}
+
+async fn acknowledge_rolling_preparation_of(
+    fixture: &HlsDeliveryFixture,
+    session_id: &str,
+    route: &MediaSessionRoute,
+    candidate: &crate::transcode::SessionRequest,
+    state: crate::playback_control::AcknowledgementState,
+    transient_failures: usize,
+) -> (serde_json::Value, String) {
     stage_prepared_successor(
         &fixture.state,
         session_id,
         route,
         &staged_predecessor_recipe(route),
-        &staged_candidate_request(),
+        candidate,
         Some(&staged_source_file()),
         AcceptedAsk {
             platform: None,
@@ -2102,6 +2157,50 @@ async fn a_rolling_preparation_commit_reaches_the_store() {
         .staged_media_session_for_playback(&route.principal, &route.playback_id)
         .await
         .expect("ledger after rolling commit")
+        .is_none());
+}
+
+/// A recovery incumbent's successor stays on the rolling engine
+/// (`delivery_presentation`), so its durable recipe is the rolling contract,
+/// not the worker-ingress one. The incumbent's control must still offer it,
+/// at the accepted film time, and its commit must land; checking it against
+/// the worker contract answered 503 until the client gave up and reopened.
+#[tokio::test]
+async fn a_rolling_successor_is_offered_and_committed() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let (fixture, session_id, route) = staging_fixture(dir.path()).await;
+    let mut candidate = staged_candidate_request();
+    candidate.presentation = crate::transcode::Presentation::Live;
+    let (_, staged_incarnation_id) = acknowledge_rolling_preparation_of(
+        &fixture,
+        &session_id,
+        &route,
+        &candidate,
+        crate::playback_control::AcknowledgementState::Committed,
+        0,
+    )
+    .await;
+    let current = fixture
+        .state
+        .store
+        .media_session_route_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("current route")
+        .expect("the rolling successor is current");
+    assert_eq!(current.incarnation_id, staged_incarnation_id);
+    assert_eq!(current.media_origin_ms, STAGED_ACCEPTED_FILM_TIME_MS);
+    let recipe: crate::media_sessions::RemoteStartRequest =
+        serde_json::from_str(&current.recipe_json).expect("committed recipe");
+    assert_eq!(
+        recipe.request.presentation,
+        crate::transcode::Presentation::Live
+    );
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger after rolling successor commit")
         .is_none());
 }
 

@@ -1,5 +1,37 @@
 use super::*;
 use crate::decode_facts::WithSourceScope as _;
+use plurx_core::transcode::ArtifactQualification;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "finite_worker_policy.rs"]
+mod finite_worker_policy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::transcode) use finite_worker_policy::FiniteMoviePolicy;
+
+#[derive(Clone, Copy)]
+enum MovieArtifactPolicy {
+    Forced(ArtifactQualification),
+    Published { requested: bool },
+}
+
+/// Preparation-time inputs for both movie decoder resolution passes. The
+/// decoder inventory, diagnostic contracts and caps are fixed at startup.
+pub(super) struct MoviePlanPolicy<'a> {
+    cache_build: Option<&'a str>,
+    decoders: &'a [String],
+    measured_decoders: &'a plurx_core::transcode::decoder_inventory::MeasuredDecoders,
+    diagnostic_policy: &'a crate::decoder_health::DiagnosticPolicy,
+    caps: &'a EncoderCaps,
+    decode: DecodePolicySnapshot,
+    artifacts: MovieArtifactPolicy,
+}
+
+/// The daemon's one read of the operator's hardware-decode compatibility
+/// override. The per-request movie plan and the finite planner's frozen
+/// decode snapshot both take it from here, so they resolve one contract.
+pub(super) fn hardware_decode_compatibility() -> Option<String> {
+    std::env::var("PLURX_HWDECODE").ok()
+}
 
 impl TranscodeManager {
     /// The representative comparison uses the same resolved movie plan as
@@ -16,10 +48,13 @@ impl TranscodeManager {
 
     /// This node's output identity, for naming a transcode.
     pub(super) fn digest(&self) -> Option<PipelineDigest> {
-        let cache = self.cache.as_ref()?;
-        Some(PipelineDigest {
-            ffmpeg_build: cache.ffmpeg_build.clone(),
+        self.recipe_cache_build().map(|build| PipelineDigest {
+            ffmpeg_build: build.to_owned(),
         })
+    }
+
+    pub(super) fn recipe_cache_build(&self) -> Option<&str> {
+        self.cache.as_ref().map(|cache| cache.ffmpeg_build.as_str())
     }
 
     /// The stored-probe path has no descriptor to fingerprint, so it derives a
@@ -277,34 +312,108 @@ impl TranscodeManager {
         restrictions: &AttemptRestrictions,
         macos_context: Option<&plurx_core::transcode::MacosProcessingContext>,
     ) -> Result<ResolvedTranscode, String> {
-        use plurx_core::transcode::ArtifactQualification;
+        self.movie_plan_policy(macos_context)
+            .resolve(file, options, encoder, facts, restrictions)
+    }
 
-        if self.hooks.get().forces_artifact_qualification() {
-            return self.resolve_movie_plan_with_qualification(
-                file,
-                options,
-                encoder,
-                facts,
-                restrictions,
-                self.artifact_qualification(),
-                macos_context,
-            );
+    pub(super) fn movie_plan_policy(
+        &self,
+        macos_context: Option<&plurx_core::transcode::MacosProcessingContext>,
+    ) -> MoviePlanPolicy<'_> {
+        let compatibility = hardware_decode_compatibility();
+        let mut decode =
+            DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, compatibility.as_deref());
+        #[cfg(target_os = "linux")]
+        if let Some(context) = self.macos_video_probe.linux_snapshot().context() {
+            decode = decode.with_linux_dolby(context);
         }
+        if let Some(context) = macos_context {
+            decode = decode.with_macos_processing(context.clone());
+        }
+        self.movie_plan_policy_with_decode(decode)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn finite_movie_plan_policy(&self) -> MoviePlanPolicy<'_> {
+        self.movie_plan_policy_with_decode(self.finite_planner_decode_policy.clone())
+    }
+
+    fn movie_plan_policy_with_decode(&self, decode: DecodePolicySnapshot) -> MoviePlanPolicy<'_> {
+        let force_artifacts = self.hooks.get().forces_artifact_qualification();
+        let artifact = self
+            .artifact_qualification
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let artifacts = if force_artifacts {
+            MovieArtifactPolicy::Forced(artifact.effective)
+        } else {
+            MovieArtifactPolicy::Published {
+                requested: artifact.requested,
+            }
+        };
+        drop(artifact);
+        MoviePlanPolicy {
+            cache_build: self.recipe_cache_build(),
+            decoders: &self.decoders,
+            measured_decoders: &self.measured_decoders,
+            diagnostic_policy: &self.diagnostic_policy,
+            caps: &self.caps,
+            decode,
+            artifacts,
+        }
+    }
+}
+
+impl MoviePlanPolicy<'_> {
+    pub(super) fn cache_build(&self) -> Option<&str> {
+        self.cache_build
+    }
+
+    pub(super) fn qualify_output(
+        &self,
+        plan: ResolvedTranscode,
+        cadence: Option<transcode::Rational>,
+        forced_idr: bool,
+    ) -> ResolvedTranscode {
+        plan.with_sdr_avc_qualification(self.caps, cadence, forced_idr)
+            .with_vaapi_hdr_policy(self.caps)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        options: &TranscodeOptions,
+        encoder: Encoder,
+        facts: &DecodeFacts,
+        restrictions: &AttemptRestrictions,
+    ) -> Result<ResolvedTranscode, String> {
+        let requested = match self.artifacts {
+            MovieArtifactPolicy::Forced(qualification) => {
+                return self.resolve_with_qualification(
+                    file,
+                    options,
+                    encoder,
+                    facts,
+                    restrictions,
+                    qualification,
+                );
+            }
+            MovieArtifactPolicy::Published { requested } => requested,
+        };
 
         // Resolve once under the stable identity every node already has. The
         // decode backend does not depend on artifact qualification, and this
         // gives us the exact path whose contract must be checked without
         // guessing from the encoder or the host.
-        let unqualified = self.resolve_movie_plan_with_qualification(
+        let unqualified = self.resolve_with_qualification(
             file,
             options,
             encoder,
             facts,
             restrictions,
             ArtifactQualification::Unqualified,
-            macos_context,
         )?;
-        if !self.published_artifact_qualification().requested {
+        if !requested {
             return Ok(unqualified);
         }
         let Some(codec) = unqualified.decode().input_codec() else {
@@ -327,14 +436,13 @@ impl TranscodeManager {
             return Ok(unqualified);
         }
 
-        let qualified = self.resolve_movie_plan_with_qualification(
+        let qualified = self.resolve_with_qualification(
             file,
             options,
             encoder,
             facts,
             restrictions,
             ArtifactQualification::HealthQualified,
-            macos_context,
         )?;
         if qualified.decode().backend() != backend
             || qualified.decode().input_codec() != Some(codec)
@@ -350,30 +458,25 @@ impl TranscodeManager {
         Ok(qualified)
     }
 
-    #[allow(clippy::too_many_arguments)] // Independent frozen source, policy and implementation inputs.
-    fn resolve_movie_plan_with_qualification(
+    fn resolve_with_qualification(
         &self,
         file: &plurx_core::domain::MediaFile,
         options: &TranscodeOptions,
         encoder: Encoder,
         facts: &DecodeFacts,
         restrictions: &AttemptRestrictions,
-        qualification: plurx_core::transcode::ArtifactQualification,
-        macos_context: Option<&plurx_core::transcode::MacosProcessingContext>,
+        qualification: ArtifactQualification,
     ) -> Result<ResolvedTranscode, String> {
         // Recheck the same contract against the facts actually used by this
         // plan. A stale catalogue preview cannot admit a different held source
         // into the fixed-level encoder or its already-named artifact.
         if encoder == Encoder::Vaapi
             && options.pipeline.output_grade() == OutputGrade::Hdr10
-            && !Self::vaapi_hdr10_facts_fit(file, options.target_height, facts)
+            && !TranscodeManager::vaapi_hdr10_facts_fit(file, options.target_height, facts)
         {
             return Err("VAAPI HDR10 level 4 requires a known cadence at most 30 fps".into());
         }
-        let build = self
-            .cache
-            .as_ref()
-            .map_or("unconfigured-ffmpeg", |cache| cache.ffmpeg_build.as_str());
+        let build = self.cache_build().unwrap_or("unconfigured-ffmpeg");
         let identity = DecodeCapabilitySnapshotIdentity::new(
             hex::encode(Sha256::digest(build.as_bytes())),
             "legacy-unqualified-node".to_owned(),
@@ -381,12 +484,12 @@ impl TranscodeManager {
         )
         .map_err(|error| error.to_string())?;
         let qualifying = qualification.enforces_receipt();
-        let decoders = self.decoders.clone();
         let capabilities = DecodeCapabilities::new(
             identity,
             self.measured_decoders.operational_request_capabilities(),
-            decoders
-                .into_iter()
+            self.decoders
+                .iter()
+                .cloned()
                 // A measured name, or none — never the family. This node's
                 // advertised inventory is family names, and a family is not an
                 // implementation: naming `av1` here would force `-c:v av1`
@@ -416,17 +519,7 @@ impl TranscodeManager {
                 .collect(),
         )
         .map_err(|error| format!("decoder capability snapshot is invalid: {error}"))?;
-        let compatibility = std::env::var("PLURX_HWDECODE").ok();
-        let mut policy =
-            DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, compatibility.as_deref())
-                .qualifying_artifacts(qualification);
-        #[cfg(target_os = "linux")]
-        if let Some(context) = self.macos_video_probe.linux_snapshot().context() {
-            policy = policy.with_linux_dolby(context);
-        }
-        if let Some(context) = macos_context {
-            policy = policy.with_macos_processing(context.clone());
-        }
+        let policy = self.decode.clone().qualifying_artifacts(qualification);
         let request = TranscodeRequest::new(
             encoder,
             TranscodeMediaOptions::from_options_with_facts(file, options, facts),
@@ -456,12 +549,13 @@ impl TranscodeManager {
                 let cadence = (frame_rate.provenance() != transcode::FrameRateProvenance::Variable)
                     .then(|| frame_rate.value())
                     .flatten();
-                plan.with_sdr_avc_qualification(&self.caps, cadence, options.force_idr)
-                    .with_vaapi_hdr_policy(&self.caps)
+                self.qualify_output(plan, cadence, options.force_idr)
             })
             .map_err(|error| format!("decoder plan refused: {error}"))
     }
+}
 
+impl TranscodeManager {
     pub(super) async fn resolve_bound_movie_plan(
         &self,
         file: &plurx_core::domain::MediaFile,
@@ -1014,10 +1108,26 @@ impl TranscodeManager {
         presentation: super::Presentation,
         reorder_frames: bool,
     ) -> Result<[u8; 32], String> {
-        let digest = self
-            .digest()
-            .ok_or_else(|| "candidate recipe identity unavailable".to_owned())?;
-        let recipe = self.effective_recipe(&digest, plan, false).hash();
+        Self::candidate_recipe_digest_for_build(
+            self.recipe_cache_build(),
+            plan,
+            presentation,
+            reorder_frames,
+        )
+    }
+
+    pub(super) fn candidate_recipe_digest_for_build(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+    ) -> Result<[u8; 32], String> {
+        let digest = PipelineDigest {
+            ffmpeg_build: cache_build
+                .ok_or_else(|| "candidate recipe identity unavailable".to_owned())?
+                .to_owned(),
+        };
+        let recipe = Recipe::new(&digest, plan, false).hash();
         let mut hash = Sha256::new();
         hash.update(b"plurx:auto-quality-route:v1\0");
         hash.update(match presentation {

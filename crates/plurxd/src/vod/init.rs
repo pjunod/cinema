@@ -315,6 +315,17 @@ async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
                 "the pipe ended before its moov arrived",
             ));
         }
+        let needed = consumed.len() + n;
+        if needed > consumed.capacity() {
+            let capacity = consumed
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(max_bytes);
+            consumed
+                .try_reserve_exact(capacity - consumed.len())
+                .map_err(io::Error::other)?;
+        }
         consumed.extend_from_slice(&buf[..n]);
         reader.push(&buf[..n]);
         loop {
@@ -361,36 +372,9 @@ async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
 pub(super) async fn read_muxer_init<R: AsyncRead + Unpin>(
     src: &mut R,
 ) -> io::Result<(Vec<u8>, Init)> {
-    let mut consumed = Vec::new();
-    let mut reader = FragmentReader::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = src.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the pipe ended before its moov arrived",
-            ));
-        }
-        consumed.extend_from_slice(&buf[..n]);
-        reader.push(&buf[..n]);
-        loop {
-            match reader.next_unit() {
-                Ok(Some(Unit::Init(mut init))) => {
-                    sanitize_stale_dolby_brand(&mut init);
-                    return Ok((consumed, init));
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => break,
-                Err(error) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("parsing the generation's pipe: {error}"),
-                    ));
-                }
-            }
-        }
-    }
+    // Both writers must accept the same muxer head. Bound the retained
+    // prefix as well as the read so an absent init cannot grow the replay.
+    read_muxer_head_bounded(src, HEAD_REGENERATION_MAX_BYTES, None).await
 }
 
 /// The persisted form of [`InitIdentity`] — a serde mirror, because the type

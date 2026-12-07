@@ -169,7 +169,7 @@ The stage is six jobs (names are part of receipt authentication):
    that already passed. If nothing is left, no other job does any work.
 2. **`Rust units: build archive`** (`ci-nonvoter-compile-amd64`, the bounded
    20 GiB/4 CPU container in the private `plurx-ci` image ci.yml's full Rust lane
-   uses). Builds `cargo nextest archive --workspace --exclude plurx-cluster-check`
+   uses; or its own AWS VM, §5c). Builds `cargo nextest archive --workspace --exclude plurx-cluster-check`
    — the whole unit workspace, so feature unification is exactly `make unit`'s
    (plurx-core gets `hiqlite-store` from plurxd) — but archives only the due
    crates' test binaries. Unchanged crates are fresh in the persistent
@@ -475,6 +475,11 @@ Measured on 2026-12-03 (10,445 tests, 8 slots of 4 vCPU on spot m7a): 20.5
 minutes from launch to the last result, $0.25 of executor time, 0 failures, 4
 reclaimed VMs replaced without a lost batch.
 
+## 5c. The archive build on its own AWS VM
+
+`RUST_UNITS_ARCHIVE=aws` builds the archive cold on a 16-CPU AWS VM:
+[RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md).
+
 ## 6. Known constraints carried over
 
 - Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
@@ -589,8 +594,8 @@ a session asks for it with the `lane` label
 
 [RUST-UNIT-BURST.md](RUST-UNIT-BURST.md) proposes binding the archive to the
 plan by digest, serving it from an object store to cloud shards, building it
-on a large cloud VM, and running about fifty small shards. Nothing in it is
-built.
+on a large cloud VM, and running about fifty small shards. The VM build is
+§5c.
 
 ## Execution log
 

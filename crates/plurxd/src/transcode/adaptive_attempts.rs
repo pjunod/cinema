@@ -57,6 +57,7 @@ enum PreparedWorkerProduct {
 /// precedes its copy permit, including HTTP serialization.
 pub(crate) struct FundedPreparedReply {
     reply: crate::media_sessions::AdaptiveAttemptPreparedV1,
+    local_trial_sequences: Option<(i64, i64)>,
     permit: attempt_root::ReplyPermit,
 }
 impl std::fmt::Debug for FundedPreparedReply {
@@ -67,7 +68,7 @@ impl std::fmt::Debug for FundedPreparedReply {
 impl FundedPreparedReply {
     pub(crate) fn into_http_response(self) -> axum::response::Response {
         use axum::response::IntoResponse;
-        let Self { reply, permit } = self;
+        let Self { reply, permit, .. } = self;
         let bytes = serde_json::to_vec(&reply);
         drop(reply);
         let Ok(bytes) = bytes else {
@@ -89,8 +90,9 @@ impl FundedPreparedReply {
     ) -> (
         crate::media_sessions::AdaptiveAttemptPreparedV1,
         attempt_root::ReplyPermit,
+        Option<(i64, i64)>,
     ) {
-        (self.reply, self.permit)
+        (self.reply, self.permit, self.local_trial_sequences)
     }
 }
 fn prepared_reply_heap(worker: &WorkerBinding, recipe: &String, preview: &String) -> Option<usize> {
@@ -126,6 +128,7 @@ pub(crate) enum AdaptivePrepareReplay {
 /// with a known diagnostic payload after the original debit is released.
 #[derive(Debug)]
 pub(crate) struct ScalarAdaptiveDiagnostic(&'static str);
+pub(crate) const ADAPTIVE_ADOPT_AUTHORITY_LOST: &str = "adaptive_adopt_authority_lost";
 impl ScalarAdaptiveDiagnostic {
     fn from_static(message: &'static str) -> Self {
         Self(message)
@@ -136,11 +139,19 @@ impl ScalarAdaptiveDiagnostic {
     pub(crate) fn into_string(self) -> String {
         self.0.to_owned()
     }
+    pub(crate) fn adopt_authority_lost(&self) -> bool {
+        self.0 == ADAPTIVE_ADOPT_AUTHORITY_LOST
+    }
 }
 impl From<String> for ScalarAdaptiveDiagnostic {
     fn from(message: String) -> Self {
         tracing::warn!(target: "plurxd::transcode", diagnostic = %message,
             "adaptive operation failed; retaining only its static diagnostic category in the reply");
+        if crate::transcode::vod_refusal(&message)
+            .is_some_and(|(code, _)| code == ADAPTIVE_ADOPT_AUTHORITY_LOST)
+        {
+            return Self::from_static(ADAPTIVE_ADOPT_AUTHORITY_LOST);
+        }
         let category = match message.as_str() {
             "adaptive Adopt was refused; owner remains held" => {
                 "adaptive Adopt was refused; owner remains held"
@@ -346,8 +357,11 @@ pub(crate) struct PreparedAdaptiveWorkerRecipe {
 }
 
 fn preflight_attempt_payload(
-    request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+    request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
 ) -> Result<(), String> {
+    if !request.is_valid() {
+        return Err("invalid original adaptive preparation".into());
+    }
     if claim_requested_heap_bytes(&request.claim).is_none_or(|n| n > attempt_root::CLAIM_BYTES)
         || request
             .recipe
@@ -358,7 +372,7 @@ fn preflight_attempt_payload(
             "adaptive request actual heap capacities exceed the paid pre-P root partitions".into(),
         );
     }
-    Ok(())
+    request.verify_original_intent()
 }
 
 fn checked_caps(capacities: impl IntoIterator<Item = usize>) -> Option<usize> {
@@ -395,7 +409,7 @@ pub(super) fn retained_planning_snapshot_bytes(
 /// child pointers per node; entries+1 maximally sized nodes conservatively
 /// covers its private node layout. Allocator rounding remains outside this
 /// requested-capacity claim.
-pub(super) fn planning_snapshot_requested_heap_bytes(
+pub(crate) fn planning_snapshot_requested_heap_bytes(
     snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
 ) -> Option<usize> {
     let mut bytes = snapshot
@@ -514,6 +528,7 @@ pub(super) fn fixed_planning_request(
         catalog,
         selected_stream: crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
         purpose: plurx_core::process::fixed_probe::AdmittedProbePurpose::Decoder,
+        prearm_hevc_configuration: snapshot.file.video_codec.as_deref() == Some("hevc"),
         work: plurx_core::process::ChildWork::realtime("adaptive fixed planning probe"),
         ffmpeg_program: crate::ffmpeg::ffmpeg_bin(),
         application_metadata_bytes,
@@ -1329,6 +1344,35 @@ impl AttemptEntry {
         let _ = start_tx.send(());
         Ok(())
     }
+    #[cfg(target_arch = "x86_64")]
+    pub(super) async fn run_adaptive_recipe_worker(
+        &self,
+        stored: &str,
+        held: &str,
+        source: plurx_core::transcode::CopyVideoProbeSource,
+        request: &super::planner_worker::RecipeRequestFrame,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, String> {
+        let mut planning = tokio::time::timeout_at(deadline.into(), self.planning.lock())
+            .await
+            .map_err(|_| "original planner worker deadline elapsed")?;
+        let PlanningState::Original(owner) = &mut *planning else {
+            return Err("original planner worker owner is unavailable".into());
+        };
+        let reply = owner
+            .run_fixed_planner_recipe(deadline, |output| {
+                request.write(output, stored, held, source)
+            })
+            .await
+            .map_err(|error| format!("running original recipe worker: {error}"))?;
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %self.attempt_id(),
+            "adaptive planning closed the original recipe worker"
+        );
+        Ok(reply)
+    }
+
     async fn finish_adaptive_fixed_planning(
         &self,
         deadline: std::time::Instant,
@@ -1570,6 +1614,20 @@ impl AttemptEntry {
 }
 
 impl super::TranscodeManager {
+    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+    pub(crate) fn reserve_adaptive_origin_plan(
+        &self,
+    ) -> Result<attempt_root::OriginPlanPermit, String> {
+        self.adaptive_attempts
+            .client
+            .lock()
+            .map_err(|_| "adaptive origin root is uncertain")?
+            .as_ref()
+            .ok_or("adaptive origin root is unavailable")?
+            .reserve_origin_plan()
+            .map_err(|_| "adaptive origin planning admission refused".into())
+    }
+
     pub(crate) fn reserve_adaptive_origin_reply(
         &self,
     ) -> Result<attempt_root::ReplyPermit, String> {
@@ -1645,6 +1703,10 @@ impl super::TranscodeManager {
         self.adaptive_attempts.drain_registered()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Original planning admission binds its worker selection to the same attempt and cutoff."
+    )]
     async fn admit_adaptive_fixed_probe(
         &self,
         entry: &AttemptRef,
@@ -1653,6 +1715,7 @@ impl super::TranscodeManager {
         application_metadata_bytes: usize,
         mut deadline: std::time::Instant,
         remote_grant: Option<RemoteGrantWait>,
+        use_worker: bool,
     ) -> Result<
         (
             plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease,
@@ -1687,9 +1750,24 @@ impl super::TranscodeManager {
         }
         // Admission is synchronous. Register its sole original selector in
         // the already visible attempt entry before the first P native await.
-        let owner = runtime
-            .prepare_fixed_planning_probe(request, deadline)
-            .map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        let owner = if use_worker {
+            runtime
+                .prepare_adaptive_fixed_planning_probe_with_recipe_worker(request, deadline)
+                .await
+        } else {
+            runtime
+                .prepare_adaptive_fixed_planning_probe(request, deadline)
+                .await
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_env = "gnu")))]
+        let owner = {
+            let _ = use_worker;
+            runtime
+                .prepare_adaptive_fixed_planning_probe(request, deadline)
+                .await
+        };
+        let owner = owner.map_err(|error| format!("admitting adaptive fixed planning: {error}"))?;
         *planning = PlanningState::Original(owner);
         let PlanningState::Original(owner) = &mut *planning else {
             unreachable!()
@@ -1757,6 +1835,11 @@ impl super::TranscodeManager {
                 handoff_planning_cleanup(&mut planning);
                 return Err(error);
             }
+            tracing::debug!(
+                target: "plurxd::transcode",
+                attempt_id = %entry.attempt_id(),
+                "adaptive planning retained the original remote grant"
+            );
         } else if let Some(local) = entry.local_cutoff.clone() {
             // A local create retains its own original cutoff on the SAME
             // charged P owner before source entry, exactly as a grant does.
@@ -1780,6 +1863,11 @@ impl super::TranscodeManager {
             handoff_planning_cleanup(&mut planning);
             return Err(format!("acquiring adaptive fixed planning inputs: {error}"));
         }
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %entry.attempt_id(),
+            "adaptive planning acquired the original probe inputs"
+        );
         let report = match owner.collect_and_refine(deadline).await {
             Ok(report) => report,
             Err(error) => {
@@ -1801,6 +1889,11 @@ impl super::TranscodeManager {
         }
         // Keep the original P owner and Unknown peak active while the fresh
         // report is parsed and the pure recipe's actual capacity is checked.
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %entry.attempt_id(),
+            "adaptive planning collected the original probe report"
+        );
         Ok((report, application_metadata_bytes))
     }
 
@@ -1824,6 +1917,7 @@ impl super::TranscodeManager {
         String,
     > {
         if !envelope.is_valid()
+            || !purpose.accepts_recipe(envelope)
             || envelope.principal != claim.binding.principal
             || envelope.request.file_id <= 0
             || envelope.request.playback_id != claim.binding.playback_id
@@ -1843,17 +1937,57 @@ impl super::TranscodeManager {
             .local_user_id()
             .filter(|id| *id > 0)
             .ok_or("adaptive worker requires an authorized local principal")?;
-        self.store
-            .get_user(user_id)
+        if !self
+            .store
+            .user_exists(user_id)
             .await
             .map_err(|error| format!("reading adaptive local principal: {error}"))?
-            .ok_or("adaptive local principal is no longer present")?;
-        let snapshot = self
-            .store
-            .playback_planning_snapshot(envelope.request.file_id, &super::QUALITY_PLANNING_KEYS)
-            .await
-            .map_err(|error| format!("reading adaptive source planning row: {error}"))?
-            .ok_or("adaptive source file is absent")?;
+        {
+            return Err("adaptive local principal is no longer present".into());
+        }
+        let whole_planner = purpose == AdaptivePreparePurpose::WholePlannerCreate;
+        let processed = envelope.request.is_exact_adaptive_fel()
+            || purpose == AdaptivePreparePurpose::DeferredFel;
+        let read_error = |error| format!("reading adaptive source planning row: {error}");
+        let snapshot = if whole_planner || processed {
+            use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+            match self
+                .store
+                .bounded_playback_planning_snapshot(
+                    envelope.request.file_id,
+                    &super::QUALITY_PLANNING_KEYS,
+                )
+                .await
+                .map_err(read_error)?
+            {
+                BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
+                BoundedPlaybackPlanningSnapshot::Missing => {
+                    return Err("adaptive source file is absent".into());
+                }
+                BoundedPlaybackPlanningSnapshot::CapacityExceeded if processed => {
+                    return Err(super::vod_refusal_error(
+                        crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                        "adaptive source planning row exceeds the bounded projection",
+                    ));
+                }
+                BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                    *entry
+                        .trial_refusal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(plurx_core::resource_policy::TrialRefusal::UnknownBounds);
+                    return Err(
+                        "adaptive source planning row exceeds the bounded projection".into(),
+                    );
+                }
+            }
+        } else {
+            self.store
+                .playback_planning_snapshot(envelope.request.file_id, &super::QUALITY_PLANNING_KEYS)
+                .await
+                .map_err(read_error)?
+                .ok_or("adaptive source file is absent")?
+        };
         if snapshot.file.id != envelope.request.file_id
             || snapshot.file.size != envelope.source_size
             || snapshot.file.mtime != envelope.source_mtime
@@ -1872,7 +2006,21 @@ impl super::TranscodeManager {
         if planning_snapshot_requested_heap_bytes(&snapshot)
             .is_none_or(|bytes| bytes > attempt_root::SNAPSHOT_BYTES)
         {
+            if processed {
+                return Err(super::vod_refusal_error(
+                    crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                    "adaptive source planning row exceeds the paid pre-P snapshot partition",
+                ));
+            }
             return Err("adaptive planning snapshot exceeds the paid pre-P root partition".into());
+        }
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if whole_planner
+            && self.resource_runtime.as_ref().is_none_or(|runtime| {
+                !runtime.whole_planner_capable(snapshot.file.video_codec.as_deref() == Some("hevc"))
+            })
+        {
+            return Err("adaptive whole-planner startup capability is unavailable".into());
         }
         let application_metadata_bytes = planning_application_metadata_bytes(
             envelope,
@@ -1891,8 +2039,7 @@ impl super::TranscodeManager {
         })
         .ok_or("adaptive planning application capacity is unsupported or overflowed")?;
         let settings = self
-            .vod_settings(&envelope.request)
-            .await?
+            .vod_settings_from(&envelope.request, &snapshot.settings)
             .ok_or("adaptive VOD presentation is disabled")?;
         // This one call is the P boundary supplied by the core fixed-probe
         // integration. It reserves P/M before opening either original source
@@ -1905,6 +2052,7 @@ impl super::TranscodeManager {
                 application_metadata_bytes,
                 deadline,
                 remote_grant,
+                whole_planner,
             )
             .await?;
         Ok((snapshot, settings, report, requested_bytes))
@@ -1920,9 +2068,9 @@ impl super::TranscodeManager {
     )]
     pub(super) async fn prepare_adaptive_worker_recipe(
         &self,
-        _state: &crate::state::AppState,
         envelope: &mut crate::media_sessions::RemoteStartRequest,
         claim: &AttemptClaim,
+        purpose: AdaptivePreparePurpose,
         entry: &AttemptRef,
         coordinator_frame_bytes: usize,
         deadline: std::time::Instant,
@@ -1932,13 +2080,17 @@ impl super::TranscodeManager {
             .prepare_adaptive_worker_inputs(
                 envelope,
                 claim,
-                AdaptivePreparePurpose::Create,
+                purpose,
                 entry,
                 coordinator_frame_bytes,
                 deadline,
                 remote_grant,
             )
             .await?;
+        #[cfg(target_arch = "x86_64")]
+        let mut copy_video = None;
+        #[cfg(not(target_arch = "x86_64"))]
+        let copy_video = None;
         let encoding = self
             .resolve_adaptive_encoding_from_probe(
                 &envelope.request,
@@ -1946,6 +2098,12 @@ impl super::TranscodeManager {
                 &snapshot,
                 report,
                 envelope.finite_placement_observation_key(&snapshot),
+                #[cfg(target_arch = "x86_64")]
+                if purpose == AdaptivePreparePurpose::WholePlannerCreate {
+                    Some((entry, deadline, &mut copy_video))
+                } else {
+                    None
+                },
             )
             .await?;
         let mut file = snapshot.file;
@@ -1971,7 +2129,13 @@ impl super::TranscodeManager {
         };
         let prepared = self
             .vod
-            .resolve_adaptive_recipe(&mut recipe, &file, &settings)
+            .resolve_adaptive_recipe_with_probe(
+                &mut recipe,
+                &file,
+                &settings,
+                snapshot.probe_json.as_deref(),
+                copy_video,
+            )
             .await?;
         Ok(PreparedAdaptiveWorkerRecipe {
             prepared,
@@ -1984,7 +2148,7 @@ impl super::TranscodeManager {
     /// an entry, start a coordinator, or turn a peer timestamp into permission.
     pub(crate) async fn replay_registered_adaptive_prepare(
         &self,
-        request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+        request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
     ) -> Result<Option<AdaptivePrepareReplay>, AdaptivePrepareError> {
         if !request.is_valid() {
             return Err("invalid original adaptive preparation".into());
@@ -1993,6 +2157,7 @@ impl super::TranscodeManager {
         let Some(existing) = self.adaptive_attempts.get(attempt_id) else {
             return Ok(None);
         };
+        request.verify_original_intent()?;
         if existing.worker_instance_id() != request.claim.worker_instance_id
             || existing.serving_generation() != request.claim.serving_generation
         {
@@ -2019,11 +2184,12 @@ impl super::TranscodeManager {
 
     pub(crate) async fn replay_remote_adaptive_registration(
         &self,
-        request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+        request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
     ) -> Result<Option<AdaptiveRemoteRegistrationStart>, String> {
         let Some(entry) = self.adaptive_attempts.get(request.claim.key.attempt_id) else {
             return Ok(None);
         };
+        request.verify_original_intent()?;
         self.verify_adaptive_claim_for_phases(
             &request.claim,
             &[AttemptPhase::Provisional, AttemptPhase::Prepared],
@@ -2081,10 +2247,10 @@ impl super::TranscodeManager {
     pub(crate) async fn begin_remote_adaptive_registration(
         self: &Arc<Self>,
         state: crate::state::AppState,
-        request: crate::media_sessions::AdaptiveAttemptPrepareV1,
+        mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptiveRemoteRegistrationStart, String> {
-        preflight_attempt_payload(&request)?;
+        preflight_attempt_payload(&mut request)?;
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
@@ -2225,7 +2391,15 @@ impl super::TranscodeManager {
         if let Some(reply) = self.replay_adaptive_prepared(claim.key.attempt_id).await {
             return reply
                 .map(AdaptivePrepareReplay::Prepared)
-                .map_err(RemoteGrantError::Refused);
+                .map_err(|message| {
+                    entry
+                        .retained_prepare_refusal()
+                        .and_then(|refusal| refusal.trial_refusal)
+                        .map_or(
+                            RemoteGrantError::Refused(message),
+                            RemoteGrantError::TrialRefused,
+                        )
+                });
         }
         if let Some(error) = entry.retained_prepare_refusal() {
             if let Some(reason) = error.processed_refusal {
@@ -2241,31 +2415,23 @@ impl super::TranscodeManager {
     pub(crate) async fn begin_adaptive_prepare(
         self: &Arc<Self>,
         state: crate::state::AppState,
-        request: crate::media_sessions::AdaptiveAttemptPrepareV1,
+        mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         deadline: std::time::Instant,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptivePrepareStart, AdaptivePrepareError> {
-        preflight_attempt_payload(&request)?;
+        preflight_attempt_payload(&mut request)?;
+        if let Some(replay) = self
+            .replay_registered_adaptive_prepare(&mut request)
+            .await?
+        {
+            return Ok(match replay {
+                AdaptivePrepareReplay::Prepared(reply) => AdaptivePrepareStart::Prepared(reply),
+                AdaptivePrepareReplay::Pending => AdaptivePrepareStart::Pending,
+            });
+        }
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
-        let attempt_id = request.claim.key.attempt_id;
-        if let Some(existing) = self.adaptive_attempts.get(attempt_id) {
-            if existing.worker_instance_id() != request.claim.worker_instance_id
-                || existing.serving_generation() != request.claim.serving_generation
-            {
-                return Err("adaptive replay names a different original worker".into());
-            }
-            if let Some(reply) = self.replay_adaptive_prepared(attempt_id).await {
-                return reply
-                    .map(AdaptivePrepareStart::Prepared)
-                    .map_err(|error| existing.prepare_error(error));
-            }
-            if let Some(error) = existing.retained_prepare_refusal() {
-                return Err(error);
-            }
-            return Ok(AdaptivePrepareStart::Pending);
-        }
         // Only the actual local create scope proves its remaining monotonic
         // preparation allowance and continuous cutoff. Preserve registered
         // replay above even after caller cancellation; refuse fresh
@@ -2409,9 +2575,9 @@ impl super::TranscodeManager {
         // No legacy prepare_vod_encoding_with_source or unowned FFprobe enters.
         let planned_result = self
             .prepare_adaptive_worker_recipe(
-                &state,
                 &mut request.recipe,
                 &request.claim,
+                request.purpose,
                 &entry,
                 coordinator_frame_bytes,
                 deadline,
@@ -2522,6 +2688,7 @@ impl super::TranscodeManager {
                 &settings,
                 requested_application_bytes,
                 continuous_entry_deadline,
+                Some(&request.claim),
             )
             .await;
         let pending = match built {
@@ -2592,6 +2759,11 @@ impl super::TranscodeManager {
                 .map_err(|error| error.to_string())?,
         );
         entry.finish_adaptive_fixed_planning(deadline).await?;
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %entry.attempt_id(),
+            "adaptive FEL completed fixed planning"
+        );
         let unsettled_window = std::sync::atomic::AtomicBool::new(false);
         let prepared = self
             .prepare_adaptive_fel(
@@ -2631,16 +2803,23 @@ impl super::TranscodeManager {
         {
             return Err("processed preparation lost its serving generation".into());
         }
-        self.record_adaptive_product(
-            entry,
-            request.claim.clone(),
-            selected_recipe_json,
-            PreparedWorkerProduct::ProcessedFel(Box::new(pending)),
-            settings,
-            deadline,
-            requested_bytes,
-        )
-        .await
+        let recorded = self
+            .record_adaptive_product(
+                entry,
+                request.claim.clone(),
+                selected_recipe_json,
+                PreparedWorkerProduct::ProcessedFel(Box::new(pending)),
+                settings,
+                deadline,
+                requested_bytes,
+            )
+            .await?;
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %entry.attempt_id(),
+            "adaptive FEL recorded the prepared worker"
+        );
+        Ok(recorded)
     }
 
     pub(crate) fn begin_adaptive_adopt(
@@ -2712,10 +2891,10 @@ impl super::TranscodeManager {
     ) -> Result<(), String> {
         loop {
             if !authority.is_current(entry.serving_generation()) {
-                return Err(
-                    "adaptive worker lost its serving authority before publication; owner remains held"
-                        .into(),
-                );
+                return Err(crate::transcode::vod_refusal_error(
+                    ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                    crate::serving_fence::SERVING_FENCED_MESSAGE,
+                ));
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -2849,10 +3028,8 @@ impl super::TranscodeManager {
         deadline: std::time::Instant,
     ) -> Result<crate::vodserve::VodStart, String> {
         let deadline = original_adopt_deadline(entry, deadline)?;
-        if !authority.is_current(entry.serving_generation())
-            || std::time::Instant::now() >= deadline
-        {
-            return Err("adaptive worker lost its original serving authority or deadline".into());
+        if std::time::Instant::now() >= deadline {
+            return Err("adaptive Adopt exceeded its original cutoff".into());
         }
         let mut state = entry.state().await;
         let AttemptState::Rich(rich) = &mut *state else {
@@ -2892,6 +3069,15 @@ impl super::TranscodeManager {
         }
         if rich.preview_json.as_deref() != Some(preview_json.as_str()) {
             return Err("adaptive Adopt changed the original prepared preview".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("adaptive Adopt exceeded its original cutoff".into());
+        }
+        if !authority.is_current(entry.serving_generation()) {
+            return Err(crate::transcode::vod_refusal_error(
+                ADAPTIVE_ADOPT_AUTHORITY_LOST,
+                crate::serving_fence::SERVING_FENCED_MESSAGE,
+            ));
         }
         let preview: crate::media_sessions::RemoteStartResponse =
             serde_json::from_str(&preview_json)
@@ -2945,12 +3131,18 @@ impl super::TranscodeManager {
             .principal
             .local_user_id()
             .ok_or("adaptive selected worker requires a local user")?;
+        if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+            pending.trace_trial_stop("before_viewer_lookup");
+        }
         let user = self
             .store
             .get_user(user_id)
             .await
             .map_err(|error| format!("reading adaptive viewer: {error}"))?
             .ok_or("adaptive viewer disappeared before Adopt")?;
+        if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+            pending.trace_trial_stop("after_viewer_lookup");
+        }
         if adopted_terminal_requested_bytes(&adoption.binding, &adoption.key, &adoption.worker)
             .is_none_or(|bytes| bytes > attempt_root::FENCE_BYTES)
         {
@@ -3044,7 +3236,17 @@ impl super::TranscodeManager {
         // `adopted` before the route is publishable.
         self.publish_adopted_route(entry, original, &publication_authority, deadline)
             .await?;
+        let finite_trial = matches!(&rich.pending, PreparedWorkerProduct::Finite(pending)
+            if pending.trial_cleanup_cutoff().is_some());
         Self::retain_adopted_terminal(entry, &mut state)?;
+        if finite_trial {
+            tracing::debug!(
+                target: "plurxd::vodserve::finite_startup",
+                session_id = %start.session_id,
+                attempt_id = %entry.attempt_id(),
+                "original finite trial published its durable Winner"
+            );
+        }
         Ok(start)
     }
 
@@ -3134,6 +3336,20 @@ impl super::TranscodeManager {
         }) {
             Self::retain_adopted_terminal(entry, &mut state)?;
             return Ok(());
+        }
+        let retirement = match &*state {
+            AttemptState::Adopted(adopted) => match adopted.terminal.as_ref() {
+                Some(AdoptedPhysicalTerminal::Finite(original)) => original.unattached_rendition(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(retirement) = retirement {
+            drop(state);
+            // This asks the existing collector for one retirement pass. Its
+            // result carries no native or application closure evidence.
+            retirement.retire_if_dormant(&self.vod).await;
+            state = entry.state().await;
         }
         let AttemptState::Adopted(adopted) = &mut *state else {
             return Ok(());
@@ -3483,6 +3699,28 @@ impl super::TranscodeManager {
             .validate()
             .map_err(|error| format!("invalid adaptive Fence: {error}"))?;
         let mut state = entry.state().await;
+        if let AttemptState::PlanningFailed(failed) = &mut *state {
+            if fence.binding != failed.claim.binding
+                || fence.key != failed.claim.key
+                || fence.key.attempt_id != entry.attempt_id()
+                || failed.claim.worker_instance_id != entry.worker_instance_id()
+                || failed.claim.serving_generation != entry.serving_generation()
+            {
+                return Err("adaptive Fence targets a different failed planning owner".into());
+            }
+            match &failed.fence {
+                Some(original) if original != &fence => {
+                    return Err("adaptive Fence changed its original planning operation".into());
+                }
+                Some(_) => {}
+                None => failed.fence = Some(fence),
+            }
+            // Accept the same original cleanup request while the coordinator
+            // remains held. Failed-planning reconciliation still requires
+            // the durable Fence, the original task join and actual P/M close.
+            drop(state);
+            return self.finish_failed_adaptive_planning(entry).await;
+        }
         let AttemptState::Rich(rich) = &mut *state else {
             return Err("adaptive attempt has no prepared finite owner to fence".into());
         };
@@ -3721,6 +3959,43 @@ impl super::TranscodeManager {
             {
                 return Err("adaptive loser differs from the retained original Adopt".into());
             }
+            let unattached = match &rich.pending {
+                PreparedWorkerProduct::Finite(pending) => pending
+                    .adopted_terminal()
+                    .filter(|terminal| terminal.attachment_not_entered()),
+                PreparedWorkerProduct::ProcessedFel(_) => None,
+            };
+            if let Some(terminal) = unattached.filter(|_| {
+                status.disposition == RequestDisposition::Adopted
+                    && status.winner_attempt_id == Some(original.key.attempt_id)
+                    && attempt.phase == AttemptPhase::Winner
+                    && attempt.last_operation_id == original.context.operation_id
+                    && entry.no_original_tasks_or_application()
+            }) {
+                // The ordinary Store maintenance can end this blocked route
+                // after its recovery interval. The immutable End is authority
+                // to seal only this reader that never entered.
+                let route = self
+                    .store
+                    .media_session_route_by_incarnation(&original.activation.incarnation_id)
+                    .await
+                    .map_err(|error| format!("reading original unattached Adopt route: {error}"))?
+                    .ok_or("original unattached Adopt route disappeared")?;
+                if route.state == "ended"
+                    && route.incarnation_id == original.activation.incarnation_id
+                    && route.session_id == original.activation.session_id
+                    && route.owner_node_id == original.worker.node_id
+                    && route.owner_epoch == original.key.owner_epoch
+                    && route.principal == original.binding.principal
+                    && route.playback_id == original.binding.playback_id
+                    && route.request_fingerprint == original.binding.request_fingerprint
+                    && route.recipe_json == original.activation.recipe_json
+                    && terminal.finish_without_attachment()
+                {
+                    Self::retain_adopted_terminal(entry, &mut state)?;
+                }
+                return Ok(());
+            }
             // An unresolved Adopt otherwise holds the owner until a Fence
             // arrives. If the origin is gone, nothing else will send one, so
             // past the immutable original deadline the retained expired Fence
@@ -3876,6 +4151,27 @@ impl super::TranscodeManager {
         Ok(())
     }
 
+    async fn require_finite_trial_evidence(
+        entry: &AttemptRef,
+        pending: &PreparedWorkerProduct,
+    ) -> Result<bool, String> {
+        let PreparedWorkerProduct::Finite(pending) = pending else {
+            return Ok(false);
+        };
+        if pending.trial_cleanup_cutoff().is_none() {
+            return Ok(false);
+        }
+        let result = pending.confirm_prepared_trial().await;
+        if result.is_err() {
+            *entry
+                .trial_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(plurx_core::resource_policy::TrialRefusal::InsufficientEvidence);
+        }
+        result.map(|()| true)
+    }
+
     /// A retry never re-enters P/R: it replays the original Prepared UUID and
     /// payload from the registered rich owner. `None` means its original
     /// coordinator has not reached Store Prepared yet.
@@ -3915,14 +4211,30 @@ impl super::TranscodeManager {
         let result = self.store.record_adaptive_prepared(prepared).await;
         Some(match result {
             Ok(AttemptMutation::Applied(status) | AttemptMutation::Replay(status))
-                if status.binding == prepared.binding
-                    && status.attempts.iter().any(|attempt| {
-                        attempt.key == prepared.key
-                            && attempt.worker.as_ref() == Some(&prepared.worker)
-                            && attempt.phase == AttemptPhase::Prepared
-                    }) =>
+                if status.binding == prepared.binding =>
             {
+                let sequences = status.attempts.iter().find_map(|attempt| {
+                    (attempt.key == prepared.key
+                        && attempt.worker.as_ref() == Some(&prepared.worker)
+                        && attempt.phase == AttemptPhase::Prepared)
+                        .then_some((status.sequence, attempt.sequence))
+                });
+                let Some(sequences) = sequences else {
+                    return Some(Err(
+                        "adaptive Prepared replay conflicts with the Store row".into()
+                    ));
+                };
+                let trial = match Self::require_finite_trial_evidence(&entry, &rich.pending).await {
+                    Ok(trial) => trial,
+                    Err(error) => return Some(Err(error)),
+                };
+                let sole_trial = trial
+                    && status
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == prepared.key || row.phase == AttemptPhase::Closed);
                 Ok(FundedPreparedReply {
+                    local_trial_sequences: sole_trial.then_some(sequences),
                     reply: crate::media_sessions::AdaptiveAttemptPreparedV1 {
                         version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
                         worker: prepared.worker.clone(),
@@ -4068,6 +4380,10 @@ impl super::TranscodeManager {
         {
             return Err("adaptive attempt changed before Prepared".into());
         }
+        // The selected recipe is already frozen. Hash it before waking
+        // the original trial so this work cannot consume its stop budget.
+        let recipe_digest = selected_recipe_digest(&rich.selected_recipe_json)
+            .map_err(|error| format!("adaptive route digest: {error}"))?;
         let (prepared_handle_digest, output_digest) = match &mut rich.pending {
             PreparedWorkerProduct::Finite(pending) => {
                 let cleanup_by = pending.trial_cleanup_cutoff();
@@ -4092,8 +4408,6 @@ impl super::TranscodeManager {
             }
             PreparedWorkerProduct::ProcessedFel(pending) => pending.binding()?,
         };
-        let recipe_digest = selected_recipe_digest(&rich.selected_recipe_json)
-            .map_err(|error| format!("adaptive route digest: {error}"))?;
         let held_source_version = match (&rich.claim.binding.source_scope, &rich.pending) {
             (Some(_), PreparedWorkerProduct::Finite(pending)) => {
                 Some(pending.held_source_version()?)
@@ -4146,13 +4460,27 @@ impl super::TranscodeManager {
             .expect("immutable Prepared operation");
         match self.store.record_adaptive_prepared(original).await {
             Ok(AttemptMutation::Applied(status) | AttemptMutation::Replay(status))
-                if status.binding == original.binding
-                    && status.attempts.iter().any(|attempt| {
-                        attempt.key == original.key
-                            && attempt.worker.as_ref() == Some(&worker)
-                            && attempt.phase == AttemptPhase::Prepared
-                    }) =>
+                if status.binding == original.binding =>
             {
+                let sequences = status
+                    .attempts
+                    .iter()
+                    .find_map(|attempt| {
+                        (attempt.key == original.key
+                            && attempt.worker.as_ref() == Some(&worker)
+                            && attempt.phase == AttemptPhase::Prepared)
+                            .then_some((status.sequence, attempt.sequence))
+                    })
+                    .ok_or("adaptive Prepared conflicts with the Store row")?;
+                if let PreparedWorkerProduct::Finite(pending) = &rich.pending {
+                    pending.trace_trial_stop("prepared_committed");
+                }
+                let trial = Self::require_finite_trial_evidence(entry, &rich.pending).await?;
+                let sole_trial = trial
+                    && status
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == original.key || row.phase == AttemptPhase::Closed);
                 let preview = rich
                     .preview_json
                     .as_ref()
@@ -4174,6 +4502,7 @@ impl super::TranscodeManager {
                     .reserve_reply()
                     .map_err(|_| "adaptive response copy admission refused")?;
                 Ok(FundedPreparedReply {
+                    local_trial_sequences: sole_trial.then_some(sequences),
                     reply: crate::media_sessions::AdaptiveAttemptPreparedV1 {
                         version: crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
                         worker,
@@ -4582,6 +4911,7 @@ impl super::TranscodeManager {
                             metadata,
                             deadline,
                             None,
+                            false,
                         )
                         .await
                         .expect("actual fixed P/M admission and native report");
@@ -5059,13 +5389,18 @@ impl super::TranscodeManager {
 /// fence case, but this original owner wins, Adopts, attaches and publishes.
 #[cfg(all(test, feature = "cluster-integration-tests"))]
 impl super::TranscodeManager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Exact fixture dependencies and its one barrier outcome"
+    )]
     pub(crate) async fn adopted_publication_regression<F, Fut>(
         self: &Arc<Self>,
         claim: AttemptClaim,
         selected_recipe_json: String,
         key_capacity: usize,
         settings: crate::vodserve::VodSettings,
-        authority: crate::serving_fence::ServingAuthority,
+        serving: &crate::serving_fence::ServingFence,
+        lose_serving_after_adopt: bool,
         make_pending: F,
     ) where
         F: FnOnce(usize) -> Fut + Send + 'static,
@@ -5276,6 +5611,49 @@ impl super::TranscodeManager {
                 expected_desired_revision: claim.binding.expected_desired_revision,
             },
         };
+        if !lose_serving_after_adopt {
+            let incumbent = self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read the original route")
+                .expect("Claim already installed the provisional route");
+            assert_eq!(incumbent.state, "starting");
+            // Verify early refusal against the same prepared owner before
+            // exercising normal Adopt through its original serving generation.
+            let other_generation = crate::serving_fence::ServingAuthority::always_ready();
+            assert!(!other_generation.is_current(entry.serving_generation()));
+            let early = self
+                .adopt_adaptive_attempt(
+                    &entry,
+                    adoption.clone(),
+                    preview_json.clone(),
+                    other_generation.clone(),
+                    deadline,
+                )
+                .await
+                .err()
+                .expect("a different serving generation cannot Adopt");
+            assert!(ScalarAdaptiveDiagnostic::from(early).adopt_authority_lost());
+            let expired = self
+                .adopt_adaptive_attempt(
+                    &entry,
+                    adoption.clone(),
+                    preview_json.clone(),
+                    other_generation,
+                    std::time::Instant::now(),
+                )
+                .await
+                .err()
+                .expect("deadline has already elapsed");
+            assert!(!ScalarAdaptiveDiagnostic::from(expired).adopt_authority_lost());
+            let after_refusal = self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read exact route after early refusal");
+            assert_eq!(after_refusal.as_ref(), Some(&incumbent));
+        }
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *entry
@@ -5286,7 +5664,7 @@ impl super::TranscodeManager {
             resume: resume_rx,
         });
         let reply = self
-            .begin_adaptive_adopt(adoption, preview_json, authority, deadline)
+            .begin_adaptive_adopt(adoption, preview_json, serving.authority(), deadline)
             .expect("same registered original Adopt control");
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), committed_rx)
             .await
@@ -5305,12 +5683,107 @@ impl super::TranscodeManager {
             stale_workers.clone(),
             now,
         );
+        if lose_serving_after_adopt {
+            serving.validation_set_ready(false).await;
+        }
         resume_tx.send(()).expect("resume the same adopted worker");
-        let start = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
+        let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
             .await
             .expect("original Adopt completes within its own deadline")
-            .expect("actual original Adopt reply")
-            .expect("the original owner adopts, attaches and publishes");
+            .expect("actual original Adopt reply");
+        if lose_serving_after_adopt {
+            let Err(error) = result else {
+                panic!("fenced generation attached its original reader");
+            };
+            assert!(error.adopt_authority_lost());
+            let session_id = claim.key.session_id.to_string();
+            assert!(self.vod.hls_facts(&session_id).await.is_none());
+            let route = self
+                .store
+                .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+                .await
+                .expect("read exact blocked route")
+                .expect("original blocked route");
+            assert_eq!(route.state, "active");
+            assert_eq!(
+                route.publication_ready_at_ms,
+                plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED
+            );
+            assert_eq!(route.owner_epoch, claim.key.owner_epoch);
+            assert!(crate::media_sessions::settlement_protected_ids().contains(&session_id));
+            assert_eq!(
+                self.adaptive_attempt_local_status(claim.key.attempt_id)
+                    .await,
+                "prepared_owner_held"
+            );
+
+            serving.validation_set_ready(true).await;
+            let terminal = crate::vodserve::Terminal::AdminStop;
+            let ended = self
+                .store
+                .end_media_session_if_owner(&plurx_core::domain::MediaSessionEnd {
+                    incarnation_id: route.incarnation_id,
+                    session_id,
+                    expected_owner_node_id: route.owner_node_id,
+                    expected_owner_epoch: route.owner_epoch,
+                    expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                    terminal_reason: terminal.durable_reason().to_owned(),
+                    now_ms: crate::media_sessions::unix_ms(),
+                })
+                .await
+                .expect("authoritative test End")
+                .expect("the original route Ended");
+            assert_eq!(ended.state, "ended");
+            release_tx
+                .send(())
+                .expect("release the original coordinator frame");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    self.vod.maintain().await;
+                    self.reconcile_adaptive_attempt_tasks().await;
+                    if self
+                        .adaptive_attempt_local_status(claim.key.attempt_id)
+                        .await
+                        == "adopted"
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("existing worker reconciles a durable End without a reader");
+            let held = self
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .expect("read original charged request")
+                .expect("retained original request");
+            assert_eq!(
+                held.attempts[0].phase,
+                AttemptPhase::Winner,
+                "durable End and no reader do not substitute for release of the escaped output"
+            );
+
+            drop(escaped);
+            drop(entry);
+            self.shutdown_adaptive_attempt_root(
+                &mut attempt_root,
+                std::time::Instant::now() + std::time::Duration::from_secs(90),
+            )
+            .await
+            .expect("original output, driver and terminal Close all settle");
+            let closed = self
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .expect("read physical closure settlement")
+                .expect("original request receipt");
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+            return;
+        }
+
+        let start = result.expect("the original owner adopts, attaches and publishes");
         assert!(
             !crate::media_sessions::settlement_protected_ids()
                 .contains(&claim.key.session_id.to_string()),

@@ -404,6 +404,7 @@ impl FittedPublication {
             retain_hevc_parameter_sets: self.video.retains_hevc_parameter_sets(),
             start_entry: start,
             policy: self.policy,
+            parser_input_bytes: plurx_core::vod_generation::copy_parser_input_bytes(&self.plan),
             // A fitted Dolby Vision copy: no HDR10+ is carried or generated.
             hdr10plus: None,
             hdr10plus_copy: None,

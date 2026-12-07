@@ -135,6 +135,22 @@ impl LocalDbRaftMetrics {
         }
     }
 
+    /// Current applied membership entry for a local voter in a multi-voter
+    /// deployment. This identity can be rechecked without copying the roster.
+    #[must_use]
+    pub fn multi_voter_membership_log(&self) -> Option<(u64, NodeId, u64)> {
+        let metrics = self.receiver.borrow();
+        let membership = &metrics.membership_config;
+        let log = membership.log_id().as_ref()?;
+        let applied = metrics.last_applied.as_ref()?;
+        (metrics.running_state.is_ok()
+            && self.receiver.has_changed().is_ok()
+            && (log.index < applied.index || log == applied)
+            && membership.voter_ids().take(2).count() == 2
+            && membership.voter_ids().any(|id| id == metrics.id))
+        .then_some((log.leader_id.term, log.leader_id.node_id, log.index))
+    }
+
     /// Copy the latest in-process Raft observation without Store or network IO.
     #[must_use]
     pub fn snapshot(&self) -> LocalDbRaftSnapshot {

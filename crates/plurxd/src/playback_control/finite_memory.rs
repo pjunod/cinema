@@ -341,6 +341,16 @@ impl ControlState {
             }
             bytes = add(bytes, 3 * 36)?; // action-id UUIDs
         }
+        if let PreparedSuccessorObservation::Invalid {
+            staged_incarnation_id,
+        } = prepared_successor
+        {
+            // Owned acceptance copy, the Abort directive, the retained prior
+            // directive and its returned clone.
+            for _ in 0..4 {
+                bytes = add(bytes, staged_incarnation_id.capacity())?;
+            }
+        }
         if let Some(ack) = &snapshot.acknowledgement {
             // Owned acceptance, binding progress/terminal update, and returned
             // directive's bound acknowledgement path.
@@ -1058,9 +1068,15 @@ impl OwnedLocalControlRequest {
         let mut bytes = add(std::mem::size_of::<Self>(), generation.len())?;
         bytes = add(bytes, client_instance_id.len())?;
         bytes = add(bytes, snapshot.requested_heap_bytes()?)?;
-        if let PreparedSuccessorObservation::Ready(value) = prepared_successor {
-            bytes = add(bytes, std::mem::size_of::<PreparedSuccessorAction>())?;
-            bytes = add(bytes, value.requested_heap_bytes()?)?;
+        match prepared_successor {
+            PreparedSuccessorObservation::Ready(value) => {
+                bytes = add(bytes, std::mem::size_of::<PreparedSuccessorAction>())?;
+                bytes = add(bytes, value.requested_heap_bytes()?)?;
+            }
+            PreparedSuccessorObservation::Invalid {
+                staged_incarnation_id,
+            } => bytes = add(bytes, staged_incarnation_id.capacity())?,
+            _ => {}
         }
         Some(bytes)
     }

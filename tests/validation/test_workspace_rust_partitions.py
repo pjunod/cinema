@@ -1,9 +1,10 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CalledProcessError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from validation import workspace_rust_partitions as release
 
@@ -162,6 +163,31 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 plan.write_text(json.dumps({"partition": "store", "targets": targets}))
                 with self.assertRaises(CalledProcessError):
                     release.run_target(str(store))
+
+    def test_linux_daemon_target_matches_inherited_hard_file_limit(self):
+        resource = Mock(RLIMIT_NOFILE=7)
+        resource.getrlimit.side_effect = [(1024, 524288), (524288, 524288)]
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            daemon = output / "daemon"
+            daemon.touch()
+            plan = output / "plan.json"
+            plan.write_text(json.dumps({
+                "partition": "daemon",
+                "targets": {str(daemon.resolve()): "plurxd@src/main.rs"},
+            }))
+            with patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
+                    patch.object(release.sys, "platform", "linux"), \
+                    patch.dict(sys.modules, {"resource": resource}), \
+                    patch.object(release.subprocess, "run") as run:
+                def check_launch(*_args, **_kwargs):
+                    resource.setrlimit.assert_called_once_with(
+                        resource.RLIMIT_NOFILE, (524288, 524288)
+                    )
+
+                run.side_effect = check_launch
+                release.run_target(str(daemon))
+                run.assert_called_once()
 
 
 if __name__ == "__main__":

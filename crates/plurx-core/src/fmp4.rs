@@ -1208,6 +1208,58 @@ impl FragmentReader {
         self.buf.extend_from_slice(data);
     }
 
+    /// Input bytes that can be appended after reclaiming discarded padding.
+    pub(crate) fn remaining_input_capacity(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.buf.len() - self.reclaimable_input())
+    }
+
+    /// Bytes no future unit can reference: everything already consumed, or,
+    /// while the init is pending, the padding ahead of its `ftyp`.
+    fn reclaimable_input(&self) -> usize {
+        self.init_start.unwrap_or(self.pos)
+    }
+
+    /// Drop [`Self::reclaimable_input`] while keeping a pending init intact.
+    fn reclaim_input(&mut self) {
+        let reclaimable = self.reclaimable_input();
+        if reclaimable > 0 {
+            self.buf.drain(..reclaimable);
+            self.pos -= reclaimable;
+            self.init_start = self.init_start.map(|start| start - reclaimable);
+        }
+    }
+
+    /// Grow a legacy parser's buffer only when needed and cap its capacity.
+    pub(crate) fn try_push_with_input_limit(
+        &mut self,
+        data: &[u8],
+        limit: usize,
+    ) -> Result<(), Fmp4Error> {
+        if data.len() > self.remaining_input_capacity(limit) {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input partition exhausted".into(),
+            ));
+        }
+        self.reclaim_input();
+        let required = self.buf.len() + data.len();
+        let capacity = self.buf.capacity();
+        if required > capacity {
+            let next_capacity = capacity.saturating_mul(2).max(required).min(limit);
+            self.buf
+                .try_reserve_exact(next_capacity - self.buf.len())
+                .map_err(|_| {
+                    Fmp4Error::Unsupported("legacy fMP4 input reservation failed".into())
+                })?;
+        }
+        if self.buf.capacity() > limit {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input capacity exceeded its limit".into(),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Bytes held but not yet formed into a unit. The session watches this:
     /// the byte ceiling bounds a segment, so a reader holding far more than
     /// one segment's worth is a bug, not a busy moment.
@@ -1221,12 +1273,30 @@ impl FragmentReader {
     /// session's last partial fragment is not an error to report, it is a
     /// fragment that will never finish.
     pub fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
-        self.next_unit_with_bounds(None)
+        self.next_unit_with_bounds(None, None)
+    }
+
+    pub(crate) fn next_unit_with_input_limit(
+        &mut self,
+        limit: usize,
+    ) -> Result<Option<Unit>, Fmp4Error> {
+        self.next_unit_with_bounds(None, Some(limit))
+    }
+
+    fn check_legacy_input_extent(&self, unit_bytes: usize, limit: usize) -> Result<(), Fmp4Error> {
+        let pending_prefix = self.init_start.map_or(0, |start| self.pos - start);
+        if unit_bytes > limit.saturating_sub(pending_prefix) {
+            return Err(Fmp4Error::Unsupported(
+                "declared legacy fMP4 unit exceeds input partition".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn next_unit_with_bounds(
         &mut self,
         bounds: Option<&FragmentReaderBounds>,
+        legacy_input_limit: Option<usize>,
     ) -> Result<Option<Unit>, Fmp4Error> {
         loop {
             let Some(hdr) = peek_box(&self.buf, self.pos)? else {
@@ -1238,6 +1308,9 @@ impl FragmentReader {
                     let start = self.init_start.unwrap_or(self.pos);
                     bounded_reader::check_unit_size(self.pos - start, hdr.size, bounds)?;
                 }
+            }
+            if let Some(limit) = legacy_input_limit {
+                self.check_legacy_input_extent(hdr.size, limit)?;
             }
             if !self.have(&hdr) {
                 return Ok(None);
@@ -1294,6 +1367,9 @@ impl FragmentReader {
                     if let Some(bounds) = bounds {
                         bounded_reader::check_box_size(&mdat, bounds)?;
                         bounded_reader::check_unit_size(hdr.size, mdat.size, bounds)?;
+                    }
+                    if let Some(limit) = legacy_input_limit {
+                        self.check_legacy_input_extent(hdr.size.saturating_add(mdat.size), limit)?;
                     }
                     if mdat.kind() != b"mdat" {
                         return malformed(format!(

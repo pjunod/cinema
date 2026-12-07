@@ -12,6 +12,7 @@
 #![cfg(unix)]
 
 use std::fs::{File, Permissions};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -122,6 +123,19 @@ impl Daemon {
     fn diagnostics(&self) -> String {
         std::fs::read_to_string(&self.log)
             .unwrap_or_else(|error| format!("<cannot read {}: {error}>", self.log.display()))
+    }
+
+    fn create_request_failed(&mut self, context: &str, error: reqwest::Error) -> ! {
+        let status = self.child.try_wait();
+        let stack_overflow = File::open(&self.log).and_then(|mut log| {
+            const TAIL_BYTES: u64 = 16 * 1024;
+            let end = log.seek(SeekFrom::End(0))?;
+            log.seek(SeekFrom::Start(end.saturating_sub(TAIL_BYTES)))?;
+            let mut tail = Vec::new();
+            log.take(TAIL_BYTES).read_to_end(&mut tail)?;
+            Ok(String::from_utf8_lossy(&tail).contains("fatal runtime error: stack overflow"))
+        });
+        panic!("{context}: {error:?}; daemon status before cleanup: {status:?}; stack overflow in log: {stack_overflow:?}");
     }
 }
 
@@ -922,7 +936,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             .json(&json!({"playback_id":"cluster-activity-proof","copy":true}))
             .send()
             .await
-            .expect("start node B HLS session");
+            .unwrap_or_else(|error| {
+                node_b.create_request_failed("start node B HLS session", error)
+            });
         let hls_status = hls.status();
         let hls_body = hls
             .text()
@@ -2557,7 +2573,7 @@ async fn create_and_measure(
             .json(&body)
             .send()
             .await
-            .expect("measured create request");
+            .unwrap_or_else(|error| daemon.create_request_failed("measured create request", error));
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
@@ -3491,7 +3507,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
         .send()
         .await
-        .expect("adaptive create");
+        .unwrap_or_else(|error| node.create_request_failed("adaptive create", error));
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     assert_eq!(

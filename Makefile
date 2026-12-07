@@ -1552,7 +1552,7 @@ cinema-remote-browser-check: ## Run Cinema browser contracts with provisioned Pl
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: ## Test grouped library rows with the provisioned Playwright browser
@@ -1565,6 +1565,12 @@ activity-browser-check: ## Test that Activity keeps opened rows, filters and scr
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/activity.browser.cjs
+
+.PHONY: library-channel-stage-browser-check
+library-channel-stage-browser-check: ## Test that a Library channel play keeps a page stage that Smaller returns to, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/library-channel-stage.browser.cjs
 
 .PHONY: subtitle-generation-browser-check
 subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
@@ -1669,6 +1675,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/media-preparation.test.js
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
+	@node tests/web/marquee.test.js
+	@node tests/web/marquee-contrast.test.js
 	@node tests/web/activity-node-names.test.js
 	@node tests/web/activity-controls.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
