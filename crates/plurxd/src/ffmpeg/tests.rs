@@ -1846,6 +1846,21 @@ async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
         1 + 2 * EXECUTABLE_CAPTURE_SLOTS as u64,
         "the encoder is hashed once; each other tool once"
     );
+    // What goes is the least recently used, not anything but the first
+    // capture: the cache holds the newest other tools and the encoder last.
+    let tools = 2 * EXECUTABLE_CAPTURE_SLOTS;
+    let mut kept: Vec<_> = (tools + 1 - EXECUTABLE_CAPTURE_SLOTS..tools)
+        .map(|tool| base.path().join(format!("tool-{tool}")))
+        .collect();
+    kept.push(encoder);
+    let cached: Vec<_> = cache
+        .lock()
+        .await
+        .executables
+        .iter()
+        .map(|captured| captured.path.clone())
+        .collect();
+    assert_eq!(cached, kept, "the least recently used tools were evicted");
 }
 
 #[tokio::test]
