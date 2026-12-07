@@ -121,8 +121,9 @@ those registrations and their private rollback backups.
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
 4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one `gha-lab5-plurx-compile-01` (lab5 is a
-nonvoter). Host-mode and package jobs, the receipt-pinned unit suite
+labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
+learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`
 `CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
 heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
