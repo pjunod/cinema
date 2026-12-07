@@ -1,7 +1,7 @@
 # Marquee in Cinema — plan, ownership and delivery ledger
 
-**Status:** in progress; the web, Android and Apple tasks are together in
-one pull request into the effort (#2310) · **Effort:** `E-81F3ED3D82` · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
+**Status:** built; landed on `main` as `5519064f7` (#2318) on 2026-12-07.
+Not yet run on physical hardware; see §6 "Open" · **Effort:** `E-81F3ED3D82` · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
 · **Written:** 2026-12-06 · **Source baseline:** `a36334e` · **Integration
 branch:** `effort/marquee` · **Owner:** Claude (Fable 5.2 coordinating; Opus
 5.5 sessions building)
@@ -159,6 +159,18 @@ screen in the contract's §6 table.
   its listeners and root state, and return the search placeholder. No other
   layout defines the hook.
 
+- 2026-12-06 — Marquee's one key handler, Escape closing the phone
+  Libraries sheet, is a named region (`marquee-sheet-key-adapter`) registered
+  in `scripts/player-input-fence` beside Catalog's. The lane's fence test
+  failed until it was. The coordinator made that allowlist edit with the
+  owner away; it is his to look over.
+- 2026-12-06 — The web and native receipt inventories pin the Makefile by
+  digest. Marquee adds two Node tests and one browser journey to it, so both
+  pins moved to the merged Makefile, each with a line saying what changed.
+- 2026-12-06 — The two lane fixes above went straight onto `effort/marquee`
+  rather than through another task pull request and compile-only gate; the
+  lane checked them.
+
 ### Adversarial review, 2026-12-06
 
 One Fable 5.2 review of the whole effort at `9bcc8926b`, before the gate.
@@ -238,3 +250,5 @@ the item-page hierarchy on desktop, and the Live TV mini-guide.
 | 2026-12-06 | Review | Fable 5.2 · same session | Adversarial review at `9bcc8926b`: 3 must-fix, 11 should-fix; see "Adversarial review" above |
 | 2026-12-06 | W · D · A fixes | Opus 5.5 · same session | Web `8835ea3a`: focused Node tests 20 of 20, both browser harnesses 22 of 22, `make web-unit-check`. Android `22c8eef2` · `29f40a18`: `testDebugUnitTest` 1401 of 1401, `lintDebug`. Apple `11c08ea7` · `4517b250`: both platforms build |
 | 2026-12-06 | Verification | Fable 5.2 · same session | Lab M5, simulators, on the fixed code: iOS suite 1048 tests, the only failures are two `AttemptScopesTests` cases that also fail on the baseline. tvOS suite 1354 passed, 4 failed: the same two `AttemptScopesTests` cases; `testObservedDisplaySwitchRetrySeeksAndReconcilesTracksOnTheReplacement`, which fails alone on the baseline too; and `testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay`, which passes alone (it has 3 s deadlines and the Mac's load average was over 20). No Marquee test failed. tvOS Home in the real shell (dark, light), the item page (dark, light) and the item page scrolled to Info were rendered and looked at; captures are in `/Volumes/Untitled/agent/claude/work/marquee-ui/shots/` |
+| 2026-12-06 | Gate | Fable 5.2 · same session | `Effort development gate` run 13079 green on `11987460f` after two red starts: a dispatch on a branch with no pull request, and the history audit (a pinned line split, then client-fix rows for the three `fix(` client commits, with a new regression test for the iPhone item page). #2310 merged into the effort as `1bfd939d4` |
+| 2026-12-07 | Landing | Fable 5.2 · same session | `main` merged into the effort with no conflicts; #2318 opened; lane runs 13096 and 13105 red in preflight (input fence, Makefile digest pins), both fixed; lane run 13108 green on `94c0f3b78`; landed with `scripts/land` as `5519064f7`; `landing-check` green on `main` |
