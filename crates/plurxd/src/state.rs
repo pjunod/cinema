@@ -2150,6 +2150,11 @@ pub struct JobManager {
     subtitle_source_sweep_cursor: Mutex<Option<String>>,
     /// The subtitle sidecar sweep's cursor: the last file id examined.
     subtitle_sidecar_sweep_cursor: Mutex<Option<i64>>,
+    /// Where the oversized-copy drain's bounded scan resumes: the last queued
+    /// copy row id it examined, or `None` once a scan has reached the end.
+    /// Without it, more fitting rows than one tick examines would hide every
+    /// oversized row behind them forever.
+    oversized_copy_drain_cursor: Mutex<Option<String>>,
     /// Files the last scans added or changed, oldest first, which the
     /// node-local fragment-index pass examines before its round-robin
     /// backlog. Without it a changed title waited for the cursor to wrap the
@@ -4588,6 +4593,7 @@ impl JobManager {
             fragment_index_sweep_cursor: Mutex::new(None),
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
+            oversized_copy_drain_cursor: Mutex::new(None),
             fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
             local_index_pass: std::sync::atomic::AtomicBool::new(false),
             fresh_noted_at: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -14131,14 +14137,114 @@ impl JobManager {
     }
 
     /// The preparation lane's minute drain: cancel the queued rows the
-    /// Store's output switch no longer admits. Never the view's switch: the
-    /// drain cancels work, and a view that has not applied an enable yet
-    /// would cancel what the operator just asked for.
+    /// Store's settings no longer admit, the output switch's disabled kinds
+    /// and copies the retained-output budget can never hold. Never the
+    /// view's settings: the drain cancels work, and a view that has not
+    /// applied an enable yet would cancel what the operator just asked for.
     pub(crate) async fn drain_output_preparation_from_store(&self) -> usize {
-        match self.output_preparation_for_drain().await {
+        let disabled = match self.output_preparation_for_drain().await {
             Some(mode) => self.drain_disabled_output_preparation(mode).await,
             None => 0,
+        };
+        let oversized = match self.store.get_setting(keys::CACHE_MAX_GB).await {
+            // The budget exactly as a VOD start reads it to refuse such a copy.
+            // No budget (the cache is off, or the value is unusable) is not a
+            // zero budget: claims pause and the rows wait, as they would for
+            // the claim loop, rather than being cancelled wholesale.
+            Ok(value) => match crate::cachekeep::cache_budget(value.as_deref()) {
+                Some(budget) => self.drain_unpublishable_copy_preparation(budget).await,
+                None => 0,
+            },
+            Err(error) => {
+                tracing::debug!(%error, "output budget unreadable; oversized-copy drain skipped");
+                0
+            }
+        };
+        disabled + oversized
+    }
+
+    /// Cancel queued copy preparations whose source is larger than the
+    /// retained-output budget ([`crate::vodserve::retained::copy_fits_output_budget`]).
+    ///
+    /// Such a row asks for the whole budget, so every claim pass skips it and
+    /// it waits, unclaimable, until its waiters expire. Enqueue refuses new
+    /// ones; this retires the ones queued before that refusal existed, or
+    /// before the operator lowered the budget. A guarded cancel, as the
+    /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
+    /// its executor settles it. Bounded: eight pages of 32 rows per tick,
+    /// resuming where the previous tick stopped and wrapping at the end.
+    pub(crate) async fn drain_unpublishable_copy_preparation(&self, budget: u64) -> usize {
+        use plurx_core::store::background_jobs::{
+            CancelJob, JobKind, JobPayload, JobQuery, JobState,
+        };
+        const PAGE: usize = 32;
+        const PAGES: usize = 8;
+        let mut drained = 0;
+        let mut after_id = self.oversized_copy_drain_cursor.lock().await.clone();
+        let mut scanned_to_end = false;
+        for _ in 0..PAGES {
+            let page = match self
+                .store
+                .list_jobs(JobQuery {
+                    node_id: None,
+                    state: Some(JobState::Queued),
+                    kind: Some(JobKind::CopyOutputPrepare),
+                    after_id: after_id.take(),
+                    limit: PAGE,
+                })
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::debug!(%error, "could not list queued copy preparation");
+                    break;
+                }
+            };
+            for job in page.jobs {
+                let Ok(JobPayload::CopyOutputPrepare { source_size, .. }) = job.supported_payload()
+                else {
+                    continue;
+                };
+                if crate::vodserve::retained::copy_fits_output_budget(source_size, budget) {
+                    continue;
+                }
+                match self
+                    .store
+                    .cancel_job(CancelJob {
+                        job_id: job.id.clone(),
+                        now_ms: clock_ms(),
+                    })
+                    .await
+                {
+                    Ok(Some(cancelled)) => {
+                        drained += 1;
+                        crate::telemetry::record_oversized_copy_preparation_drained();
+                        tracing::info!(
+                            job = %job.id,
+                            source_size,
+                            budget,
+                            state = ?cancelled.state,
+                            reason = "copy_larger_than_output_budget",
+                            "cancelled queued copy preparation the retained-output budget can never hold"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(job = %job.id, %error, "oversized copy drain failed")
+                    }
+                }
+            }
+            match page.next_after_id {
+                Some(next) => after_id = Some(next),
+                None => {
+                    scanned_to_end = true;
+                    break;
+                }
+            }
         }
+        *self.oversized_copy_drain_cursor.lock().await =
+            if scanned_to_end { None } else { after_id };
+        drained
     }
 
     /// `lanes` narrowed to what this node's job authority lets it execute.

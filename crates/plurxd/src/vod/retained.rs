@@ -550,6 +550,15 @@ pub(crate) fn manual_source_metadata(file: &MediaFile) -> Option<[u8; 32]> {
     (bytes.len() <= 64 * 1024).then(|| Sha256::digest(bytes).into())
 }
 
+/// Whether a copy of a `source_size`-byte source can ever be published into
+/// a retained-output budget of `budget` bytes. A copy keeps the source's
+/// bitstream, so its output is at least the source's size. Enqueue refuses a
+/// copy this rejects, and the output drain cancels a queued one: its claim
+/// asks for the whole budget and no node can ever admit it.
+pub(crate) fn copy_fits_output_budget(source_size: i64, budget: u64) -> bool {
+    u64::try_from(source_size).is_ok_and(|size| size <= budget)
+}
+
 /// Closed manual intent binding; source metadata alone cannot identify a
 /// selected audio stream, offset, delivery, grade or output transform.
 pub(crate) fn manual_copy_policy_generation(
