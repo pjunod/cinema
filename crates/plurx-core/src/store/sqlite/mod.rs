@@ -1408,6 +1408,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
+    // v152: personal access tokens and API-key end dates.
+    super::access_tokens::SCHEMA,
+    // v153: a job's required resources are searched per job, not rebuilt for
+    // every job on each correlated background-job write.
+    super::source_leases::JOB_RESOURCES_MIGRATION,
+    // v154: indexes for lookups that replicated applies make on every node.
+    super::apply_indexes::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1960,6 +1967,20 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
+            if version == 153 {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue; damage there is reported as what it is.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
+            }
             tx.execute_batch(sql)
                 .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
@@ -2073,6 +2094,11 @@ impl SqliteStore {
                 "source lease AI authority schema is incomplete".into(),
             ));
         }
+        if !super::source_leases::job_resources_installed(&catalogue(conn)?)? {
+            return Err(StoreError::Migration(
+                "per-job required resources view is missing".into(),
+            ));
+        }
         super::ai_subtitle_compat::verify_sqlite(conn)?;
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
@@ -2080,6 +2106,8 @@ impl SqliteStore {
         super::resource_settings_schema::install_sqlite(conn)?;
         super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
         super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::trial_domain::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::dvr_capture_custody::install_sqlite(conn)?;
         super::encoded_output_publications::install_sqlite(conn)?;
         background_jobs::install_enhancement_admin_priority_schema(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
@@ -2087,6 +2115,8 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::access_tokens::verify_sqlite(conn)?;
+        super::apply_indexes::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

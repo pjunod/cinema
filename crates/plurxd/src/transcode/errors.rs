@@ -246,3 +246,16 @@ pub(crate) fn catalog_input_error(message: impl AsRef<str>) -> String {
 pub(crate) fn is_catalog_input_error(error: &str) -> bool {
     error.starts_with("catalog_input_unavailable: ")
 }
+
+const PLANNING_STORE_DEADLINE: &str = "planning store did not answer before its deadline";
+
+/// The store did not answer a planning revalidation before its deadline.
+/// Unlike a changed binding, a missing source or a failed read, this is no
+/// verdict on the source or its settings, so the owner asks again later.
+pub(crate) fn planning_store_deadline_error() -> String {
+    catalog_input_error(PLANNING_STORE_DEADLINE)
+}
+
+pub(crate) fn is_planning_store_deadline(error: &str) -> bool {
+    error.strip_prefix("catalog_input_unavailable: ") == Some(PLANNING_STORE_DEADLINE)
+}

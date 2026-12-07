@@ -4,7 +4,11 @@
 mod cache_preparation;
 #[path = "library_work.rs"]
 mod library_work;
+#[path = "maintenance_runs.rs"]
+mod maintenance_runs;
 pub use library_work::ScanAdmission;
+use maintenance_runs::RunTrigger;
+pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
 #[path = "subtitle_work.rs"]
 mod subtitle_work;
 
@@ -2109,6 +2113,11 @@ pub struct JobManager {
     now_producing: Mutex<Option<ProducingNow>>,
     /// Set to ask the running pass to stop after the title it is on.
     stop_producing: std::sync::atomic::AtomicBool,
+    /// The title the pass is working on right now, cancelled by Activity's
+    /// Skip: that title is abandoned and cancelled in the queue, and the pass
+    /// moves on to its next claim. A fresh token per claim, so a Skip can
+    /// never reach past the title it was pressed against.
+    producing_title: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Jobs this node proved it cannot currently read. Claim filtering keeps
     /// the refusal local: a peer with the same absolute path mounted may take
     /// the row immediately, while this process avoids reclaiming and burning
@@ -2141,6 +2150,11 @@ pub struct JobManager {
     subtitle_source_sweep_cursor: Mutex<Option<String>>,
     /// The subtitle sidecar sweep's cursor: the last file id examined.
     subtitle_sidecar_sweep_cursor: Mutex<Option<i64>>,
+    /// Where the oversized-copy drain's bounded scan resumes: the last queued
+    /// copy row id it examined, or `None` once a scan has reached the end.
+    /// Without it, more fitting rows than one tick examines would hide every
+    /// oversized row behind them forever.
+    oversized_copy_drain_cursor: Mutex<Option<String>>,
     /// Files the last scans added or changed, oldest first, which the
     /// node-local fragment-index pass examines before its round-robin
     /// backlog. Without it a changed title waited for the cursor to wrap the
@@ -2164,6 +2178,9 @@ pub struct JobManager {
     /// cannot block scans or disk cleanup; this flag is the corresponding
     /// single-flight guarantee when a slow provider outlives its interval.
     retrying_artwork: std::sync::atomic::AtomicBool,
+    /// Maintenance jobs this process is running now. A run record from this
+    /// node that is not here was left by a process that stopped.
+    maintenance_running: Arc<std::sync::Mutex<std::collections::HashSet<MaintenanceJob>>>,
     /// EPUB parsing uses `spawn_blocking`, which cannot be cancelled by the
     /// artwork lease. Keep timed-out reads single-flight until the blocking
     /// worker itself exits so a slow mount cannot accumulate detached reads.
@@ -2325,6 +2342,39 @@ impl AnalysisProgress {
 #[cfg(test)]
 mod analysis_rate_tests;
 
+/// The stages a running Dolby Vision title job reports, in the plain words
+/// Activity shows. The job's scanner and renderers stream no byte or frame
+/// counts, so a title row carries its stage and elapsed time and nothing that
+/// would read as a percentage.
+pub(crate) mod dv_title_stage {
+    /// Claimed, before its first source read.
+    pub(crate) const STARTING: &str = "Starting";
+    /// The pinned scanner reads the whole title for its aggregate.
+    pub(crate) const SCANNING: &str = "Scanning Dolby Vision metadata";
+    /// FEL qualification: each sample window rendered and compared.
+    pub(crate) const RENDER_AND_COMPARE: &str = "GPU render and compare";
+    /// The native FEL playback head, built ahead of a viewer.
+    pub(crate) const PREPARING_PLAYBACK: &str = "Preparing enhanced playback";
+    /// M7: the held source's content hash.
+    pub(crate) const FINGERPRINTING: &str = "Fingerprinting the source";
+    /// M7: the census scan and fitted plan for a new title.
+    pub(crate) const PLANNING: &str = "Planning the conversion comparison";
+    /// M7: the candidate capture and comparison.
+    pub(crate) const COMPARING: &str = "Comparing conversion candidates";
+    /// The aggregate and its outcome written under the job's fence.
+    pub(crate) const PUBLISHING: &str = "Publishing results";
+    pub(crate) const ALL: [&str; 8] = [
+        STARTING,
+        SCANNING,
+        RENDER_AND_COMPARE,
+        PREPARING_PLAYBACK,
+        FINGERPRINTING,
+        PLANNING,
+        COMPARING,
+        PUBLISHING,
+    ];
+}
+
 const ANALYSIS_STAGES: [&str; 7] = [
     "probing",
     "fragment_index",
@@ -2445,6 +2495,8 @@ impl AnalysisRuntimeMetrics {
             "source_probe" => "probing",
             "hashing" => "fingerprints",
             "staged" | "publishing" => "verifying",
+            // A title job is source-probe lane work for its whole life.
+            other if dv_title_stage::ALL.contains(&other) => "probing",
             other => other,
         };
         ANALYSIS_STAGES
@@ -2477,12 +2529,17 @@ impl AnalysisRuntimeMetrics {
             .bytes_read
             .checked_div(wall_seconds)
             .unwrap_or(progress.bytes_read);
+        self.wall_seconds
+            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
+        // A stage-only row (a Dolby Vision title job) measures no bytes or
+        // media time; a zero sample would read as work that read nothing.
+        if progress.total_bytes == 0 && progress.bytes_read == 0 {
+            return;
+        }
         self.bytes
             .record(progress.bytes_read, &ANALYSIS_BYTES_BOUNDS);
         self.media_seconds
             .record(media_seconds, &ANALYSIS_SECONDS_BOUNDS);
-        self.wall_seconds
-            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
         self.throughput
             .record(throughput, &ANALYSIS_THROUGHPUT_BOUNDS);
     }
@@ -2621,6 +2678,23 @@ impl AnalysisProgressGuard {
             if row.registry_epoch == self.registry_epoch {
                 self.jobs.analysis_metrics.transition(&row.stage, stage);
                 row.stage = stage.into();
+                row.updated_at_ms = clock_ms();
+                row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
+            }
+        }
+    }
+
+    /// Mark the row as freshly observed without changing its stage: the
+    /// owner is still running the stage it last reported. Readers drop a row
+    /// whose `updated_at_ms` has gone stale.
+    pub(crate) fn keep_fresh(&self) {
+        let mut rows = self
+            .jobs
+            .analysis_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(row) = rows.get_mut(&(self.job_id.clone(), self.target_node_id.clone())) {
+            if row.registry_epoch == self.registry_epoch {
                 row.updated_at_ms = clock_ms();
                 row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
             }
@@ -3343,6 +3417,7 @@ impl Drop for ProducingGuard {
     fn drop(&mut self) {
         self.0.producing.store(false, Ordering::Relaxed);
         self.0.stop_producing.store(false, Ordering::Relaxed);
+        self.0.end_producing_title();
         // The label has to go with the flag. A pass that ends between titles
         // would otherwise leave the activity feed claiming an encode that is
         // not happening — worse than saying nothing, because it is wrong.
@@ -4509,6 +4584,7 @@ impl JobManager {
             finished_analysis_rows: std::sync::Mutex::new(Vec::new()),
             now_producing: Mutex::new(None),
             stop_producing: std::sync::atomic::AtomicBool::new(false),
+            producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
@@ -4517,12 +4593,14 @@ impl JobManager {
             fragment_index_sweep_cursor: Mutex::new(None),
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
+            oversized_copy_drain_cursor: Mutex::new(None),
             fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
             local_index_pass: std::sync::atomic::AtomicBool::new(false),
             fresh_noted_at: std::sync::Mutex::new(std::collections::HashMap::new()),
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
+            maintenance_running: Arc::default(),
             book_cover_workers: metadata::book::CoverMaterializationWorkers::default(),
             last_genre_backfill: Mutex::new(None),
         }
@@ -6151,6 +6229,25 @@ impl JobManager {
         guard
     }
 
+    /// A Dolby Vision title job's row: stage and elapsed only. It reports no
+    /// byte total, so no reader can derive a percentage from it.
+    pub(crate) fn start_title_progress(
+        self: &Arc<Self>,
+        token: &plurx_core::store::background_jobs::JobToken,
+        file_id: i64,
+    ) -> AnalysisProgressGuard {
+        let guard = self.start_analysis_progress(
+            (&token.job_id, ""),
+            file_id,
+            "dolby_vision_title",
+            dv_title_stage::STARTING,
+            0,
+            0,
+        );
+        guard.attach_attempt(token);
+        guard
+    }
+
     fn start_analysis_progress(
         self: &Arc<Self>,
         identity: (&str, &str),
@@ -6430,6 +6527,65 @@ impl JobManager {
         }
         self.stop_producing.store(true, Ordering::Relaxed);
         true
+    }
+
+    /// Whether [`Self::stop_producing`] has asked the running pass to stop.
+    #[cfg(test)]
+    pub(crate) fn producer_stop_requested(&self) -> bool {
+        self.stop_producing.load(Ordering::Relaxed)
+    }
+
+    /// Activity's Skip: abandon the title the pass is encoding or preparing
+    /// now and go on to the next one. Unlike [`Self::stop_producing`] this
+    /// does not wait for the title: its partial output is discarded and its
+    /// job is cancelled (a later discovery pass or play may queue it again).
+    /// Returns whether a title was in progress to skip.
+    pub async fn skip_producing_title(&self) -> bool {
+        if !self.producing.load(Ordering::Relaxed) || self.now_producing.lock().await.is_none() {
+            return false;
+        }
+        let Ok(title) = self.producing_title.lock() else {
+            return false;
+        };
+        match title.as_ref() {
+            Some(token) if !token.is_cancelled() => {
+                token.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh skip token for the claim the pass is about to make.
+    fn begin_producing_title(&self) -> tokio_util::sync::CancellationToken {
+        let token = tokio_util::sync::CancellationToken::new();
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = Some(token.clone());
+        }
+        token
+    }
+
+    fn end_producing_title(&self) {
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = None;
+        }
+    }
+
+    /// Publish a running title with its skip token, for tests that put the
+    /// server in the state an admin presses Skip in.
+    #[cfg(test)]
+    pub(crate) async fn set_producing_for_test(
+        &self,
+        now: Option<ProducingNow>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.producing.store(now.is_some(), Ordering::Relaxed);
+        self.set_producing(now.clone()).await;
+        if now.is_some() {
+            Some(self.begin_producing_title())
+        } else {
+            self.end_producing_title();
+            None
+        }
     }
 
     /// Snapshot of all libraries' scan statuses, with live progress attached
@@ -7392,6 +7548,7 @@ impl JobManager {
     /// local cadence override so real-daemon tests can wait on scheduler-owned
     /// prerequisites without adding a full minute to every fixture.
     pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {
+        self.close_interrupted_runs().await;
         self.scan_on_startup().await;
         #[cfg(feature = "cluster-integration-tests")]
         let interval = std::env::var("PLURX_TEST_SCHEDULER_TICK_MS")
@@ -7466,11 +7623,15 @@ impl JobManager {
                 return;
             }
         };
+        let run = self.begin_run(RunTrigger::Startup);
+        let mut queued = 0;
         for library in libraries {
             if self.trigger_scan_as(library.id, ScanTrigger::Startup).await {
+                queued += 1;
                 tracing::info!(library = library.id, name = %library.name, "startup scan started");
             }
         }
+        self.record_startup_scan(run, queued).await;
     }
 
     /// Independent durable consumers: discovery keeps its existing cadence,
@@ -7698,6 +7859,7 @@ impl JobManager {
             upkeep.maintain_background_queue().await;
         });
         let libraries = self.store.list_libraries().await?;
+        let (vod_index_mins, last_vod_index) = self.analysis_discovery().await;
         let global = GlobalSchedule {
             probe_retry_mins: self.job_interval(keys::JOB_PROBE_RETRY_MINS).await,
             last_probe_retry: self.job_stamp(keys::JOB_LAST_PROBE_RETRY).await,
@@ -7722,13 +7884,8 @@ impl JobManager {
                 .await,
             cache_produce_mins: self.job_interval(keys::JOB_CACHE_PRODUCE_MINS).await,
             last_cache_produce: self.job_stamp(keys::JOB_LAST_CACHE_PRODUCE).await,
-            // VOD is the only HLS presentation, so an absent index cadence
-            // cannot mean "leave the library permanently unplayable". An
-            // explicit stored zero still pauses indexing.
-            vod_index_mins: self.job_interval_or(keys::VOD_INDEX_MINS, 15).await,
-            last_vod_index: self
-                .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
-                .await,
+            vod_index_mins,
+            last_vod_index,
         };
         for job in due_jobs(now(), &libraries, global) {
             match job {
@@ -7746,32 +7903,8 @@ impl JobManager {
                 // cannot retry every minute forever.
                 DueJob::RetryProbes => {
                     if let Some(lease) = self.acquire_job("repair:probe".to_owned()).await? {
-                        let lost = lease.loss_token();
-                        let publisher = lease.publisher(self.store.as_ref());
-                        self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
-                        let result: Result<(), StoreError> = tokio::select! {
-                            result = async {
-                                let files = self.store.files_missing_probe(None).await?;
-                                if !files.is_empty() {
-                                    let report =
-                                        scan::reprobe_files_with_publication(&publisher, &files)
-                                            .await?;
-                                    tracing::info!(
-                                        attempted = report.attempted,
-                                        repaired = report.repaired,
-                                        still_failing = report.still_failing,
-                                        "scheduled re-probe finished"
-                                    );
-                                }
-                                Ok(())
-                            } => result,
-                            () = lost.cancelled() => Err(StoreError::Task(
-                                "cluster probe-repair lease was lost".to_owned(),
-                            )),
-                        };
-                        drop(publisher);
-                        let _ = lease.release().await;
-                        result?;
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_probe_retry(lease, run).await?;
                     }
                 }
                 DueJob::RetryArtwork => {
@@ -7782,23 +7915,11 @@ impl JobManager {
                     tokio::spawn(async move { state.artwork_retry_pass().await });
                 }
                 DueJob::CleanupTranscode => {
-                    self.stamp_local(keys::JOB_LAST_TRANSCODE_CLEANUP).await;
-                    // Startup clears proven previous-process scratch under the daemon
-                    // lock before admission. Retirement alone owns live-process paths.
-                    // The cache is swept here as well as before each producer
-                    // run, and the redundancy is the point: production and
-                    // eviction are different settings, and a server whose
-                    // producer was turned off after filling the cache still has
-                    // to be able to get its disk back.
-                    if let Some((root, node)) = transcode.cache_location() {
-                        crate::cachekeep::sweep_with_readers(
-                            &self.store,
-                            root,
-                            node,
-                            transcode.cache_readers(),
-                            now(),
-                        )
-                        .await;
+                    // A Run now still sweeping is this tick's work done; a
+                    // second record would only replace its result.
+                    if let Some(running) = self.mark_running(MaintenanceJob::TranscodeCleanup) {
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_transcode_cleanup(transcode, run, running).await;
                     }
                 }
                 DueJob::PruneTelemetry => {
@@ -7931,32 +8052,11 @@ impl JobManager {
             tracing::debug!("an artwork retry pass is already running; skipping this one");
             return;
         }
-        let _guard = ArtworkRetryGuard(Arc::clone(&self));
+        let guard = ArtworkRetryGuard(Arc::clone(&self));
         match self.acquire_job("provider:artwork".to_owned()).await {
             Ok(Some(lease)) => {
-                let lost = lease.loss_token();
-                let publisher = lease.publisher(self.store.as_ref());
-                self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
-                let result = tokio::select! {
-                    result = self.sweep_artwork_with_publication(
-                        keys::ARTWORK_RETRY_BACKOFF_SECS,
-                        &publisher,
-                    ) => result,
-                    () = lost.cancelled() => Err(StoreError::Task(
-                        "cluster artwork lease was lost".to_owned(),
-                    )),
-                };
-                match result {
-                    Ok(report) => tracing::debug!(
-                        repaired = report.repaired,
-                        "cluster artwork retry publication complete"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "artwork retry sweep failed");
-                    }
-                }
-                drop(publisher);
-                let _ = lease.release().await;
+                let run = self.begin_run(RunTrigger::Scheduled);
+                self.run_artwork_retry(lease, guard, run).await;
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = %error, "artwork retry lease failed"),
@@ -8081,12 +8181,17 @@ impl JobManager {
         };
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_CACHE_PRODUCE, &publisher).await;
+        let _running = self.mark_running(MaintenanceJob::CacheProduce);
+        let run = self.begin_run(RunTrigger::Scheduled);
+        self.record_cache_produce(&run, &publisher, None).await;
         let lost = lease.loss_token();
         use crate::produce;
         let discoveries = match self.prediction_discoveries().await {
             Ok(discoveries) => discoveries,
             Err(error) => {
                 tracing::warn!(%error, "candidate generator could not read demand");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8131,6 +8236,8 @@ impl JobManager {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(%error, "candidate generation could not read transcode policy");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8276,6 +8383,12 @@ impl JobManager {
                 ..PlaybackEvent::default()
             },
         );
+        self.record_cache_produce(
+            &run,
+            &publisher,
+            Some(Ok(RunResult::CacheProduce { enqueued, skipped })),
+        )
+        .await;
         drop(publisher);
         let _ = lease.release().await;
     }
@@ -12924,7 +13037,9 @@ impl JobManager {
     ) -> bool {
         let result = fence
             .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
-                error_code: None,
+                // The attempt keeps the code (`background_job_attempts.error_code`),
+                // which is how the jobs page says why this attempt yielded.
+                error_code: Some(code.to_owned()),
                 checkpoint: None,
                 not_before_ms: retry_at_ms,
             })
@@ -13304,10 +13419,8 @@ impl JobManager {
                     self.yield_fragment_index_job(
                         &fence,
                         &job,
-                        // A yield writes no durable code, but the lost-write
-                        // log is the one place this distinction can still be
-                        // read, and it is the distinction the code above
-                        // exists to make.
+                        // The yielded attempt records this code, so the jobs
+                        // page can tell a refusal from a timed-out mount.
                         code,
                         if timed_out {
                             now.saturating_add(retry_ms)
@@ -14024,14 +14137,158 @@ impl JobManager {
     }
 
     /// The preparation lane's minute drain: cancel the queued rows the
-    /// Store's output switch no longer admits. Never the view's switch: the
-    /// drain cancels work, and a view that has not applied an enable yet
-    /// would cancel what the operator just asked for.
+    /// Store's settings no longer admit, the output switch's disabled kinds
+    /// and copies the retained-output budget can never hold. Never the
+    /// view's settings: the drain cancels work, and a view that has not
+    /// applied an enable yet would cancel what the operator just asked for.
     pub(crate) async fn drain_output_preparation_from_store(&self) -> usize {
-        match self.output_preparation_for_drain().await {
+        let disabled = match self.output_preparation_for_drain().await {
             Some(mode) => self.drain_disabled_output_preparation(mode).await,
             None => 0,
+        };
+        let oversized = match self.store.get_setting(keys::CACHE_MAX_GB).await {
+            // The budget exactly as a VOD start reads it to refuse such a copy.
+            // No budget (the cache is off, or the value is unusable) is not a
+            // zero budget: claims pause and the rows wait, as they would for
+            // the claim loop, rather than being cancelled wholesale.
+            Ok(value) => match crate::cachekeep::cache_budget(value.as_deref()) {
+                Some(budget) => self.drain_unpublishable_copy_preparation(budget).await,
+                None => 0,
+            },
+            Err(error) => {
+                tracing::debug!(%error, "output budget unreadable; oversized-copy drain skipped");
+                0
+            }
+        };
+        disabled + oversized
+    }
+
+    /// Cancel queued copy preparations the retained-output budget can never
+    /// admit, and those still asking for the former twice-the-source cap
+    /// ([`crate::vodserve::retained::queued_copy_cap`]).
+    ///
+    /// No claim pass admits a row asking for more than the whole budget, so
+    /// it waits, unclaimable, until its waiters expire. A row asking for
+    /// more than its footprint is claimable only while little else is
+    /// retained, and the next playback queues the same output beside it with
+    /// its footprint. Enqueue refuses new
+    /// ones; this retires the ones queued before that refusal existed, or
+    /// before the operator lowered the budget. A guarded cancel, as the
+    /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
+    /// its executor settles it. Bounded: eight pages of 32 rows per tick,
+    /// resuming where the previous tick stopped and wrapping at the end.
+    pub(crate) async fn drain_unpublishable_copy_preparation(&self, budget: u64) -> usize {
+        use plurx_core::store::background_jobs::{
+            CancelJob, JobKind, JobPayload, JobQuery, JobState,
+        };
+        const PAGE: usize = 32;
+        const PAGES: usize = 8;
+        let mut drained = 0;
+        let mut after_id = self.oversized_copy_drain_cursor.lock().await.clone();
+        let mut scanned_to_end = false;
+        for _ in 0..PAGES {
+            let page = match self
+                .store
+                .list_jobs(JobQuery {
+                    node_id: None,
+                    state: Some(JobState::Queued),
+                    kind: Some(JobKind::CopyOutputPrepare),
+                    after_id: after_id.take(),
+                    limit: PAGE,
+                })
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::debug!(%error, "could not list queued copy preparation");
+                    break;
+                }
+            };
+            for job in page.jobs {
+                let Ok(JobPayload::CopyOutputPrepare {
+                    file_id,
+                    source_size,
+                    scratch_bytes,
+                    intent,
+                    ..
+                }) = job.supported_payload()
+                else {
+                    continue;
+                };
+                // Only an encoded soundtrack needs the title's duration; a
+                // row whose file cannot be read is judged by its source.
+                let duration = match &intent.audio_delivery.action {
+                    plurx_core::playback::audio::AudioAction::Encode { .. } => {
+                        match self.store.get_file(file_id).await {
+                            Ok(Some(file)) => Some(file.duration_ms),
+                            _ => None,
+                        }
+                    }
+                    _ => Some(None),
+                };
+                let current = match duration {
+                    Some(duration_ms) => crate::vodserve::retained::copy_output_cap(
+                        source_size,
+                        duration_ms,
+                        &intent.audio_delivery,
+                    ),
+                    None => crate::vodserve::retained::copy_preparation_footprint(source_size, 0),
+                };
+                let reason = match crate::vodserve::retained::queued_copy_cap(
+                    scratch_bytes,
+                    current,
+                    duration.is_some(),
+                    budget,
+                ) {
+                    crate::vodserve::retained::QueuedCopyCap::Keep => continue,
+                    crate::vodserve::retained::QueuedCopyCap::Unpublishable => {
+                        "copy_larger_than_output_budget"
+                    }
+                    crate::vodserve::retained::QueuedCopyCap::Superseded => "copy_cap_superseded",
+                };
+                match self
+                    .store
+                    .cancel_job(CancelJob {
+                        job_id: job.id.clone(),
+                        now_ms: clock_ms(),
+                    })
+                    .await
+                {
+                    Ok(Some(cancelled)) => {
+                        drained += 1;
+                        if reason == "copy_cap_superseded" {
+                            crate::telemetry::record_superseded_copy_preparation_drained();
+                        } else {
+                            crate::telemetry::record_oversized_copy_preparation_drained();
+                        }
+                        tracing::info!(
+                            job = %job.id,
+                            source_size,
+                            scratch_bytes,
+                            current_cap = ?current,
+                            budget,
+                            state = ?cancelled.state,
+                            reason,
+                            "cancelled queued copy preparation"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(job = %job.id, %error, "oversized copy drain failed")
+                    }
+                }
+            }
+            match page.next_after_id {
+                Some(next) => after_id = Some(next),
+                None => {
+                    scanned_to_end = true;
+                    break;
+                }
+            }
         }
+        *self.oversized_copy_drain_cursor.lock().await =
+            if scanned_to_end { None } else { after_id };
+        drained
     }
 
     /// `lanes` narrowed to what this node's job authority lets it execute.
@@ -14250,6 +14507,8 @@ impl JobManager {
             {
                 break;
             }
+            // Activity's Skip for whatever this iteration claims.
+            let title_skip = self.begin_producing_title();
             if !transcode.pretranscode_worker_idle() {
                 *reasons.entry("foreground_or_offline_busy").or_default() += 1;
                 break;
@@ -14442,6 +14701,7 @@ impl JobManager {
                                 deadline.into(),
                                 || {
                                     !self.stop_producing.load(Ordering::Relaxed)
+                                        && !title_skip.is_cancelled()
                                         && transcode.encoded_preparation_still_idle(observation)
                                 },
                                 operation,
@@ -14457,7 +14717,8 @@ impl JobManager {
                                 fence.loss_token().is_cancelled()
                                     || std::time::Instant::now() >= deadline
                                     || !transcode.encoded_preparation_still_idle(observation),
-                                self.stop_producing.load(Ordering::Relaxed),
+                                self.stop_producing.load(Ordering::Relaxed)
+                                    || title_skip.is_cancelled(),
                             )
                             .await;
                         match reason {
@@ -14560,6 +14821,7 @@ impl JobManager {
                             deadline.into(),
                             || {
                                 !self.stop_producing.load(Ordering::Relaxed)
+                                    && !title_skip.is_cancelled()
                                     && transcode
                                         .copy_preparation_still_idle(&admission, observation)
                             },
@@ -14576,7 +14838,8 @@ impl JobManager {
                             fence.loss_token().is_cancelled()
                                 || std::time::Instant::now() >= deadline
                                 || !transcode.copy_preparation_still_idle(&admission, observation),
-                            self.stop_producing.load(Ordering::Relaxed),
+                            self.stop_producing.load(Ordering::Relaxed)
+                                || title_skip.is_cancelled(),
                         )
                         .await;
                     match reason {
@@ -14697,16 +14960,27 @@ impl JobManager {
                 total: PRODUCE_MAX_PER_PASS,
             }))
             .await;
-            let result = transcode
-                .produce_pretranscode_job(
-                    &file,
-                    job.target_height,
-                    deadline,
-                    &lost,
-                    source_snapshot,
-                    fence.clone(),
-                )
-                .await;
+            // The encode ends on a lost lease or on Activity's Skip; the
+            // producer resumes from published boundaries either way, so the
+            // same cancellation path serves both.
+            let title_cancel = lost.child_token();
+            let produce = transcode.produce_pretranscode_job(
+                &file,
+                job.target_height,
+                deadline,
+                &title_cancel,
+                source_snapshot,
+                fence.clone(),
+            );
+            tokio::pin!(produce);
+            let result = loop {
+                tokio::select! {
+                    result = &mut produce => break result,
+                    () = title_skip.cancelled(), if !title_cancel.is_cancelled() => {
+                        title_cancel.cancel();
+                    }
+                }
+            };
             match result {
                 Ok(PretranscodeProduceOutcome::Ready(made)) => {
                     produced += 1;
@@ -14721,6 +14995,20 @@ impl JobManager {
                         parts = made.parts,
                         "distributed speculative transcode ready"
                     );
+                }
+                // Skipped from Activity: cancelled rather than yielded, so the
+                // queue does not hand the same title straight back. A later
+                // discovery pass may enqueue it again.
+                _ if title_skip.is_cancelled() && !lost.is_cancelled() => {
+                    if let Err(error) = fence
+                        .cancel_job(self.store.as_ref(), "operator_skipped", clock_ms())
+                        .await
+                    {
+                        tracing::warn!(job = job.id, %error, "skipped speculative transcode could not be cancelled");
+                    }
+                    tracing::info!(job = job.id, title = %title, "speculative transcode skipped by an operator");
+                    skipped += 1;
+                    *reasons.entry("operator_skipped").or_default() += 1;
                 }
                 Ok(PretranscodeProduceOutcome::Yielded(_)) if lost.is_cancelled() => {
                     skipped += 1;
@@ -15112,6 +15400,21 @@ impl JobManager {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(default_value)
             .max(0)
+    }
+
+    /// This node's pass that looks for new files to analyze: its interval in
+    /// minutes (0 pauses it) and when it last ran on this node, in Unix
+    /// seconds. The scheduler and Activity read it from here, so the time the
+    /// page names is the time the scheduler uses.
+    pub(crate) async fn analysis_discovery(&self) -> (i64, Option<i64>) {
+        // VOD is the only HLS presentation, so an absent index cadence
+        // cannot mean "leave the library permanently unplayable". An
+        // explicit stored zero still pauses indexing.
+        let mins = self.job_interval_or(keys::VOD_INDEX_MINS, 15).await;
+        let last = self
+            .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
+            .await;
+        (mins, last)
     }
 
     async fn job_stamp(&self, key: &str) -> Option<i64> {

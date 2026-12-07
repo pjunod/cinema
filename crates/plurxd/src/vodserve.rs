@@ -312,11 +312,10 @@ const TERMINAL_ROUTE_CONFIRM_BATCH: usize = TERMINAL_ROUTE_CONFIRM_FANOUT;
 /// because ffmpeg never emits its muxer head. Termination and confirmed reap
 /// are owned separately, so cancellation cannot orphan the child.
 const HEAD_REGENERATION_TIMEOUT: Duration = Duration::from_secs(15);
-/// Missing-init recovery is exceptional and process-heavy. Bound both the
-/// number of ffmpeg heads alive node-wide and the bytes accepted before the
-/// init atom; neither random cache damage nor a malformed muxer may create an
-/// unbounded process or memory fan-out.
+/// Missing-init recovery is exceptional and process-heavy. Bound the
+/// number of recovery heads alive node-wide.
 const HEAD_REGENERATION_CAPACITY: usize = 4;
+/// Maximum prefix retained before the same muxer init in generation or recovery.
 const HEAD_REGENERATION_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// `Retry-After` on a deadline-expired blocking GET (plan §2.3's typed
@@ -980,6 +979,8 @@ pub struct VodDeliveryInfo {
     pub item_id: i64,
     pub item_title: String,
     pub user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], if known.
+    pub client: Option<&'static str>,
     pub target_height: i64,
     pub started_unix: i64,
     pub idle_seconds: u64,
@@ -1455,9 +1456,16 @@ impl VodServingAdmission {
     }
 
     async fn commit_guard_before(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.commit_guard_or_refusal_before().await.ok()
+    }
+
+    async fn commit_guard_or_refusal_before(
+        &self,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, crate::serving_fence::CommitGuardRefusal>
+    {
         self.hooks.before_commit().await;
         self.authority
-            .commit_guard_before(self.generation, self.deadline)
+            .commit_guard_or_refusal_before(self.generation, self.deadline)
             .await
     }
 }

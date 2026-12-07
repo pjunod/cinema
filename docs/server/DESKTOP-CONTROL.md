@@ -1,6 +1,6 @@
 # Desktop controls — run and maintain one local server
 
-**Status:** open · **Updated:** 2026-10-19 · implementation and native qualification in progress.
+**Status:** open · **Updated:** 2026-12-06 · implementation and native qualification in progress.
 
 Companion to [the desktop implementation ledger](../features/DESKTOP-TRAY-IMPLEMENTATION.md)
 and [upgrade recovery](../features/DESKTOP-UPGRADE-TRANSACTION.md). This document
@@ -107,9 +107,17 @@ remote server.
 Restart ask for interruption confirmation. A running daemon first fences new
 admissions, proves its active workload and cluster constraints permit the
 operation, drains HTTP bodies and recording finalization, and closes its store.
-The controller requires the exact old process to disappear and a matching clean
-shutdown receipt. An unresponsive server, failed drain, stale identity or failed
-store close produces a specific error; the app does not force-kill the process.
+It then starts no more child processes and ends every one still running —
+including any that started their own process group, which launchd would leave
+behind — and reports them in the receipt; one that will not end makes the stop
+unclean. The controller requires the exact old process to disappear and a
+matching clean shutdown receipt, and before it replaces anything, while holding
+the exclusive launch lock, it refuses and names any process still executing from
+the installed runtime. An unresponsive server, failed drain, surviving child,
+stale identity or failed store close produces a specific error; the app does not
+force-kill the server. A server that was killed instead of stopped cannot reap:
+each child is journaled as it starts, and the next service launch ends what the
+journal names before the new server starts.
 For a multi-voter cluster, rolling restart/candidate rules still apply. A healthy
 sole-voter installation can accept explicit planned local downtime.
 

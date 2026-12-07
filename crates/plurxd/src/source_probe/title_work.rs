@@ -13,7 +13,7 @@ use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
     background_jobs::ActiveBackgroundJob,
     dv_tools::ToolSet,
-    state::{box_background_work, AppState},
+    state::{box_background_work, dv_title_stage, AppState},
 };
 use plurx_core::{
     error::StoreError,
@@ -317,8 +317,10 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
+        // Not gated on an empty page: a helper-bundle change rebuilds the
+        // title backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
-        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
+        if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
             requalify_stale_fel_titles(state, &tools, &scanner).await;
         }
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
@@ -774,7 +776,7 @@ pub(super) async fn initialize_native_fel_backend(state: &AppState) {
 async fn fel_backend(state: &AppState, tools: &ToolSet) -> Option<String> {
     state
         .transcode
-        .fel_identity(&tools.backend_digest())
+        .fel_identity(&tools.fel_reconstruction_identity())
         .await
         .ok()
 }
@@ -866,34 +868,104 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
     }
 }
 
-/// A renderer, recipe or encoder change leaves every FEL verdict measured
-/// under the old identity. While no title work waits, ask for a bounded batch
-/// of those titles again: their demand is rebound, and the title job rescans
-/// and re-qualifies them. Title demand no longer follows the renderer, so this
-/// is what keeps "a changed renderer re-qualifies every title" true; the
-/// request is throttled per title like a play's.
+/// A reconstruction, recipe or encoder-class change leaves every FEL verdict
+/// measured under the old identity. Once per stale-FEL interval, whatever
+/// title work waits: retire the pre-v4 verdicts, requests and v1 verdicts no
+/// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
+/// then, only while FEL re-encoding is on, ask for a bounded batch of the
+/// stale titles to be measured on their existing aggregate: no rescan. Each
+/// title is asked at most once per throttle interval on this node; a title
+/// still waiting keeps its queued job and is not listed again.
 #[cfg(target_os = "linux")]
 async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
+    const REQUESTS_PER_PASS: usize = 16;
+    retire_pre_v4_fel(state).await;
     if !state.transcode.fel_qualification_capable() {
         return;
     }
-    let identity = match state.transcode.fel_identity(&tools.backend_digest()).await {
+    let identity = match state
+        .transcode
+        .fel_identity(&tools.fel_reconstruction_identity())
+        .await
+    {
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
             return;
         }
     };
-    match state.store.dv_fel_stale_titles(&identity, 16).await {
-        Ok(titles) => {
-            for file_id in titles {
-                state
-                    .transcode
-                    .request_fel_qualification(file_id, scanner)
-                    .await;
+    match state
+        .store
+        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
+        .await
+    {
+        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
+            return;
+        }
+    }
+    let titles = match state
+        .store
+        .dv_fel_stale_titles(&identity, scanner, 128)
+        .await
+    {
+        Ok(titles) => titles,
+        Err(error) => {
+            tracing::warn!(%error, "listing FEL titles to re-qualify");
+            return;
+        }
+    };
+    let mut requested = 0;
+    for file_id in titles {
+        if requested == REQUESTS_PER_PASS {
+            break;
+        }
+        if !state.transcode.fel_requalification_due(file_id) {
+            continue;
+        }
+        match state
+            .transcode
+            .request_native_fel_measurement(
+                file_id,
+                &state.node_id,
+                tools,
+                scanner,
+                now_ms(),
+                false,
+            )
+            .await
+        {
+            Ok(true) => {
+                requested += 1;
+                tracing::info!(target: "plurxd::dv", file_id, %identity, "FEL measurement requested for a stale verdict");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
             }
         }
-        Err(error) => tracing::warn!(%error, "listing FEL titles to re-qualify"),
+    }
+}
+
+/// Drain the store's pre-v4 FEL rows a bounded page at a time. Every node
+/// runs it; the write is idempotent, so concurrent passes only shorten it.
+#[cfg(target_os = "linux")]
+async fn retire_pre_v4_fel(state: &AppState) {
+    const PAGE: u32 = 64;
+    const PAGES_PER_PASS: usize = 8;
+    for _ in 0..PAGES_PER_PASS {
+        match state.store.retire_pre_v4_dv_fel(PAGE).await {
+            Ok(0) => return,
+            Ok(retired) => {
+                tracing::info!(target: "plurxd::dv", retired, "retired pre-v4 FEL verdicts")
+            }
+            Err(error) => {
+                tracing::warn!(%error, "retiring pre-v4 FEL verdicts");
+                return;
+            }
+        }
     }
 }
 
@@ -1019,6 +1091,14 @@ async fn execute(
     let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
+    // Stage and elapsed for Activity, keyed by this attempt's job id and
+    // fence. Dropping it on any return (published, failed, yielded, fenced
+    // out, or unwound) removes the row, so no finished attempt reads as
+    // running.
+    let progress = job
+        .token
+        .as_ref()
+        .map(|token| state.jobs.start_title_progress(token, file.id));
     let reused = reused.or_else(|| {
         job.checkpoint
             .as_ref()
@@ -1057,7 +1137,7 @@ async fn execute(
             &admission,
             &cancel,
             &shutdown,
-            None,
+            progress.as_ref(),
             &fence,
             || async {
                 source_version.is_some()
@@ -1067,12 +1147,18 @@ async fn execute(
                         .ok()
                         == source_version
             },
-            super::dv_title::scan(
-                &file,
-                &demand.probe_json,
-                &tools,
-                state.transcode.runtime_cache_dir(),
-            ),
+            // Reported when the scan first runs: a reused aggregate or a
+            // viewer's qualification-only turn never reaches it.
+            async {
+                report_stage(progress.as_ref(), dv_title_stage::SCANNING);
+                super::dv_title::scan(
+                    &file,
+                    &demand.probe_json,
+                    &tools,
+                    state.transcode.runtime_cache_dir(),
+                )
+                .await
+            },
         ),
         #[cfg(target_os = "linux")]
         box_background_work(|| {
@@ -1086,6 +1172,7 @@ async fn execute(
                 &shutdown,
                 &fence,
                 &source_version,
+                progress.as_ref(),
             )
         }),
         #[cfg(not(target_os = "linux"))]
@@ -1156,7 +1243,10 @@ async fn execute(
                 #[cfg(target_os = "linux")]
                 let pending_here = match (
                     state.store.get_file_probe_json(file.id).await,
-                    state.transcode.fel_identity(&tools.backend_digest()).await,
+                    state
+                        .transcode
+                        .fel_identity(&tools.fel_reconstruction_identity())
+                        .await,
                 ) {
                     (Ok(Some(document)), Ok(backend)) => {
                         plurx_core::transcode::dv_fel_qualification::pending_recipes(
@@ -1185,6 +1275,7 @@ async fn execute(
                         fence: &fence,
                         cancel: &cancel,
                         shutdown: &shutdown,
+                        progress: progress.as_ref(),
                     };
                     let identity = super::m7_title::identity(&tools);
                     let outcome = complete_title(
@@ -1193,7 +1284,10 @@ async fn execute(
                         &identity,
                         super::m7_title::evaluate(&context, &stats),
                         || cancel.is_cancelled() || shutdown.is_cancelled(),
-                        |output, m7| fence.publish_dv_title(output, m7),
+                        |output, m7| {
+                            report_stage(progress.as_ref(), dv_title_stage::PUBLISHING);
+                            fence.publish_dv_title(output, m7)
+                        },
                         || {
                             now_ms().saturating_add(crate::background_jobs::retry_delay_ms(
                                 &job.id,
@@ -1241,6 +1335,7 @@ async fn qualify_owned(
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) {
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
@@ -1248,7 +1343,7 @@ async fn qualify_owned(
         admission,
         &qualification,
         shutdown,
-        None,
+        progress,
         fence,
         || async {
             source_version.is_some()
@@ -1272,6 +1367,7 @@ async fn qualify_owned(
                         .first()
                         .map(String::as_str)
                         .unwrap_or(""),
+                    progress,
                 )
                 .await
             } else {
@@ -1291,10 +1387,16 @@ async fn qualify_owned(
                     admission,
                     &qualification,
                     recipe,
+                    progress,
                 )
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
+                        // Only a head target renders; every other title
+                        // returns at once.
+                        if state.transcode.native_fel_head_target_file() == Some(file.id) {
+                            report_stage(progress, dv_title_stage::PREPARING_PLAYBACK);
+                        }
                         let prepared = box_background_work(|| {
                             state.transcode.prepare_native_fel_head(
                                 file,
@@ -1328,6 +1430,13 @@ async fn qualify_owned(
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
         }
+    }
+}
+
+/// Report a phase boundary of the running title attempt, when it has a row.
+pub(super) fn report_stage(progress: Option<&crate::state::AnalysisProgressGuard>, stage: &str) {
+    if let Some(progress) = progress {
+        progress.stage(stage);
     }
 }
 

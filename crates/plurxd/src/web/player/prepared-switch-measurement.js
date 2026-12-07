@@ -430,6 +430,8 @@ function freePreparedReplacement(p,state){
   p.prepared=null;
   markPreparedSettlement(p,state.actionId);
   const spare=preparedVideoElement();
+  state.restorePreparedFrameRate?.();
+  state.restorePreparedFrameRate=null;
   restorePreparedOverlap(state);
   if(state.frameTimer!=null){ clearTimeout(state.frameTimer); state.frameTimer=null; }
   state.frameBudgetUpdate=null;

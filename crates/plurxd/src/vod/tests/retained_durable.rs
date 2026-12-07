@@ -194,6 +194,7 @@ async fn durable_completion_requires_actual_trailer_and_refuses_mixed_or_repeate
         dv_refit: None,
         hdr10plus_copy: None,
         retain_hevc_parameter_sets: false, start_entry: 0, policy,
+        parser_input_bytes: crate::vodgen::copy_parser_input_bytes(&rendition.plan),
     }, &sink, "durable-trailer-negative").await;
     assert!(matches!(outcome, Outcome::Ran { .. }), "trailerless EOF is not normal completion: {outcome:?}");
     assert!(rendition.output_measurement.lock().expect("observer").complete_observation().is_none(), "no trailer never completes proof");

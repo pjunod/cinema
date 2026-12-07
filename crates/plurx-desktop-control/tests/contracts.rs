@@ -407,9 +407,24 @@ fn receipt_requires_exact_generation_nonce_clean_drain_and_store_close() {
         http_drained: true,
         store_closed: true,
         exit_class: ExitClass::Clean,
+        children_reaped: Some(ChildrenReapedV1 {
+            ended: 2,
+            survivors: Vec::new(),
+        }),
     };
     assert!(clean_receipt_matches(&j, &receipt));
-    for case in 0..6 {
+    // A daemon from before the reap reports no children at all.
+    let legacy: ShutdownReceiptV1 = serde_json::from_value({
+        let mut value = serde_json::to_value(&receipt).expect("receipt json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("children_reaped");
+        value
+    })
+    .expect("a receipt without children_reaped still parses");
+    assert!(clean_receipt_matches(&j, &legacy));
+    for case in 0..7 {
         let mut bad = receipt.clone();
         match case {
             0 => bad.process.start_generation = "reused-pid".into(),
@@ -417,6 +432,15 @@ fn receipt_requires_exact_generation_nonce_clean_drain_and_store_close() {
             2 => bad.http_drained = false,
             3 => bad.store_closed = false,
             4 => bad.exit_class = ExitClass::Unclean,
+            5 => {
+                bad.children_reaped = Some(ChildrenReapedV1 {
+                    ended: 1,
+                    survivors: vec![NamedProcessV1 {
+                        pid: 4012,
+                        name: "ffmpeg".into(),
+                    }],
+                })
+            }
             _ => bad.operation_id = "other-operation".into(),
         };
         assert!(!clean_receipt_matches(&j, &bad), "case {case}");
@@ -1601,6 +1625,7 @@ fn interrupted_committed_shutdown_recovers_only_with_exact_clean_exit_evidence()
         http_drained: true,
         store_closed: true,
         exit_class: ExitClass::Clean,
+        children_reaped: Some(ChildrenReapedV1::default()),
     };
     for case in 0..10 {
         let mut pending = committed.clone();

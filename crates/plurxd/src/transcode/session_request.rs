@@ -509,6 +509,9 @@ pub(crate) fn is_init_object(name: &str) -> bool {
 pub struct DeliveryCandidate {
     pub id: String,
     pub started_unix: i64,
+    /// The session's [`crate::delivery::client_label`], when its create
+    /// named one.
+    pub client: Option<&'static str>,
 }
 
 /// The durable identity a session reserves its recovery budget against.
@@ -1132,6 +1135,12 @@ pub enum ReopenReason {
     Decode,
     Hold,
     Authority,
+    /// The client's audio output route changed and its canonical audio claim
+    /// no longer matches the incumbent's. Not a failure: the successor carries
+    /// the new claim, keeps position and track, and the incumbent retires only
+    /// after it starts. Staleness is fenced by the predecessor CAS every
+    /// activation and every prepared commit already performs.
+    Route,
 }
 
 impl ReopenReason {
@@ -1143,6 +1152,7 @@ impl ReopenReason {
             Self::Decode => "decode",
             Self::Hold => "hold",
             Self::Authority => "authority",
+            Self::Route => "route",
         }
     }
 }
@@ -1270,6 +1280,21 @@ impl SessionRequest {
         self.audio_delivery = audio;
         if matches!(kind, SessionKind::Transcode { .. }) {
             self.discard_muxed_audio();
+        }
+    }
+
+    /// The presentation this session actually delivers.
+    ///
+    /// A VOD request whose prerequisite was refused falls back to the rolling
+    /// engine and keeps `presentation = Vod`; `seal_rolling_delivery` marks it
+    /// with its `rolling_hls_layout`. Anything that must keep a session on the
+    /// engine it is playing from (a prepared successor, a takeover) reads the
+    /// delivery here, where a sealed layout is rolling, not the request.
+    pub(crate) fn delivery_presentation(&self) -> Presentation {
+        if self.rolling_hls_layout.is_some() {
+            Presentation::Live
+        } else {
+            self.presentation
         }
     }
 
@@ -1803,6 +1828,7 @@ fn pending_fel_qualification_heap_bytes(pending: &super::PendingFelQualification
         source_mtime: _,
         envelope: _,
         output: _,
+        recipe_version: _,
     } = request;
     source_object_version
         .capacity()
@@ -2678,5 +2704,24 @@ mod requested_heap_tests {
             playback_id: String::with_capacity(40),
         };
         assert_eq!(viewer.requested_heap_bytes(), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod reopen_reason_tests {
+    use super::ReopenReason;
+
+    /// A route change is its own typed reopen on the wire, spelled the way
+    /// clients send it, and unknown causes are still refused.
+    #[test]
+    fn a_route_reopen_is_a_closed_typed_cause() {
+        let route: ReopenReason = serde_json::from_str("\"route\"").expect("route is a cause");
+        assert_eq!(route, ReopenReason::Route);
+        assert_eq!(route.as_str(), "route");
+        assert_eq!(
+            serde_json::to_string(&route).expect("serialize"),
+            "\"route\""
+        );
+        assert!(serde_json::from_str::<ReopenReason>("\"hdmi\"").is_err());
     }
 }

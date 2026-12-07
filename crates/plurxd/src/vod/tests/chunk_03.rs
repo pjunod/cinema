@@ -417,6 +417,7 @@ async fn resolved_vod_owner_cannot_commit_after_tombstone_or_reattachment() {
             rendition: Some(Arc::clone(&rendition)),
             retained_output: None,
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: "play-a".into(),
             user_name: "paul".into(),
@@ -483,6 +484,7 @@ async fn resolved_vod_owner_cannot_commit_after_tombstone_or_reattachment() {
             passive_grant: None,
             rendition: Some(rendition),
             rendition_key: replacement_key,
+            client: None,
             retained_output: None,
             file: replacement_file,
             playback_id: "play-b".into(),
@@ -5481,6 +5483,7 @@ async fn materialize_watchdog_spans_http_retries_and_fails_typed() {
             passive_grant: None,
             rendition: Some(rendition),
             rendition_key,
+            client: None,
             retained_output: None,
             file,
             playback_id: "play-a".into(),
@@ -5779,6 +5782,7 @@ fn silent_copy_plan_ends_at_indexed_video_despite_later_container_end() {
 
     recipe.audio_index = Some(0);
     recipe.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+        source_index: None,
         action: plurx_core::playback::audio::AudioAction::None,
         downmix: None,
         reason: "silent copy fixture".into(),

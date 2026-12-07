@@ -211,10 +211,10 @@ fn observe_copy_pictures(
             && first.time_base_den != 0
             && observations.len() >= 2
             && observations.len() == video.sample_count()
-            && observations.windows(2).enumerate().all(|(index, pair)| {
+            && observations.windows(2).all(|pair| {
                 pair[0].dts < pair[1].dts
                     || (pair[0].dts == pair[1].dts
-                        && (anchor == ClockAnchor::Presentation || (require_cra && index == 0)))
+                        && (anchor == ClockAnchor::Presentation || require_cra))
             })
     }) else {
         return Err(unsupported("copy picture clock has an incomplete fragment"));
@@ -272,6 +272,14 @@ fn observe_copy_pictures(
                         trailing_picture = true;
                     }
                     _ => return Err(unsupported("copy CRA has unsupported leading pictures")),
+                }
+                // The demuxer may report equal DTS within the CRA/RASL
+                // opening or at the first trailing picture. The stored
+                // samples still have to prove the same composition offsets
+                // and one steady translation below.
+                if index > opening.rasl_pictures + 1 && observed.dts == observations[index - 1].dts
+                {
+                    return Err(unsupported("copy CRA has tied trailing decode timestamps"));
                 }
             }
         }
@@ -426,7 +434,7 @@ impl CopiedPictureClock {
             .next()
             .filter(|sample| sample.duration != 0 && sample.size != 0 && sample.cto == 0)
             .ok_or_else(|| unsupported("copy CRA Resume has no audio opening sample"))?;
-        // A freshly encoded AAC frame may include encoder priming. Require
+        // A freshly encoded audio frame may include encoder priming. Require
         // coverage after the first access unit even if the track was copied.
         let first_usable = i128::from(audio_samples.base_decode_time) + i128::from(first.duration);
         let after_last = samples
@@ -1128,11 +1136,71 @@ mod tests {
         changed[1].checksum[0] ^= 1;
         assert!(observe(&changed).is_err());
         let mut late_tie = clock.clone();
-        late_tie[2].dts = late_tie[1].dts;
+        let late = opening.rasl_pictures + 2;
+        late_tie[late].dts = late_tie[late - 1].dts;
         assert!(observe(&late_tie).is_err());
         let mut wrong_pts = clock;
         wrong_pts[1].pts = wrong_pts[0].pts;
         assert!(observe(&wrong_pts).is_err());
+    }
+
+    #[test]
+    fn native_resume_admits_a_tied_first_trailing_dts_after_two_rasl_pictures() {
+        use crate::segplan::packet_clock::SourcePictureObservation;
+
+        let track = video(1, 16_000);
+        let types = [21, 8, 9, 1, 1];
+        let payload = types.map(|kind| [0, 0, 0, 3, kind << 1, 1, 0x80]);
+        let slices = payload.each_ref().map(|nal| &nal[..]);
+        let plan = Plan {
+            track_id: track.id,
+            base_decode_time: 1_000,
+            samples: [40, 40, 1, 40, 40]
+                .into_iter()
+                .zip([125, 0, 0, 125, 125])
+                .enumerate()
+                .map(|(index, (duration, cto))| Sample {
+                    duration,
+                    size: 7,
+                    size_at: None,
+                    flags: if index == 0 { 0x0200_0000 } else { 0x0101_0000 },
+                    cto,
+                })
+                .collect(),
+            slices: Vec::new(),
+        };
+        let fragment = write_single_track_fragment(plan, &track, 1, &slices).expect("CRA");
+        let init = super::super::Init {
+            bytes: Vec::new(),
+            tracks: vec![track],
+        };
+        let mut witness: Vec<_> = [1_000, 1_040, 1_080, 1_080, 1_121]
+            .into_iter()
+            .zip([1_125, 1_040, 1_080, 1_206, 1_246])
+            .zip(slices)
+            .enumerate()
+            .map(|(index, ((dts, pts), bytes))| {
+                let (_, checksum, size) =
+                    super::super::hevc_cbs_base_layer_vcl_picture(bytes).expect("coded picture");
+                SourcePictureObservation {
+                    sequence: index as u64,
+                    dts,
+                    pts,
+                    duration: 40,
+                    size: size as u64,
+                    checksum,
+                    flags: 0,
+                    side_data_count: 0,
+                    time_base_num: 1,
+                    time_base_den: 16_000,
+                }
+            })
+            .collect();
+        let proved = observe_native_resume_copy_picture_clock(&fragment, &init, &witness)
+            .expect("the one-tick decode difference belongs to the CRA opening");
+        assert_eq!(proved.cra_opening().expect("CRA opening").rasl_pictures, 2);
+        witness[4].dts = witness[3].dts;
+        assert!(observe_native_resume_copy_picture_clock(&fragment, &init, &witness).is_err());
     }
 
     /// Every copied sample maps back to the source picture FFmpeg reported

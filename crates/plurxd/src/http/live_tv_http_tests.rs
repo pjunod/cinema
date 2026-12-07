@@ -56,6 +56,7 @@ async fn saved_disabled_live_tv_refuses_public_reads_and_starts_without_creating
             Path("7.1".into()),
             AuthUser(user.clone()),
             State(state.clone()),
+            axum::http::HeaderMap::new(),
             None,
         )
         .await,
@@ -139,6 +140,7 @@ async fn malformed_recovery_ids_are_rejected_before_any_owner_or_resource_lookup
             Path("7.1".into()),
             AuthUser(user),
             State(state.clone()),
+            axum::http::HeaderMap::new(),
             Some(Json(PublicLiveTvStart {
                 playback: None,
                 request_id: Some("../bad".into()),

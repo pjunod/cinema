@@ -72,7 +72,7 @@ fn document(wait: &PendingFelQualification, admitted: bool) -> String {
     // Synthetic decision data tests scheduling only, never production measurement.
     verdict.admitted = admitted;
     serde_json::json!({q::VARIANTS_KEY: {wait.request.identity.clone():
-        q::FelRecipeVerdict { request: wait.request.clone(), verdict }}})
+        q::FelRecipeVerdict { request: wait.request.clone(), verdict, encoder: None }}})
     .to_string()
 }
 
@@ -232,6 +232,39 @@ fn refreshed_auto_candidate_identity_is_not_a_new_user_quality_choice() {
         candidate_id: None,
     };
     assert!(!same_accepted_selection(&before, &after, 1080));
+}
+
+/// A run resumed from a completed qualification that is displaced (a held
+/// slot, a store that did not answer) waits for the next exchange with its
+/// qualified request, instead of ending as the terminal "until replacement"
+/// skip its report describes.
+#[test]
+fn a_displaced_qualified_run_waits_again_with_its_qualified_request() {
+    let (_, session, generation) = awaiting(66);
+    let check = Check::take(&session, &generation, &selection(), true).expect("accepted control");
+    let mut request = super::super::tests::ordinary_request("qualified-retry");
+    request.candidate_context = Some(Box::new(
+        crate::transcode::continuous_test_candidate_context(
+            plurx_core::playback::candidate::CandidateId::for_recipe_digest([9; 32]),
+            [9; 32],
+            1080,
+        ),
+    ));
+    let (intent, run) = check.ready(request, 18).expect("resumed continuation");
+    assert!(intent
+        .request
+        .candidate_context
+        .as_ref()
+        .is_some_and(|context| context.required_fel_qualification.is_some()));
+    for displaced in [super::super::SLOT_HELD, super::super::STORE_UNAVAILABLE] {
+        assert!(run.displaced(displaced), "{displaced}");
+    }
+    run.wait_again(intent);
+    drop(run);
+    drop(check);
+    assert!(is_waiting(&session), "the qualified run waits again");
+    assert!(processing_skip(&session, &generation).is_none());
+    cancel_for_session(&session);
 }
 
 #[test]

@@ -100,6 +100,15 @@ function qualityCancellationSources(){
     .map(shippedSource).join("\n");
 }
 
+// Every control exchange reads the session's processing reports before it
+// settles waiters, and a stop forgets them. A harness that ships the reporter
+// wiring without these parsers throws inside `onExchange`, where the Reporter
+// swallows it and no ask is ever answered by its exchange.
+function controlExchangeReportSources(){
+  return ["clearEffectiveProcessing","effectiveHdrProcessing","processingSkipFromWire"]
+    .map(shippedSource).join("\n");
+}
+
 // The playback surface presenter is the subject of `web-policy.test.js`, which
 // runs the shipped reducer and the shipped render against every fixture case.
 // In THIS file it is a seam: these harnesses slice owner code that raises typed
@@ -231,10 +240,15 @@ function fullOpenHarness() {
     shippedSource("wireHlsObservers"),shippedSource("onHlsError"),
     shippedSource("attachNativeHls"),
     // The directed-change owner, shipped. Neither of these harnesses has a
-    // control reporter, so `awaitPreparedOffer` answers "timed_out" at once
-    // and the owner takes its one reopen -- which is what every menu case
-    // here has always been about. The offer itself is driven for real in
-    // the directed-change section further down.
+    // control reporter, so `awaitPreparedOffer` answers "timed_out" at once.
+    // An Auto or not-yet-started change takes its one reopen; a manual change
+    // over an attached incumbent retains it, and `qualityMenuPick` then applies
+    // the saved preference with restart -- a reopen either way, which is what
+    // every menu case here has always been about. The retain branch reads
+    // `preparedState`; without it the ReferenceError was swallowed by
+    // `setQuality` and no reopen was ever issued. The offer itself is driven
+    // for real in the directed-change section further down.
+    shippedSource("preparedState"),
     shippedConst("PREPARED_OFFER_BOUND_MS"),
     shippedConst("PREPARED_OFFER_CADENCE_MS"),
     shippedSource("preparedOfferSuperseded"),
@@ -1322,6 +1336,11 @@ async function main() {
       // A declined optional manual target retains the incumbent first; the
       // retained branch reads the staged-successor slot before Apply.
       shippedSource("preparedState"),
+      // A soundtrack change asks through the same directed owner when the
+      // incumbent can keep playing; these cases still reach its reopen.
+      shippedConst("PREPARED_HANDOFF_KEY"),
+      shippedSource("preparedHandoffEnabled"),shippedSource("preparedHandoffOffered"),
+      shippedSource("directedChangeIncumbentReady"),
       shippedSource("setQuality"),shippedSource("setSync"),
       shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),shippedSource("switchAudio"),shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"),
       // A directed change settles a promise chain rather than reopening
@@ -1369,11 +1388,12 @@ async function main() {
   }
   {
     const h=replacementHarness();
-    const p={fileId:'7',method:'remux',source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
+    const p={fileId:'7',method:'remux',started:true,source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
       controlHasFrameCallbacks:true};h.attach(p);h.beginPlaybackControlSeek(p,90);
     h.rejectWith({code:'vod_index_pending'});
     assert.equal(await h.startCopyHls(h.video,90,()=>true),true);
     assert.equal(p.copyHls,false);
+    assert.equal(p.started,false,'progressive fallback owns a fresh startup');
     assert.equal(p.controlSeek.executed,true,'progressive index fallback must execute the same destination');
   }
   const fullPlayer=()=>({fileId:'7',title:'Film',offset:0,started:true,method:'direct_play',
@@ -1411,6 +1431,7 @@ async function main() {
     assert.equal(p.controlSeek.targetMs,120_000);
     assert.equal(p.controlSeek.executed,true);
     assert.equal(h.media.filter(x=>x.attached).length,1);
+    if(first==='copy-audio')assert.equal(p.started,false,'rolling copy audio owns a fresh startup');
     if(first==='auto-rung'){
       assert.equal(p.abr.switching,false);
       assert.deepEqual(p.abr.switches,[{from:720,to:360,reason:'supply',pos:120,id:'current'}]);
@@ -1476,7 +1497,11 @@ async function main() {
     const h=new PlaybackContextFunction("native",[
       surfaceSeam(),
       "let PLAYER={offset:0,wantsPlayback:true,controlSeekSequence:1}; const instances=[],metadata=[];",
-      "const video={paused:false,currentTime:10,playCount:0,pause(){this.paused=true;},play(){this.paused=false;this.playCount++;return Promise.resolve();},addEventListener(e,f){metadata.push(f);},removeEventListener(){}};",
+      "const video={paused:false,currentTime:10,playCount:0,pause(){this.paused=true;},play(){this.paused=false;this.playCount++;return Promise.resolve();},readyState:0,src:'',get currentSrc(){return this.src;},getAttribute(name){return name==='src'?this.src:null;},addEventListener(e,f){if(e==='loadedmetadata')metadata.push(f);},removeEventListener(){}};",
+      // Native readiness resolves its source against the page and assigns it
+      // only after the playlists are usable; loadedmetadata then needs that
+      // source current and metadata loaded, as a real element reports it.
+      "const location={href:'http://plurx.test/'};",
       "const document={getElementById:()=>video}; const window={Hls:true}; const TOKEN=null;",
       "class Hls{static Events={MANIFEST_PARSED:'manifest',ERROR:'error',LEVEL_LOADED:'level',BUFFER_FLUSHING:'flush',FRAG_CHANGED:'frag',BUFFER_APPENDED:'append'}; static isSupported(){return true;} constructor(){this.events={};instances.push(this);} on(e,f){this.events[e]=f;} loadSource(){} attachMedia(){} destroy(){}}",
       "const PlaybackPolicy={bandwidthSeedBps:()=>null,HLS_STARTUP:{cold_deadline_ms:40000,manifest_load_policy:{default:{}}}}; function preferNativeHls(){return native;} function bufferTargets(){return {fwd:20,back:10};} function vodClientContract(){return {};}",
@@ -1508,6 +1533,7 @@ async function main() {
       qualityResourceTimingSources(),shippedSource("hlsStartupEpisode"),shippedSource("constructHls"),
       shippedSource("wireHlsObservers"),shippedSource("onHlsError"),
       shippedSource("attachNativeHls"),shippedSource("hlsStartupCurrent"),
+      shippedSource("nativeHlsSourceOwner"),shippedSource("observeNativeAudio"),
       shippedSource("nativeHlsCurrent"),shippedSource("armNativeHlsDeadline"),shippedSource("armNativeHlsReadiness"),
       shippedSource("nativeHlsRecoverAuthority"),shippedSource("recoverServingFencedAttachment"),
       shippedSource("nativeHlsAuthenticationRefused"),shippedSource("runNativeHlsReadiness"),
@@ -1519,6 +1545,9 @@ async function main() {
     h.p.controlSeekSequence=2;
     h.p.controlSeek={sequence:2,targetMs:90_000,executed:true};
     if(native){
+      assert.equal(h.metadata.length,1,'native readiness assigned its source and armed one metadata listener');
+      assert.equal(h.video.src,'/session/index.m3u8');
+      h.video.readyState=1;
       h.metadata[0]();
       assert.equal(h.video.currentTime,90,'late native metadata retains the newest seek, not its original start');
     }else{
@@ -1546,6 +1575,12 @@ async function main() {
   {
     const h=fullOpenHarness(),p=fullPlayer();p.method='transcode';h.attach(p);h.attachHls();
     const incumbent=h.hlsInstances[0],opening=h.switchAudio(1);
+    // A soundtrack this stream cannot switch in place is first a directed
+    // change, and the incumbent keeps owning its media while that ask is
+    // open. With no control reporter here the ask times out at once and takes
+    // its reopen; that reopen owns the pending partial recipe fenced below.
+    await flushDeep();
+    assert.ok(p.pendingMediaChange,'the directed audio change fell back to its reopen');
     const painted=h.surface().length,stopped=h.stops();
     for(const event of ['flush','frag','level','loaded','append'])assert.doesNotThrow(
       ()=>incumbent.events[event](null,{details:{targetduration:2},frag:{duration:2,stats:{total:4096,loading:{start:0,end:1}}}}),
@@ -1919,7 +1954,9 @@ async function main() {
     const h=new PlaybackContextFunction([
       "let PLAYER={method:'transcode',started:true,sessionId:'A',mediaAttachment:{},abr:{switching:false}},resolve,reject;const health={recent_speed:2},SERVER={playback_auto_abr:true};let updated=0;",
       "const document={getElementById:()=>({paused:false})};function api(){return new Promise((yes,no)=>{resolve=yes;reject=no;});}function updateStats(){updated++;}function qualityForce(){return 'auto';}",
-      shippedSource('hasPendingPlaybackOpen'),shippedSource('playbackOwnsAttachedMedia'),shippedSource('pollSessionHealth'),shippedSource('autoControllerTick'),
+      // The health poll records a diagnostics sample first; the shipped
+      // recorder declines here because no diagnostics session owns the media.
+      shippedSource('hasPendingPlaybackOpen'),shippedSource('playbackOwnsAttachedMedia'),shippedSource('observeDiagnosticPlayback'),shippedSource('pollSessionHealth'),shippedSource('autoControllerTick'),
       "return {start:autoControllerTick,replace(){PLAYER.sessionId='B';PLAYER.mediaAttachment={};PLAYER.health=health;},finish(ok){if(ok)resolve({recent_speed:0});else reject(Error('old session gone'));},result:()=>({same:PLAYER.health===health,updated,final:health.final})};",
     ].join('\n'))();
     const poll=h.start();h.replace();h.finish(outcome==='success');await poll;
@@ -1973,7 +2010,10 @@ async function main() {
     resolveDecision(h.decisions[0]);await flush();await flush();
     h.current().controlSeek={sequence:2,targetMs:90_000,executed:true};
     h.video.onloadedmetadata();
-    assert.equal(h.video.currentTime,90,'late direct metadata cannot restore an older quality-change position');
+    // This fixture's verdict lists two soundtracks, so `initialRoute` binds it
+    // through a progressive remux opened at the quality change's position:
+    // the element clock is relative to that session's offset.
+    assert.equal(h.current().offset+h.video.currentTime,90,'late direct metadata cannot restore an older quality-change position');
   }
   {
     const h=fullOpenHarness(),p=fullPlayer();h.attach(p);p.wantsPlayback=false;h.video.paused=true;h.setOpen(false);
@@ -2466,7 +2506,7 @@ async function main() {
     ["a non-UUID action_id", { action_id: "not-a-uuid" }],
     ["a truncated action_id", { action_id: "3333-4333-8333-333333333333" }],
     ["an empty session_id", { session_id: "" }],
-    ["a negative media_origin_ms", { media_origin_ms: -1 }],
+    ["a media_origin_ms past the signed bound", { media_origin_ms: -(366 * 24 * 60 * 60 * 1_000) - 1 }],
     ["a fractional media_origin_ms", { media_origin_ms: 1.5 }],
     ["a codec name in `codec`", {
       effective_selection: { ...PREPARE_FIXTURE.effective_selection, codec: "hevc" } }],
@@ -2488,6 +2528,10 @@ async function main() {
     delivered_dolby_vision_profile:8,
     effective_selection:{...PREPARE_FIXTURE.effective_selection,dynamic_range:"dolby_vision"}}),true);
   assert.equal(control.validPreparation({...PREPARE_FIXTURE,delivered_dolby_vision_profile:null}),true);
+  // A successor's origin is signed (1ef67c7de, matched by the server and the
+  // native clients): a live successor can start before the session's zero.
+  assert.equal(control.validPreparation({...PREPARE_FIXTURE,media_origin_ms:-1}),true,
+    'a negative media_origin_ms within the bound is a valid successor origin');
   // …and a key this build has never heard of is tolerated: `ControlAction`
   // carries no `deny_unknown_fields`, so a later server may add one.
   assert.equal(control.validPreparation(
@@ -2555,8 +2599,11 @@ async function main() {
     "committed without committed_media_origin_ms is a 400 — the field the state "
       + "machine does not make obvious");
   assert.equal(control.validAcknowledgement(commit({ first_frame_unix_ms: 0 }), "active"), false);
+  // Signed like the offer's origin; the server's range is symmetric too.
   assert.equal(control.validAcknowledgement(
-    commit({ committed_media_origin_ms: -1 }), "active"), false);
+    commit({ committed_media_origin_ms: -1 }), "active"), true);
+  assert.equal(control.validAcknowledgement(
+    commit({ committed_media_origin_ms: -(366 * 24 * 60 * 60 * 1_000) - 1 }), "active"), false);
   assert.equal(control.validAcknowledgement(
     commit({ committed_media_origin_ms: 0 }), "active"), true,
     "an origin of zero is a value, not an omission");
@@ -2827,6 +2874,7 @@ async function main() {
         shippedSource("settlePlaybackControlWaiters"),
         shippedSource("clearPlaybackControlWaiters"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
+        controlExchangeReportSources(),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
         shippedSource("persistentWaitEvidence"),
@@ -3854,6 +3902,7 @@ async function main() {
         shippedSource("askPlaybackControl"),
         shippedSource("settlePlaybackControlWaiters"),
         shippedSource("clearPlaybackControlWaiters"),
+        controlExchangeReportSources(),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
         // The control send attaches the Auto link receipt; the ended-stream
@@ -4369,7 +4418,8 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
-        shippedSource("preparedFramesMeet"), shippedSource("exposePreparedReplacementAtFrame"),
+        shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
+        shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
         shippedSource("exposePreparedReplacement"),
         // D1: the seam's outcome, reported (beacon only).
@@ -4441,6 +4491,8 @@ async function main() {
         shippedSource("releaseAutoFallback"),
         shippedSource("setQuality"),
         shippedSource("switchAutoRung"),
+        "function langName(){return null;}",
+        shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("switchAudio"),
         "return {set(p){PLAYER=p;return p;},current:()=>PLAYER,",
         " handle(action){return handlePreparedReplacementAction(PLAYER,action);},",
         " abandon(state,reason){return abandonPreparedReplacement(PLAYER,state,reason);},",
@@ -4463,6 +4515,7 @@ async function main() {
         "     handlePreparedReplacementAction(PLAYER,response.action);",
         " },",
         " ask(reason,fallback){return requestQualityChange(PLAYER,reason,fallback);},",
+        " audio(idx){return switchAudio(idx);},",
         " fallback(why){return fallBackDirectedChange(PLAYER,PLAYER.directedChange,why||'failed');},",
         // `setQuality` fires the owner and returns; the owner settles a promise
         // chain of its own. The harness hands back a form the cases can await.
@@ -4628,7 +4681,41 @@ async function main() {
     const preparedPlayer=overrides=>({offset:0,vod:true,hls:null,prepared:null,priorKbps:0,
       controlAcknowledgement:null,pendingMediaChange:null,wantsPlayback:true,...overrides});
     const prepareAction=()=>({...PREPARE_FIXTURE});
+    // A soundtrack the attachment cannot switch in place (a rolling copy
+    // exposes one audio rendition) is a new recipe: it is asked as a directed
+    // change, so the incumbent plays on while the successor is prepared.
+    const audioSwitch=async(answer)=>{
+      const h=preparedHarness();
+      const p=h.set(preparedPlayer({fileId:"7",title:"Film",knownDur:3_600_000,meta:null,started:true,
+        controlIntentGeneration:3,hls:{bandwidthEstimate:1,destroy(){}},
+        audio:[{index:0},{index:1}],curAudio:0}));
+      h.live.readyState=4;h.live.paused=false;
+      p.controlReporter={sequence:4,stopped:false,notify(){},
+        bootstrap:{generation:"11111111-1111-4111-8111-111111111111",control_epoch:7}};
+      const pending=h.audio(1);
+      await flushDeep();
+      assert.equal(p.directedChange?.reason,"audio","the switch is one directed change");
+      assert.equal(h.selection().audio_track,1,"the published selection names the chosen soundtrack");
+      assert.equal(h.waiters().length,1,"the ask waits on the server's preparation answer");
+      const request={sequence:5,generation:"11111111-1111-4111-8111-111111111111",control_epoch:7};
+      h.exchange(request,answer);
+      const confirm=[...h.timers.entries()].find(([,timer])=>timer.ms===0);
+      if(confirm)h.fire(confirm[0]);
+      await Promise.race([pending,new Promise(resolve=>setTimeout(resolve,20))]);
+      return {h,p};
+    };
     return Promise.all([
+    test("a soundtrack that cannot switch in place is carried by the prepared successor without a reopen",async()=>{
+      const {h,p}=await audioSwitch({action:prepareAction()});
+      assert.equal(p.prepared?.actionId,PREPARE_ACTION_ID);
+      assert.equal(h.mediaChanges.length,0,"a prepared successor carries the soundtrack without a reopen");
+    }),
+    test("a declined soundtrack change takes its one reopen",async()=>{
+      const {h,p}=await audioSwitch({action:{type:"none"},delivery:{preparation:"none"}});
+      assert.equal(h.mediaChanges.length,1,"the declined change reopens once");
+      assert.equal(h.mediaChanges[0].reason,"audio");
+      assert.equal(p.curAudio,1);
+    }),
     test("prepared HLS subtitle reattachment preserves the automatic candidate through commit",async()=>{
       const h=preparedHarness(),requested="encode-480",previous="encode-720";
       const p=h.set(preparedPlayer({fileId:7,sessionId:"predecessor",hls:{destroy(){}},
@@ -4636,7 +4723,9 @@ async function main() {
         qualityProtocol:"route-v1",qualityCandidateId:previous,curSub:1,burnedSub:null,aoffset:0,
         subs:[{index:1,native:true,codec:"subrip"}],
         qualityCandidates:[{id:requested,route:"encode",target_height:480,grade:"sdr"}],
-        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0])},
+        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0]),
+          qualityPressureTransfer:{bps:1400000,mediaBps:4000000},
+          candidateState:{previousRunwayMs:8000,mildSamples:2,lastCliffMs:17}},
         directedChange:{intentGeneration:0,tappedAt:0,settled:false,
           autoMove:{from:720,to:480,candidateId:requested,previousCandidateId:previous}}}));
       const selection=h.selection(),intent=h.intent(),change=p.directedChange,attachment=p.mediaAttachment;
@@ -4652,8 +4741,15 @@ async function main() {
       assert.deepEqual(h.intent(),intent,"reattachment preserves the media-intent recipe revision");
       assert.equal(staged.subtitleTrack,0,"the selected native subtitle is attached to the new HLS instance");
       assert.equal(p.mediaAttachment,attachment);
+      assert.equal(p.abr.qualityPressureTransfer,null,"exposure cannot carry the incumbent's link demand");
+      assert.equal(p.abr.candidateState.previousRunwayMs,null,"the successor samples its own starting runway");
+      assert.equal(p.abr.candidateState.mildSamples,0);
+      assert.equal(p.abr.candidateState.lastCliffMs,17,"the viewer still remembers the measured cliff");
       h.spare.frameCallback(0,{mediaTime:4/30,presentedFrames:5});
       assert.equal(change.outcome,"committed");
+      assert.equal(p.deliveredSelection?.sessionId,p.sessionId,"the commit records what the new session delivers");
+      assert.equal(p.deliveredSelection?.selection?.candidate_id,requested,
+        "the committed offer, not the replaced session's last control answer");
       assert.deepEqual(h.selection(),selection,"the committed acknowledgement carries the same requested recipe");
       assert.deepEqual(h.intent(),intent,"the commit retains the offer's exact media intent");
       assert.equal(p.abr.requestedCandidateId,requested);
@@ -4758,6 +4854,52 @@ async function main() {
     assert.equal(p.hls, h.instances[0], "the successor becomes authoritative after both frame proofs");
   }
 
+  await test("prepared MSE corrects stable decoded lag before exposing fresh frames",()=>{
+    const setup=()=>{
+      const h=preparedHarness();
+      h.live.currentTime=20;
+      h.live.ranges=[[18,29]];
+      const incumbent={destroy(){}};
+      const p=h.set(preparedPlayer({hls:incumbent}));
+      h.handle(prepareAction());
+      const spare=h.spare;
+      spare.frameCallback();
+      h.instances[0].events.manifest();
+      spare.currentTime=20;
+      spare.ranges=[[19,30]];
+      h.instances[0].events.append();
+      h.live.paused=false;
+
+      const present=(node,tick,filmTick)=>node.frameCallback(tick*1000/30,{
+        mediaTime:20+filmTick/30,expectedDisplayTime:tick*1000/30,presentedFrames:tick+1,
+      });
+      for(let tick=0;tick<=3;tick++) present(spare,tick,tick-2);
+      present(h.live,3,3);
+      assert.equal(spare.playbackRate,1,"one frame pair does not justify a rate correction");
+      present(spare,4,2);
+      assert.equal(spare.playbackRate,1.5);
+      assert.equal(h.live.playbackRate,1,"the incumbent plays at the viewer's rate");
+      assert.equal(spare.currentTime,20,"rate correction keeps the decoded buffer");
+      assert.equal(p.hls,incumbent,"the correction itself cannot commit");
+      assert.equal(spare.id,"video-prepared");
+      return {h,p,incumbent,spare,present};
+    };
+    const {h,p,incumbent,spare,present}=setup();
+    present(spare,5,5);
+    present(h.live,5,5);
+    assert.equal(spare.playbackRate,1,"both frame clocks must return to the same rate");
+    assert.equal(p.hls,incumbent,"frames from the accelerated period are ineligible");
+    for(let tick=6;tick<=9;tick++) present(spare,tick,tick);
+    assert.equal(p.hls,incumbent,"successor frames alone cannot commit");
+    present(h.live,9,9);
+    assert.equal(p.hls,h.instances[0],"fresh aligned frames authorize the handoff");
+
+    const abandoned=setup();
+    abandoned.h.abandon("aborted","fixture canceled during rate correction");
+    assert.equal(abandoned.spare.playbackRate,1,"an abandoned spare can be reused at the original rate");
+    assert.equal(abandoned.p.hls,abandoned.incumbent,"cancellation preserves the incumbent");
+  });
+
   // Preparing a second HLS pipeline temporarily gives it the shaped link.
   // Every abort and the bounded pause must restore incumbent loading.
   {
@@ -4788,13 +4930,22 @@ async function main() {
   // §4 — the alignment functions, as pure functions, with no player at all.
   {
     const h = preparedHarness();
-    assert.equal(h.origin({ vod: true, media_origin_ms: 900_000, start_seconds: 60 }), 0,
+    assert.equal(h.origin({ vod: true, start_seconds: 60 }), 0,
       "a VOD playlist is the whole title, so its zero is the source's zero");
+    assert.equal(h.origin({ vod: true, media_origin_ms: 0, start_seconds: 60 }), 0);
+    // A VOD descriptor that names a nonzero origin is a completed shared range,
+    // not the whole title (Android's `sharedFilmLocalVod`, 1ef67c7de).
+    assert.equal(h.origin({ vod: true, media_origin_ms: 900_000, start_seconds: 60 }), 900_000,
+      "an explicit nonzero origin on a ranged VOD descriptor is that range's zero");
     assert.equal(h.origin({ vod: false, media_origin_ms: 900_000, start_seconds: 60 }), 900_000,
       "media_origin_ms is the server saying where this session's zero lands");
     assert.equal(h.origin({ vod: false, start_seconds: 60 }), 60_000,
       "start_seconds is the older field that says the same thing");
-    assert.equal(h.origin({ vod: false, media_origin_ms: -5 }), 0, "an origin is never negative");
+    // Origins are signed on the wire (validPreparation, the server, both
+    // native clients): a live successor's zero may precede the source's.
+    assert.equal(h.origin({ vod: false, media_origin_ms: -5 }), -5, "an explicit origin is kept as signed");
+    assert.equal(h.origin({ vod: false, media_origin_ms: 1.5, start_seconds: 60 }), 60_000,
+      "a non-integer origin is not an origin; the older field answers");
     assert.equal(h.origin(null), 0);
     assert.equal(h.film(10_000, 900_000, false), 910_000, "film time is origin plus local time");
     assert.equal(h.film(10_000, 900_000, true), 10_000, "a VOD session's local time IS film time");
@@ -4829,7 +4980,7 @@ async function main() {
   // incumbent is not touched. `attachHls` opens by DESTROYING the incumbent
   // (index.html's teardown-first rule), which is why this path exists beside it
   // rather than through it.
-  {
+  await test("a prepared handoff takes the picture at the viewer's 1.5x rate and intent", async () => {
     const h = preparedHarness();
     const incumbent = { bandwidthEstimate: 5_000_000, destroyed: false, destroy() { this.destroyed = true; } };
     const predecessorHealth = { id: "incumbent", server_ready_seconds: 12 };
@@ -4931,7 +5082,7 @@ async function main() {
     h.fireAll();
     assert.equal(h.adopted.filter(([kind]) => kind === "render").length, paintsBeforeDrain + 1,
       "direct retirement still refreshes attached delivery badges later");
-  }
+  });
 
   // A pause while both decoders are proving frames leaves the original
   // picture authoritative; the preparation cannot turn playback back on.
@@ -5137,7 +5288,10 @@ async function main() {
     assert.equal(h.instances.length, 0, "native HLS needs no second hls.js instance");
     assert.equal(h.spare.src, PREPARE_FIXTURE.playlist_url);
     h.spare.emit("loadedmetadata");
-    assert.equal(h.spare.currentTime, 300, "the native successor is seeked onto film time");
+    // Metadata aims at the incumbent's film second NOW plus the chase lead
+    // (PREPARED_CHASE_LEAD_MS, e5ce185f1): film 900 s + 3 s on a successor
+    // whose zero is film 600 s.
+    assert.equal(h.spare.currentTime, 303, "the native successor is seeked onto film time, ahead by the chase lead");
     assert.equal(latest(h).state, "metadata_ready");
   }
 
@@ -5324,7 +5478,7 @@ async function main() {
     assert.equal(settled.demand, "end",
       "a non-commit settlement closes in the same retryable exchange");
   }
-  {
+  await test("a stopping reporter resends a commit whose response was lost, then its end", async () => {
     // A commit cannot share end, and a stopping reporter cannot rely on its
     // ordinary cadence (the server may set that to a minute). A lost first
     // response retries the exact active commit, then an accepted response
@@ -5392,7 +5546,7 @@ async function main() {
       "a missing terminal response retries the exact end request too");
     assert.deepEqual(h.sent.slice(before).map((request) => request.demand),
       ["active", "active", "end", "end"], "commit retry completes before terminal demand");
-  }
+  });
   {
     // Stopping can race an ordinary exchange that was already in flight. Its
     // response must not stop the reporter and drop the queued settlement; it
@@ -5509,24 +5663,22 @@ async function main() {
   // ---- what the commit owes, and what it must not break -------------------
   {
     // A commit carries the origin it was OFFERED, verbatim. The server drops a
-    // commit naming a different one — silently — and a VOD successor is the
-    // case where the two numbers differ: it aligns against zero, because a VOD
-    // playlist is the whole immutable title, while the offer still names the
-    // resume position.
+    // commit naming a different one — silently. The offer owns its explicit
+    // origin even over a VOD incumbent: it carries no whole-title proof, so
+    // the successor never inherits the predecessor's VOD timeline (1ef67c7de).
     const h = preparedHarness();
     const p = h.set(preparedPlayer({ vod: true, offset: 0,
       hls: { bandwidthEstimate: 1, destroy() {} } }));
     h.live.currentTime = 900;
     const state = h.handle(prepareAction({ media_origin_ms: PREPARE_ORIGIN_MS }));
-    assert.equal(state.mediaOriginMs, 0,
-      "a VOD successor's own zero is the source's zero — adding the resume "
-        + "position would seek it twice");
+    assert.equal(state.mediaOriginMs, PREPARE_ORIGIN_MS,
+      "a successor's zero is its offer's origin, not the VOD incumbent's");
     assert.equal(state.offeredOriginMs, PREPARE_ORIGIN_MS);
-    assert.equal(h.instances[0].config.startPosition, 900,
-      "so it is primed at the film position directly");
+    assert.equal(h.instances[0].config.startPosition, 300,
+      "so film 900 s is primed at 300 s on the successor's own timeline");
     h.instances[0].events.manifest();
-    h.spare.currentTime = 900;
-    h.spare.ranges = [[900, 930]];
+    h.spare.currentTime = 300;
+    h.spare.ranges = [[300, 330]];
     h.instances[0].events.append();
     h.provePrepared();
     assert.equal(latest(h).state, "committed");
@@ -5696,7 +5848,12 @@ async function main() {
     h.provePrepared(false);
     assert.ok(p.preparedCommitting, "the staging is still this player's until a frame settles");
     assert.equal(h.timers.size, 1, "…and the watchdog is armed");
+    // Cancelling removes the browser callback; a delivery already queued
+    // behind that cancel is the stale one this case replays below.
+    const staleFrame = h.created[0].frameCallback;
+    assert.equal(typeof staleFrame, "function", "the first-frame proof is armed on the successor");
     h.cancelFrame();
+    assert.equal(h.created[0].frameCallback, undefined, "teardown cancels the browser callback");
     assert.equal(p.preparedCommitting, null);
     assert.equal(h.timers.size, 0, "a teardown disarms it");
     assert.equal(p.hls, incumbent, "cancelling the proof window restores the predecessor");
@@ -5705,7 +5862,7 @@ async function main() {
     h.fireAll();
     assert.equal(latest(h).state, "failed",
       "the cancelled, unproven switch has one honest terminal settlement");
-    h.created[0].frameCallback();
+    staleFrame(0, { mediaTime: 1, presentedFrames: 1 });
     assert.equal(latest(h).state, "failed",
       "a stale frame callback cannot turn the cancelled switch into a commit");
   }
@@ -5783,6 +5940,8 @@ async function main() {
       sequence, stopped: false, notifies: 0,
       bootstrap: { generation: CONTROL_GENERATION, control_epoch: CONTROL_EPOCH },
       notify() { this.notifies += 1; },
+      // An accepted Shared commit retires this reporter for the successor's.
+      stop() { this.stopped = true; },
     };
     h.current().controlReporter = reporter;
     return reporter;
@@ -5801,6 +5960,9 @@ async function main() {
     }, overrides)));
     h.live.readyState = 4;
     h.live.paused = false;
+    // A healthy incumbent: a voluntary trial is abandoned under 10 s of runway
+    // ("incumbent pressure during voluntary trial").
+    h.live.ranges = [[0, 60]];
     return p;
   };
 
@@ -5816,6 +5978,10 @@ async function main() {
   // it: the preparation is built after `settlePlaybackControlWaiters` returns,
   // further down the same `onExchange`, and `fireAll` would also expire the
   // twelve-second bound sitting in front of it.
+  // An ask learns the owner's quality-control support before it arms its
+  // offer waiter (`discoverQualityControl`), one asynchronous turn the menu
+  // and the owner both await. These cases begin once that turn has passed.
+  const askArmed = flushDeep;
   const fireOfferConfirm = (h) => {
     const at = [...h.timers.entries()].find(([, timer]) => timer.ms === 0);
     assert.ok(at, "an offer waiter confirms the build on the next turn");
@@ -5828,7 +5994,7 @@ async function main() {
     const reporter = offerReporter(h, 4);
     // A notify that starts a request must not push our floor past it.
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     const [waiter] = h.waiters();
     assert.equal(waiter.minSequence, 5,
       "the floor is the next NEW request, read before the notify that starts it");
@@ -5852,7 +6018,7 @@ async function main() {
     const p = directedPlayer(h, { mediaAttachment: attachment });
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     assert.equal(p.mediaAttachment, attachment,
       "the reporter must keep owning the media for the whole wait — this guard is "
       + "what dropped every Prepare this client was ever offered");
@@ -5869,7 +6035,7 @@ async function main() {
     const p = directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(5), offerResponse({ delivery: { preparation: "staging" } }));
     assert.equal(h.waiters().length, 1, "staging is progress, not an answer");
     h.exchange(offerRequest(7), offerResponse({ action: prepareAction() }));
@@ -5884,7 +6050,7 @@ async function main() {
     directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), offerResponse({ delivery: { preparation: "none" } }));
     assert.equal(await outcomeOf(pending), "declined");
   }
@@ -5896,7 +6062,7 @@ async function main() {
     directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     for (const delivery of [{}, { subtitle_readiness: "ready" }, undefined]) {
       h.exchange(offerRequest(6), offerResponse(delivery ? { delivery } : {}));
       assert.equal(h.waiters().length, 1,
@@ -5911,7 +6077,7 @@ async function main() {
     directedPlayer(h);
     const reporter = offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(5), offerResponse({ delivery: { preparation: "staging" } }));
     assert.equal(reporter.notifies, 0, "the cadence is a timer, not an immediate storm");
     const cadence = [...h.timers.entries()].find(([, t]) => t.ms === 500);
@@ -5930,7 +6096,7 @@ async function main() {
     directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     const failed = Object.assign(new Error("gone"), { status: 503, code: "unavailable" });
     h.exchange(offerRequest(6), null, failed);
     assert.equal(h.waiters().length, 1, "no answer is not an answer here");
@@ -5945,7 +6111,7 @@ async function main() {
     directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), null,
       Object.assign(new Error("409"), { status: 409, code: "owner_changed" }));
     assert.equal(await outcomeOf(pending), "superseded");
@@ -5958,7 +6124,7 @@ async function main() {
     const p = directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.supersede();                      // a seek, or another menu choice
     assert.equal(await outcomeOf(pending), "superseded");
     assert.equal(h.plays.length, 0, "a superseded ask never earns a reopen of its own");
@@ -5970,7 +6136,7 @@ async function main() {
     directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     const bound = [...h.timers.entries()].find(([, t]) => t.ms > 11_000 && t.ms <= 12_000);
     assert.ok(bound, "the bound is measured from the tap, not from the exchange");
     h.fire(bound[0]);
@@ -5984,7 +6150,7 @@ async function main() {
     const p = directedPlayer(h);
     offerReporter(h);
     const pending = h.ask("manual");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), offerResponse({ action: prepareAction() }), null, false);
     assert.equal(p.prepared, null, "nothing was built");
     h.fireAll();
@@ -6002,7 +6168,7 @@ async function main() {
     const p = directedPlayer(h, { hls: incumbent });
     offerReporter(h);
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     assert.equal(h.plays.length, 0, "the tap itself reopens nothing any more");
     assert.equal(p.controlIntentGeneration, 3,
       "a quality choice is not a seek, and must not retire its own ask");
@@ -6028,7 +6194,7 @@ async function main() {
     offerReporter(h);
     h.live.currentTime = 300;
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), offerResponse({ action: prepareAction() }));
     fireOfferConfirm(h);
     await outcomeOf(pending);
@@ -6055,7 +6221,7 @@ async function main() {
     offerReporter(h);
     h.live.currentTime = 90;
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), offerResponse({ delivery: { preparation: "none" } }));
     await outcomeOf(pending);
     assert.equal(h.plays.length, 0);
@@ -6064,10 +6230,10 @@ async function main() {
     assert.equal(h.plays[0].position, 90_000);
   }
   {
-    // A Shared session: B relays the Source's `none` for every directed
-    // change (no Source successor exists in this phase), so the change
-    // reopens AT ONCE rather than after the offer bound, through the same one
-    // reopen, carrying the bound Shared context the fresh Start is made from.
+    // A Shared session's decline is settled by the first answer at the ask's
+    // sequence, with no bound waited out. Like any manual decline it keeps
+    // the incumbent playing (b7698bf28); Apply with restart is the one reopen,
+    // carrying the bound Shared context the fresh Start is made from.
     const h = preparedHarness();
     const fileContext = Object.freeze({ session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       source_ref: { kind: "shared" } });
@@ -6076,12 +6242,15 @@ async function main() {
     offerReporter(h);
     h.live.currentTime = 40;
     const pending = h.menu("480");
-    await flush();
-    h.live.currentTime = 42.5;          // sampled at the decline, not the tap
+    await askArmed();
     h.exchange(offerRequest(5), offerResponse({ delivery: { preparation: "none" } }));
     await outcomeOf(pending);
-    assert.equal(h.plays.length, 1,
-      "the first answer at the ask's sequence reopens; no bound is waited out");
+    assert.equal(p.directedChange.settled, true,
+      "the first answer at the ask's sequence settles it; no bound is waited out");
+    assert.equal(h.plays.length, 0, "a declined manual target keeps the Shared incumbent");
+    h.live.currentTime = 42.5;          // sampled at the restart, not the tap
+    h.restartQuality();
+    assert.equal(h.plays.length, 1, "Apply with restart is the one reopen");
     assert.equal(h.plays[0].position, 42_500);
     assert.equal(h.plays[0].id, "9007199254740993");
     assert.equal(h.plays[0].meta.fileContext, fileContext,
@@ -6104,7 +6273,7 @@ async function main() {
     const p = directedPlayer(h, { offset: 0, fileId: "9007199254740993", fileContext, meta: { fileContext } });
     offerReporter(h);
     const pending = h.menu("480");
-    await flush();
+    await askArmed();
     const control = { protocol: "plurx-playback-control-v1", url: `/api/v1/hls/${PREPARE_SESSION}/control`,
       generation: "55555555-5555-4555-8555-555555555555", control_epoch: 1,
       next_exchange_ms: 5000, lease_timeout_ms: 300000 };
@@ -6133,7 +6302,8 @@ async function main() {
   {
     // A Shared offer that does not bind (B's grammar refused it) is settled
     // `failed` on the predecessor's channel, which withdraws it at B, nothing
-    // is primed, and the change takes its one P0 reopen from the bound context.
+    // is primed, and the manual change keeps the incumbent (b7698bf28). Apply
+    // with restart is its one P0 reopen, from the bound context.
     const h = preparedHarness({ sharedDecision: {
       successor() { throw new TypeError("Invalid playback file context"); } } });
     const fileContext = Object.freeze({ session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -6142,19 +6312,19 @@ async function main() {
     offerReporter(h);
     h.live.currentTime = 40;
     const pending = h.menu("480");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6), offerResponse({ action: prepareAction() }));
     assert.equal(h.instances.length, 0, "nothing is primed for an offer that does not bind");
     assert.equal(p.prepared, null);
     assert.equal(latest(h).action_id, PREPARE_ACTION_ID);
     assert.equal(latest(h).state, "failed");
-    assert.equal(h.plays.length, 1, "the change takes its one P0 reopen");
+    await outcomeOf(pending);
+    assert.equal(h.plays.length, 0, "a failed manual target keeps the Shared incumbent");
+    assert.equal(p.directedChange.outcome, "failed", "the settled outcome is kept");
+    h.restartQuality();
+    assert.equal(h.plays.length, 1, "Apply with restart is the change's one P0 reopen");
     assert.equal(h.plays[0].position, 40_000);
     assert.equal(h.plays[0].meta.fileContext, fileContext);
-    // The reopen publishes its destination, which retires the offer waiter.
-    await outcomeOf(pending);
-    assert.equal(h.plays.length, 1, "and only one");
-    assert.equal(p.directedChange.outcome, "failed", "the settled outcome is kept");
     // A replay of the refused offer is recognised, never bound again.
     assert.equal(h.handle(prepareAction()), null);
     assert.equal(h.instances.length, 0);
@@ -6167,7 +6337,7 @@ async function main() {
     offerReporter(h);
     h.live.currentTime = 90;
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     h.fireAll();
     await outcomeOf(pending);
     assert.equal(h.plays.length, 0);
@@ -6179,7 +6349,7 @@ async function main() {
     const p = directedPlayer(h);
     offerReporter(h);
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     h.supersede();
     await outcomeOf(pending);
     assert.equal(h.plays.length, 0, "two reopens for one tap is the thing to be single about");
@@ -6208,7 +6378,7 @@ async function main() {
     const p = directedPlayer(h, { abr: { switching: false } });
     offerReporter(h);
     const moving = h.autoRung(720, { height: 1080, reason: "runway" });
-    await flush();
+    await askArmed();
     assert.equal(h.waiters().length, 1, "a decoding incumbent can hand off");
     assert.equal(h.mediaChanges.length, 0, "…and does not reopen while it waits");
     h.exchange(offerRequest(6), offerResponse({ delivery: { preparation: "none" } }));
@@ -6227,7 +6397,7 @@ async function main() {
     assert.deepEqual(h.selection().quality, { mode: "auto" },
       "an Auto controller that has asked for nothing sends plain Auto");
     const moving = h.autoRung(720, { height: 1080, reason: "runway" });
-    await flush();
+    await askArmed();
     // The ORDER is the point: the rung has to be on the very first exchange
     // after the decision, or the server reads the same Auto it has been
     // reading all along and stages nothing.
@@ -6273,7 +6443,7 @@ async function main() {
     offerReporter(h);
     p.autoRequestedHeight = 1080;
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     assert.equal(p.autoRequestedHeight, null);
     h.fireAll();
     await outcomeOf(pending);
@@ -6285,14 +6455,16 @@ async function main() {
     // player — they render nothing at all, so `tests/ui-structure.golden` has
     // no new DOM to record.
     const rows = new PlaybackContextFunction("PLAYER", "esc", "devStaticReq", "PlurxPlaybackControl",
-      [shippedSource("directedChangeDeveloperRows"),
+      // Graduated out of Developer into Settings → Playback (aeaa6fd95) under
+      // these names; the rows and their silence at rest are unchanged.
+      [shippedSource("directedChangeRows"),
         // M3's rows hang off the same card and obey the same rule: nothing at
         // rest, and never a gate.
-        shippedSource("preparedSwitchDeveloperRows"),
+        shippedSource("preparedSwitchRows"),
         shippedSource("preparedSwitchLedger"),
         shippedSource("preparedSwitchAudioEnable"),
         "const window={PlurxPlaybackControl};",
-        "return directedChangeDeveloperRows;"].join("\n"));
+        "return directedChangeRows;"].join("\n"));
     const esc = (value) => String(value);
     const row = (title, status) => `[${title}=${status}]`;
     assert.equal(rows(null, esc, row, control)(), "", "no player, no rows");
@@ -6348,6 +6520,31 @@ async function main() {
     assert.match(h.chip(), message);
     assert.ok(!h.chip().includes(details), "the library diagnostic belongs in the log");
     assert.ok(h.logs.some(row => row.message?.includes(details) && row.message.includes(`reason_code=${code}`)));
+  }
+
+  {
+    const h = preparedHarness();
+    const p = h.set(preparedPlayer({ vod: false, offset: 600,
+      hls: { bandwidthEstimate: 1, destroy() {} } }));
+    h.live.currentTime = 300;
+    h.live.playbackRate = 1.5;
+    h.live.muted = false;
+    h.handle(prepareAction({ media_origin_ms: PREPARE_ORIGIN_MS }));
+    p.prepared.enhancementStatus = { stage: "preparing" };
+    p.prepared.enhancementIntent = p.controlIntentGeneration || 0;
+    h.instances[0].events.manifest();
+    h.spare.currentTime = 300;
+    h.spare.ranges = [[299, 330]];
+    Object.defineProperty(h.spare, "playbackRate", {
+      get() { return 1; },
+      set(rate) { if (rate !== 1) throw new Error("unsupported playback speed"); },
+    });
+    h.instances[0].events.append();
+    await flush();
+    assert.equal(p.enhancementStatus.reason_code, "playback_rate_failed");
+    assert.match(h.chip(), /at your current playback speed/);
+    assert.equal(h.live.id, "video");
+    assert.equal(h.live.muted, false);
   }
 
   // ---- §7.3: alignment finishes before the successor is exposed ------------
@@ -6429,7 +6626,7 @@ async function main() {
     h.live.currentTime = 300;
     h.live.muted = false;
     const pending = h.menu("720");
-    await flush();
+    await askArmed();
     h.exchange(offerRequest(6),
       offerResponse({ action: prepareAction({ media_origin_ms: PREPARE_ORIGIN_MS }) }));
     fireOfferConfirm(h);
@@ -7680,7 +7877,8 @@ function preparedRollbackTransportTests(){
       "adoptPlaybackMediaElement","resetPlaybackTransportEvents","destroyHlsInstance",
       "disposeRetiredMediaElement","renderPlayerInfo",
       shippedSource("clearEffectiveProcessing")+"\n"+
-      shippedSource("rollbackPreparedReplacement")+";return rollbackPreparedReplacement;")(
+      // A newline, not a semicolon: the slice can end in a line comment.
+      shippedSource("rollbackPreparedReplacement")+"\nreturn rollbackPreparedReplacement;")(
       ()=>{},()=>{},(_,video)=>{adopted=video;},()=>{},()=>{},()=>{},()=>{});
     assert.equal(rollback(p,state,successor),true);
     assert.equal(p.wantsPlayback,wantsPlayback,"rollback retains the latest viewer transport intent");
@@ -7701,10 +7899,13 @@ function preparedFirstFramePauseBudgetTests(){
     let now=0,next=0,frames=0,timeouts=0;
     const timers=new Map(),cancelled=[];
     const p={wantsPlayback:true},state={};
-    const element={paused:false,requestVideoFrameCallback(fn){this.frame=fn;return 7;},
+    const element={paused:false,readyState:4,addEventListener(){},removeEventListener(){},
+      requestVideoFrameCallback(fn){this.frame=fn;return 7;},
       cancelVideoFrameCallback(id){cancelled.push(id);}};
-    const watch=new Function("performance","setTimeout","clearTimeout","streamHasVideo",
-      "PREPARED_FIRST_FRAME_MS",shippedSource("preparedFirstFrame")+";return preparedFirstFrame;")(
+    // The shipped frame-callback helpers cancel the pending presentation
+    // callback; without them that cancel threw inside its own try.
+    const watch=new PlaybackContextFunction("performance","setTimeout","clearTimeout","streamHasVideo",
+      "PREPARED_FIRST_FRAME_MS",shippedSource("preparedFirstFrame")+"\nreturn preparedFirstFrame;")(
       {now:()=>now},(fn,ms)=>{const id=++next;timers.set(id,{fn,at:now+ms});return id;},
       id=>timers.delete(id),()=>true,8000);
     watch(p,state,element,()=>frames++,()=>timeouts++);
@@ -7744,6 +7945,17 @@ const focused=process.argv.includes('--prepared-rollback')
 focused.catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;
+});
+// Harness timers are fake, so an await nobody resolves lets the event loop
+// drain and the process exit 0 with every later case silently skipped. The
+// suite must reach the end of its runner or fail.
+let focusedSettled=false;
+focused.then(()=>{focusedSettled=true;},()=>{focusedSettled=true;});
+process.on("beforeExit",()=>{
+  if(focusedSettled)return;
+  focusedSettled=true;
+  process.stderr.write("web-control suite exited before its runner settled: a case awaited something that never resolved\n");
+  process.exitCode=1;
 });
 
 
@@ -7915,7 +8127,8 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFramesMeet"),
+  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameOffsetSeconds"),
+    shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});

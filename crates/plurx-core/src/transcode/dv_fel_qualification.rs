@@ -261,6 +261,11 @@ pub struct FelVerdict {
     pub p99_tolerance: f64,
     pub measured_at_ms: i64,
     pub windows: Vec<WindowScore>,
+    /// Set when this answer was not measured for `identity` itself: the
+    /// identity of the stored measurement that covers it (see
+    /// [`verdict_for`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<String>,
 }
 
 /// Admit reconstruction only if the served picture's mean Delta E ITP is at
@@ -305,6 +310,7 @@ impl FelVerdict {
             p99_tolerance: P99_NOISE_TOLERANCE,
             measured_at_ms,
             windows,
+            derived_from: None,
         })
     }
 
@@ -330,6 +336,7 @@ impl FelVerdict {
             p99_tolerance: P99_NOISE_TOLERANCE,
             measured_at_ms,
             windows: Vec::new(),
+            derived_from: None,
         }
     }
 
@@ -352,29 +359,86 @@ impl FelVerdict {
     }
 }
 
-/// The renderer, the route recipe and the encoder a verdict holds for. A
-/// changed renderer (bundle identity), recipe, or encoder (FFmpeg build, VA
-/// driver and its version, GPU device) re-qualifies every title: a verdict
-/// measured on one GPU or driver never serves on another.
-pub fn identity(renderer_identity: &str, recipe: &str, encoder_identity: &str) -> String {
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&(
-            "plurx-dv-fel-qualification-v3",
-            renderer_identity,
-            recipe,
-            encoder_identity,
-        ))
-        .expect("bounded identity"),
-    ))
+/// The class of hardware encoder a verdict was measured on: what changes the
+/// encoded picture, and nothing that only names one machine. Two nodes with
+/// the same GPU model, encoder family and driver release share verdicts; a
+/// render-node path, a PCI slot, a GPU serial, a kernel or LLVM build, or an
+/// FFmpeg patch rebuild does not split them; an FFmpeg release (its encoder
+/// defaults, rate control and filters) does. Stored in clear beside each
+/// verdict so a verdict says which hardware measured it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncoderClass {
+    /// `Vaapi` or `Nvenc`.
+    pub family: String,
+    /// PCI `vendor:device` of the GPU that encodes (e.g. `0x1002:0x15bf`).
+    pub gpu: String,
+    /// Driver name and release, major.minor (see [`driver_class`]).
+    pub driver: String,
+    /// FFmpeg release, major.minor (see [`ffmpeg_class`]).
+    pub ffmpeg: String,
 }
 
-/// The encoder half of [`identity`]: the FFmpeg executable's digest, the VA
-/// driver's own description (vendor, Mesa version, GPU), and the render
-/// device with its PCI identity.
-pub fn encoder_identity(ffmpeg_digest: &str, va_driver: &str, device: &str) -> String {
+/// `ffmpeg -version`'s first line reduced to `FFmpeg <major.minor>`
+/// (`ffmpeg version 8.0.1-3 Copyright …` is `FFmpeg 8.0`). A line with no
+/// parseable release keeps its whole text, so an unknown build never shares
+/// a class by accident.
+pub fn ffmpeg_class(version_line: &str) -> String {
+    let line = version_line.trim();
+    line.split_whitespace()
+        .skip_while(|word| *word != "version")
+        .nth(1)
+        .and_then(|token| {
+            let token = token.trim_start_matches(['n', 'N']);
+            let mut parts = token.split(|c: char| !c.is_ascii_digit());
+            let major = parts.next().filter(|part| !part.is_empty())?;
+            let minor = parts.next().filter(|part| !part.is_empty())?;
+            Some(format!("FFmpeg {major}.{minor}"))
+        })
+        .unwrap_or_else(|| line.to_owned())
+}
+
+/// A driver description reduced to its name and major.minor release: the
+/// part that decides how the encoder behaves. `Mesa Gallium driver 25.1.3 for
+/// AMD Radeon 780M (radeonsi, phoenix, LLVM 19.1.1, DRM 3.61, 6.14.0)` is
+/// `Mesa 25.1`; an iHD driver is `Intel iHD <major.minor>`; the NVIDIA kernel
+/// module is `NVIDIA <major.minor>`. A description none of these parse keeps
+/// its whole text, so an unknown driver never shares a class by accident.
+pub fn driver_class(description: &str) -> String {
+    fn release(text: &str) -> Option<String> {
+        text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .find_map(|token| {
+                let mut parts = token.split('.').filter(|part| !part.is_empty());
+                let major = parts.next()?;
+                let minor = parts.next()?;
+                Some(format!("{major}.{minor}"))
+            })
+    }
+    let description = description.trim();
+    for (marker, name) in [("Mesa", "Mesa"), ("iHD", "Intel iHD"), ("NVIDIA", "NVIDIA")] {
+        if let Some(at) = description.find(marker) {
+            if let Some(version) = release(&description[at + marker.len()..]) {
+                return format!("{name} {version}");
+            }
+        }
+    }
+    description.to_owned()
+}
+
+/// The FEL reconstruction, the route recipe and the encoder class a verdict
+/// holds for. `reconstruction` is the reviewed version of the code that
+/// renders the measured picture (`FEL_RECONSTRUCTION_VERSION` in plurxd),
+/// not the identity of the whole helper bundle: M7, refit and title-scanner
+/// changes, and rebuilds that render the same bytes, keep every verdict.
+pub fn identity(reconstruction: &str, recipe: &str, encoder: &EncoderClass) -> String {
     hex::encode(Sha256::digest(
-        serde_json::to_vec(&("plurx-dv-fel-encoder-v1", ffmpeg_digest, va_driver, device))
-            .expect("bounded identity"),
+        serde_json::to_vec(&(
+            "plurx-dv-fel-qualification-v4",
+            reconstruction,
+            recipe,
+            encoder,
+        ))
+        .expect("bounded identity"),
     ))
 }
 
@@ -423,7 +487,15 @@ pub struct FelRecipeRequest {
     pub source_mtime: i64,
     pub envelope: super::EnhancementRateEnvelope,
     pub output: FelRecipeOutput,
+    /// [`RECIPE_VERSION`] on every request this build writes; absent (0) on a
+    /// v3 request, which no longer validates. The store keeps only versioned
+    /// requests once a versioned one is added or answered.
+    #[serde(default)]
+    pub recipe_version: u32,
 }
+/// The request and identity format written since the FEL identity was
+/// narrowed to the reconstruction version and encoder class.
+pub const RECIPE_VERSION: u32 = 4;
 impl FelRecipeRequest {
     pub fn new(
         backend_identity: String,
@@ -434,7 +506,7 @@ impl FelRecipeRequest {
     ) -> Self {
         let identity = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
-                "fel-video-recipe-v3",
+                "fel-video-recipe-v4",
                 FelRecipeOutput::EXPORT,
                 output,
                 &backend_identity,
@@ -449,6 +521,7 @@ impl FelRecipeRequest {
             source_mtime,
             envelope,
             output,
+            recipe_version: RECIPE_VERSION,
         }
     }
     pub fn valid(&self) -> bool {
@@ -490,11 +563,84 @@ impl FelRecipeRequest {
                 .is_ok()
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FelRecipeVerdict {
     pub request: FelRecipeRequest,
     pub verdict: FelVerdict,
+    /// The hardware that measured it, in clear. Absent only on a verdict
+    /// written before v4; storing a v4 verdict drops those from the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<EncoderClass>,
+}
+
+/// Whether a stored measurement answers `request` without measuring it: same
+/// renderer/recipe/encoder class, same source and output, and an envelope on
+/// the right side of the one measured. Only the served (re-encoded) picture's
+/// error moves with rate; the EL-dropped reference is not encoded. So an
+/// admission measured at some rate holds at any rate that is at least as
+/// high in target, peak and buffer, a refusal holds at any rate that is at
+/// most as high in all three, and an unmeasurable title (too few lit
+/// windows) is unmeasurable at every rate.
+pub fn covers(stored: &FelRecipeVerdict, request: &FelRecipeRequest) -> bool {
+    let (have, want) = (stored.request.envelope, request.envelope);
+    let at_least = want.target_kbps() >= have.target_kbps()
+        && want.peak_kbps() >= have.peak_kbps()
+        && want.buffer_kbits() >= have.buffer_kbits();
+    let at_most = want.target_kbps() <= have.target_kbps()
+        && want.peak_kbps() <= have.peak_kbps()
+        && want.buffer_kbits() <= have.buffer_kbits();
+    stored.request.valid()
+        && stored.verdict.schema == SCHEMA
+        && stored.verdict.identity == stored.request.identity
+        && stored.request.backend_identity == request.backend_identity
+        && stored.request.output == request.output
+        && stored.request.source_size == request.source_size
+        && stored.request.source_mtime == request.source_mtime
+        && stored.verdict.source_size == request.source_size
+        && stored.verdict.source_mtime == request.source_mtime
+        && if stored.verdict.windows.len() < MIN_WINDOWS {
+            true
+        } else if stored.verdict.admitted {
+            at_least
+        } else {
+            at_most
+        }
+}
+
+/// The title's answer for `request`: its own stored verdict, else the newest
+/// stored measurement that [`covers`] it, re-keyed to the request's identity
+/// with `derived_from` naming the measurement. Missing only when nothing
+/// stored answers it, which is when the title needs measuring.
+pub fn verdict_for(probe_json: Option<&str>, request: &FelRecipeRequest) -> VerdictState {
+    if let current @ VerdictState::Current(_) = verdict_state(
+        probe_json,
+        request.source_size,
+        request.source_mtime,
+        &request.identity,
+    ) {
+        return current;
+    }
+    probe_json
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|document| {
+            document
+                .get(VARIANTS_KEY)
+                .and_then(|v| v.as_object())
+                .cloned()
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, row)| serde_json::from_value::<FelRecipeVerdict>(row).ok())
+        .filter(|row| covers(row, request))
+        .max_by_key(|row| (row.verdict.measured_at_ms, row.verdict.identity.clone()))
+        .map_or(VerdictState::Missing, |row| {
+            VerdictState::Current(FelVerdict {
+                identity: request.identity.clone(),
+                derived_from: Some(row.verdict.identity.clone()),
+                ..row.verdict
+            })
+        })
 }
 
 pub fn pending_recipes(document: &str, size: i64, mtime: i64) -> Vec<FelRecipeRequest> {
@@ -647,7 +793,7 @@ mod tests {
             ))
             .expect("old identity"),
         ));
-        let current_identity = identity("renderer", "recipe", "encoder");
+        let current_identity = identity("renderer", "recipe", &class("Mesa 26.0"));
         let mut verdict = FelVerdict::unmeasurable(old_identity, 10, 20, 30);
         let document = serde_json::json!({PROBE_KEY: verdict}).to_string();
         assert_eq!(
@@ -662,36 +808,161 @@ mod tests {
         );
     }
 
+    fn class(driver: &str) -> EncoderClass {
+        EncoderClass {
+            family: "Vaapi".into(),
+            gpu: "0x1002:0x15bf".into(),
+            driver: driver.into(),
+            ffmpeg: "FFmpeg 8.0".into(),
+        }
+    }
+
+    fn recipe(backend: &str, target_kbps: u32) -> FelRecipeRequest {
+        let envelope = crate::transcode::EnhancementRateEnvelope::resolve(
+            target_kbps,
+            crate::transcode::EnhancementRateProvenance::ContainerAverageVideoUpperBound,
+            3840,
+            2160,
+            (24, 1),
+            true,
+            crate::transcode::EnhancementRateLimits::default(),
+        )
+        .expect("envelope");
+        FelRecipeRequest::new(
+            backend.repeat(64),
+            100,
+            1,
+            envelope,
+            FelRecipeOutput::new(0, (3840, 2160), (24, 1)),
+        )
+    }
+
+    fn stored(request: &FelRecipeRequest, admitted: bool, windows: usize) -> FelRecipeVerdict {
+        let score = WindowScore {
+            start_ms: 0,
+            served_mean: 1.0,
+            served_p99: 1.0,
+            dropped_mean: 2.0,
+            dropped_p99: 2.0,
+            samples: 1,
+        };
+        FelRecipeVerdict {
+            request: request.clone(),
+            verdict: FelVerdict {
+                admitted,
+                windows: vec![score; windows],
+                ..FelVerdict::unmeasurable(request.identity.clone(), 100, 1, 5)
+            },
+            encoder: Some(class("Mesa 26.0")),
+        }
+    }
+
     #[test]
-    fn a_verdict_is_keyed_to_its_source_renderer_and_recipe() {
-        let encoder = encoder_identity(
-            "ffmpeg-sha",
-            "Mesa 26.0.8 (radeonsi)",
-            "/dev/dri/renderD128",
+    fn a_measurement_answers_the_rates_on_its_side_of_it() {
+        let (low, mid, high) = (
+            recipe("a", 40_000),
+            recipe("a", 60_000),
+            recipe("a", 90_000),
         );
+        assert_ne!(low.identity, mid.identity);
+        let admit = stored(&mid, true, MIN_WINDOWS);
+        assert!(covers(&admit, &mid));
+        assert!(covers(&admit, &high), "more rate keeps an admission");
+        assert!(!covers(&admit, &low), "less rate must be measured");
+        let refuse = stored(&mid, false, MIN_WINDOWS);
+        assert!(covers(&refuse, &low), "less rate keeps a refusal");
+        assert!(!covers(&refuse, &high), "more rate must be measured");
+        let dark = stored(&mid, false, 0);
+        assert!(covers(&dark, &low) && covers(&dark, &high));
+        // Another encoder class or renderer is never covered.
+        assert!(!covers(&admit, &recipe("b", 90_000)));
+        // The play's own lookup re-keys the covering answer to its request.
+        let document = serde_json::json!({VARIANTS_KEY: {mid.identity.clone(): admit}}).to_string();
+        match verdict_for(Some(&document), &high) {
+            VerdictState::Current(verdict) => {
+                assert!(verdict.admitted);
+                assert_eq!(verdict.identity, high.identity);
+                assert_eq!(verdict.derived_from.as_deref(), Some(mid.identity.as_str()));
+            }
+            VerdictState::Missing => panic!("an admission at a lower rate covers"),
+        }
+        assert_eq!(verdict_for(Some(&document), &low), VerdictState::Missing);
+    }
+
+    #[test]
+    fn a_driver_class_is_its_name_and_major_minor_release() {
+        assert_eq!(
+            driver_class(
+                "Mesa Gallium driver 25.1.3 for AMD Radeon 780M (radeonsi, phoenix, \
+                 LLVM 19.1.1, DRM 3.61, 6.14.0-37-generic)"
+            ),
+            "Mesa 25.1"
+        );
+        // A point release, kernel or LLVM build keeps the class.
+        assert_eq!(
+            driver_class(
+                "Mesa Gallium driver 25.1.7 for AMD Radeon 780M (radeonsi, phoenix, \
+                 LLVM 20.1.2, DRM 3.63, 6.17.0)"
+            ),
+            "Mesa 25.1"
+        );
+        assert_eq!(
+            driver_class("Intel iHD driver for Intel(R) Gen Graphics - 25.2.6 ()"),
+            "Intel iHD 25.2"
+        );
+        assert_eq!(
+            driver_class(
+                "NVRM version: NVIDIA UNIX x86_64 Kernel Module  570.86.15  Wed Jan 22 2025"
+            ),
+            "NVIDIA 570.86"
+        );
+        assert_eq!(driver_class(" unknown driver "), "unknown driver");
+    }
+
+    #[test]
+    fn an_ffmpeg_class_is_its_major_minor_release() {
+        assert_eq!(
+            ffmpeg_class("ffmpeg version 8.0.1-3 Copyright (c) 2000-2025 the FFmpeg developers"),
+            "FFmpeg 8.0"
+        );
+        assert_eq!(
+            ffmpeg_class("ffmpeg version n7.1.2 Copyright"),
+            "FFmpeg 7.1"
+        );
+        assert_eq!(
+            ffmpeg_class("ffmpeg version N-118000-gabc"),
+            "ffmpeg version N-118000-gabc"
+        );
+        assert_eq!(ffmpeg_class(" something else "), "something else");
+    }
+
+    #[test]
+    fn a_verdict_is_keyed_to_its_reconstruction_recipe_and_encoder_class() {
+        let encoder = class("Mesa 26.0");
         let id = identity("renderer-a", "recipe-1", &encoder);
         assert_ne!(id, identity("renderer-b", "recipe-1", &encoder));
         assert_ne!(id, identity("renderer-a", "recipe-2", &encoder));
-        // Another FFmpeg build, VA driver version or GPU re-qualifies.
+        // Another driver release, GPU model, encoder family or FFmpeg
+        // release re-qualifies.
         for other in [
-            encoder_identity(
-                "ffmpeg-sha2",
-                "Mesa 26.0.8 (radeonsi)",
-                "/dev/dri/renderD128",
-            ),
-            encoder_identity(
-                "ffmpeg-sha",
-                "Mesa 26.1.0 (radeonsi)",
-                "/dev/dri/renderD128",
-            ),
-            encoder_identity(
-                "ffmpeg-sha",
-                "Mesa 26.0.8 (radeonsi)",
-                "/dev/dri/renderD129",
-            ),
+            class("Mesa 26.1"),
+            EncoderClass {
+                ffmpeg: "FFmpeg 8.1".into(),
+                ..class("Mesa 26.0")
+            },
+            EncoderClass {
+                gpu: "0x1002:0x1900".into(),
+                ..class("Mesa 26.0")
+            },
+            EncoderClass {
+                family: "Nvenc".into(),
+                ..class("Mesa 26.0")
+            },
         ] {
             assert_ne!(id, identity("renderer-a", "recipe-1", &other));
         }
+        // The same class on another machine is the same identity.
+        assert_eq!(id, identity("renderer-a", "recipe-1", &class("Mesa 26.0")));
         let window = WindowScore {
             start_ms: 1000,
             served_mean: 1.0,
@@ -730,7 +1001,7 @@ mod tests {
                 Some(&document),
                 10,
                 20,
-                &identity("renderer-b", "recipe-1", &encoder)
+                &identity("renderer-b", "recipe-1", &class("Mesa 26.0"))
             ),
             VerdictState::Missing
         );

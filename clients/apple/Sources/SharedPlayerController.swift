@@ -282,7 +282,18 @@ final class SharedPlayerController: ObservableObject {
     private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
                         predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
         if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
-        let media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        // The initial Start carries the viewer's start clock and re-posts the
+        // same request on B's typed "not yet", as Local's create does. A
+        // reopen or change keeps one attempt: its predecessor still plays.
+        let media: SharedStartedMedia
+        if predecessor == nil {
+            media = try await SharedStartRetry.run {
+                if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+                return try await client.startMedia(context: plan.subject.context, request: plan.request)
+            }
+        } else {
+            media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        }
         let url: URL
         var nextChannel: SharedControlChannel?
         do {

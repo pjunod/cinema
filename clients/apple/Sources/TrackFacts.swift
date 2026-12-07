@@ -551,13 +551,14 @@ struct TrackChoiceControls: View {
 struct TrackChoiceCostNotice: View {
     let file: MediaFile
     let selection: PrePlaySelection
+    @Environment(\.marqueeTV) private var marqueeTV
 
     var body: some View {
         if let warning = TrackFacts.burnInWarning(file, chosen: selection.subtitleIndex) {
             #if os(tvOS)
             // One quiet line under the action row, owed before playback.
             Text(warning)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 .foregroundStyle(Palette.muted)
                 .lineLimit(2)
                 .frame(maxWidth: 1500, alignment: .leading)

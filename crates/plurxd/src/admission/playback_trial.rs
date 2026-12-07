@@ -1,5 +1,6 @@
 //! Protected playback admission for the node's shared finite trial lane.
 use super::{Admissions, PermitOwner, PermitState, SwPermit};
+use crate::serving_fence::TrialServingGeneration;
 use plurx_core::store::{DvrTrialExclusion, DvrTrialInvalidation};
 use std::{
     sync::{
@@ -23,6 +24,7 @@ pub(super) struct PlaybackTrialSignal {
     released: AtomicBool,
     changed: Notify,
     store_invalidation: DvrTrialInvalidation,
+    serving: Option<TrialServingGeneration>,
 }
 
 impl PlaybackTrialSignal {
@@ -39,7 +41,17 @@ pub(crate) struct PlaybackTrialStop(Arc<PlaybackTrialSignal>);
 
 impl PlaybackTrialStop {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire) || self.0.store_invalidation.moved()
+        self.0.cancelled.load(Ordering::Acquire)
+            || self.0.store_invalidation.moved()
+            || self
+                .0
+                .serving
+                .as_ref()
+                .is_some_and(|serving| !serving.is_current())
+    }
+
+    pub(crate) fn is_distributed(&self) -> bool {
+        self.0.serving.is_some()
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -47,6 +59,12 @@ impl PlaybackTrialStop {
             tokio::select! {
                 () = self.0.cancel.notified() => {},
                 () = self.0.store_invalidation.changed() => return,
+                () = async {
+                    match self.0.serving.as_ref() {
+                        Some(serving) => serving.lost().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return,
             }
         }
     }
@@ -145,13 +163,19 @@ pub(crate) struct CaptureTrialEpoch {
 pub(crate) struct CaptureTrialProof {
     epoch: CaptureTrialEpoch,
     exclusion: DvrTrialExclusion,
+    serving: Option<TrialServingGeneration>,
 }
 
 impl CaptureTrialEpoch {
-    pub(crate) fn with_exclusion(self, exclusion: DvrTrialExclusion) -> CaptureTrialProof {
+    pub(crate) fn with_exclusion(
+        self,
+        exclusion: DvrTrialExclusion,
+        serving: Option<TrialServingGeneration>,
+    ) -> CaptureTrialProof {
         CaptureTrialProof {
             epoch: self,
             exclusion,
+            serving,
         }
     }
 }
@@ -274,18 +298,27 @@ impl SwPermit {
         &self,
         capture: CaptureTrialProof,
     ) -> Option<PlaybackTrialLane> {
-        let CaptureTrialProof { epoch, exclusion } = capture;
+        let CaptureTrialProof {
+            epoch,
+            exclusion,
+            serving,
+        } = capture;
         let mut permits = self.permits.lock().ok()?;
         if !Arc::ptr_eq(&epoch.permits, &self.permits)
             || epoch.observed != permits.playback_epoch.load(Ordering::Acquire)
             || !permits.trial_lane_open_with(self)
             || !exclusion.is_current()
+            || exclusion.is_distributed() != serving.is_some()
+            || serving
+                .as_ref()
+                .is_some_and(|serving| !serving.is_current())
         {
             return None;
         }
         permits.advance_playback_epoch();
         let signal = Arc::new(PlaybackTrialSignal {
             store_invalidation: exclusion.invalidation(),
+            serving,
             ..PlaybackTrialSignal::default()
         });
         let stop = PlaybackTrialStop(Arc::clone(&signal));
@@ -367,7 +400,7 @@ mod tests {
             .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(1))
             .await
             .expect("durable capture snapshot")?;
-        Some(epoch.with_exclusion(exclusion))
+        Some(epoch.with_exclusion(exclusion, None))
     }
 
     #[tokio::test]

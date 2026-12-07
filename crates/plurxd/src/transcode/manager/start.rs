@@ -123,6 +123,24 @@ fn browser_split_failure_after_retirement(
 pub(super) struct PreparedNativeFelStart {
     head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
     scratch: crate::scratch_ledger::ScratchPermit,
+    requires_cra_proof: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_cra_media_origin(
+    resume: Option<&crate::copyseg::NativeCraResume>,
+    requires_cra_proof: bool,
+) -> Result<Option<f64>, String> {
+    match resume {
+        Some(proof) => Ok(Some(proof.media_origin_us as f64 / 1_000_000.0)),
+        // The preferred rolling attempt has exposed no media. Leave the
+        // ordinary indexed VOD route in charge of the initial response.
+        None if requires_cra_proof => Err(vod_refusal_error(
+            NATIVE_FEL_START_UNAVAILABLE,
+            "native CRA Resume could not prove the opening clock",
+        )),
+        None => Ok(None),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -978,7 +996,8 @@ impl TranscodeManager {
     ) -> TranscodeOptions {
         let audio = retained.cloned().or_else(|| {
             claim.map(|claim| {
-                plurx_core::playback::audio::resolve_audio(
+                plurx_core::playback::audio::resolve_program_audio(
+                    &file.audio_streams,
                     options
                         .audio_index
                         .and_then(|index| {
@@ -2567,12 +2586,13 @@ impl TranscodeManager {
                     u64::try_from(RollingScratchSizing::session_ceiling(Self::ahead_limits_from(&settings)))
                         .unwrap_or(0),
                 )
-                .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(opts.audio.as_ref().and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
                 .with_unprocessed_projection()
                 .with_expected_layout(expected_layout.cloned())
             )),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -2969,6 +2989,7 @@ impl TranscodeManager {
             false,
             false,
             false,
+            false,
             None,
             None,
             #[cfg(target_os = "linux")]
@@ -2984,6 +3005,7 @@ impl TranscodeManager {
         &self,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
         head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
+        requires_cra_proof: bool,
     ) -> Option<PreparedNativeFelStart> {
         if !copyseg::supports(planning.file.video_codec.as_deref()) {
             return None;
@@ -2999,7 +3021,11 @@ impl TranscodeManager {
             RollingScratchSizing::Startup(startup_bytes.saturating_mul(2))
         };
         let scratch = self.reserve_rolling_scratch_with(sizing, limits).ok()?;
-        Some(PreparedNativeFelStart { head, scratch })
+        Some(PreparedNativeFelStart {
+            head,
+            scratch,
+            requires_cra_proof,
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // one stream's worth of knobs
@@ -3022,6 +3048,7 @@ impl TranscodeManager {
         source_telemetry: bool,
         allow_native_split: bool,
         allow_basic_split: bool,
+        linux_hdr10_in_band: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
@@ -3085,12 +3112,16 @@ impl TranscodeManager {
             && audio_offset_ms == 0
             && options.convert_dolby_vision
             && takeover.is_none();
-        let native_fel_eac3_channels = audio_delivery.and_then(copyseg::native_fel_eac3_channels);
+        let split_eac3_channels = audio_delivery.and_then(copyseg::selected_split_eac3_channels);
+        #[cfg(target_os = "linux")]
+        let requires_cra_proof = prepared_native_fel
+            .as_ref()
+            .is_some_and(|start| start.requires_cra_proof);
         #[cfg(target_os = "linux")]
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
         } else if native_split_requested
-            && native_fel_eac3_channels.is_none()
+            && split_eac3_channels.is_none()
             && start_seconds == 0.0
             && recovery.is_some()
         {
@@ -3644,9 +3675,10 @@ impl TranscodeManager {
             None
         };
         #[cfg(target_os = "linux")]
-        let proved_cra_origin = native_cra_resume
-            .as_ref()
-            .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
+        let proved_cra_origin =
+            native_cra_media_origin(native_cra_resume.as_ref(), requires_cra_proof)?;
+        #[cfg(target_os = "linux")]
+        let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]
         let proved_cra_origin: Option<f64> = None;
         // Freeze the achieved media origin before actor admission. The actor,
@@ -4063,12 +4095,13 @@ impl TranscodeManager {
                 )
                 .with_writer_layout()
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
-                .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(audio_delivery.and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_eac3_channels(split_eac3_channels)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {
-                    split.with_eac3_channels(native_fel_eac3_channels)
+                    split
                 } else {
-                    split.with_unprocessed_projection()
+                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
@@ -4080,6 +4113,7 @@ impl TranscodeManager {
             }),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -4265,7 +4299,7 @@ impl TranscodeManager {
                                 .and_then(|version| {
                                     let (write, read) =
                                         crate::copyrange::pipes::output_pair().ok()?;
-                                    let args = transcode::copy_pipe_args_with_picture_clock(
+                                    let mut args = transcode::copy_pipe_args_with_picture_clock(
                                         execution_file.as_ref()?,
                                         start_seconds,
                                         audio_index,
@@ -4280,6 +4314,12 @@ impl TranscodeManager {
                                         .expect("nonzero picture cap"),
                                     )
                                     .ok()?;
+                                    if normalize_cra_prefix {
+                                        super::manager_native_cra_resume::normalize_cra_decode_prefix(
+                                            &mut args,
+                                        )
+                                        .ok()?;
+                                    }
                                     Some((version, video_index, write, read, args))
                                 })
                         });
@@ -4511,7 +4551,7 @@ impl TranscodeManager {
         let sealed = if browser_split.is_some()
             && sealed.is_ok()
             && (!self
-                .rolling_supports_hdr10_picture_upgrade(&session_id)
+                .rolling_supports_hdr10_picture_upgrade(&session_id, false)
                 .await
                 || !self.rolling_split_has_picture_anchor(&session_id).await)
         {

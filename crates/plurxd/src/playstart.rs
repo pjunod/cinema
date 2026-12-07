@@ -1021,6 +1021,7 @@ pub fn note_playback_started(
 /// the `start_attempt` row (route `direct` or `progressive`), so a start
 /// that fell back from HLS (`vod_index_pending` → progressive remux) shows
 /// as the second start it is. `client_build` is the request's own label.
+#[allow(clippy::too_many_arguments)]
 pub fn note_request_started(
     state: &crate::state::AppState,
     user_id: i64,
@@ -1029,6 +1030,7 @@ pub fn note_request_started(
     method: Method,
     playback_id: Option<&str>,
     client_build: String,
+    client: Option<&'static str>,
 ) {
     note_started(
         state,
@@ -1036,7 +1038,10 @@ pub fn note_request_started(
         file_id,
         method,
         playback_id,
-        StartIdentity::Request { client_build },
+        StartIdentity::Request {
+            client_build,
+            client,
+        },
     );
 }
 
@@ -1097,6 +1102,8 @@ enum StartIdentity {
     /// is recorded here.
     Request {
         client_build: String,
+        /// [`crate::delivery::client_label`] of the same request.
+        client: Option<&'static str>,
     },
 }
 
@@ -1108,10 +1115,13 @@ fn note_started(
     playback_id: Option<&str>,
     identity: StartIdentity,
 ) {
-    let (tag, request_build) = match identity {
-        StartIdentity::None => (None, None),
-        StartIdentity::Create(tag) => (Some(tag), None),
-        StartIdentity::Request { client_build } => (None, Some(client_build)),
+    let (tag, request_build, client) = match identity {
+        StartIdentity::None => (None, None, None),
+        StartIdentity::Create(tag) => (Some(tag), None, None),
+        StartIdentity::Request {
+            client_build,
+            client,
+        } => (None, Some(client_build), client),
     };
     let route = match method {
         Method::Direct => "direct",
@@ -1136,7 +1146,7 @@ fn note_started(
         if let Some(key) = registry_key {
             state
                 .direct_plays
-                .record(key, &user_name, file_id, file.item_id);
+                .record(key, &user_name, client, file_id, file.item_id);
         }
         // Every media request, like the registry above: the first opens a
         // start attempt (C-08 M5 row 4) and the rest join or refresh it.

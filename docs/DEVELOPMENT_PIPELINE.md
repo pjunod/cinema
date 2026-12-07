@@ -275,14 +275,18 @@ the warm build, but do not preserve stale claims:
    to change if the archived tree was not already clean.
 4. In the device clone, create the task branch from the current intended base
    (`main` or the current `effort/<project>`) and apply the inspected patch.
-5. Archive that branch's `HEAD`, extract it over the cloud working tree, and run
-   the checks again. Keeping `target/` makes this exact-tree pass warm rather
-   than another cold build.
+5. If the port changed code or inputs that a check covers, archive that
+   branch's `HEAD`, extract it over the cloud working tree, and run the
+   affected checks again. Reuse the results the port did not touch. Keeping
+   `target/` makes this pass warm rather than another cold build.
 
-The second pass is mandatory. In the proving session, the first verification
-used `c9c6d18`; the port landed on `1a64fa8`, whose tree contained 20 additional
-tests. Only the post-port archive made “1,504 tests pass” a statement about the
-branch rather than an older snapshot.
+A count you quote must describe the branch you push. In the proving session,
+the first verification used `c9c6d18`. The port landed on `1a64fa8`, whose
+tree contained 20 additional tests. The port changed the test inputs, so only
+the post-port archive made “1,504 tests pass” a statement about the branch
+rather than an older snapshot. This is the pre-push loop. Once the lane has
+passed a pushed head, `main` moving does not reopen it (AGENTS.md, "Landing on
+main").
 
 ### Read failures as design feedback
 
@@ -356,6 +360,15 @@ When the project is complete:
    A moved effort head or `main` base
    leaves the completed run available for diagnosis but prevents a success
    receipt. Merge current `main` into the effort and qualify the new tree.
+   This receipt is an exact-tree proof. Together with `scripts/land
+   --source-gate-run` and `publish-qualified-main`, which bind the same kind
+   of receipt, it is one of the only paths where a moved `main` means
+   merging and qualifying again. Everywhere else the requested lane's
+   `Main promotion gate` qualifies the PR head. That head lands without
+   re-merging `main`, unless `scripts/land` reports a conflict or a reading of
+   `main`'s new commits shows a real interaction (AGENTS.md, "Landing on
+   main"). Keep the freeze-to-land window short: merge `main` once at step 2
+   and dispatch at once, rather than merging again while the effort waits.
 
 ```bash
 git fetch origin main

@@ -1291,6 +1291,84 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Remove the v154 apply-path index extension: three indexes over tables
+/// that stay, and the marker. Indexes hold no data of their own; the exact
+/// marker must be present, as for every other extension.
+fn rewind_apply_indexes_to_v153(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("apply index ordinal");
+    if version != 154 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM apply_indexes_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("apply index marker");
+    assert_eq!(marker, 1, "exact apply index marker required");
+    conn.execute_batch(
+        "DROP INDEX analysis_requests_source_identity; \
+         DROP INDEX cluster_fragment_index_heads_generation; \
+         DROP INDEX cluster_fragment_index_jobs_file; \
+         DROP TABLE apply_indexes_schema; \
+         PRAGMA user_version=153;",
+    )
+    .expect("remove apply index extension");
+}
+
+/// Step the v153 per-job required-resources overlay back to v152. The view
+/// holds no data; like the v148 AI overlay it stays in place until the lease
+/// rewind, which checks the exact current catalogue (per-job view included)
+/// and restores the published view by name.
+fn rewind_job_resources_to_v152(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("per-job resources ordinal");
+    if version != 153 {
+        return;
+    }
+    conn.pragma_update(None, "user_version", 152)
+        .expect("step back the per-job resources ordinal");
+}
+
+/// Remove the v152 access-token extension. Personal access tokens and key
+/// end dates cannot be rewound, so the fixture must hold none; the exact
+/// marker must be present, as for every other extension.
+fn rewind_empty_access_tokens_to_v151(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("access token ordinal");
+    if version != 152 {
+        return;
+    }
+    for table in ["access_tokens_personal", "access_tokens_key_expiry"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("access token fixture data");
+        assert_eq!(rows, 0, "historical fixture must not discard {table} rows");
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_tokens_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("access token marker");
+    assert_eq!(marker, 1, "exact access token marker required");
+    within_fixture_savepoint(conn, || {
+        conn.execute_batch(
+            "DROP TABLE access_tokens_key_expiry; \
+             DROP TABLE access_tokens_personal; \
+             DROP TABLE access_tokens_schema; \
+             PRAGMA user_version=151;",
+        )
+        .expect("remove access token extension");
+    });
+}
+
 /// Rewind the v151 Prepare request column to the v3 title extension, keeping
 /// every demand row and the AUTOINCREMENT sequence. A standing request would
 /// be lost, so the fixture must hold none.
@@ -1525,9 +1603,18 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the title Prepare request
-    // (v151) is the newest, then the AI authority overlay and older ones.
-    rewind_title_v4_to_v150(conn);
+    // Rewind appended extensions in reverse order: the apply-path indexes
+    // (v154) are the newest, then per-job required resources (v153), then
+    // access tokens (v152), then the title Prepare request (v151), then the
+    // AI authority overlay and older ones.
+    // The v152 ordinal with the per-job view exists only inside this
+    // transaction, so a refused later step leaves the fixture unchanged.
+    within_fixture_savepoint(conn, || {
+        rewind_apply_indexes_to_v153(conn);
+        rewind_job_resources_to_v152(conn);
+        rewind_empty_access_tokens_to_v151(conn);
+        rewind_title_v4_to_v150(conn);
+    });
     within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.

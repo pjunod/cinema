@@ -2883,6 +2883,12 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
     let receipt = q::FelRecipeVerdict {
         request: recipe.clone(),
         verdict: q::FelVerdict::unmeasurable(recipe.identity.clone(), 100, 1, 120_001),
+        encoder: Some(q::EncoderClass {
+            family: "Vaapi".into(),
+            gpu: "0x1002:0x15bf".into(),
+            driver: "Mesa 26.0".into(),
+            ffmpeg: "FFmpeg 8.0".into(),
+        }),
     };
     let racing = ConsumeBeforeRead {
         store: &store,
@@ -2894,4 +2900,109 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
             .await
             .expect("worker finished before observation")
     );
+}
+
+/// Retirement keeps only v4 FEL state on Profile 7 FEL titles: requests below
+/// recipe v4, verdict rows with no encoder class, the v1 verdict and any
+/// entry that is not a JSON object go, and only a title that held a verdict
+/// keeps a variants object. Other titles are never rewritten.
+#[tokio::test]
+async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
+    use crate::{
+        domain::{DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult},
+        store::{LibraryStore, MediaStore},
+    };
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("jobs.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(path).expect("fixture connection");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "pre-v4".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/media".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let mut files = Vec::new();
+    for (name, profile) in [
+        ("requests", 7),
+        ("verdicts", 7),
+        ("clean", 7),
+        ("profile8", 8),
+    ] {
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: name.into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file = store
+            .upsert_file(
+                item,
+                &format!("/media/{name}.mkv"),
+                100,
+                1,
+                &ProbeResult {
+                    video_codec: Some("hevc".into()),
+                    dolby_vision: DolbyVisionFacts {
+                        profile: Some(profile),
+                        rpu_present: Some(true),
+                        el_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source");
+        files.push(file);
+    }
+    let documents = [
+        r#"{"plurx_dv_fel_requests_v3":{"old":{"recipe_version":0},"new":{"recipe_version":4},"junk":"x"}}"#,
+        r#"{"plurx_dv_fel_v1":{"admitted":true},"plurx_dv_fel_variants_v3":{"pre":{"request":{}},"v4":{"encoder":{}},"junk":"y"}}"#,
+        r#"{"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
+        r#"{"plurx_dv_fel_v1":{"admitted":true}}"#,
+    ];
+    for (file, document) in files.iter().zip(documents) {
+        db.execute(
+            "UPDATE files SET probe_json=?1 WHERE id=?2",
+            rusqlite::params![document, file],
+        )
+        .expect("probe fixture");
+    }
+    assert!(store.retire_pre_v4_dv_fel(0).await.is_err());
+    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("retire"), 2);
+    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("drained"), 0);
+    let document = |file: i64| -> serde_json::Value {
+        let text: String = db
+            .query_row("SELECT probe_json FROM files WHERE id=?1", [file], |row| {
+                row.get(0)
+            })
+            .expect("probe");
+        serde_json::from_str(&text).expect("json")
+    };
+    assert_eq!(
+        document(files[0]),
+        serde_json::json!({"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}),
+        "a title with only requests gains no once-qualified mark"
+    );
+    assert_eq!(
+        document(files[1]),
+        serde_json::json!({"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}})
+    );
+    for (file, original) in [(files[2], documents[2]), (files[3], documents[3])] {
+        assert_eq!(
+            document(file),
+            serde_json::from_str::<serde_json::Value>(original).expect("original")
+        );
+    }
 }

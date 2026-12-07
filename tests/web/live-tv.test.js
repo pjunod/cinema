@@ -2070,29 +2070,32 @@ async function main() {
 
   await test("Activity attributes a tuner to a channel, a viewer, a node and what is on", () => {
     // Anything on this server that uses a tuner and an encoder has to be
-    // attributable from inside the product. The rows have always been in
-    // /activity/detail; the page counted them in its summary and drew none of
-    // them, so "2 active Live TV sessions" was the whole answer.
-    const rows = new Function("esc",
-      `${shipped("liveTvActivityRows")} return liveTvActivityRows;`)(value => String(value));
-    assert.equal(rows(null, {}), "", "no sessions draws no section");
-    assert.equal(rows([], {}), "");
-    const html = rows([
-      { channel_number: "7.1", channel_name: "WABC", user: "paul", owner_node_id: "node-b",
-        encoder: "software", output_height: 720, age_seconds: 372, state: "active",
-        programme_title: "City Beat" },
-      { channel_number: "4.1", channel_name: "WNBC", user: "guest", owner_node_id: "node-b",
-        encoder: "vaapi", output_height: 1080, age_seconds: 30, state: "starting" },
-    ], { "node-b": "media1" });
-    assert.match(html, /Live television/);
+    // attributable from inside the product: each Live TV viewer is a row on
+    // Activity › Now with its channel, programme, viewer, node and encoder.
+    const ui = fs.readFileSync(path.join(__dirname, "../../crates/plurxd/src/web/pages/activity-ui.js"), "utf8");
+    const names = { "node-b": "media1" };
+    const row = new Function("esc", "nodeLabel",
+      `${ui}
+       function activityAdmin(){return true;} function activityNames(){return ${JSON.stringify(names)};}
+       function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";} function activityBusy(){return "";}
+       ${shipped("activityWatchRow")} return (live)=>activityWatchRow({key:"watch:live:"+live.channel_number,live},{});`,
+    )((value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"),
+      (roster, id) => roster[id] || `Node ${id}`);
+    const html = row({ channel_number: "7.1", channel_name: "WABC", user: "paul", owner_node_id: "node-b",
+      encoder: "software", output_height: 720, age_seconds: 372, state: "active", programme_title: "City Beat",
+      stop_id: "live-1" });
     assert.match(html, /City Beat/);
+    assert.match(html, /paul/);
     assert.match(html, /media1/, "the roster name, not the raw node id");
-    assert.doesNotMatch(html, /node-b/, "a node with a known name never shows its id");
-    assert.match(html, /6 min · active/);
+    assert.doesNotMatch(html, />node-b</, "a node with a known name never shows its id");
+    assert.match(html, /Watching for 6 min/);
+    assert.match(html, /software/);
     // A row the guide cannot describe is still a row: the session is real
     // whether or not anything knows what is on it.
-    assert.match(html, /WNBC/);
-    assert.match(html, /—/);
+    const bare = row({ channel_number: "4.1", channel_name: "WNBC", user: "guest", owner_node_id: "node-b",
+      encoder: "vaapi", output_height: 1080, age_seconds: 30, state: "starting", stop_id: "live-2" });
+    assert.match(bare, /WNBC/);
+    assert.match(bare, /starting/);
   });
 
   await test("a guide that is off, empty or erroring is a rendered state, not a failure", () => {
@@ -2263,15 +2266,13 @@ async function main() {
     assert.match(shell, /if\(!DVR_REMINDER_TIMER\) DVR_REMINDER_TIMER=setInterval\(pollDvrReminders,30000\);/);
     assert.match(shipped("pollDvrReminders"), /api\("\/dvr\/reminders\?due=1"\)/);
 
-    // Live TV viewer rows keep having no Stop, and the transcode/VOD verb is
-    // still the transcode/VOD verb.
-    assert.doesNotMatch(shipped("liveTvActivityRows"), /Stop/);
-    assert.match(shipped("stopSession"), /\/activity\/sessions\//);
-    assert.doesNotMatch(shipped("stopSession"), /dvr/);
-    assert.match(shipped("stopDvrRecording"), /liveTvStopRecording/);
+    // A Live TV viewer's Stop ends that viewer's session through the stream
+    // verb (kind "live"), and a recording's Stop is the DVR verb and nothing
+    // else: a capture is not a stream.
+    assert.match(shipped("activityWatchRow"), /activityStopStream\(.*,"live",/);
+    assert.match(shipped("activityStopStream"), /api\("\/activity\/streams\/stop"/);
+    assert.match(shell, /\nfunction activityStopRecording\(id,title\)\{return liveTvStopRecording\(id,title\);\}/);
     assert.match(shipped("liveTvStopRecording"), /\/dvr\/recordings\//);
-    assert.doesNotMatch(shipped("stopDvrRecording"), /setTimeout/,
-      "Stop uses the shared Activity refresh rather than creating a second poller");
   });
 
   await test("a running capture describes itself for the row that can stop it", () => {

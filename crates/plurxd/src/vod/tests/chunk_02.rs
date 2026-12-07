@@ -596,6 +596,25 @@ async fn head_regeneration_admission_and_pre_init_buffer_are_hard_bounded() {
     write.await.expect("bounded head writer");
 }
 
+#[tokio::test]
+async fn generation_init_replay_stops_at_the_muxer_head_limit() {
+    // Valid complete free boxes can keep arriving without an init. Bounding
+    // only the fMP4 parser's input buffer does not limit the replay prefix.
+    const BOX_BYTES: usize = 256 * 1024;
+    let mut box_bytes = vec![0; BOX_BYTES];
+    box_bytes[..4].copy_from_slice(&(BOX_BYTES as u32).to_be_bytes());
+    box_bytes[4..8].copy_from_slice(b"free");
+    let input = box_bytes.repeat(HEAD_REGENERATION_MAX_BYTES / BOX_BYTES + 1);
+    let mut input = std::io::Cursor::new(input);
+
+    let error = read_muxer_init(&mut input)
+        .await
+        .expect_err("a generation without init must stop at the replay ceiling");
+
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(input.position(), HEAD_REGENERATION_MAX_BYTES as u64);
+}
+
 /// The race test's hooks: the reaper holds the pause before its wait.
 struct HeadReapPause(Arc<crate::seam_hooks::AsyncPause>);
 
@@ -3060,6 +3079,7 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
             rendition: Some(Arc::clone(&rendition)),
             retained_output: None,
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: "play-a".into(),
             user_name: "paul".into(),
@@ -3301,6 +3321,7 @@ async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
             rendition: Some(Arc::clone(&rendition)),
             retained_output: None,
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: "play-a".into(),
             user_name: "paul".into(),

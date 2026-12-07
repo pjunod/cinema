@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -443,6 +445,7 @@ const USER_METHODS: &[&str] = &[
     "count_users",
     "create_user",
     "get_user",
+    "user_exists",
     "get_user_by_username",
     "list_users",
     "list_users_page",
@@ -619,6 +622,7 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
+    "bounded_playback_planning_snapshot",
     "get_file_probe_chapters_json",
     "merge_file_probe_chapters",
     "merge_file_probe_chapters_if_missing",
@@ -768,14 +772,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
-    // The source-fenced FEL verdict/requalification contract exercises these
-    // three methods on every backend in store_contract/dv_title_jobs.rs.
+    // The source-fenced FEL verdict, staleness and pre-v4 retirement
+    // contracts exercise these on every backend in store_contract/dv_title_jobs.rs.
     "put_dv_fel_verdict",
-    "request_dv_fel_requalification",
     "request_dv_fel_variant",
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    "retire_pre_v4_dv_fel",
     // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
     // the administrator's re-evaluation.
     "reopen_stale_dv_m7_titles",
@@ -918,11 +922,19 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "enqueue_job",
     "enqueue_job_fenced",
     "retry_background_job",
+    // The Activity page: background_retry_pins_to_one_node_in_its_enqueue
+    // (both backends) and store::background_jobs_activity_tests (SQLite).
+    "front_background_job",
+    "pin_background_job",
+    "job_overview",
+    "list_job_rows",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
     "claim_job_attempt",
     "cancel_unshared_output_job",
+    // tests/store_contract/background_jobs.rs drives it on both backends.
+    "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
     "explain_job_claim",
@@ -14755,6 +14767,38 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
+/// The apply-path index extension sits on `analysis_requests` and the
+/// fragment tables the historical downgrade rebuilds. Remove it whole (the
+/// indexes and its marker) so the reopen finds it absent, not half-present,
+/// and reinstalls it.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn rewind_apply_path_extensions(client: &Client) {
+    client
+        .txn([
+            (
+                "DROP INDEX analysis_requests_source_identity".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_heads_generation".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_jobs_file".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE apply_indexes_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+        ])
+        .await
+        .expect("remove apply-path extensions from historical fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit apply-path extension removal");
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
     [
@@ -14791,6 +14835,7 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
+    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
@@ -15817,11 +15862,56 @@ async fn assert_migrated_fragment_prune_budget(client: &Client) {
         conn.execute_batch(&row.value)
             .expect("copy actual migrated schema object");
     }
+    assert_replicated_apply_indexes(&conn);
     fragment_prune_budget::assert_plans_and_work(
         &conn,
         plurx_core::store::FRAGMENT_PRUNE_CANDIDATES,
         plurx_core::store::FRAGMENT_PRUNE_TERMINAL_JOBS,
     );
+}
+
+/// The replicated schema carries the apply-path index extension, and the
+/// prediction admission's source-identity probe seeks through it.
+#[cfg(feature = "hiqlite-contract-tests")]
+fn assert_replicated_apply_indexes(conn: &rusqlite::Connection) {
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='apply_indexes_schema'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("apply index marker table");
+    assert_eq!(marker, 1, "replicated schema lacks the apply index marker");
+    let plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM analysis_requests prior \
+             WHERE prior.file_id=?1 AND prior.source_size=?2 AND prior.source_mtime=?3 \
+               AND prior.component=?4 AND prior.pipeline_version=?5 \
+               AND prior.state IN ('queued','running','submitted','ready')",
+        )
+        .expect("source identity probe")
+        .query_map([1, 2, 3, 4, 5], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details")
+        .join("\n");
+    assert!(
+        plan.contains("USING COVERING INDEX analysis_requests_source_identity"),
+        "{plan}"
+    );
+    for index in [
+        "cluster_fragment_index_heads_generation",
+        "cluster_fragment_index_jobs_file",
+    ] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .expect("apply index");
+        assert_eq!(present, 1, "replicated schema lacks {index}");
+    }
 }
 
 /// A fixture rewound to a pre-v92 marker must not keep the composed v92/v93
@@ -20717,6 +20807,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",
@@ -22944,7 +23036,7 @@ fn contract_inventory_matches_every_store_method() {
     // `annotation_contract_runs_through_dyn_store`.
     // +5: source-revision title demand/readiness, binding, fenced publication
     // and same-node probe priority, explicitly listed in BACKGROUND_JOB_METHODS.
-    // +3: source-fenced FEL verdict write, requalification and verdict counts.
+    // +3: source-fenced FEL verdict write, requalification (since removed) and verdict counts.
     // 27 foreground/background source custody, service, and checkpoint methods,
     // plus library turn readiness and recent job completions.
     // The recovery sweep checks current authority and settlement in the writer.
@@ -23070,7 +23162,31 @@ fn contract_inventory_matches_every_store_method() {
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
     // 676 -> 677: Fix Match replaces the provider identity and clears stale
     // metadata under the scan fence. The backend contract covers a stale ID.
-    assert_eq!(declared.len(), 677, "review the Store method count");
+    // 677 -> 677: FEL verdict identity v4 removes `request_dv_fel_requalification`
+    // (a play or sweep no longer rescans a title to measure it) and adds
+    // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
+    // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
+    // 677 -> 681: the Settings Activity batch adds `front_background_job`,
+    // `pin_background_job`, `job_overview`, and `list_job_rows`. They are
+    // already named in BACKGROUND_JOB_METHODS with both-backend coverage.
+    // 681 -> 682: `refresh_output_job_catalog` hands a queued, never-claimed
+    // complete-output preparation the newest joining playback's catalog, so
+    // one job serves an output across playbacks. Named in
+    // BACKGROUND_JOB_METHODS and exercised on both backends by
+    // background_jobs::a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog.
+    // 682 -> 682: `retire_pre_v4_dv_fel` replaces `dv_fel_legacy_verdicts`.
+    // The exact pre-v4 carry-over never matched (the v3 key moved with every
+    // helper-bundle build), so the sweep retires pre-v4 rows instead;
+    // exercised on both backends by
+    // pre_v4_fel_verdicts_are_retired_in_bounded_pages.
+    // 682 -> 684: the adaptive-resources batch adds `UserStore::user_exists`,
+    // the attempt owner's existence check without loading the principal
+    // (USER_METHODS, user_contract_runs_through_dyn_store), and
+    // `MediaStore::bounded_playback_planning_snapshot`, the capped planning
+    // read (MEDIA_METHODS, both backends in
+    // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 684, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33470,6 +33586,11 @@ async fn user_contract_runs_through_dyn_store() {
             .expect("create viewer");
         assert_eq!(store.count_users().await.expect("count"), 2);
         assert_eq!(store.count_admins().await.expect("admins"), 1);
+        assert!(store.user_exists(viewer.id).await.expect("viewer exists"));
+        assert!(!store
+            .user_exists(viewer.id.max(admin.id) + 1)
+            .await
+            .expect("absent user"));
         assert_eq!(
             store
                 .get_user(admin.id)
@@ -40066,6 +40187,7 @@ async fn offline_audio_snapshot_survives_claim_and_server_policy_retry() {
     for_each_backend(|store, backend| async move {
         let (user_id, file_id) = seed_file(&store, "offline-audio-snapshot").await;
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode { codec: "aac".into(), channels: 6, layout: Some("5.1".into()), bitrate_kbps: 320, sample_rate: 48_000 },
             downmix: None, reason: "accepted audio route".into(),
         };
