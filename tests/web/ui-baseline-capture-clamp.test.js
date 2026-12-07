@@ -120,7 +120,7 @@ test("the settings scan poll retains exactly two ticks and stops itself", () => 
 
 test("the clamp leaves other routes and other periods alone", () => {
   for (const [hash, delay, why] of [
-    ["#/analysis", 2000, "the analysis route has its own 2s poll and its own freeze"],
+    ["#/activity", 2000, "the settings clamp leaves unrelated intervals on Activity alone"],
     ["#/settings", 4000, "a 4s interval on settings is the activity poll, not this one"],
     ["#/library", 2000, "no other route fetches scan status"],
   ]) {
