@@ -3725,6 +3725,36 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
                 check_carriers(first, second)
 
+    def test_every_publishing_job_runs_on_the_one_release_host(self):
+        # A release image must not change build host with queue order. The
+        # heavy test pool may span hosts, so every publishing job asks for the
+        # release label instead, and exactly one rostered runner carries it.
+        release = ("ci-nonvoter-release-amd64",)
+        publishing = {
+            (".forgejo/workflows/ci.yml", "publish_main"),
+            (".forgejo/workflows/publish-release.yml", "image"),
+            (".forgejo/workflows/media-runtime.yml", "platform"),
+            (".forgejo/workflows/linux-player-apt.yml", "package"),
+            (".forgejo/workflows/linux-player-apt.yml", "release"),
+            (".forgejo/workflows/linux-player-jellyfin-apt.yml", "release"),
+        }
+        asking = set()
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            relative = path.relative_to(ROOT).as_posix()
+            if "\njobs:\n" not in read(relative):
+                continue
+            for name, block in workflow_job_blocks(relative).items():
+                label_sets = self_hosted_label_sets(block)
+                if any(release[0] in labels for labels in label_sets):
+                    asking.add((relative, name))
+                if (relative, name) in publishing:
+                    with self.subTest(workflow=relative, job=name):
+                        amd64 = [labels for labels in label_sets if "ARM64" not in labels]
+                        self.assertEqual(amd64, [release])
+        self.assertEqual(asking, publishing)
+        carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
+        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
+
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
         self.assertRegex(job, r"(?m)^    timeout-minutes: 45$")
