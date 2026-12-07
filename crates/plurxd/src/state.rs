@@ -14167,11 +14167,15 @@ impl JobManager {
         disabled + oversized
     }
 
-    /// Cancel queued copy preparations whose source is larger than the
-    /// retained-output budget ([`crate::vodserve::retained::copy_fits_output_budget`]).
+    /// Cancel queued copy preparations the retained-output budget can never
+    /// admit, and those still asking for the former twice-the-source cap
+    /// ([`crate::vodserve::retained::queued_copy_cap`]).
     ///
-    /// Such a row asks for the whole budget, so every claim pass skips it and
-    /// it waits, unclaimable, until its waiters expire. Enqueue refuses new
+    /// No claim pass admits a row asking for more than the whole budget, so
+    /// it waits, unclaimable, until its waiters expire. A row asking for
+    /// more than its footprint is claimable only while little else is
+    /// retained, and the next playback queues the same output beside it with
+    /// its footprint. Enqueue refuses new
     /// ones; this retires the ones queued before that refusal existed, or
     /// before the operator lowered the budget. A guarded cancel, as the
     /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
@@ -14205,13 +14209,47 @@ impl JobManager {
                 }
             };
             for job in page.jobs {
-                let Ok(JobPayload::CopyOutputPrepare { source_size, .. }) = job.supported_payload()
+                let Ok(JobPayload::CopyOutputPrepare {
+                    file_id,
+                    source_size,
+                    scratch_bytes,
+                    intent,
+                    ..
+                }) = job.supported_payload()
                 else {
                     continue;
                 };
-                if crate::vodserve::retained::copy_fits_output_budget(source_size, budget) {
-                    continue;
-                }
+                // Only an encoded soundtrack needs the title's duration; a
+                // row whose file cannot be read is judged by its source.
+                let duration = match &intent.audio_delivery.action {
+                    plurx_core::playback::audio::AudioAction::Encode { .. } => {
+                        match self.store.get_file(file_id).await {
+                            Ok(Some(file)) => Some(file.duration_ms),
+                            _ => None,
+                        }
+                    }
+                    _ => Some(None),
+                };
+                let current = match duration {
+                    Some(duration_ms) => crate::vodserve::retained::copy_output_cap(
+                        source_size,
+                        duration_ms,
+                        &intent.audio_delivery,
+                    ),
+                    None => crate::vodserve::retained::copy_preparation_footprint(source_size, 0),
+                };
+                let reason = match crate::vodserve::retained::queued_copy_cap(
+                    scratch_bytes,
+                    current,
+                    duration.is_some(),
+                    budget,
+                ) {
+                    crate::vodserve::retained::QueuedCopyCap::Keep => continue,
+                    crate::vodserve::retained::QueuedCopyCap::Unpublishable => {
+                        "copy_larger_than_output_budget"
+                    }
+                    crate::vodserve::retained::QueuedCopyCap::Superseded => "copy_cap_superseded",
+                };
                 match self
                     .store
                     .cancel_job(CancelJob {
@@ -14222,14 +14260,20 @@ impl JobManager {
                 {
                     Ok(Some(cancelled)) => {
                         drained += 1;
-                        crate::telemetry::record_oversized_copy_preparation_drained();
+                        if reason == "copy_cap_superseded" {
+                            crate::telemetry::record_superseded_copy_preparation_drained();
+                        } else {
+                            crate::telemetry::record_oversized_copy_preparation_drained();
+                        }
                         tracing::info!(
                             job = %job.id,
                             source_size,
+                            scratch_bytes,
+                            current_cap = ?current,
                             budget,
                             state = ?cancelled.state,
-                            reason = "copy_larger_than_output_budget",
-                            "cancelled queued copy preparation the retained-output budget can never hold"
+                            reason,
+                            "cancelled queued copy preparation"
                         );
                     }
                     Ok(None) => {}
