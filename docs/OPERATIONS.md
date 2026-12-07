@@ -3377,8 +3377,8 @@ Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
 - 2026-12-06: protocol 20 negotiates bounded adaptive planning: offers carry
-  `bounded_planning` and a signed `whole_planner_quote`, and Prepare gains the
-  `whole_planner_create` purpose. Drain by cohort.
+  `bounded_planning` and a signed `whole_planner_quote`; Prepare gains the
+  `whole_planner_create` purpose. Drain cohorts.
 - 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
   remote starts and recovery. If a reported-peak start conflicts across
   the upgrade, retry with a fresh playback request ID.
