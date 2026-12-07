@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,6 +247,92 @@ def check_regression_fields(base: str, body: str | None, title: str) -> Result:
     return Result(name, code == 0, time.monotonic() - start, "" if code == 0 else tail(out), hint)
 
 
+HISTORY_NAME = "corrective history: anchor rows, mappings and Regression-Test lines"
+HISTORY_HINT = (
+    "`make history-check` prints each gap with its fix (docs/VALIDATION.md). Only errors this "
+    "change brings fail it: the audit of the merge with main, minus main's own audit"
+)
+
+
+def start_history(merge_target: str) -> tuple[subprocess.Popen | None, str]:
+    """Start the corrective-history audit of this change, beside the other checks.
+
+    The candidate is the commit landing would make: HEAD merged into the
+    merge target's tip, so a pull request is judged with what main has now,
+    not what it had when the branch forked. Its errors count only where the
+    target's own audit does not have them (`validation.history`'s
+    `merge_target`). When the merge conflicts, HEAD is judged against its
+    fork point instead. It takes about fifteen seconds and runs while the
+    other checks do.
+    """
+
+    try:
+        target = git("rev-parse", "--verify", f"{merge_target}^{{commit}}")
+        head = git("rev-parse", "--verify", "HEAD^{commit}")
+    except subprocess.CalledProcessError as error:
+        return None, f"cannot resolve HEAD or {merge_target}: {(error.stderr or '').strip()}"
+    merged = subprocess.run(["git", "merge-tree", "--write-tree", target, head], cwd=ROOT,
+                            capture_output=True, text=True)
+    tree = merged.stdout.split("\n", 1)[0].strip() if merged.returncode == 0 else ""
+    # 1 is a conflict; anything else is a Git without `merge-tree --write-tree`.
+    why = ("it does not merge cleanly with " + merge_target if merged.returncode == 1
+           else "this Git cannot build the merge")
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+        stamp = {"GIT_AUTHOR_NAME": "paperwork", "GIT_AUTHOR_EMAIL": "paperwork@plurx.invalid",
+                 "GIT_COMMITTER_NAME": "paperwork", "GIT_COMMITTER_EMAIL": "paperwork@plurx.invalid"}
+        made = subprocess.run(["git", "commit-tree", tree, "-p", target, "-p", head, "-m",
+                               "paperwork: the merge candidate"], cwd=ROOT, capture_output=True,
+                              text=True, env={**os.environ, **stamp})
+        if made.returncode != 0:
+            return None, f"cannot build the merge candidate: {made.stderr.strip()}"
+        candidate, against, how = made.stdout.strip(), target, f"merged with {merge_target}"
+    else:
+        try:
+            candidate, against = head, git("merge-base", target, head)
+        except subprocess.CalledProcessError:
+            return None, f"HEAD shares no history with {merge_target}"
+        how = f"HEAD against its fork point ({why})"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "validation.history", "--merge-target", against,
+         "--candidate", candidate],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    # When it finished, not when it was asked: the stage's time is the
+    # slowest check's, and this one is meant to stay near fifteen seconds.
+    begun = time.monotonic()
+    process.finished = None
+
+    def note_finish() -> None:
+        process.wait()
+        process.finished = time.monotonic() - begun
+
+    threading.Thread(target=note_finish, daemon=True).start()
+    return process, how
+
+
+def check_history(started: tuple[subprocess.Popen | None, str], since: float) -> Result:
+    process, how = started
+    if process is None:
+        return Result(HISTORY_NAME, False, time.monotonic() - since, how, HISTORY_HINT)
+    out, _ = process.communicate()
+    elapsed = time.monotonic() - since
+    took = getattr(process, "finished", None)
+    name = HISTORY_NAME + (f" ({took:.0f}s)" if isinstance(took, (int, float)) else "")
+    standing = [line for line in out.splitlines() if line.lstrip().startswith("- [on ")]
+    if process.returncode == 0:
+        if not standing:
+            return Result(name, True, elapsed)
+        return Result(
+            name, True, elapsed,
+            f"{len(standing)} error{'' if len(standing) == 1 else 's'} already on main, not this "
+            "change's (main's landing check fails on them):\n" + tail("\n".join(standing), 6),
+            warn=True,
+        )
+    own = [line for line in out.splitlines()
+           if line not in standing and not line.startswith("history errors already on")]
+    return Result(name + f" ({how})", False, elapsed, tail("\n".join(own)), HISTORY_HINT)
+
+
 def _workspace_version(text: str) -> str | None:
     section = re.search(r"(?ms)^\[workspace\.package\]$(.*?)(?=^\[|\Z)", text)
     version = re.search(r'(?m)^version\s*=\s*"([^"]+)"', section.group(1)) if section else None
@@ -447,6 +534,7 @@ def print_list() -> None:
     print("  Changelog          PRs into main carry `Changelog:` lines in the description; CHANGELOG.md is release-only")
     print("  folded pages       STATUS.md is generated; new client-fixes rows go in tests/client-fixes.d/")
     print("  mobile versions    marketing versions match; build numbers derived, never stored")
+    print("  corrective history anchor rows, mappings and landing lines: the merge with main, minus main's own errors")
     for module, guard, hint in TEST_RULES:
         print(f"  {module:<26} {guard}\n  {'':<26} fix: {hint}")
     print(f"  web (node)                 {WEB_HINT}")
@@ -521,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
         unit_results = None
 
     started = time.monotonic()
+    history = start_history(args.merge_target)
     paths = changed_paths(base)
     results: list[Result] = [
         check_catalog(),
@@ -533,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         results.append(web)
     results.append(check_changelog(base, body, args.merge_target, paths))
     results.append(check_folded_pages(base, paths, title))
+    results.append(check_history(history, started))
 
     failed = [r for r in results if not r.ok]
     for result in results:
