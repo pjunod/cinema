@@ -814,21 +814,26 @@ async fn custody(
     }
     serde_json::from_slice(&response.body).map_err(|_| unavailable())
 }
+/// The production ACK of the registered driver carrying `incarnation`: it
+/// resolves once that driver actually closed and `acknowledge` (from its
+/// connection monitor, or `reconcile_closed`) removed the obligation, which
+/// it does only after the owner answered Acknowledged or ReconciledClosed.
+/// Tests observe this ACK rather than send another for the same receipt,
+/// which would race a second settlement at the owner.
 #[cfg(test)]
-pub(super) fn test_ack_after_driver_join<'a>(
+pub(super) fn test_monitored_ack<'a>(
     state: &'a AppState,
     incarnation: Uuid,
     ledger: &plurx_core::sharing_ingress_custody::IngressCustodyState,
-    deadline: Instant,
-) -> impl std::future::Future<Output = Result<CustodyReply, ApiError>> + 'a {
-    let held = state
-        .transcode
-        .source_http_starts
-        .forwarding
+) -> impl std::future::Future<Output = (DriverClosureReceipt, ForwardIngress)> + 'a {
+    let registry = &state.transcode.source_http_starts.forwarding;
+    let held = registry
         .held
         .lock()
         .expect("actual outer registration")
         .iter()
+        // A later request can hold another obligation for this incarnation.
+        // Select the exact driver registered in the original owner ledger.
         .filter(|held| {
             held.authority.incarnation_id == incarnation && held.registered.load(Ordering::Acquire)
         })
@@ -840,7 +845,16 @@ pub(super) fn test_ack_after_driver_join<'a>(
         .expect("the live driver has an exact registered ledger slot");
     async move {
         let receipt = held.obligation.joined().await;
-        custody(state, &held, CustodyAction::Ack { receipt }, deadline).await
+        while registry
+            .held
+            .lock()
+            .expect("actual outer registration")
+            .iter()
+            .any(|entry| Arc::ptr_eq(entry, &held))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (receipt, held.ingress.clone())
     }
 }
 

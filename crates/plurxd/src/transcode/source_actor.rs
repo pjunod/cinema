@@ -1091,14 +1091,34 @@ impl SourceViewerActor {
     pub(crate) fn deadline_refusal_for_test(&self, stalled: bool) -> LiveRefusal {
         self.deadline_refusal(stalled)
     }
-    /// Wait for settlement without requesting it.
+    /// Wait for the first settlement report without requesting it.
     #[cfg(test)]
     pub(crate) async fn settled_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(false).await
+    }
+    /// Wait for the original owner to finish its settlement retries.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn final_settlement_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(true).await
+    }
+    #[cfg(test)]
+    async fn wait_for_settlement_for_test(
+        &self,
+        require_finished: bool,
+    ) -> Result<(), SourceWorkerError> {
         loop {
             let notification = self.0.changed.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
-            if let Some(result) = self.0.state.lock().expect("Source worker state").settled {
+            let settlement = {
+                let state = self.0.state.lock().expect("Source worker state");
+                if require_finished && !state.finished {
+                    None
+                } else {
+                    state.settled
+                }
+            };
+            if let Some(result) = settlement {
                 return result;
             }
             notification.await;

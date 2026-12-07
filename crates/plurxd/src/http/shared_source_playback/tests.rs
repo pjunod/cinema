@@ -2178,10 +2178,13 @@ async fn sharing_source_a_stuck_producer_retires_its_owner_and_a_slow_one_does_n
         !LiveSourceSession::is_retry(session.status(&fixture).await).await,
         "a stuck producer's session is never answered as a retry"
     );
-    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
-        .await
-        .expect("the stuck owner settles")
-        .expect("settled cleanly");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.final_settlement_for_test(),
+    )
+    .await
+    .expect("the stuck owner settles")
+    .expect("settled cleanly");
     session.stop().await;
     fixture.shutdown().await;
 }
