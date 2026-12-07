@@ -44953,6 +44953,17 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         "a fresh cluster is created with them"
     );
 
+    let live_tv_rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT (SELECT COUNT(*) FROM live_tv_resource_records)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_grants)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_transports) AS value",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("check that later Live TV tables are empty");
+    assert_eq!(live_tv_rows[0].value, 0);
+
     rewind_non_idempotent_columns(&client).await;
     let mut rewind = ITEM_READ_INDEXES
         .iter()
@@ -44961,7 +44972,10 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
     for sql in [
         "DROP TRIGGER live_tv_capture_revision_update",
         "DROP TRIGGER live_tv_capture_revision_delete",
+        // Dropping the base table also removes the two attached custody triggers.
         "DROP TABLE live_tv_resource_records",
+        "DROP TABLE dvr_capture_custody_grants",
+        "DROP TABLE dvr_capture_custody_transports",
         "DROP TABLE live_tv_resource_revision",
     ] {
         rewind.push((sql.to_owned(), hiqlite::params!()));
@@ -45005,6 +45019,7 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         )])
         .await
         .expect("rewind the marker under the migrated shape");
+    assert_eq!(replicated_schema_marker(&client).await, 47);
     let reopened = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
         .await
         .expect("an idempotent step forgives a repeated attempt");
