@@ -23,10 +23,11 @@ use plurx_core::cluster::{
     membership::MembershipStatus,
     migration::status::{ReplicationBackend, ReplicationHealth},
 };
+use plurx_desktop_control::descendants::{self, ChildJournal};
 use plurx_desktop_control::protocol::{
-    DaemonIdentityV1, ExitClass, Operation, ProcessIdentityV1, ShutdownCommitRequestV1,
-    ShutdownCommittedV1, ShutdownPrepareRequestV1, ShutdownPreparedV1, ShutdownReceiptV1,
-    ShutdownStatusV1, SupervisorIdentityV1, SupervisorKind,
+    ChildrenReapedV1, DaemonIdentityV1, ExitClass, NamedProcessV1, Operation, ProcessIdentityV1,
+    ShutdownCommitRequestV1, ShutdownCommittedV1, ShutdownPrepareRequestV1, ShutdownPreparedV1,
+    ShutdownReceiptV1, ShutdownStatusV1, SupervisorIdentityV1, SupervisorKind,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::{UnixListener, UnixStream};
@@ -153,7 +154,95 @@ pub(crate) fn confine_launch_lock() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!(error.message))
         .context("confining the inherited launch lock")?;
     let _ = LAUNCH_LOCK_CONFINED.set(confined);
+    journal_children();
     Ok(())
+}
+
+/// The journal the service launch named, kept from the first child on so the
+/// next launch can end what this process leaves if it is killed.
+static CHILD_JOURNAL: std::sync::OnceLock<Arc<ChildJournal>> = std::sync::OnceLock::new();
+
+fn journal_children() {
+    let Some(path) = std::env::var_os(descendants::JOURNAL_ENV) else {
+        return;
+    };
+    // Children have no use for the path.
+    std::env::remove_var(descendants::JOURNAL_ENV);
+    let journal = Arc::new(ChildJournal::new(PathBuf::from(path)));
+    if CHILD_JOURNAL.set(Arc::clone(&journal)).is_ok() {
+        plurx_core::process::lifetime::observe_spawns(move |pid| journal.record(pid));
+    }
+}
+
+/// Where an orphan of a group whose leader already exited must be running
+/// from to be ours: every version closure of a packaged runtime
+/// (`<runtime>/versions/<v>/runtime/plurxd`), else this executable's
+/// directory. Canonical, as the kernel reports executable paths.
+fn orphan_root() -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let directory = exe.parent()?;
+    let versions = directory.parent().and_then(Path::parent);
+    Some(
+        versions
+            .filter(|versions| versions.file_name().is_some_and(|name| name == "versions"))
+            .unwrap_or(directory)
+            .to_path_buf(),
+    )
+}
+
+/// A stopped daemon leaves no descendants. Called once serving has ended:
+/// the launcher starts nothing more, then every remaining descendant (and
+/// every group a journaled child led) is ended, SIGTERM first. Survivors make
+/// the exit unclean. A clean result clears the journal.
+pub(crate) async fn end_children() -> ChildrenReapedV1 {
+    let journal = CHILD_JOURNAL.get().cloned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        // Waits for spawns in flight, so off the async workers.
+        plurx_core::process::lifetime::close();
+        let recorded = journal.as_ref().map(|j| j.children()).unwrap_or_default();
+        let runtime = orphan_root();
+        let outcome = descendants::reap_descendants(
+            std::process::id(),
+            &recorded,
+            runtime.as_deref(),
+            descendants::ReapTimings::SHUTDOWN,
+        );
+        if outcome.survivors.is_empty() {
+            if let Some(journal) = &journal {
+                if let Err(error) = journal.clear() {
+                    tracing::warn!(%error, "child journal not cleared after a clean reap");
+                }
+            }
+        }
+        outcome
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "child reap did not run");
+        descendants::ReapOutcome {
+            ended: Vec::new(),
+            survivors: vec![NamedProcessV1 {
+                pid: 0,
+                name: "unknown".into(),
+            }],
+        }
+    });
+    if !outcome.ended.is_empty() {
+        tracing::info!(
+            ended = %descendants::describe(&outcome.ended),
+            "ended child processes at shutdown"
+        );
+    }
+    if !outcome.survivors.is_empty() {
+        tracing::error!(
+            survivors = %descendants::describe(&outcome.survivors),
+            "child processes outlived shutdown"
+        );
+    }
+    ChildrenReapedV1 {
+        ended: u32::try_from(outcome.ended.len()).unwrap_or(u32::MAX),
+        survivors: outcome.survivors,
+    }
 }
 
 impl DesktopControl {
@@ -261,14 +350,19 @@ impl DesktopControl {
 
     /// Called after the selected store has closed, before run() can return.
     /// An interrupted/failed fsync propagates failure, never a clean receipt.
-    pub(crate) async fn finish(&self, store_closed: bool) -> anyhow::Result<()> {
+    pub(crate) async fn finish(
+        &self,
+        store_closed: bool,
+        children: ChildrenReapedV1,
+    ) -> anyhow::Result<()> {
         let operation = self.operation.lock().await;
         let Some(prepared) = operation.as_ref().filter(|prepared| prepared.committed) else {
             return Ok(());
         };
         let http_drained = self.http_drained.load(Ordering::Acquire);
         let auxiliary_drained = self.auxiliary_drained.load(Ordering::Acquire);
-        let exit_class = if auxiliary_drained {
+        let children_ended = children.survivors.is_empty();
+        let exit_class = if auxiliary_drained && children_ended {
             classify_exit(http_drained, store_closed)
         } else {
             ExitClass::Unclean
@@ -281,10 +375,13 @@ impl DesktopControl {
             http_drained,
             store_closed,
             exit_class,
+            // Written only when something survived: a controller from before
+            // the field cannot parse it, and refuses that stop either way.
+            children_reaped: (!children_ended).then_some(children),
         };
         write_receipt(&self.receipts, &receipt)?;
         ensure!(
-            http_drained && store_closed && auxiliary_drained,
+            http_drained && store_closed && auxiliary_drained && children_ended,
             "native shutdown did not drain and close cleanly"
         );
         Ok(())
@@ -2027,7 +2124,10 @@ mod tests {
             // Closing the controller leaves the committed daemon owner alive.
             let root = Box::pin(voter.close()).await;
             control.record_http_drain(true);
-            control.finish(true).await.expect("desktop control fixture");
+            control
+                .finish(true, ChildrenReapedV1::default())
+                .await
+                .expect("desktop control fixture");
             let receipt: ShutdownReceiptV1 = serde_json::from_slice(
                 &std::fs::read(root.path().join(format!("{operation_id}.json")))
                     .expect("desktop control fixture"),
@@ -2111,7 +2211,10 @@ mod tests {
         let operation_id = preparation.operation_id.clone();
         *control.operation.lock().await = Some(preparation);
         control.record_http_drain(true);
-        control.finish(true).await.expect("desktop control fixture");
+        control
+            .finish(true, ChildrenReapedV1::default())
+            .await
+            .expect("desktop control fixture");
         let receipt: ShutdownReceiptV1 = serde_json::from_slice(
             &std::fs::read(dir.path().join(format!("{operation_id}.json")))
                 .expect("desktop control fixture"),
@@ -2119,12 +2222,32 @@ mod tests {
         .expect("desktop control fixture");
         assert_eq!(receipt.process, control.process);
         assert_eq!(receipt.exit_class, ExitClass::Clean);
-        assert!(control.finish(false).await.is_err());
-        let receipt: ShutdownReceiptV1 = serde_json::from_slice(
-            &std::fs::read(dir.path().join(format!("{operation_id}.json")))
-                .expect("desktop control fixture"),
-        )
-        .expect("desktop control fixture");
-        assert_eq!(receipt.exit_class, ExitClass::StoreFailed);
+        // Older controllers parse every clean receipt: no new field in it.
+        assert_eq!(receipt.children_reaped, None);
+        assert!(control
+            .finish(false, ChildrenReapedV1::default())
+            .await
+            .is_err());
+        let read = || -> ShutdownReceiptV1 {
+            serde_json::from_slice(
+                &std::fs::read(dir.path().join(format!("{operation_id}.json")))
+                    .expect("desktop control fixture"),
+            )
+            .expect("desktop control fixture")
+        };
+        assert_eq!(read().exit_class, ExitClass::StoreFailed);
+        // A child that outlived the reap makes an otherwise clean exit unclean,
+        // and the receipt names it for the installer's refusal.
+        let survivor = ChildrenReapedV1 {
+            ended: 1,
+            survivors: vec![NamedProcessV1 {
+                pid: 4012,
+                name: "ffmpeg".into(),
+            }],
+        };
+        assert!(control.finish(true, survivor.clone()).await.is_err());
+        let receipt = read();
+        assert_eq!(receipt.exit_class, ExitClass::Unclean);
+        assert_eq!(receipt.children_reaped, Some(survivor));
     }
 }

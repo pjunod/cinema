@@ -374,6 +374,25 @@ impl AdaptiveSessionSettlementGuard {
     }
 }
 
+fn adaptive_publication_in_progress(session_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Uuid::parse_str(session_id).is_ok_and(|session_id| {
+            ADAPTIVE_SETTLEMENT_PROTECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flatten()
+                .any(|(id, _)| *id == session_id)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Drop for AdaptiveSessionSettlementGuard {
     fn drop(&mut self) {
@@ -2332,6 +2351,18 @@ fn takeover_recipe_is_valid(request: &RemoteStartRequest) -> bool {
             || request.request.rolling_hls_layout.is_some())
 }
 
+/// A staged prepared successor's durable recipe, as the incumbent's control
+/// exchange reads it before offering the successor.
+///
+/// A VOD successor carries the worker-ingress contract. A rolling successor
+/// (a recovery incumbent's, which stays on the rolling engine) is primed on
+/// this node and never crosses worker ingress; it carries the durable rolling
+/// contract takeover already reads. The caller confines the rolling arm to a
+/// local owner, as staging does.
+pub(crate) fn staged_successor_recipe_is_valid(request: &RemoteStartRequest, local: bool) -> bool {
+    request.is_valid() || (local && takeover_recipe_is_valid(request))
+}
+
 /// The request contract shared by public ingress and private worker ingress.
 ///
 /// The cluster envelope separately binds the internal request id to its
@@ -2488,7 +2519,10 @@ pub(crate) use adaptive_intent::bounded_digest_bytes as bounded_adaptive_digest_
 pub(crate) struct AdaptiveAttemptPrepareV1 {
     pub version: u16,
     pub claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
-    #[serde(default, skip_serializing_if = "AdaptivePreparePurpose::is_create")]
+    #[serde(
+        default,
+        skip_serializing_if = "AdaptivePreparePurpose::is_legacy_create"
+    )]
     pub purpose: AdaptivePreparePurpose,
     pub recipe: RemoteStartRequest,
 }
@@ -2499,18 +2533,44 @@ pub(crate) struct AdaptiveAttemptPrepareV1 {
 pub(crate) enum AdaptivePreparePurpose {
     #[default]
     Create,
+    WholePlannerCreate,
     DeferredFel,
 }
 
 #[cfg(target_os = "linux")]
 impl AdaptivePreparePurpose {
-    fn is_create(&self) -> bool {
+    fn is_legacy_create(&self) -> bool {
         *self == Self::Create
+    }
+
+    pub(crate) fn is_create(self) -> bool {
+        matches!(self, Self::Create | Self::WholePlannerCreate)
+    }
+
+    pub(crate) fn accepts_recipe(self, recipe: &RemoteStartRequest) -> bool {
+        if self != Self::WholePlannerCreate {
+            return true;
+        }
+        let request = &recipe.request;
+        cfg!(all(target_arch = "x86_64", target_env = "gnu"))
+            && request.presentation == crate::transcode::Presentation::Vod
+            && matches!(request.kind, SessionKind::Transcode { .. })
+            && request.start_seconds == 0.0
+            && !request.hdr10
+            && request.subtitle_burn.is_none()
+            && request.dv_processing_destination.is_none()
+            && request.continuous_media.is_none()
+            && request.vod_copy_layout.is_none()
+            && request.rolling_hls_layout.is_none()
+            && recipe.library_channel.is_none()
     }
 
     pub(crate) fn bind_intent(self, recipe_digest: String) -> Result<String, String> {
         match self {
             Self::Create => Ok(recipe_digest),
+            Self::WholePlannerCreate => {
+                bounded_adaptive_digest(&("plurx:whole-planner-create-intent:v1", recipe_digest))
+            }
             Self::DeferredFel => {
                 bounded_adaptive_digest(&("plurx:deferred-fel-intent:v1", recipe_digest))
             }
@@ -2523,6 +2583,7 @@ impl AdaptiveAttemptPrepareV1 {
     pub(crate) fn is_valid(&self) -> bool {
         self.version == ADAPTIVE_ATTEMPT_VERSION
             && self.recipe.is_valid()
+            && self.purpose.accepts_recipe(&self.recipe)
             && (self.purpose.is_create()
                 || (self.recipe.request.is_adaptive_fel()
                     && self.claim.key.validate(&self.claim.binding).is_ok()
@@ -2541,6 +2602,16 @@ impl AdaptiveAttemptPrepareV1 {
             && self.recipe.principal == self.claim.binding.principal
             && self.recipe.request.request_id.as_deref()
                 == Some(self.recipe.incarnation_id.as_str())
+    }
+
+    pub(crate) fn verify_original_intent(&mut self) -> Result<(), String> {
+        let recipe_digest = self
+            .recipe
+            .adaptive_root_intent_digest(self.claim.binding.key.request_incarnation_id)?;
+        if self.purpose.bind_intent(recipe_digest)? != self.claim.binding.intent_digest {
+            return Err("adaptive worker intent digest differs from the original request".into());
+        }
+        Ok(())
     }
 }
 
@@ -5317,6 +5388,53 @@ impl MediaSessionCoordinator {
         {
             return Err(PeerTransportError::InvalidResponse);
         }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                path,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+                PeerAuthMode::ExactRequest,
+            )
+            .await
+    }
+
+    /// Old workers can still complete the same Adopt. Only a signed response
+    /// can add evidence about loss of the admitted serving generation.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_original_adopt_peer_request(
+        &self,
+        owner_node_id: &str,
+        value: &AdaptiveAttemptAdoptV1,
+        deadline: tokio::time::Instant,
+    ) -> Result<(PeerResponse, bool), PeerTransportError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PeerTransportError::TimedOut);
+        }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request_with_optional_member_response(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                ADAPTIVE_ATTEMPT_ADOPT_PATH,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+            )
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encode_adaptive_attempt_request<T: Serialize>(
+        value: &T,
+    ) -> Result<Vec<u8>, PeerTransportError> {
         struct BoundedBody(Vec<u8>);
         impl std::io::Write for BoundedBody {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -5348,19 +5466,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         serde_json::to_writer(&mut body, value).map_err(|_| PeerTransportError::InvalidResponse)?;
-        let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
-            .request(
-                owner_node_id,
-                &base,
-                reqwest::Method::POST,
-                path,
-                body.0,
-                deadline,
-                MAX_START_RESPONSE_BYTES,
-                PeerAuthMode::ExactRequest,
-            )
-            .await
+        Ok(body.0)
     }
 
     pub(crate) async fn activate_remote(
@@ -6747,7 +6853,9 @@ async fn run_publication_reconciliation_phase<F, Fut>(
     stream::iter(candidates)
         .for_each_concurrent(LEASE_RENEWAL_FANOUT, |lease| {
             let incarnation_id = lease.incarnation_id.clone();
-            let operation = (tokio::time::Instant::now() < deadline).then(|| reconcile(lease));
+            let operation = (tokio::time::Instant::now() < deadline
+                && !adaptive_publication_in_progress(&lease.session_id))
+            .then(|| reconcile(lease));
             async move {
                 if let Some(operation) = operation {
                     if tokio::time::timeout_at(deadline, operation).await.is_err() {
@@ -6821,7 +6929,13 @@ async fn reconcile_owned_publication_fences(
                     return;
                 }
             };
-            if route.publication_ready_at_ms == 0 || tokio::time::Instant::now() >= deadline {
+            // Recheck after the Store read. Adopt acquires its protection
+            // before committing an active route and holds it through its own
+            // publication. This pass may have started before that commit.
+            if route.publication_ready_at_ms == 0
+                || tokio::time::Instant::now() >= deadline
+                || adaptive_publication_in_progress(&route.session_id)
+            {
                 return;
             }
             let now_ms = unix_ms();
@@ -8962,11 +9076,12 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover cannot replace a session serving an EVENT playlist".to_owned());
     }
-    // Takeover is the only producer of a `Presentation::Live` recipe —
-    // `takeover_recipe_is_valid` requires that stamp and both public and
-    // worker ingress refuse it — so it was also the one path that could put a
-    // session on the retained growing-HLS engine while the switch that governs
-    // that engine was off. It consults the switch now.
+    // Takeover and a rolling incumbent's prepared successor are the only
+    // producers of a `Presentation::Live` recipe — both public and worker
+    // ingress refuse it — so they are the paths that could put a session on
+    // the retained growing-HLS engine while the switch that governs that
+    // engine was off. Each consults the switch (preparation in
+    // `rolling_successor_admitted`).
     //
     // This is a decision, and it was taken the other way first. The argument
     // for adopting anyway is that the session already exists and someone is

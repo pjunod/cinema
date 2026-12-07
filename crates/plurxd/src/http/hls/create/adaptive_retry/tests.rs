@@ -653,6 +653,28 @@ async fn trial_policy_retry_waits_for_original_join_and_close_within_same_cutoff
         .transcode
         .retain_empty_failed_adaptive_coordinator_for_test(first.clone())
         .await;
+    let status = current_status(state, &first.binding, deadline)
+        .await
+        .expect("status")
+        .expect("original provisional row");
+    let original = context
+        .attempts
+        .iter_mut()
+        .find(|attempt| attempt.claim.key == first.key)
+        .expect("original Claim selector");
+    retain_fence(original, &status).expect("prepare the exact original Fence");
+    let cancel = state
+        .transcode
+        .begin_adaptive_cancel(original.fence.clone().expect("retained Fence"))
+        .expect("the failed planning worker accepts the original Cancel");
+    assert!(
+        tokio::time::timeout_at(deadline, cancel)
+            .await
+            .expect("accepted within the original cutoff")
+            .expect("original control task replies")
+            .is_ok(),
+        "a failed planning owner retains the original Cancel without awaiting a prepared producer"
+    );
     fence_original(state, &mut context, &first, deadline)
         .await
         .expect("logical original fence");

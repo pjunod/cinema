@@ -646,7 +646,7 @@ impl SourceFixedStartFailure {
         let held = SourceProbeOperation {
             assignment,
             cancel: tokio_util::sync::CancellationToken::new(),
-            state: SourceProbeState::PlanningUncertain(UncertainSourcePlanning {
+            state: SourceProbeState::PlanningUncertain(Box::new(UncertainSourcePlanning {
                 reason: reason.clone(),
                 runtime: Arc::clone(runtime),
                 work: original.map(|owner| {
@@ -657,7 +657,7 @@ impl SourceFixedStartFailure {
                         native_closed: false,
                     })
                 }),
-            }),
+            })),
         };
         Self {
             reason,
@@ -670,7 +670,8 @@ enum SourceProbeState {
     #[cfg(target_os = "linux")]
     Fixed(Arc<FixedSourceState>),
     #[cfg(target_os = "linux")]
-    PlanningUncertain(UncertainSourcePlanning),
+    // Boxed: the uncertain planning owner is far larger than the other arms.
+    PlanningUncertain(Box<UncertainSourcePlanning>),
 }
 pub(crate) struct SourceProbeOperation {
     assignment: SourceDispatchAssignment,

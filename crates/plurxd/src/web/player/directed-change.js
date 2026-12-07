@@ -886,6 +886,8 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
           // operator can tell "declined" from "never asked".
           p.controlLastPreparation=(response.delivery&&response.delivery.preparation)||null;
           p.controlLastResponse=response;
+          if(response.effective_selection)
+            p.deliveredSelection={sessionId:p.sessionId,selection:response.effective_selection};
           p.controlLastExchangeAt=Date.now();
           p.controlLastError=null;
           if(recovered) clientLog({level:"info",event:"playback_control",detail:"recovered",

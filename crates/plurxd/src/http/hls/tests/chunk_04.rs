@@ -2672,6 +2672,65 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
     assert_eq!(compound.audio_offset_ms, 125);
     assert_eq!(compound.subtitle_burn, Some(2));
 
+    // A recovery incumbent: a VOD request whose prerequisite was refused,
+    // sealed onto the rolling engine. Its request still says Vod; its
+    // successor must stay rolling, and must not inherit the sealed layout,
+    // whose soundtrack would override the one the change asked for.
+    let mut recovery_predecessor = predecessor.clone();
+    recovery_predecessor.request.seal_rolling_delivery(
+        crate::transcode::RollingHlsLayout::SplitV1 {
+            video: "a".repeat(64),
+            audio: "b".repeat(64),
+            audio_index: 0,
+        },
+        recovery_predecessor.request.kind,
+        None,
+    );
+    assert_eq!(
+        recovery_predecessor.request.presentation,
+        crate::transcode::Presentation::Vod
+    );
+    let recovery = plan_preparation_candidate(
+        &fixture.state,
+        &recovery_predecessor,
+        Some(&caps),
+        None,
+        &selection,
+        &source,
+        1080,
+    )
+    .await
+    .expect("recovery plan");
+    assert_eq!(recovery.presentation, crate::transcode::Presentation::Live);
+    assert!(recovery.rolling_hls_layout.is_none());
+    assert_eq!(recovery.audio_index, Some(1));
+    // A rolling start skips the VOD attempt and with it the operator's
+    // live-recovery switch, so preparation answers to that switch itself.
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY, "false")
+        .await
+        .expect("disable the fallback");
+    let refused = plan_preparation_candidate(
+        &fixture.state,
+        &recovery_predecessor,
+        Some(&caps),
+        None,
+        &selection,
+        &source,
+        1080,
+    )
+    .await
+    .expect_err("no rolling successor while the engine is disabled");
+    assert_eq!(refused.code(), Some("prepared_output_unsupported"));
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY, "true")
+        .await
+        .expect("restore the fallback");
+
     let mut rolling_predecessor = predecessor;
     rolling_predecessor.request.presentation = crate::transcode::Presentation::Live;
     let rolling = plan_preparation_candidate(

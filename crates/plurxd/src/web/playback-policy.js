@@ -2381,17 +2381,17 @@
     }
     return encodes.at(-1) || null;
   }
-  // Link pressure has already proved the link cannot carry the current rung.
-// The largest lower rung whose cost fits the link is the answer. When none
-// fits, the cheapest costed lower rung is the smallest deficit, provided it
-// costs less than the current rung (demand); otherwise holding is no worse.
-// An uncosted rung is never chosen for a link cause.
+// Link pressure has already proved the link cannot carry the current rung.
+// Prefer measured output cost. An ordinary lower encoder can also use its
+// configured rate as the cost of recovering onto an as-yet cold recipe.
 function linkRecoveryCandidate(lower, link, demand) {
-  const costed = lower.filter(candidate => candidate.peak_bps > 0);
-  const fitting = costed.find(candidate => candidate.peak_bps <= link * 0.95);
-  if (fitting) return fitting;
-  const cheapest = costed.reduce((best, candidate) => !best || candidate.peak_bps < best.peak_bps ? candidate : best, null);
-  return cheapest && !(demand > 0 && cheapest.peak_bps >= demand) ? cheapest : null;
+  const costed = lower.map(candidate => ({
+    candidate, cost: candidate.peak_bps > 0 ? candidate.peak_bps : candidate.link_recovery_bps,
+  })).filter(row => row.cost > 0);
+  const fitting = costed.find(row => row.cost <= link * 0.95);
+  if (fitting) return fitting.candidate;
+  const cheapest = costed.reduce((best, row) => !best || row.cost < best.cost ? row : best, null);
+  return cheapest && !(demand > 0 && cheapest.cost >= demand) ? cheapest.candidate : null;
 }
 
 function decideCandidateTransition({state, sample, candidates, currentId, target = null, aspect = null}) {

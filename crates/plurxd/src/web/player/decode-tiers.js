@@ -1844,7 +1844,9 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
       detail:"the HLS index is still building — remuxing without segmentation"});
     resetMediaSource(v);
     if(live && !live()) return false;
-    const player=PLAYER,attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
+    const player=PLAYER;
+    player.started=false;
+    const attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
     v.onloadedmetadata=()=>{if(!attachment.current())return;v.onloadedmetadata=null;applyPlaybackAttachmentPosition(v,player,attachment,0);};
     setPlaybackMediaSource(v,remuxUrl(context,aidx,from));
     markPlaybackControlSeekExecuted(PLAYER,from);
@@ -1859,6 +1861,8 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
   }
   PLAYER.method='remux'; PLAYER.copyHls=true;
   if(beforeAttach)beforeAttach();
+  // The successor owns its own first presentation and supply-stall clock.
+  PLAYER.started=false;
   armStall(attachSession(v, PLAYER, info, startSec));
   return true;
 }

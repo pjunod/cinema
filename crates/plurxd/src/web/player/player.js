@@ -236,6 +236,7 @@
  * @property {any} [controlOwner]          the owner the reporter was started for (flushPreparedSettlement)
  * @property {any} [controlLastRequest]    the reporter's last request, for the Developer card
  * @property {any} [controlLastResponse]   the server's last answer
+ * @property {{sessionId:string|null,selection:any}|null} [deliveredSelection] the effective selection the server last said a session delivers: its control answer, or the prepared offer it committed
  * @property {number|null} [controlLastExchangeAt] Date.now() of that answer
  * @property {{at:number,message:string}|null} [controlLastError] the last refused exchange, until one succeeds
  * @property {number|null} [controlLastFailureLogAt] Date.now() the last refusal was logged (one per minute)

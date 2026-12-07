@@ -1823,6 +1823,9 @@ mod tests {
             // view. The source-tail rewind steps its ordinal back and the lease
             // rewind restores the published view by name.
             "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
         ];
 
         assert!(

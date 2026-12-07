@@ -184,7 +184,7 @@ with the versioned claim in 3.3.
 
 **Built (slice 4, decided 2026-12-06, ask A-D798AAB1).** A delivery may
 name the stream whose bytes it carries (`AudioDelivery.source_index`, absent
-for the selected stream; protocol 21). `resolve_program_audio` takes a
+for the selected stream; protocol 22). `resolve_program_audio` takes a
 companion only on deterministic proof, a shared container stream id (an HDMV
 TrueHD stream and its interleaved AC-3), and only to replace a lossy encode
 for a versioned claim. Dispositions (`commentary`, `descriptions`) only

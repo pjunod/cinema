@@ -31,11 +31,14 @@ pub(crate) const QUALITY_CANDIDATES_PATH: &str = "/internal/v1/media/quality-can
 pub(crate) const QUALITY_CATALOG_DEADLINE: Duration =
     plurx_core::cluster::timing::pool::QUALITY_CATALOG_DEADLINE;
 pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
-/// Protocol 21 lets an audio delivery name the same-program companion stream
+/// Protocol 22 lets an audio delivery name the same-program companion stream
 /// whose bytes it carries (`source_index`); an older worker would map the
 /// selected stream instead.
-/// Protocol 20 adds the typed `route` reopen reason (an audio output route
+/// Protocol 21 adds the typed `route` reopen reason (an audio output route
 /// change) to the strict SessionRequest.
+/// Protocol 20 adds the bounded-planning offer request flag, the signed
+/// `whole_planner_quote` offer answer and the `whole_planner_create` Prepare
+/// purpose, which an origin sends only to a peer that returned that quote.
 /// Protocol 18 carries a typed muxed fMP4 audio claim and delivery.
 /// Protocol 17 binds prepared TrueHD to the strict soundtrack identity.
 /// Protocol 14 seals a VOD copy's issued layout and soundtrack identities
@@ -49,7 +52,7 @@ pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub(crate) const PROTOCOL_VERSION: i64 = 21;
+pub(crate) const PROTOCOL_VERSION: i64 = 22;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
@@ -614,11 +617,12 @@ impl PlanningBinding {
     }
 
     pub(crate) fn from_snapshot(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> Self {
-        let encoded = serde_json::to_vec(&Self::snapshot_inputs(snapshot))
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &Self::snapshot_inputs(snapshot))
             .expect("source snapshot serializes");
         Self {
             generation: snapshot.generation,
-            source_digest: hex::encode(Sha256::digest(encoded)),
+            source_digest: hex::encode(digest.finalize()),
         }
     }
 
@@ -1477,6 +1481,8 @@ pub(crate) struct MediaOfferRequest {
     pub hdr10: bool,
     pub output_contract: String,
     pub scratch_bytes_required: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) bounded_planning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) finite_service: Option<FiniteServiceRequest>,
 }
@@ -1555,6 +1561,7 @@ impl MediaOfferRequest {
             }
             .to_owned(),
             scratch_bytes_required,
+            bounded_planning: false,
             finite_service: None,
         };
         request.request_fingerprint = request.fingerprint();
@@ -1682,6 +1689,9 @@ pub(crate) struct MediaOffer {
     pub initial_hardware_vod: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) finite_service: Option<FiniteServiceEvidence>,
+    /// Positive support for a bounded whole-planner offer on this exact owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) whole_planner_quote: Option<AdaptiveWorkerQuote>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -3286,31 +3296,51 @@ async fn fetch_offer(
         return None;
     }
     let mut offer = serde_json::from_slice::<MediaOffer>(&response.body).ok()?;
-    if !verified || !offer.eligible {
-        offer.initial_hardware_vod = false;
-    }
-    if !verified || !offer.eligible || offer.encoder != "software" {
-        offer.finite_service = None;
-    }
+    offer.retain_verified_capabilities(verified);
     offer_is_bounded(&offer, &peer.node_id, fingerprint, scratch_bytes_required).then_some(offer)
+}
+
+impl MediaOffer {
+    fn retain_verified_capabilities(&mut self, verified: bool) {
+        if !verified || !self.eligible {
+            self.initial_hardware_vod = false;
+        }
+        if !verified || !self.eligible || self.encoder != "software" {
+            self.finite_service = None;
+            self.whole_planner_quote = None;
+        }
+        if self
+            .whole_planner_quote
+            .as_ref()
+            .is_some_and(|quote| !quote.valid())
+        {
+            self.whole_planner_quote = None;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ready_adaptive_worker_quote(state: &AppState) -> Option<AdaptiveWorkerQuote> {
+    let serving = state.cluster.authority().state();
+    state
+        .resource_runtime
+        .as_ref()
+        .filter(|_| serving.ready && !state.cluster.maintenance_active())
+        .map(|runtime| AdaptiveWorkerQuote {
+            version: 1,
+            owner_id: runtime.owner().owner_id,
+            serving_generation: serving.loss_generation,
+        })
 }
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
     let admission = crate::cluster_features::local_admission(state);
     #[cfg(target_os = "linux")]
-    let adaptive_worker_quote = {
-        let accepting = state.cluster.admitting_new_media().await;
-        let serving = state.cluster.authority().state();
-        state
-            .resource_runtime
-            .as_ref()
-            .filter(|_| accepting && serving.ready && !state.cluster.maintenance_active())
-            .map(|runtime| AdaptiveWorkerQuote {
-                version: 1,
-                owner_id: runtime.owner().owner_id,
-                serving_generation: serving.loss_generation,
-            })
+    let adaptive_worker_quote = if state.cluster.admitting_new_media().await {
+        ready_adaptive_worker_quote(state)
+    } else {
+        None
     };
     #[cfg(not(target_os = "linux"))]
     let adaptive_worker_quote = None;
@@ -3421,6 +3451,17 @@ pub(crate) async fn local_quality_catalog(
         }
         let quorum_snapshot;
         let peer_plan;
+        let ordinary_snapshot = || async {
+            state
+                .quality_store()
+                .playback_planning_snapshot(
+                    request.file_id,
+                    &crate::transcode::QUALITY_PLANNING_KEYS,
+                )
+                .await
+                .map_err(|_| CatalogCause::SnapshotUnavailable)?
+                .ok_or(CatalogCause::StaleSource)
+        };
         let (snapshot, plan_binding): (&plurx_core::store::PlaybackPlanningSnapshot, _) =
             match source {
                 CatalogSource::Plan(plan) | CatalogSource::Stored(Some(plan)) => {
@@ -3437,16 +3478,37 @@ pub(crate) async fn local_quality_catalog(
                     .await?;
                     (&*peer_plan.snapshot, Some(peer_plan.binding.clone()))
                 }
-                CatalogSource::Quorum(_) | CatalogSource::Stored(None) => {
-                    quorum_snapshot = state
+                CatalogSource::Quorum(Some(_))
+                    if cfg!(all(
+                        target_os = "linux",
+                        target_arch = "x86_64",
+                        target_env = "gnu"
+                    )) =>
+                {
+                    use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+                    quorum_snapshot = match state
                         .quality_store()
-                        .playback_planning_snapshot(
+                        .bounded_playback_planning_snapshot(
                             request.file_id,
                             &crate::transcode::QUALITY_PLANNING_KEYS,
                         )
                         .await
                         .map_err(|_| CatalogCause::SnapshotUnavailable)?
-                        .ok_or(CatalogCause::StaleSource)?;
+                    {
+                        BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
+                        BoundedPlaybackPlanningSnapshot::Missing => {
+                            return Err(CatalogCause::StaleSource)
+                        }
+                        BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                            // Catalog reads describe candidates at the binding.
+                            // A later adaptive Prepare admits its own bounded inputs.
+                            ordinary_snapshot().await?
+                        }
+                    };
+                    (&quorum_snapshot, None)
+                }
+                CatalogSource::Quorum(_) | CatalogSource::Stored(None) => {
+                    quorum_snapshot = ordinary_snapshot().await?;
                     (&quorum_snapshot, None)
                 }
             };
@@ -3623,55 +3685,16 @@ pub(crate) async fn prepared_vod_owner(
 
 pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
     #[cfg(target_os = "linux")]
-    if let Some(query) = request.finite_service.as_ref().filter(|query| {
+    let finite_query = request.finite_service.as_ref().filter(|query| {
         request.start_millis == 0
             && !request.hdr10
             && request.subtitle_index.is_none()
             && query.planning_generation >= 0
             && query.planning_source_digest != [0; 32]
-    }) {
-        let request_digest = query.observation_key(
-            request.file_id,
-            request.source_size,
-            request.source_mtime,
-            request.target_height,
-            request.audio_index,
-        );
-        if let Some(runtime) = state
-            .resource_runtime
-            .as_ref()
-            .filter(|runtime| runtime.finite_placement_hint(request_digest).is_some())
-        {
-            let base = base_local_offer(state, request);
-            let corroborate = state.store.playback_planning_snapshot(
-                request.file_id,
-                &crate::transcode::QUALITY_PLANNING_KEYS,
-            );
-            tokio::pin!(base, corroborate);
-            // The speculative lookup may finish on the existing offer's
-            // time. Once the ordinary result is ready it owns the reply.
-            return tokio::select! {
-                biased;
-                snapshot = &mut corroborate => {
-                    let binding_matches = snapshot.ok().flatten().is_some_and(|snapshot| {
-                        snapshot.generation == query.planning_generation
-                            && PlanningBinding::bounded_source_digest(&snapshot)
-                                == Some(query.planning_source_digest)
-                    });
-                    let mut offer = base.await;
-                    if binding_matches && offer.eligible && offer.encoder == "software" {
-                        offer.finite_service = state.cluster.clock()
-                            .capture_continuous().ok()
-                            .zip(runtime.finite_placement_hint(request_digest))
-                            .and_then(|(clock, sample)| finite_service_evidence(request_digest, sample, &clock));
-                    }
-                    offer
-                }
-                offer = &mut base => offer,
-            };
-        }
-    }
-    base_local_offer(state, request).await
+    });
+    #[cfg(not(target_os = "linux"))]
+    let finite_query = None;
+    base_local_offer(state, request, finite_query).await
 }
 
 #[cfg(target_os = "linux")]
@@ -3697,7 +3720,11 @@ fn finite_service_evidence(
     .age_at(request_digest, clock)
 }
 
-async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
+async fn base_local_offer(
+    state: &AppState,
+    request: &MediaOfferRequest,
+    finite_query: Option<&FiniteServiceRequest>,
+) -> MediaOffer {
     let io_pressure = MediaIoPressure::local();
     let egress_pressure = io_pressure.compatibility_egress_pressure();
     let base = || MediaOffer {
@@ -3720,6 +3747,7 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
         recent_speed: None,
         initial_hardware_vod: false,
         finite_service: None,
+        whole_planner_quote: None,
     };
     if !request.is_valid() {
         return MediaOffer {
@@ -3739,14 +3767,77 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    let file = match state.store.get_file(request.file_id).await {
-        Ok(Some(file)) => file,
-        _ => {
-            return MediaOffer {
-                refusal_code: Some("file_missing".to_owned()),
-                ..base()
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let proposed_whole_planner_quote = if request.bounded_planning
+        && request.start_millis == 0
+        && !request.hdr10
+        && request.subtitle_index.is_none()
+        && state
+            .resource_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.whole_planner_capable(request.decoder == "hevc"))
+    {
+        ready_adaptive_worker_quote(state).filter(AdaptiveWorkerQuote::valid)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let read_bounded = if request.bounded_planning {
+        proposed_whole_planner_quote.is_some()
+    } else {
+        finite_query.is_some()
+    };
+    // A peer that cannot quote the whole planner gains nothing from the
+    // origin's bounded-planning flag; a capacity refusal would only remove an
+    // ordinary offer for large planning rows.
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+    let read_bounded = finite_query.is_some();
+    let snapshot = if read_bounded {
+        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+
+        match state
+            .store
+            .bounded_playback_planning_snapshot(
+                request.file_id,
+                &crate::transcode::QUALITY_PLANNING_KEYS,
+            )
+            .await
+        {
+            Ok(BoundedPlaybackPlanningSnapshot::Found(snapshot)) => Some(snapshot),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded) if request.bounded_planning => {
+                None
+            }
+            Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded) => {
+                return MediaOffer {
+                    refusal_code: Some("planning_capacity".to_owned()),
+                    ..base()
+                };
+            }
+            Ok(BoundedPlaybackPlanningSnapshot::Missing) | Err(_) => {
+                return MediaOffer {
+                    refusal_code: Some("file_missing".to_owned()),
+                    ..base()
+                };
             }
         }
+    } else {
+        None
+    };
+    let ordinary_file;
+    let file = if let Some(snapshot) = snapshot.as_deref() {
+        &snapshot.file
+    } else {
+        ordinary_file = match state.store.get_file(request.file_id).await {
+            Ok(Some(file)) => file,
+            _ => {
+                return MediaOffer {
+                    refusal_code: Some("file_missing".to_owned()),
+                    ..base()
+                };
+            }
+        };
+        &ordinary_file
     };
     if file.size != request.source_size || file.mtime != request.source_mtime {
         return MediaOffer {
@@ -3754,7 +3845,7 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    if scratch_estimate(&file, request.target_height) != request.scratch_bytes_required {
+    if scratch_estimate(file, request.target_height) != request.scratch_bytes_required {
         return MediaOffer {
             refusal_code: Some("scratch_contract_changed".to_owned()),
             ..base()
@@ -3769,13 +3860,13 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             ..base()
         };
     }
-    if decoder_contract(&file) != Some(request.decoder.as_str()) {
+    if decoder_contract(file) != Some(request.decoder.as_str()) {
         return MediaOffer {
             refusal_code: Some("decoder_contract_changed".to_owned()),
             ..base()
         };
     }
-    if !requested_tracks_exist(&file, request.audio_index, request.subtitle_index) {
+    if !requested_tracks_exist(file, request.audio_index, request.subtitle_index) {
         return MediaOffer {
             refusal_code: Some("track_missing".to_owned()),
             ..base()
@@ -3786,12 +3877,13 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
     match state
         .transcode
         .media_offer_probe(
-            &file,
+            file,
             request.target_height,
             request.start_millis as f64 / 1_000.0,
             request.audio_index,
             request.subtitle_index,
             request.hdr10,
+            snapshot.as_deref(),
         )
         .await
     {
@@ -3800,7 +3892,7 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
             // A split copy reuses its shared video, which the live-transcode
             // plan for one soundtrack cannot describe.
             let cache_hit = if request.split_copy() {
-                state.transcode.vod_holds_split_video(&file).await
+                state.transcode.vod_holds_split_video(file).await
             } else {
                 probe.cache_hit
             };
@@ -3828,9 +3920,54 @@ async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> Medi
                 }
                 .to_owned()
             });
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            let whole_planner_quote = proposed_whole_planner_quote.filter(|quote| {
+                eligible
+                    && probe.encoder == "software"
+                    && snapshot.as_deref().is_some_and(|snapshot| {
+                        crate::transcode::adaptive_attempts::planning_snapshot_requested_heap_bytes(
+                            snapshot,
+                        )
+                        .is_some_and(|bytes| {
+                            bytes
+                                <= plurx_core::adaptive_resources::runtime::attempt_root::SNAPSHOT_BYTES
+                        })
+                    })
+                    && ready_adaptive_worker_quote(state).as_ref() == Some(quote)
+            });
+            #[cfg(target_os = "linux")]
+            let finite_service = finite_query
+                .zip(snapshot.as_deref())
+                .filter(|(query, snapshot)| {
+                    eligible
+                        && probe.encoder == "software"
+                        && snapshot.generation == query.planning_generation
+                })
+                .and_then(|(query, snapshot)| {
+                    let runtime = state.resource_runtime.as_ref()?;
+                    let digest = query.observation_key(
+                        request.file_id,
+                        request.source_size,
+                        request.source_mtime,
+                        request.target_height,
+                        request.audio_index,
+                    );
+                    runtime.finite_placement_hint(digest)?;
+                    if PlanningBinding::bounded_source_digest(snapshot)
+                        != Some(query.planning_source_digest)
+                    {
+                        return None;
+                    }
+                    let clock = state.cluster.clock().capture_continuous().ok()?;
+                    finite_service_evidence(digest, runtime.finite_placement_hint(digest)?, &clock)
+                });
             MediaOffer {
                 eligible,
                 refusal_code,
+                #[cfg(target_os = "linux")]
+                finite_service,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                whole_planner_quote,
                 cache_hit,
                 source_likely_readable,
                 scratch_bytes_free: probe.scratch_bytes_free,
@@ -4898,6 +5035,7 @@ mod tests {
             hdr10: false,
             output_contract: "hls-mpegts-v1".into(),
             scratch_bytes_required: 1,
+            bounded_planning: false,
             finite_service: None,
         };
         request.request_fingerprint = request.fingerprint();
@@ -5219,7 +5357,39 @@ mod tests {
             recent_speed: Some(2.0),
             initial_hardware_vod: false,
             finite_service: None,
+            whole_planner_quote: None,
         }
+    }
+
+    #[test]
+    fn whole_planner_offer_requires_a_verified_eligible_software_quote() {
+        let mut offered = offer("peer");
+        let legacy = serde_json::to_value(&offered).expect("legacy offer");
+        assert!(legacy.get("whole_planner_quote").is_none());
+        let legacy = serde_json::from_value::<MediaOffer>(legacy).expect("read legacy offer");
+        assert!(legacy.eligible);
+        assert!(legacy.whole_planner_quote.is_none());
+
+        let quote = AdaptiveWorkerQuote {
+            version: 1,
+            owner_id: uuid::Uuid::new_v4(),
+            serving_generation: 42,
+        };
+        offered.whole_planner_quote = Some(quote.clone());
+        let wire = serde_json::to_vec(&offered).expect("whole planner offer");
+        let mut authenticated: MediaOffer = serde_json::from_slice(&wire).expect("read offer");
+        authenticated.retain_verified_capabilities(true);
+        assert_eq!(authenticated.whole_planner_quote, Some(quote));
+
+        let mut unsigned = offered.clone();
+        unsigned.retain_verified_capabilities(false);
+        assert!(unsigned.eligible);
+        assert!(unsigned.whole_planner_quote.is_none());
+
+        offered.encoder = "vaapi".into();
+        offered.retain_verified_capabilities(true);
+        assert!(offered.eligible);
+        assert!(offered.whole_planner_quote.is_none());
     }
 
     fn media_file_with_tracks() -> MediaFile {
@@ -5556,6 +5726,7 @@ mod tests {
             hdr10: false,
             output_contract: "hls-mpegts-v1".to_owned(),
             scratch_bytes_required: 1,
+            bounded_planning: false,
             finite_service: None,
         };
         assert!(snapshot_can_answer(
@@ -5786,6 +5957,26 @@ mod tests {
             select_live_tv_worker(vec![busy, free, old, learner], &voters, "owner"),
             "free"
         );
+    }
+
+    #[test]
+    fn bounded_offer_round_trips_without_finite_service_or_changing_legacy_fingerprint() {
+        let mut request = offer_request_for_original_budget_test();
+        let legacy = serde_json::to_value(&request).expect("legacy offer");
+        assert!(legacy.get("bounded_planning").is_none());
+        assert!(
+            !serde_json::from_value::<MediaOfferRequest>(legacy)
+                .expect("legacy offer wire")
+                .bounded_planning
+        );
+
+        request.bounded_planning = true;
+        let bounded = serde_json::to_value(&request).expect("bounded offer");
+        let decoded: MediaOfferRequest =
+            serde_json::from_value(bounded).expect("bounded offer wire");
+        assert!(decoded.bounded_planning);
+        assert!(decoded.finite_service.is_none());
+        assert!(decoded.is_valid());
     }
 
     #[test]

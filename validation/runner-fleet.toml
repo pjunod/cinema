@@ -49,11 +49,15 @@ version = 1
 
 # Hosts that also run production plurx. hiqlite is a three-voter Raft store, so
 # a voter carrying a heavy CI lane is a quorum flake waiting for a busy
-# afternoon — the shape behind the artwork-fence failures. plurx is currently
-# retired on `lab6` by ansible's `github-runners/playbooks/retire-plurx.yml`,
-# but `media/inventory.yml` still declares plurx there, so the host stays
-# reserved until those two agree.
-voter_hosts = ["lab6", "lab3", "lab4", "media1"]
+# afternoon — the shape behind the artwork-fence failures. The voters are
+# `media1`, `lab4` and `lab6` (plurx runs on `lab6`; the older note that it was
+# retired there was wrong, corrected 2026-12-07).
+#
+# `lab3` runs production plurx as the cluster's non-voting learner, so it is
+# not listed: a learner holds no vote, and AGENTS.md sends bounded builds to a
+# learner rather than a voter. It still hosts the forge, so CI on it stays
+# inside a capped slice.
+voter_hosts = ["lab6", "lab4", "media1"]
 
 # Labels that select a heavy replicated-cluster lane. At most one runner per
 # physical host may carry one, and no voter may carry one at all. Two
@@ -138,13 +142,21 @@ arch = "X64"
 implicit_labels = false
 labels = ["maintenance-lab1-exclusive"]
 
+# The one `ci-nonvoter-release-amd64` carrier. The publishing jobs that ran on
+# heavy (the
+# main and release image publishers' AMD legs, the media runtime's AMD leg and
+# the Linux player APT releases) asks for that label and nothing else carries
+# it: a release image must not change build host with queue order. Keep it on
+# exactly one capacity-one runner; moving it is a deliberate re-pin, not a
+# capacity change. The worker also stays in the multi-host heavy test pool
+# (`ci-nonvoter-heavy-amd64`), the compile pool, Store and `incus`.
 [[runners]]
 name = "gha-lab1-plurx-heavy-01"
 host = "lab1"
 os = "Linux"
 arch = "X64"
 implicit_labels = false
-labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"]
+labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus", "ci-nonvoter-release-amd64"]
 
 # Retired from CI eligibility 2026-11-13: Forgejo registration 62 shared
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
@@ -203,16 +215,43 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # called it "active voter" until 2026-11-11, which was wrong). Do not place
 # uncapped SDK builds here; nightly media jobs use lab1/lab2 VMs.
 #
-# `gha-lab5-plurx-compile-01` is the second carrier of the nonvoter compile
+# `gha-lab5-plurx-compile-01` was the second carrier of the nonvoter compile
 # pool (`ci-nonvoter-compile-amd64`). That pool runs only the jobs whose
 # container the workflow itself bounds (`--memory 20g --cpus 4
 # --cpuset-cpus 0-3 --pids-limit 4096`, re-checked by each job's first
-# step), so a job gets the same box on lab1 or here. Host-mode jobs, every
-# publishing job and the disk-gated `web_layout`/`vod_web` pair stay on
-# `ci-nonvoter-heavy-amd64`, which only lab1 carries: a release image must not
-# change build host with queue order. Registered 2026-11-11 (Forgejo runner
-# id 61); its worker adds `--oom-score-adj=500` so lab5's `plurxd` outlives a
-# CI container under memory pressure.
+# step), so a job gets the same box on lab1 or here. Registered 2026-11-11
+# (Forgejo runner id 61); its worker adds `--oom-score-adj=500` so lab5's
+# `plurxd` outlives a CI container under memory pressure.
+#
+# Paused since 2026-12-06: lab5's runner bounds added up to about 39 GiB on a
+# 30 GiB host and an OOM followed. lab5 is kept for Dolby Vision testing
+# first; this carrier returns only as a measured smaller compile class, never
+# as a second 20 GiB slot beside the host's own workloads.
+#
+# Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
+# no-swap box but answer different questions:
+#
+# - `ci-nonvoter-release-amd64` answers "which host built this release?".
+#   The publishing jobs that ran on heavy ask for it, and exactly one runner
+#   carries it
+#   (`gha-lab1-plurx-heavy-01`): a release image must not change build host
+#   with queue order. Publishers on the general pools
+#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
+#   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
+# - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
+#   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
+#   lanes. Any qualified carrier gives them the same reproducible box, so a
+#   held host no longer starves every heavy lane. lab1 is its only carrier
+#   today.
+#
+# How a host joins the heavy pool: a non-voter, Linux X64 runner with
+# `implicit_labels = false`, whose runner service runs inside a systemd slice
+# with exactly the contract bounds (host-mode jobs verify their own cgroup, not
+# a container, so the slice *is* the bound), that also carries
+# `ci-nonvoter-compile-amd64`. Then one green run of each lane class on it
+# (host-mode, bounded-container, disk-gated browser) before its row is added
+# here — the same standing rule as for Store slots above. The release label is
+# never added with a pool carrier.
 [[runners]]
 name = "gha-lab5-plurx-compile-01"
 host = "lab5"
@@ -273,7 +312,7 @@ os = "Linux"
 arch = "X64"
 labels = ["lab", "android-kvm", "baremetal", "ubuntu-26.04"]
 
-# --- lab6, lab3, lab4: Incus guest hosts, production plurx voters -------------
+# --- lab6, lab4: Incus guest hosts, production plurx voters; lab3: learner ----
 [[runners]]
 name = "gha-lab6-general-02"
 host = "lab6"
@@ -292,6 +331,23 @@ host = "lab3"
 os = "Linux"
 arch = "X64"
 labels = ["lab", "baremetal", "ubuntu-26.04", "ci-effort-compile"]
+
+# lab3 is the plurx learner (see `voter_hosts`). Its two idle 10 GiB general
+# guests were stopped on 2026-12-06 and their memory moved to one nonvoter
+# compile carrier with x1e's recipe: `plurx-heavy.slice` caps the runner and
+# its job containers at 20 GiB, no swap, CPUs 0-3 and 4096 tasks, and each job
+# re-checks those bounds. lab3 has 30 GiB; the forge, the fleet collector and
+# the learner keep the rest. (The paused `gha-lab3-effort-compile-01` row above
+# names lab3, but its daemon unit was found on media1 on 2026-12-07, not on
+# lab3; that row needs its own correction.) `fast Rust gate` passed on it in Forgejo run
+# #12809.
+[[runners]]
+name = "gha-lab3-plurx-compile-01"
+host = "lab3"
+os = "Linux"
+arch = "X64"
+implicit_labels = false
+labels = ["ci-nonvoter-compile-amd64"]
 
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.

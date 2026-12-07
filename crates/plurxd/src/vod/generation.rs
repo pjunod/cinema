@@ -446,8 +446,19 @@ async fn spawn_generation_with_input(
                 )
                 .await
             } else {
-                crate::source_input::SourceInput::open(request, format!("vod-{}", generation_epoch))
-                    .await
+                // The encoder reads the bridge's original descriptor. A
+                // later check on a separate descriptor cannot attest it.
+                let expected_version = rendition
+                    .source
+                    .as_ref()
+                    .filter(|_| rendition.key.starts_with("source-") && recipe.encoding.is_some())
+                    .map(|source| source.object_version());
+                crate::source_input::SourceInput::open_versioned(
+                    request,
+                    format!("vod-{}", generation_epoch),
+                    expected_version,
+                )
+                .await
             } {
                 Ok(custody) => Some(custody),
                 Err(cause) => {
@@ -1886,6 +1897,14 @@ async fn run_generation(
         identity,
         start_entry: at,
         policy: rendition.policy,
+        parser_input_bytes: match (&rendition.index, rendition.recipe.encoding.as_ref()) {
+            (None, Some(encoding)) => plurx_core::vod_generation::encoded_parser_input_bytes(
+                &rendition.plan,
+                encoding.plan.options().video_bitrate_kbps,
+                encoding.plan.options().audio_bitrate_kbps,
+            ),
+            _ => plurx_core::vod_generation::copy_parser_input_bytes(&rendition.plan),
+        },
         // The recipe's own answer, which is also the answer the index this
         // generation is matched against was built with — they share one
         // `CopyVideoOptions`, so they cannot disagree.
@@ -2479,7 +2498,8 @@ pub(super) fn classify_failure(
         // the reopened session plans from another index.
         Failure::SealedInit(_) => Reason::RenditionInitChanged,
         Failure::Landing(_) | Failure::Unplaced { .. } => Reason::MediaLandingFailed,
-        Failure::Stream(_) => Reason::ReaderFailed,
+        // The producer emitted more than its own recipe permits.
+        Failure::Stream(_) | Failure::MemoryBound { .. } => Reason::ReaderFailed,
         Failure::Sink(_) => Reason::ProducerWriteFailed,
     }
 }
@@ -2492,6 +2512,11 @@ pub(super) fn describe_failure(failure: &Failure) -> String {
         Failure::Landing(why) | Failure::Unplaced { why, .. } => format!("landing failed: {why}"),
         Failure::Stream(why) => format!("stream failed: {why}"),
         Failure::Sink(error) => format!("sink refused: {error}"),
+        Failure::MemoryBound {
+            partition,
+            held,
+            bound,
+        } => format!("memory bound: {partition} would hold {held} of {bound} bytes"),
     }
 }
 

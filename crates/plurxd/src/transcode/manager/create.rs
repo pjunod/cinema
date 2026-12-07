@@ -1816,18 +1816,58 @@ impl TranscodeManager {
         reorder_frames: bool,
         context: &CandidateExecutionContext,
     ) -> Result<[u8; 32], String> {
-        if context.selected_candidate.processed_dv {
+        Self::validate_prepared_candidate_recipe_for_build(
+            self.recipe_cache_build(),
+            plan,
+            presentation,
+            reorder_frames,
+            context,
+        )
+    }
+
+    pub(super) fn validate_prepared_candidate_recipe_for_build(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        context: &CandidateExecutionContext,
+    ) -> Result<[u8; 32], String> {
+        Self::validate_candidate_recipe_identity(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+            context.selected_candidate.processed_dv,
+            context.recipe_digest,
+            context.candidate_id,
+        )
+    }
+
+    pub(super) fn validate_candidate_recipe_identity(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        processed_dv: bool,
+        recipe_digest: [u8; 32],
+        candidate_id: plurx_core::playback::candidate::CandidateId,
+    ) -> Result<[u8; 32], String> {
+        if processed_dv {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
                 "processed HDR10 requires its admitted executable, not ordinary plan equality",
             ));
         }
-        let actual = self
-            .candidate_recipe_digest(plan, presentation, reorder_frames)
-            .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
-        if actual != context.recipe_digest
+        let actual = Self::candidate_recipe_digest_for_build(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+        )
+        .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
+        if actual != recipe_digest
             || plurx_core::playback::candidate::CandidateId::for_recipe_digest(actual)
-                != context.candidate_id
+                != candidate_id
         {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
@@ -1889,6 +1929,18 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         request: &SessionRequest,
     ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
+        Self::vod_dv_processing_with_preferences(
+            request,
+            Self::vod_dv_preferences_from_snapshot(snapshot),
+            &snapshot.file.dolby_vision,
+        )
+    }
+
+    pub(in crate::transcode) fn vod_dv_processing_with_preferences(
+        request: &SessionRequest,
+        preferences: plurx_core::transcode::dv_processing::DvPreferences,
+        dolby_vision: &plurx_core::domain::DolbyVisionFacts,
+    ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
         use plurx_core::transcode::dv_processing::{
             dv_processing_preflight, DvFallbackReason, DvSelection,
         };
@@ -1897,8 +1949,8 @@ impl TranscodeManager {
             existing,
             allowed && request.subtitle_burn.is_none() && request.continuous_media.is_none(),
             destination,
-            Self::vod_dv_preferences_from_snapshot(snapshot),
-            &snapshot.file.dolby_vision,
+            preferences,
+            dolby_vision,
         )
         .map_err(|error| vod_refusal_error("vod_dv_planning_invalid", error.to_string()))?
         // Preflight passed and the settings allow processing: preparation
@@ -5985,7 +6037,7 @@ impl TranscodeManager {
     }
 
     /// The VOD admission policy from settings already read: a pure parse.
-    fn vod_settings_from(
+    pub(in crate::transcode) fn vod_settings_from(
         &self,
         req: &SessionRequest,
         settings: &std::collections::BTreeMap<String, String>,
@@ -7213,7 +7265,18 @@ impl TranscodeManager {
                     );
                     true
                 }
-                _ => false,
+                Err(error) => {
+                    // A refused VOD prerequisite here ends a prepared prime
+                    // as PrimeFailed; without this line that refusal was
+                    // invisible in the daemon's log.
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        session = %session_log_id(session_id),
+                        error = ?error,
+                        "vod session could not be resurrected from its durable route"
+                    );
+                    false
+                }
             }
         })
         .await
@@ -7800,14 +7863,28 @@ pub(super) fn constrain_finite_vod_rate(
     file: &plurx_core::domain::MediaFile,
     options: &mut plurx_core::transcode::TranscodeOptions,
 ) -> Result<(), String> {
-    let Some(limit) = request.finite_bitrate_limit_bps else {
+    constrain_finite_vod_rate_policy(
+        request.finite_bitrate_limit_bps,
+        request.vod_only,
+        request.passive_vod,
+        request.candidate_context.is_some(),
+        file,
+        options,
+    )
+}
+
+pub(super) fn constrain_finite_vod_rate_policy(
+    limit: Option<u32>,
+    vod_only: bool,
+    passive_vod: bool,
+    has_candidate: bool,
+    file: &plurx_core::domain::MediaFile,
+    options: &mut plurx_core::transcode::TranscodeOptions,
+) -> Result<(), String> {
+    let Some(limit) = limit else {
         return Ok(());
     };
-    if !request.vod_only
-        || !request.passive_vod
-        || !(64_000..=1_000_000_000).contains(&limit)
-        || request.candidate_context.is_some()
-    {
+    if !vod_only || !passive_vod || !(64_000..=1_000_000_000).contains(&limit) || has_candidate {
         return Err(vod_refusal_error(
             "vod_output_budget_refused",
             "invalid finite bitrate policy",

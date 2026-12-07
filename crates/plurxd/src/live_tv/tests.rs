@@ -3601,13 +3601,43 @@ async fn a_full_recovery_history_refuses_a_start_until_its_tombstones_expire() {
             );
         }
     }
-    match manager.start_local(fixture_request(1)).await {
+    let refused = fixture_request(1);
+    match manager.start_local(refused.clone()).await {
         Err(LiveTvError::Capacity(message)) => assert!(
             message.contains("recovery history is full"),
             "refused for the wrong reason: {message}"
         ),
         other => panic!("a full recovery history must refuse the start: {other:?}"),
     }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use plurx_core::live_tv_resource::{Record, StartPhase};
+        loop {
+            let snapshot = manager
+                .resource_snapshot(refused.user_id, &refused.request_id)
+                .await
+                .expect("read the refused reservation");
+            let start = snapshot
+                .records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Start(start) if start.request_id == refused.request_id => Some(start),
+                    _ => None,
+                })
+                .expect("the refused start reached the replicated reservation");
+            if start.phase == StartPhase::Closed {
+                assert!(start.ingest_id.as_ref().is_some_and(|id| {
+                    !snapshot
+                        .records
+                        .iter()
+                        .any(|record| matches!(record, Record::Ingest(ingest) if &ingest.id == id))
+                }));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local history refusal settled the original viewer ingest before lease expiry");
     {
         let mut registry = manager.registry.lock().expect("registry");
         let lapsed = tokio::time::Instant::now() - Duration::from_millis(1);
@@ -4054,10 +4084,12 @@ async fn live_tv_shutdown_fences_a_real_start_paused_before_insertion() {
             .expect("lineup arrival");
         assert_eq!(manager.shutdown().await.expect("empty shutdown"), 0);
         release_tx.send(()).expect("release lineup");
-        assert!(matches!(
-            starting.await.expect("start task"),
-            Err(LiveTvError::Conflict(_))
-        ));
+        let started = starting.await.expect("start task");
+        assert!(
+            matches!(started, Err(LiveTvError::Conflict(_))),
+            "a start fenced by shutdown is a conflict: {:?}",
+            started.as_ref().err()
+        );
         assert!(manager.activities().is_empty());
         assert_eq!(manager.metrics.starts_created.load(Ordering::Acquire), 0);
         fixture.await.expect("fixture task");
