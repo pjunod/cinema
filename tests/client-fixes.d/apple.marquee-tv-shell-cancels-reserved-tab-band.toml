@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.marquee-tv-shell-cancels-reserved-tab-band"
+commits = ["4517b250c10fac92c31bae5394727abe1d44aa5e"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "private func cancelReservedTabBarBand(in tabs: UITabBarController, marquee: Bool)"
+test = "clients/apple/Tests/MarqueeShellTests.swift"
+test_anchor = "func testRealShellPlacesFirstRowUnderThePillAndKeepsCopyInsideTheSafeArea()"

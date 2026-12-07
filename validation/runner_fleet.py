@@ -27,7 +27,11 @@ IMPLICIT = "self-hosted"
 # Label sets only a scaler-launched VM carries (the roster's `scaler_pools`). No runner row may
 # carry them: FORGEJO_ROLE_LABELS leaves them out, so `rostered_runners` refuses such a row.
 SCALER_LABEL_SETS = frozenset({("ci-nonvoter-archive-amd64",)})
+# `ci-nonvoter-heavy-amd64` is the multi-host heavy test pool;
+# `ci-nonvoter-release-amd64` is the same bounds contract pinned to the one
+# fixed publishing host.
 FORGEJO_ROLE_LABEL_SETS = frozenset({
+    ("ci-nonvoter-release-amd64",),
     ("ci-nonvoter-heavy-amd64",),
     ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64"),
     ("ci-nonvoter-compile-amd64",),
@@ -36,6 +40,7 @@ FORGEJO_ROLE_LABEL_SETS = frozenset({
 }) | SCALER_LABEL_SETS
 FORGEJO_ROLE_LABELS = frozenset({
     "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store",
+    "ci-nonvoter-release-amd64",
 })
 RUST_PARTITION_RUNS_ON = re.compile(
     r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"

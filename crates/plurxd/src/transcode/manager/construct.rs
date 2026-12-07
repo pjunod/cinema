@@ -140,6 +140,8 @@ impl TranscodeManager {
             reconstruction_qualification: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             fel_requalification_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(target_os = "linux")]
+            fel_stale_pass_at: std::sync::Mutex::new(None),
             pipeline,
             encoder_override: None,
             admissions: Admissions::new(),

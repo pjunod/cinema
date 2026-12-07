@@ -2499,79 +2499,6 @@ impl TranscodeManager {
         })
     }
 
-    /// The v3 encoder identity (FFmpeg build, full driver text, render device
-    /// and slot). Only [`Self::fel_legacy_v3_identity`] uses it.
-    #[cfg(target_os = "linux")]
-    async fn fel_legacy_v3_encoder_identity(&self, encoder: Encoder) -> Result<String, String> {
-        let ffmpeg = crate::ffmpeg::EncodedExecutable::capture().await?;
-        if encoder == Encoder::Nvenc {
-            // NVENC currently uses the driver's default GPU. Do not let a
-            // receipt cross devices on a machine where that choice is ambiguous.
-            let devices: Vec<_> = self
-                .caps
-                .graphics_devices
-                .iter()
-                .filter(|device| device.vendor_id == "0x10de")
-                .collect();
-            if devices.len() != 1 {
-                return Err("NVIDIA FEL qualification requires one identified NVIDIA GPU; the default encoder device is ambiguous on a multi-GPU node".into());
-            }
-            let read_identity = read_fel_identity_file;
-            let device = devices[0];
-            let renderer_device = plurx_core::transcode::vaapi_device();
-            let renderer_binding = self
-                .caps
-                .graphics_devices
-                .iter()
-                .find(|device| device.render_node.as_deref() == Some(renderer_device.as_str()))
-                .map(|device| format!("{} {}:{}", device.id, device.vendor_id, device.device_id));
-            let driver = read_identity(std::path::Path::new("/proc/driver/nvidia/version")).await?;
-            let information = read_identity(
-                &std::path::Path::new("/proc/driver/nvidia/gpus")
-                    .join(&device.id)
-                    .join("information"),
-            )
-            .await?;
-            if !information
-                .lines()
-                .any(|line| line.starts_with("GPU UUID:") && line.contains("GPU-"))
-            {
-                return Err("NVIDIA qualification requires the physical GPU UUID".into());
-            }
-            return Ok(plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
-                &ffmpeg.digest, &format!("Nvenc:{driver}:renderer-vaapi-driver={:?}:renderer-device={renderer_device}:{renderer_binding:?}", self.caps.vaapi_driver),
-                &format!("{} {}:{} {information} CUDA_VISIBLE_DEVICES={:?} NVIDIA_VISIBLE_DEVICES={:?}", device.id, device.vendor_id, device.device_id,
-                    std::env::var_os("CUDA_VISIBLE_DEVICES"), std::env::var_os("NVIDIA_VISIBLE_DEVICES"))));
-        }
-        let driver = self
-            .caps
-            .vaapi_driver
-            .as_deref()
-            .ok_or("this node's VA driver was not identified by its startup probe")?;
-        let path = plurx_core::transcode::vaapi_device();
-        let device = self
-            .caps
-            .graphics_devices
-            .iter()
-            .find(|device| device.render_node.as_deref() == Some(path.as_str()))
-            .map_or_else(
-                || path.clone(),
-                |device| {
-                    format!(
-                        "{path} {} {}:{}",
-                        device.id, device.vendor_id, device.device_id
-                    )
-                },
-            );
-        Ok(
-            plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
-                &ffmpeg.digest,
-                driver,
-                &device,
-            ),
-        )
-    }
-
     /// The full key of this node's actual completed encoder for
     /// `reconstruction` (`ToolSet::fel_reconstruction_identity`). The AMD
     /// recipe keeps its plain recipe name; Intel and NVIDIA name theirs.
@@ -2579,25 +2506,6 @@ impl TranscodeManager {
     pub(crate) async fn fel_identity(&self, reconstruction: &str) -> Result<String, String> {
         self.fel_identity_for_encoder(reconstruction, self.fel_qualification_encoder().await?)
             .await
-    }
-
-    /// This node's v3 FEL identity under the whole-bundle `backend_digest`:
-    /// the key its own pre-v4 verdicts were stored under, if this exact
-    /// configuration measured them.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn fel_legacy_v3_identity(
-        &self,
-        backend_digest: &str,
-    ) -> Result<String, String> {
-        let encoder = self.fel_qualification_encoder().await?;
-        Self::require_fel_qualification_backend(encoder)?;
-        Ok(
-            plurx_core::transcode::dv_fel_qualification::legacy_v3_identity(
-                backend_digest,
-                &self.fel_recipe(encoder),
-                &self.fel_legacy_v3_encoder_identity(encoder).await?,
-            ),
-        )
     }
 
     #[cfg(target_os = "linux")]
@@ -2678,6 +2586,22 @@ impl TranscodeManager {
             return false;
         }
         requests.insert(file_id, now);
+        true
+    }
+
+    /// Whether this node's stale-FEL pass is due: at most once per
+    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`]. Claims the pass when due.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_stale_pass_due(&self) -> bool {
+        let mut at = self
+            .fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if at.is_some_and(|at| now.duration_since(at) < crate::transcode::FEL_STALE_PASS_INTERVAL) {
+            return false;
+        }
+        *at = Some(now);
         true
     }
 

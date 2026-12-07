@@ -4595,3 +4595,254 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
   #activity-root .act-gbar{display:flex;overflow-x:auto}#activity-root .act-gbar button{flex:0 0 150px}
   .act-attn{flex-wrap:wrap}.act-attn .acts{width:100%;padding-left:20px}
 }
+
+/* ---- Marquee (docs/clients/MARQUEE-DESIGN-CONTRACT.md) ----------------------
+   Geometry only: every colour is a palette variable, so Marquee runs with any
+   theme and the Marquee theme runs with any layout. Scale 12·13·14·16·24·32;
+   spacing 4·8·12·16·24·32; radii 6 pills · 8 controls/posters · 12 cards.
+   Sidebar ≥1200 px · icon rail 840–1199 px · bottom bar <840 px · top tab
+   pill on the TV surface. */
+[data-layout=marquee] .mq-shell{--mq-nav:232px;--muted:var(--layout-muted);min-height:100dvh;padding-left:var(--mq-nav);font-size:14px}
+[data-layout=marquee] .mq-side{position:fixed;inset:0 auto 0 0;z-index:32;width:var(--mq-nav);box-sizing:border-box;display:flex;flex-direction:column;gap:24px;padding:24px 16px;background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain}
+[data-layout=marquee] .mq-side-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+[data-layout=marquee] .mq-brand{display:flex;align-items:center;gap:10px;padding:0 12px;font-size:18px;font-weight:700;color:var(--text);text-decoration:none;letter-spacing:0}
+[data-layout=marquee] .mq-dot{width:10px;height:10px;border-radius:50%;background:var(--action-bg);flex:none}
+[data-layout=marquee] .mq-sheet-close{display:none;min-width:44px;min-height:44px;border-radius:50%}
+[data-layout=marquee] .mq-nav{display:flex;flex-direction:column;gap:2px;min-width:0}
+[data-layout=marquee] .mq-link{display:flex;align-items:center;gap:12px;min-height:40px;padding:0 12px;border:0;border-radius:8px;background:transparent;color:var(--muted);font:500 14px var(--font);text-align:left;text-decoration:none;min-width:0;flex-shrink:0}
+[data-layout=marquee] .mq-link svg{width:18px;height:18px;flex:none}
+[data-layout=marquee] .mq-link .mq-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+[data-layout=marquee] .mq-link:hover{background:var(--panel2);color:var(--text)}
+[data-layout=marquee] .mq-link[aria-current=page]{background:var(--panel2);color:var(--text);font-weight:600}
+[data-layout=marquee] .mq-section{padding:0 12px 6px;font-size:12px;font-weight:600;color:var(--text-3,var(--muted))}
+[data-layout=marquee] .mq-libs:empty{display:none}
+[data-layout=marquee] .mq-foot{margin-top:auto;display:flex;flex-direction:column;gap:8px}
+[data-layout=marquee] .mq-status{display:flex;flex-direction:column;gap:6px;padding:0 4px;min-width:0}
+[data-layout=marquee] .mq-status .activity{white-space:normal;line-height:1.35;border-radius:8px;padding:6px 10px;max-width:100%}
+[data-layout=marquee] .mq-top{display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:24px 32px 0;min-height:44px}
+[data-layout=marquee] .mq-top-brand,[data-layout=marquee] .mq-tabs,[data-layout=marquee] .mq-tv-settings{display:none}
+/* The brand's wrapper only matters on the TV surface, where it takes the
+   leading share of the row; elsewhere the brand is the bar's own item. */
+[data-layout=marquee] .mq-top-lead{display:contents}
+[data-layout=marquee] .mq-top .search{width:min(320px,40vw);min-height:36px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+[data-layout=marquee] .mq-ctl{display:flex;align-items:center;gap:8px;flex:none}
+[data-layout=marquee] .mq-pop{position:relative;flex:none}
+[data-layout=marquee] .mq-top .lookbtn,[data-layout=marquee] .mq-top .profile{min-height:36px;border-radius:8px}
+[data-layout=marquee] .mq-top .profile{background:transparent;border:0;padding:4px}
+[data-layout=marquee] .pavatar{width:28px;height:28px;background:var(--panel2);color:var(--text);font-size:13px}
+[data-layout=marquee] #main{max-width:none;margin:0;min-width:0;padding:24px 32px 64px}
+[data-layout=marquee] .mq-bottom{display:none}
+[data-layout=marquee] :is(a,button,input,select,summary,[tabindex]):focus-visible,[data-layout=marquee] .cinema-remote-focus{outline:2px solid var(--focus-ring);outline-offset:2px}
+/* Home: Continue watching leads (the viewer's own order); rows run to the edge. */
+[data-layout=marquee] .mq-page-title{margin:0 0 24px;font-size:32px;font-weight:700;letter-spacing:-.01em}
+[data-layout=marquee] .section{font-size:16px;font-weight:600;text-transform:none;letter-spacing:0;margin:32px 0 12px;display:flex;align-items:baseline;gap:12px}
+[data-layout=marquee] .px-seeall{margin-left:auto;font-size:13px;font-weight:500;color:var(--muted);text-decoration:none;display:inline-flex;gap:6px;align-items:baseline}
+[data-layout=marquee] .px-seeall:hover{color:var(--text)}
+[data-layout=marquee] .px-seeall .px-n{font-variant-numeric:tabular-nums}
+[data-layout=marquee] .rowscroll{gap:20px;margin-right:-32px;padding-right:32px;scroll-padding-inline:0 32px}
+[data-layout=marquee] .grid{gap:28px 20px}
+[data-layout=marquee] .poster{border:0;background:transparent;border-radius:8px;overflow:visible}
+[data-layout=marquee] .poster .artbox,[data-layout=marquee] .poster .art{border-radius:8px}
+[data-layout=marquee] .poster{display:flex;flex-direction:column}
+[data-layout=marquee] .poster .artbox{order:1}
+[data-layout=marquee] .poster .prog{order:2;position:relative;z-index:1;height:4px;margin-top:-4px;border-radius:0 0 8px 8px;overflow:hidden;background:var(--panel2)}
+[data-layout=marquee] .poster .meta{order:3;padding:8px 0 0}
+[data-layout=marquee] .mq-library:has(.azbar){padding-right:24px}
+[data-layout=marquee] .poster .prog i,[data-layout=marquee] .prog i{background:var(--action-bg)}
+/* Every shared progress fill is the amber fill role, not the accent-text
+   role (dark brown in light mode): amber means progress. */
+[data-layout=marquee] :is(.poster .prog>i,.dvr-remind .bar i,.pseek-fill,.mt-bar i,.watch-chapter-prog i){background:var(--action-bg);box-shadow:none}
+[data-layout=marquee] .poster:hover{transform:none}
+/* Resolution badges are quality pills here: outlined, in palette tokens. */
+[data-layout=marquee] .poster .resbadge{background:var(--panel);color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}
+/* Library: title with count, view switch, sort and filter as chips. */
+[data-layout=marquee] .mq-library .pagehead{margin:0 0 16px}
+[data-layout=marquee] .mq-library .phtitle{margin:8px 0 0;font-size:32px;font-weight:700;letter-spacing:-.01em}
+[data-layout=marquee] .mq-library .libbar{margin:0 0 16px;gap:12px}
+[data-layout=marquee] .mq-library .libbar .row{gap:8px;flex-wrap:wrap;align-items:center}
+[data-layout=marquee] .mq-library .libbar select{min-width:0;min-height:32px;padding:0 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--text);font-size:13px;font-weight:500}
+[data-layout=marquee] .mq-library .libbar .lbl{font-size:13px;color:var(--muted)}
+[data-layout=marquee] .mq-library #libcount{font-size:14px;color:var(--muted);font-variant-numeric:tabular-nums}
+[data-layout=marquee] .library-view-toggle{padding:2px;border-radius:8px;background:var(--panel);border-color:var(--line)}
+[data-layout=marquee] .library-view-toggle button{min-height:30px;padding:0 12px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:13px}
+[data-layout=marquee] .library-view-toggle button[aria-pressed=true]{background:var(--panel2);color:var(--text);font-weight:600}
+[data-layout=marquee] .mq-library .search-tools{gap:8px;margin:0 0 24px}
+[data-layout=marquee] .mq-library .search-tools input,[data-layout=marquee] .mq-library .search-tools select{min-height:32px;border-radius:8px}
+[data-layout=marquee] .azbar button.active{color:var(--accent)}
+/* Item detail: metadata line, quality pills, Play/Resume, one selection
+   line, synopsis; technical detail behind a disclosure. */
+[data-layout=marquee] .mq-detail .hero{margin:-24px -32px 24px;isolation:isolate}
+[data-layout=marquee] .mq-detail .herobg{opacity:1;filter:none}
+[data-layout=marquee] .mq-detail .herobg:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,color-mix(in srgb,var(--hero-scrim) 82%,transparent),var(--hero-scrim) 72%)}
+[data-layout=marquee] .mq-detail .dwrap{max-width:1180px;padding:32px 32px 0;gap:32px;grid-template-columns:220px minmax(0,1fr)}
+[data-layout=marquee] .mq-detail .dwrap>.poster .art,[data-layout=marquee] .mq-detail .dwrap>.poster .artbox{border-radius:8px}
+[data-layout=marquee] .mq-detail .dhead{min-width:0;color:var(--hero-ink)}
+[data-layout=marquee] .mq-detail .dhead h1{margin:12px 0 8px;font-size:32px;font-weight:700;letter-spacing:-.01em;overflow-wrap:anywhere}
+[data-layout=marquee] .mq-detail .mq-meta{gap:0;font-size:14px;color:var(--muted)}
+[data-layout=marquee] .mq-detail .mq-meta span{background:none;border:0;padding:0}
+[data-layout=marquee] .mq-detail .mq-meta span+span::before{content:"·";margin:0 8px;color:var(--text-3,var(--muted))}
+[data-layout=marquee] .mq-pills{margin:12px 0 0;gap:8px}
+[data-layout=marquee] .mq-pills .vbadge,[data-layout=marquee] .mq-pfacts .vbadge{min-height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.02em}
+[data-layout=marquee] .mq-detail .actions{margin:24px 0 0;gap:12px}
+[data-layout=marquee] .mq-detail .btnplay{min-height:44px;padding:0 24px;border:0;border-radius:8px;background:var(--action-bg);color:var(--action-ink);font-size:16px;font-weight:600}
+[data-layout=marquee] .mq-detail .actions .ghost{min-height:44px;border-radius:8px;background:var(--panel);border:1px solid var(--line);color:var(--text)}
+[data-layout=marquee] .mq-detail .playinfo{font-size:13px;color:var(--muted);margin:8px 0 0;font-variant-numeric:tabular-nums}
+[data-layout=marquee] .mq-selection{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;width:100%;max-width:72ch;margin:16px 0 0;padding:12px 16px;min-height:44px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text);font:400 14px var(--font);text-align:left}
+[data-layout=marquee] .mq-selection:hover{background:var(--panel2)}
+[data-layout=marquee] .mq-sel-fact{min-width:0;overflow-wrap:anywhere}
+[data-layout=marquee] .mq-sel-label{color:var(--muted)}
+[data-layout=marquee] .mq-sel-change{margin-left:auto;color:var(--accent);font-weight:600}
+[data-layout=marquee] .mq-detail .overview{margin:16px 0 0;max-width:72ch;color:var(--prose);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+[data-layout=marquee] .mq-tech{margin:24px 0 0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+[data-layout=marquee] .mq-tech>summary{min-height:44px;display:flex;align-items:center;padding:0 16px;font-weight:600;cursor:pointer}
+[data-layout=marquee] .mq-tech[open]>summary{border-bottom:1px solid var(--line)}
+[data-layout=marquee] .mq-tech .version{margin:0;border:0;border-radius:0;background:transparent}
+[data-layout=marquee] .mq-tech .version+.version{border-top:1px solid var(--line)}
+/* Player: quality pills and the playback-method badge beside the title, on
+   the title bar's scrim; the bar owns show and hide. Outside Marquee the row
+   is never displayed. */
+.mq-pfacts{display:none}
+[data-layout=marquee] .mq-pfacts:not(:empty){display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;margin-right:auto}
+[data-layout=marquee] .pbar{justify-content:flex-start}
+[data-layout=marquee] .pbar>.row{margin-left:auto}
+[data-layout=marquee] .mq-pfacts .vbadges{gap:6px}
+[data-layout=marquee] .mq-method{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);font-size:12px;font-weight:600;white-space:nowrap}
+[data-layout=marquee] .mq-method.mq-ok{color:var(--good)}
+[data-layout=marquee] .mq-method.mq-info{color:var(--info,var(--accent))}
+[data-layout=marquee] .mq-method.mq-warn{color:var(--warn)}
+[data-layout=marquee] .mq-method-why{color:var(--muted);font-weight:500;max-width:32ch;overflow:hidden;text-overflow:ellipsis}
+[data-layout=marquee] .mq-method-why::before{content:"·";margin-right:6px}
+/* Settings → Cluster: one node table, grouped rows, the log last. */
+/* Settings sections are one row of pills above the page, so the content
+   keeps the width the node table needs beside the app sidebar. */
+[data-layout=marquee] .setlayout{grid-template-columns:minmax(0,1fr);gap:24px}
+[data-layout=marquee] .settabs{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;gap:8px;padding:0 0 4px;position:static;scrollbar-width:none}
+[data-layout=marquee] .setgroup{display:none}
+[data-layout=marquee] .settab{width:auto;min-height:36px;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:0 16px;background:var(--panel);color:var(--muted);font-size:13px;font-weight:500}
+[data-layout=marquee] .settab:hover{background:var(--panel2);color:var(--text)}
+[data-layout=marquee] .settab.active{border:1px solid var(--line);border-radius:999px;background:var(--panel2);color:var(--text);font-weight:600}
+[data-layout=marquee] .sethead h1{font-size:32px;font-weight:700;letter-spacing:-.01em}
+[data-layout=marquee] .clusterwrap{max-width:1200px}
+[data-layout=marquee] .clpage{gap:24px}
+[data-layout=marquee] .clcard{border-radius:12px;background:var(--panel);border-color:var(--line)}
+[data-layout=marquee] .clcardhead h2{font-size:16px;font-weight:600}
+[data-layout=marquee] .clnodetable th{height:40px;font-size:12px;font-weight:600;color:var(--muted)}
+[data-layout=marquee] .clnodetable td{font-variant-numeric:tabular-nums}
+[data-layout=marquee] .clnodetable tr.clrow>td{height:48px;border-top:1px solid var(--line)}
+[data-layout=marquee] .clnodetable tr.setopen>td,[data-layout=marquee] .clnodetable tr.setdrawer>td{background:var(--panel2)}
+[data-layout=marquee] .cldrawer{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px}
+[data-layout=marquee] .cldrawer>div:not(.cldraweract){border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:12px 16px;min-width:0}
+[data-layout=marquee] .cldraweract{grid-column:1/-1}
+[data-layout=marquee] .clpage button.danger{background:var(--panel);color:var(--bad);border:1px solid var(--bad)}
+/* Icon rail, 840–1199 px: the same sidebar, short labels under the icons. */
+@media (min-width:840px) and (max-width:1199px){
+ [data-layout=marquee] .mq-shell{--mq-nav:88px}
+ [data-layout=marquee] .mq-side{padding:16px 8px;gap:16px}
+ [data-layout=marquee] .mq-side-head,[data-layout=marquee] .mq-brand{justify-content:center;padding:0}
+ [data-layout=marquee] .mq-side .mq-word,[data-layout=marquee] .mq-section{display:none}
+ [data-layout=marquee] .mq-side .mq-link{flex-direction:column;justify-content:center;gap:4px;min-height:56px;padding:6px 4px;font-size:11px;text-align:center}
+ [data-layout=marquee] .mq-side .mq-link .mq-label{max-width:100%}
+ [data-layout=marquee] .mq-side .mq-link svg{width:20px;height:20px}
+ [data-layout=marquee] .mq-status .activity{font-size:11px;padding:4px 6px}
+ [data-layout=marquee] #main{padding:24px 24px 64px}
+ [data-layout=marquee] .rowscroll{margin-right:-24px;padding-right:24px}
+ [data-layout=marquee] .mq-detail .hero{margin:-24px -24px 24px}
+ [data-layout=marquee] .mq-detail .dwrap{grid-template-columns:160px minmax(0,1fr);padding:24px 24px 0}
+ [data-layout=marquee] .settab .setn{display:none}
+}
+/* Under 840 px: a compact top bar, a bottom bar, and the sidebar as a sheet. */
+@media (max-width:839px){
+ [data-layout=marquee] .mq-shell{padding-left:0}
+ [data-layout=marquee] .mq-side{display:none}
+ [data-layout=marquee] .mq-open .mq-side{display:flex;inset:0;width:auto;z-index:40;border-right:0;padding:16px 16px max(24px,env(safe-area-inset-bottom))}
+ [data-layout=marquee] .mq-open .mq-sheet-close{display:inline-flex;align-items:center;justify-content:center}
+ [data-layout=marquee] .mq-open .mq-link{min-height:44px}
+ [data-layout=marquee] .mq-top{position:sticky;top:0;z-index:31;justify-content:flex-start;padding:8px 16px;min-height:56px;background:var(--bg);border-bottom:1px solid var(--line)}
+ [data-layout=marquee] .mq-top-brand{display:flex;padding:0;margin-right:auto}
+ [data-layout=marquee] .mq-top .search{display:none;width:100%;min-width:0}
+ [data-layout=marquee] .mq-search-open .mq-top .search{display:flex;flex:1}
+ [data-layout=marquee] .mq-search-open .mq-top-brand{display:none}
+ [data-layout=marquee] .mq-ctl-label,[data-layout=marquee] .mq-top .getappbtn{display:none}
+ [data-layout=marquee] .mq-top .lookbtn,[data-layout=marquee] .mq-top .profile{min-width:44px;min-height:44px}
+ [data-layout=marquee] #main{padding:16px 16px calc(96px + env(safe-area-inset-bottom,0px))}
+ [data-layout=marquee] .mq-page-title{font-size:24px;margin-bottom:16px}
+ [data-layout=marquee] .rowscroll{margin-right:-16px;padding-right:16px}
+ [data-layout=marquee] .mq-bottom{position:fixed;z-index:35;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;gap:4px;padding:6px;border:1px solid var(--line);border-radius:999px;background:var(--panel);box-shadow:var(--shadow,0 4px 14px color-mix(in srgb,var(--bg) 60%,transparent))}
+ [data-layout=marquee] .mq-bottom .mq-link{flex:1;flex-direction:column;justify-content:center;gap:2px;min-height:48px;padding:4px;border-radius:999px;font-size:11px;text-align:center}
+ [data-layout=marquee] .mq-bottom .mq-link[aria-current=page]{color:var(--accent)}
+ [data-layout=marquee] .mq-bottom .mq-link .mq-label{max-width:100%}
+ [data-layout=marquee] .mq-detail .hero{margin:-16px -16px 16px}
+ [data-layout=marquee] .mq-detail .dwrap{display:flex;flex-direction:column;padding:16px;gap:16px}
+ [data-layout=marquee] .mq-detail .dwrap>.poster{width:132px;max-width:40%}
+ [data-layout=marquee] .mq-detail .dhead h1{font-size:24px}
+ [data-layout=marquee] .mq-detail .actions .btnplay{flex:1 1 100%}
+ [data-layout=marquee] .mq-library .phtitle{font-size:24px}
+ [data-layout=marquee] .sethead h1{font-size:24px}
+ [data-layout=marquee] .mq-pfacts .vbadges{display:none}
+ [data-layout=marquee] .settab .setn{display:none}
+ /* The Libraries sheet's scroll lock: only while the sheet can be shown. */
+ [data-layout=marquee].mq-sheet-open body{overflow:hidden}
+}
+/* TV: a centred top tab pill inside the safe area, Settings trailing; focus is
+   a ring in the primary text colour with a lift — the accent is progress. */
+[data-layout=marquee] [data-marquee-surface=tv]{padding-left:0;font-size:22px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-side,[data-layout=marquee] [data-marquee-surface=tv] .mq-bottom{display:none}
+/* The pill is centred by giving the brand and the controls equal shares of
+   what it leaves. Each share is at least its own content, so a long pill
+   narrows and scrolls rather than running under the trailing controls. */
+[data-layout=marquee] [data-marquee-surface=tv] .mq-top{position:sticky;top:0;z-index:31;display:flex;flex-wrap:nowrap;align-items:center;column-gap:24px;padding:32px 64px 16px;background:var(--bg);border:0;min-height:0}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-top-lead{display:flex;flex:1 0 0;min-width:max-content}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-top-brand{display:flex;font-size:24px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tabs{display:flex;flex:0 1 auto;gap:4px;padding:6px;border-radius:999px;background:var(--panel);min-width:0;max-width:calc(100vw - 760px);box-sizing:border-box;overflow-x:auto;scroll-padding-inline:6px;scrollbar-width:none}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tabs::-webkit-scrollbar{display:none}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tab{flex:none}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tab{min-height:48px;max-width:300px;padding:0 20px;border-radius:999px;font-size:20px;white-space:nowrap}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tabs .mq-tab svg{display:none}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tv-settings{min-width:48px;justify-content:center;padding:0 12px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tv-settings svg{width:24px;height:24px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tab[aria-current=page]{background:var(--panel2);color:var(--accent)}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-ctl{flex:1 0 0;min-width:max-content;justify-content:flex-end}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tv-settings{display:flex}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tv-settings .mq-label{display:none}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-top .search{display:none}
+[data-layout=marquee] [data-marquee-surface=tv].mq-search-open .mq-top{padding-bottom:88px}
+[data-layout=marquee] [data-marquee-surface=tv].mq-search-open .mq-top .search{display:flex;position:absolute;left:50%;bottom:16px;transform:translateX(-50%);box-sizing:border-box;width:min(720px,calc(100% - 128px));min-height:56px}
+[data-layout=marquee] [data-marquee-surface=tv] #main{padding:24px 64px 64px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-page-title{font-size:38px}
+[data-layout=marquee] [data-marquee-surface=tv] .section{font-size:30px}
+[data-layout=marquee] [data-marquee-surface=tv] .rowscroll{margin-right:-64px;padding-right:64px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .hero{margin:-24px -64px 24px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .dhead h1{font-size:56px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .btnplay,[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .actions .ghost{min-height:64px;font-size:24px}
+[data-layout=marquee] [data-marquee-surface=tv] :is(.mq-meta,.mq-selection,.playinfo,.crumbs,.mq-sel-change){font-size:22px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-pills .vbadge{min-height:36px;padding:0 12px;font-size:20px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-tech>summary{min-height:64px;font-size:24px}
+/* Scoped from the root so the player modal and the Live TV host, outside
+   #app, take the same white focus; marqueeChrome() states the surface there. */
+[data-layout=marquee][data-marquee-surface=tv] :is(a,button,input,select,summary,[tabindex]):focus-visible,[data-layout=marquee][data-marquee-surface=tv] .cinema-remote-focus,[data-layout=marquee][data-marquee-surface=tv] .lth-card.prev{outline:4px solid var(--text);outline-offset:3px;box-shadow:0 8px 24px color-mix(in srgb,var(--bg) 70%,transparent)}
+[data-layout=marquee][data-marquee-surface=tv] :is(.poster,.mq-tab,.btnplay):focus-visible{transform:scale(1.05)}
+@media (prefers-reduced-motion:reduce){
+ [data-layout=marquee][data-marquee-surface=tv] :is(.poster,.mq-tab,.btnplay):focus-visible{transform:none}
+}
+/* Live TV full-screen overlay as a mini-guide: a solid channel banner on top
+   and three channel rows across the lower third (the current channel, its
+   neighbours and any previewed one), each with its "now" line. Behaviour,
+   keys and the playing video are the overlay's own and unchanged. */
+[data-layout=marquee] .lth-top{background:var(--panel);color:var(--text);border-bottom:1px solid var(--line)}
+[data-layout=marquee] .lth-title,[data-layout=marquee] .lth-sub,[data-layout=marquee] .lth-tech,[data-layout=marquee] .lth-left{text-shadow:none}
+[data-layout=marquee] .lth-sub,[data-layout=marquee] .lth-tech,[data-layout=marquee] .lth-left{opacity:1;color:var(--muted)}
+[data-layout=marquee] .lth-chip{background:var(--panel2);color:var(--text)}
+[data-layout=marquee] .lth-acts button{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;min-height:36px}
+[data-layout=marquee] .lth-acts button:focus-visible{outline:2px solid var(--focus-ring)}
+[data-layout=marquee] .lth-bottom{background:var(--panel);color:var(--text);border-top:1px solid var(--line);padding:16px 32px 24px}
+[data-layout=marquee] .lth-bar{background:var(--line)}
+[data-layout=marquee] .lth-bar i{background:var(--action-bg)}
+[data-layout=marquee] .lth-strip{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;overflow:visible}
+[data-layout=marquee] .lth-card{display:none;width:auto;min-height:48px;padding:8px 16px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--text)}
+[data-layout=marquee] :is(.lth-card.on,.lth-card.prev,.lth-card:has(+ .lth-card.on),.lth-card.on + .lth-card){display:grid;grid-template-columns:minmax(0,14em) minmax(0,1fr) minmax(0,160px);align-items:center;gap:16px}
+[data-layout=marquee] .lth-card.on{background:var(--panel2);border-color:var(--line)}
+[data-layout=marquee] .lth-card.prev{outline:2px solid var(--focus-ring)}
+[data-layout=marquee] .lth-card b{font-size:14px}
+[data-layout=marquee] .lth-card small{font-size:14px;opacity:1;margin:0;color:var(--muted)}
+[data-layout=marquee] .lth-card .lth-bar{margin:0!important}
+[data-layout=marquee] .lth-hints{opacity:1;color:var(--muted);font-size:12px}

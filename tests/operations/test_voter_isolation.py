@@ -221,8 +221,11 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     WORKFLOWS = (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
                  ".forgejo/workflows/main-fast-lane.yml")
     ROUTE = "[ci-nonvoter-heavy-amd64]"
+    # Publishing jobs run on the one fixed release host; its label promises
+    # the same bounds as the heavy pool.
+    RELEASE_ROUTE = "[ci-nonvoter-release-amd64]"
     # Jobs whose container the workflow bounds run on the two-carrier
-    # compile pool; host-mode and publishing jobs stay on the heavy host.
+    # compile pool; host-mode jobs stay on the heavy test pool.
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_archive",
                               "rust_units_baseline"})
@@ -387,14 +390,17 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         for path, name, job in self.guarded_jobs():
             with self.subTest(workflow=path, job=name):
                 header = job.split("    steps:\n", 1)[0]
-                if name in {"package_smoke", "image", "platform"}:
+                if name == "package_smoke":
                     self.assertIn("runs_on: '[\"ci-nonvoter-heavy-amd64\"]'", header)
+                elif name in {"image", "platform"}:
+                    self.assertIn("runs_on: '[\"ci-nonvoter-release-amd64\"]'", header)
                 else:
                     if (path, name) == (self.WORKFLOWS[0], "check"):
                         self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
                     else:
                         expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
                                           if name in {"deep-validation", "mutation"}
+                                          else self.RELEASE_ROUTE if name == "publish_main"
                                           else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
                         self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
                     if "    container:\n" in header:
@@ -617,14 +623,17 @@ class ForgejoRoleRoutingTests(unittest.TestCase):
                        ("self-hosted", "ci-nonvoter-heavy-amd64"),
                        ("ci-nonvoter-store", "ci-nonvoter-store"),
                        ("general", "ci-nonvoter-store"), ("incus", "ci-nonvoter-store"),
-                       ("ci-nonvoter-heavy-amd64", "incus"), ("ci-nonvoter-store", 1)):
+                       ("ci-nonvoter-heavy-amd64", "incus"), ("ci-nonvoter-store", 1),
+                       ("ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64"),
+                       ("incus", "ci-nonvoter-release-amd64")):
             with self.subTest(labels=labels), self.assertRaises(ValueError):
                 fleet.self_hosted_label_sets("            runs_on: '" + json.dumps(labels) + "'\n")
 
     def test_explicit_role_only_worker_does_not_gain_generic_pool_eligibility(self):
         from validation import runner_fleet as fleet
         old = {"name": "old", "os": "Linux", "arch": "X64", "labels": ["lab"]}
-        roles = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"]
+        roles = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+                 "ci-nonvoter-release-amd64"]
         new = {"name": "dedicated", "os": "Linux", "arch": "X64",
                "labels": roles, "implicit_labels": False}
         rows = dict(fleet.rostered_runners({"runners": [old, new]}))

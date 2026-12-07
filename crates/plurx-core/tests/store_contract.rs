@@ -772,14 +772,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
-    // The source-fenced FEL verdict, staleness and pre-v4 carry-over
+    // The source-fenced FEL verdict, staleness and pre-v4 retirement
     // contracts exercise these on every backend in store_contract/dv_title_jobs.rs.
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
-    "dv_fel_legacy_verdicts",
+    "retire_pre_v4_dv_fel",
     // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
     // the administrator's re-evaluation.
     "reopen_stale_dv_m7_titles",
@@ -23096,6 +23096,11 @@ fn contract_inventory_matches_every_store_method() {
     // one job serves an output across playbacks. Named in
     // BACKGROUND_JOB_METHODS and exercised on both backends by
     // background_jobs::a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog.
+    // 682 -> 682: `retire_pre_v4_dv_fel` replaces `dv_fel_legacy_verdicts`.
+    // The exact pre-v4 carry-over never matched (the v3 key moved with every
+    // helper-bundle build), so the sweep retires pre-v4 rows instead;
+    // exercised on both backends by
+    // pre_v4_fel_verdicts_are_retired_in_bounded_pages.
     // 682 -> 684: the adaptive-resources batch adds `UserStore::user_exists`,
     // the attempt owner's existence check without loading the principal
     // (USER_METHODS, user_contract_runs_through_dyn_store), and
