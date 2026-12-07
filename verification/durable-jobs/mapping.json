@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "64b54e257188ca09832f43963b1cfd32fb4f1a2352459e34894c3f15a6760527"
+        "item_sha256": "91747cc780989e4d75a238228676eefaeafa11534e4f4ad0636ce19e8facbd8d"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "4c478ad62f173605b6a3e750edb09274f1226e3ea56ba974b5cc4b287fcf8319"
+        "item_sha256": "cb22914011d431737b0f5d8c0a6b99f19fb32554864f94b336704acd65888747"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -139,7 +139,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:630",
         "scope": "item",
         "item": "const RENEW_SQL",
-        "item_sha256": "4ada991f727b11401ce87e73c4ccbdeb2d99249e5897aba6cee20d7cd13777bd"
+        "item_sha256": "b320fd35b47f46ad0d8bbd89b47917bb3f553106868170c60af03b8ee87d9f22"
       },
       {
         "anchor": "AND held.expires_at_ms >= job.lease_expires_ms)\n                  AND NOT EXISTS(SELECT 1 FROM background_source_pauses",
@@ -147,7 +147,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:636",
         "scope": "item",
         "item": "const RENEW_SQL",
-        "item_sha256": "4ada991f727b11401ce87e73c4ccbdeb2d99249e5897aba6cee20d7cd13777bd"
+        "item_sha256": "b320fd35b47f46ad0d8bbd89b47917bb3f553106868170c60af03b8ee87d9f22"
       },
       {
         "anchor": "pub const MAX_RETAINED_JOBS: usize = 10_000;",
@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "696421b81bed75c61ced2c6752b73b71dd7fbec0eff1424c00c05be53ba0b4d7"
+        "item_sha256": "531d15b56351ad9ec6e2a40135eaabb5641edc3319b7bb190437576964d0a840"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "ae83e8981f301ded151b42d9e5d67a04f45c401846b7490320a50b08b49eb429"
+        "item_sha256": "6050c8634b2e0f2da8d0bff356e1cf69add93075952a6ecfedb471c243ed89eb"
       },
       {
         "anchor": "async fn insert_item_fenced(",

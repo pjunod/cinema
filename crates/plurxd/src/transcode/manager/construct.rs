@@ -64,6 +64,13 @@ impl TranscodeManager {
         TranscodeManager {
             #[cfg(target_os = "linux")]
             adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            finite_planner_decode_policy: DecodePolicySnapshot::new(
+                DecodePlanPolicy::Legacy,
+                super::manager_plan::hardware_decode_compatibility().as_deref(),
+            ),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            finite_planner_software_threads: crate::admission::software_budget(),
             #[cfg(target_os = "linux")]
             static_artifact_runs: background_static::StaticArtifactRuns::default(),
             source_identity: None,
@@ -133,6 +140,8 @@ impl TranscodeManager {
             reconstruction_qualification: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             fel_requalification_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(target_os = "linux")]
+            fel_stale_pass_at: std::sync::Mutex::new(None),
             pipeline,
             encoder_override: None,
             admissions: Admissions::new(),
@@ -940,6 +949,7 @@ impl TranscodeManager {
         audio_override: Option<i64>,
         subtitle_override: Option<i64>,
         hdr10: bool,
+        snapshot: Option<&plurx_core::store::PlaybackPlanningSnapshot>,
     ) -> Result<MediaOfferProbe, &'static str> {
         let needs_source_proof =
             Self::needs_dovi_reshape(file).map_err(|_| "unsupported_source")?;
@@ -966,20 +976,49 @@ impl TranscodeManager {
             (MIN_HEIGHT..=capabilities.max_target_height).contains(&target_height);
         // The grade with no burn, read before the tracks are chosen, because
         // it is what decides whether an implicit burn may be chosen at all.
-        let base_grade = self.grade_preview(file, hdr10, target_height, None).await;
+        let preference = snapshot.map(|snapshot| {
+            snapshot
+                .settings
+                .get(keys::HWACCEL)
+                .map(String::as_str)
+                .unwrap_or_default()
+        });
+        let base_grade = match preference {
+            Some(preference) => {
+                self.grade_preview_with_preference(file, hdr10, target_height, None, preference)
+                    .await
+            }
+            None => self.grade_preview(file, hdr10, target_height, None).await,
+        };
         let Tracks {
             audio_index,
             subtitle_burn,
-        } = self
-            .select_tracks(
+        } = match snapshot {
+            Some(snapshot) => Self::select_tracks_with_prefs(
                 file,
                 audio_override,
                 subtitle_override,
+                &Self::lang_prefs_from(&snapshot.settings),
                 base_grade == OutputGrade::Hdr10,
-            )
-            .await;
+            ),
+            None => {
+                self.select_tracks(
+                    file,
+                    audio_override,
+                    subtitle_override,
+                    base_grade == OutputGrade::Hdr10,
+                )
+                .await
+            }
+        };
         let (encoder, grade) = self
-            .encoder_and_grade_for(file, hdr10, target_height, subtitle_burn.is_some())
+            .encoder_and_grade_preferring(
+                file,
+                hdr10,
+                target_height,
+                subtitle_burn.is_some(),
+                preference,
+            )
             .await
             .map_err(|_| "incapable")?;
         let target_supported = geometry_supported && (!hdr10 || grade == OutputGrade::Hdr10);
@@ -1002,7 +1041,16 @@ impl TranscodeManager {
         // exactly the node that should serve, and answering `false` here would
         // refuse it. Plan resolution failing means we cannot name the artifact,
         // so we claim nothing and fail closed.
-        let (cache_hit, pipeline) = match self.resolve_movie_plan(file, &opts, encoder).await {
+        let plan = match snapshot {
+            Some(snapshot) => self.resolve_movie_plan_from_probe(
+                file,
+                &opts,
+                encoder,
+                snapshot.probe_json.as_deref(),
+            ),
+            None => self.resolve_movie_plan(file, &opts, encoder).await,
+        };
+        let (cache_hit, pipeline) = match plan {
             Ok(plan) => (
                 self.verified_cache_hit(&plan).await,
                 plan.options().pipeline.name().to_owned(),
@@ -1017,8 +1065,25 @@ impl TranscodeManager {
                 (false, String::new())
             }
         };
-        let (hardware_used, hardware_max) = self.hardware_slots().await;
-        let software_max = self.software_budget().await;
+        let (hardware_used, hardware_max, software_max) = match snapshot {
+            Some(snapshot) => (
+                self.admissions.in_use(),
+                Self::num_from(
+                    &snapshot.settings,
+                    keys::MAX_HW_SESSIONS,
+                    DEFAULT_MAX_HW_SESSIONS,
+                ),
+                Self::num_from(
+                    &snapshot.settings,
+                    keys::SW_POOL_THREADS,
+                    crate::admission::software_budget(),
+                ),
+            ),
+            None => {
+                let (used, max) = self.hardware_slots().await;
+                (used, max, self.software_budget().await)
+            }
+        };
         let software_used = self.admissions.software_in_use();
         let workload = Workload::of(file, target_height);
         Ok(MediaOfferProbe {

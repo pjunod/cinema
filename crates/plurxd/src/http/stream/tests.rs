@@ -391,12 +391,14 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
     let caps = playback::DeviceCaps {
         audio_sinks: vec![
             playback::AudioSink {
+                evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
                 passthrough: true,
                 sample_rates_hz: vec![48_000],
             },
             playback::AudioSink {
+                evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 2,
                 passthrough: false,
@@ -1230,6 +1232,10 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
     use plurx_core::domain::AudioStream;
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
         index,
         codec: "eac3".into(),
         channels: Some(6),
@@ -1286,6 +1292,10 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         // not converted — see `file_can_convert_to_p81`.
         audio_streams: vec![
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "eac3".into(),
                 channels: Some(8),
@@ -1296,6 +1306,10 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
                 default: true,
             },
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 3,
                 codec: "truehd".into(),
                 channels: Some(8),

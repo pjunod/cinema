@@ -1,3 +1,11 @@
+static FRESH_FOREGROUND_ADMISSION: crate::vodencode::FiniteAdmissionRequest =
+    crate::vodencode::FiniteAdmissionRequest {
+        priority: crate::admission::Priority::Live,
+        prepared: None,
+        start_seconds: 0.0,
+        successor: None,
+    };
+
 // Qualification fixture: Linux, a real selected local store, and a real
 // FFmpeg/FFprobe installation with libx264 and physical headroom for one
 // retained S plus one additional unknown-peak producer. Missing tools or
@@ -568,6 +576,7 @@ async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refund
         rendition.recipe.clone(),
         rendition.plan.clone(),
         &vod_settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("new finite R admission while S is retained");
@@ -1006,6 +1015,7 @@ async fn ordinary_collector_installed_dormant_r_joins_original_driver_and_refund
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("same-key real R restart while incoming guard owns the original mutex");
@@ -1252,6 +1262,7 @@ async fn finite_metadata_wait_abandonment(exhaust_deadline: bool, collected: boo
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await;
     let error = match refused {
@@ -1301,7 +1312,16 @@ async fn finite_metadata_wait_abandonment(exhaust_deadline: bool, collected: boo
         let plan = fixture.plan.clone();
         let settings = fixture.settings.clone();
         tokio::spawn(async move {
-            finite_software::build(&shared, &key, None, recipe, plan, &settings).await
+            finite_software::build(
+                &shared,
+                &key,
+                None,
+                recipe,
+                plan,
+                &settings,
+                &FRESH_FOREGROUND_ADMISSION,
+            )
+            .await
         })
     };
     let held = pause.reached().await;
@@ -1497,6 +1517,7 @@ async fn dropped_finite_build_before_publication_keeps_its_original_cleanup_arm(
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await
     .expect("accepted dormant finite build");
@@ -1654,6 +1675,7 @@ async fn finite_operator_zero_cache_budget_refuses_before_original_r_entry() {
         fixture.recipe.clone(),
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     )
     .await;
     let error = result
@@ -1698,7 +1720,16 @@ async fn refused_adopt_past_original_deadline_fences_same_finite_owner_without_o
 
 #[tokio::test]
 async fn adopted_finite_owner_publishes_its_route_before_reporting_adopted() {
-    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted)).await;
+    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted {
+        lose_serving_after_adopt: false,
+    })).await;
+}
+
+#[tokio::test]
+async fn committed_finite_adopt_ends_without_attaching_or_refunding_early() {
+    Box::pin(finite_attempt_case(FiniteAttemptCase::Adopted {
+        lose_serving_after_adopt: true,
+    })).await;
 }
 
 async fn foreign_finite_fence_cleanup(refused_adopt: bool, expire_after_refusal: bool) {
@@ -1714,7 +1745,7 @@ enum FiniteAttemptCase {
         refused_adopt: bool,
         expire_after_refusal: bool,
     },
-    Adopted,
+    Adopted { lose_serving_after_adopt: bool },
 }
 
 async fn finite_attempt_case(case: FiniteAttemptCase) {
@@ -1723,7 +1754,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
             refused_adopt,
             expire_after_refusal,
         } => (refused_adopt, expire_after_refusal),
-        FiniteAttemptCase::Adopted => (false, false),
+        FiniteAttemptCase::Adopted { .. } => (false, false),
     };
     use plurx_core::store::adaptive_resource_attempts::{
         AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
@@ -1783,7 +1814,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
         .await
         .expect("real planning snapshot")
         .expect("actual source row");
-    let source_scope = if matches!(case, FiniteAttemptCase::Adopted) {
+    let source_scope = if matches!(case, FiniteAttemptCase::Adopted { .. }) {
         Some(
             store
                 .adaptive_source_scope(
@@ -1907,7 +1938,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
     serving.validation_set_ready(false).await;
     serving.validation_set_ready(true).await;
     assert_eq!(serving.authority().admit(), Some(claim.serving_generation));
-    if matches!(case, FiniteAttemptCase::Adopted) {
+    if let FiniteAttemptCase::Adopted { lose_serving_after_adopt } = case {
         // Adopt attaches through the envelope's own request, so the pending
         // owner is resolved and built from that request the production way.
         let serve = Arc::clone(&fixture.serve);
@@ -1925,7 +1956,8 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                 selected_recipe_json,
                 key_capacity,
                 fixture.settings.clone(),
-                serving.authority(),
+                &serving,
+                lose_serving_after_adopt,
                 move |application_bytes| async move {
                     let mut recipe_request = VodRecipeRequest {
                         admission_priority: crate::admission::Priority::Live,
@@ -1943,7 +1975,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                         .await
                         .expect("same actual selected recipe");
                     let pending = serve
-                        .build_adaptive_recipe(prepared, &settings, application_bytes, None)
+                        .build_adaptive_recipe(prepared, &settings, application_bytes, None, None)
                         .await
                         .unwrap_or_else(|error| {
                             panic!("actual original finite pending: {}", error.message)
@@ -1981,6 +2013,7 @@ async fn finite_attempt_case(case: FiniteAttemptCase) {
                     successor: None,
                 },
                 application_bytes,
+                None,
                 None,
             )
             .await
@@ -2124,6 +2157,7 @@ async fn original_driver_pending(
                 successor: None,
             },
             application_bytes,
+            None,
             None,
         )
         .await
@@ -2593,6 +2627,7 @@ async fn finite_vod_reclaim_fixture(exhaust_deadline: bool) {
         recipe,
         fixture.plan.clone(),
         &fixture.settings,
+        &FRESH_FOREGROUND_ADMISSION,
     ));
     let close = tokio::select! {
         held = closed.reached() => held,

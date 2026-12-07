@@ -186,6 +186,7 @@ struct SourceMetadata {
     instance_updated_at: i64,
     hardware_provenance: bool,
     software_provenance: bool,
+    empty_modern_dvr_custody: bool,
 }
 
 enum SourceChunk {
@@ -3047,6 +3048,36 @@ impl HiqliteAuthStore {
             }
         }
 
+        use super::adaptive_resource_attempts::dvr_capture_custody as custody;
+        if metadata.empty_modern_dvr_custody {
+            // The verified source proved zero outstanding grants. The incoming
+            // target was empty; these rows were minted by the import triggers.
+            self.client()
+                .txn(
+                    "import_sqlite_backup_inner",
+                    [
+                        (
+                            "DELETE FROM dvr_capture_custody_grants WHERE true",
+                            params!(),
+                        ),
+                        (
+                            "DELETE FROM dvr_capture_custody_transports WHERE true",
+                            params!(),
+                        ),
+                    ],
+                )
+                .await?
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(database_error)?;
+        } else {
+            // Legacy backing rows cannot account for superseded physical
+            // epochs. Preserve their unknown owners separately.
+            self.client()
+                .execute("import_sqlite_backup_inner", custody::SEED, params!())
+                .await?;
+        }
+
         // This CAS counter is derived coordination state, not application
         // data. Rebuild it above every imported attempt epoch before serving.
         self.client()
@@ -3230,6 +3261,23 @@ impl HiqliteAuthStore {
                     table.name
                 )));
             }
+        }
+        let custody = self
+            .target_count(
+                super::adaptive_resource_attempts::dvr_capture_custody::TABLE,
+                None,
+            )
+            .await?;
+        let transport_custody = self
+            .target_count(
+                super::adaptive_resource_attempts::dvr_capture_custody::TRANSPORT_TABLE,
+                None,
+            )
+            .await?;
+        if custody != 0 || transport_custody != 0 {
+            return Err(import_error(
+                "Hiqlite import target is not fresh: DVR capture custody remains unresolved",
+            ));
         }
         let guards = self.target_count("offline_lease_guards", None).await?;
         if guards != 0 {
@@ -3568,6 +3616,7 @@ fn open_validated_source(
     verify_source(&source)?;
     verify_source_dv_recovery_guards(&source, schema_version)?;
     verify_source_m7_history(&source)?;
+    let empty_modern_dvr_custody = verify_source_dvr_custody(&source)?;
     let (instance_id, instance_updated_at) = source
         .query_row(
             "SELECT value, updated_at FROM settings WHERE key = ?1",
@@ -3588,8 +3637,50 @@ fn open_validated_source(
             instance_updated_at,
             hardware_provenance,
             software_provenance,
+            empty_modern_dvr_custody,
         },
     ))
+}
+
+fn verify_source_dvr_custody(source: &Connection) -> Result<bool, StoreError> {
+    use super::adaptive_resource_attempts::{dvr_capture_custody as custody, trial_domain};
+
+    let catalogue = custody::sqlite_catalog(source)?;
+    let modern = !catalogue.is_empty();
+    if modern {
+        if !custody::catalog_is_exact(&catalogue) {
+            return Err(import_error(
+                "SQLite backup has an unrecognized DVR capture custody catalogue",
+            ));
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {}) OR EXISTS(SELECT 1 FROM {})",
+            custody::TABLE,
+            custody::TRANSPORT_TABLE
+        );
+        if source.query_row(&sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(import_error(
+                "SQLite backup retains unresolved DVR capture custody that logical import cannot transfer",
+            ));
+        }
+    }
+    let mut statement = source.prepare(trial_domain::CATALOG_SQL)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let catalogue = rows.collect::<Result<Vec<_>, _>>()?;
+    if !catalogue.is_empty() {
+        if !trial_domain::catalog_is_exact(&catalogue) {
+            return Err(import_error(
+                "SQLite backup has an unrecognized adaptive trial catalogue",
+            ));
+        }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {})", trial_domain::TABLE);
+        if source.query_row(&sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(import_error(
+                "SQLite backup retains unresolved adaptive trial domain custody that logical import cannot transfer",
+            ));
+        }
+    }
+    Ok(modern)
 }
 
 fn source_capacity_provenance(source: &Connection) -> Result<(bool, bool), StoreError> {

@@ -467,7 +467,11 @@ pub fn copy_mp4_video_timescale(probe_json: Option<&str>) -> Option<u32> {
 /// from. The copy path converts those packets through Annex B so ffmpeg's
 /// `extract_extradata` filter can rebuild a complete hvcC before muxing.
 pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Option<&str>) -> bool {
-    if !matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    hevc_parameter_set_promotion(CopyVideoProbeSource::from(source), probe_json)
+}
+
+fn hevc_parameter_set_promotion(source: CopyVideoProbeSource, probe_json: Option<&str>) -> bool {
+    if !source.is_hevc {
         return false;
     }
     let Ok(probe) = serde_json::from_str::<serde_json::Value>(probe_json.unwrap_or_default())
@@ -493,6 +497,44 @@ pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Opt
                 .or_else(|| size.as_str().and_then(|value| value.parse().ok()))
         })
         == Some(23)
+}
+
+/// Scanner fields needed to resolve stored copy-video probe facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeSource {
+    pub is_hevc: bool,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+impl From<&MediaFile> for CopyVideoProbeSource {
+    fn from(source: &MediaFile) -> Self {
+        Self {
+            is_hevc: matches!(source.video_codec.as_deref(), Some("hevc" | "h265")),
+            size: source.size,
+            mtime: source.mtime,
+        }
+    }
+}
+
+/// Probe-derived fields of the copy-video recipe, independent of node policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeFacts {
+    pub promotes_parameter_sets: bool,
+    pub retains_parameter_sets: bool,
+    pub packet_clock_timescale: Option<u32>,
+}
+
+impl CopyVideoProbeFacts {
+    pub fn from_probe(source: CopyVideoProbeSource, probe_json: Option<&str>) -> Self {
+        Self {
+            promotes_parameter_sets: hevc_parameter_set_promotion(source, probe_json),
+            retains_parameter_sets: hevc_census::in_band_parameter_sets_vary_for(
+                source, probe_json,
+            ),
+            packet_clock_timescale: copy_mp4_video_timescale(probe_json),
+        }
+    }
 }
 
 /// Facts that determine the copied video byte stream.
@@ -643,11 +685,13 @@ impl CopyVideoOptions {
         preserve_dolby_vision: bool,
     ) -> Self {
         Self::new(have_dovi_bsf, preserve_dolby_vision)
-            .with_parameter_set_promotion(hevc_parameter_set_promotion_required(source, probe_json))
-            .with_parameter_set_retention(hevc_census::in_band_parameter_sets_vary(
-                source, probe_json,
-            ))
-            .with_packet_clock_timescale(copy_mp4_video_timescale(probe_json))
+            .with_probe_facts(CopyVideoProbeFacts::from_probe(source.into(), probe_json))
+    }
+
+    pub const fn with_probe_facts(self, facts: CopyVideoProbeFacts) -> Self {
+        self.with_parameter_set_promotion(facts.promotes_parameter_sets)
+            .with_parameter_set_retention(facts.retains_parameter_sets)
+            .with_packet_clock_timescale(facts.packet_clock_timescale)
     }
 
     pub const fn promotes_parameter_sets(self) -> bool {
@@ -2141,7 +2185,10 @@ fn hls_args_inner(
     let encode_audio = plan.is_none_or(|plan| plan.options().input_has_audio);
     if encode_audio {
         args.push("-map".into());
-        match opts.audio_index {
+        let delivered = opts.audio.as_ref().map_or(opts.audio_index, |audio| {
+            audio.delivered_index(opts.audio_index)
+        });
+        match delivered {
             Some(i) => args.push(format!("0:a:{i}?")),
             None => args.push("0:a:0?".to_owned()),
         }
@@ -2722,7 +2769,11 @@ pub fn push_audio_delivery_args(
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
             }
-            args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            // A lossless encoder has no target rate; its bitrate is only a
+            // planning budget.
+            if !matches!(codec.as_str(), "flac" | "alac") {
+                args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            }
             if legacy_copy_conversion {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
@@ -2777,6 +2828,9 @@ fn copy_input_args_with_offset_mode(
     offset_mode: CopyAudioOffsetMode,
 ) -> Vec<String> {
     let transcode_audio = audio.map_or(transcode_audio, |audio| audio.transcodes());
+    // A delivery may carry a proven same-program companion's bytes instead
+    // of the selected stream's: map, and size, the stream it delivers.
+    let audio_index = audio.map_or(audio_index, |audio| audio.delivered_index(audio_index));
     let source_path = source.path.to_string_lossy().into_owned();
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
 

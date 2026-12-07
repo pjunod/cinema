@@ -3376,11 +3376,14 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
-  remote starts and recovery. If a reported-peak start conflicts across
-  the upgrade, retry with a fresh playback request ID.
-- 2026-12-01: protocol 18 carries the source audio claim and delivery for
-  muxed fMP4, including qualified TrueHD.
+- 2026-12-07: protocol 22 names a delivery's companion audio; 21 adds `route` reopens.
+- 2026-12-06: protocol 20 — bounded adaptive planning: offers carry
+  `bounded_planning` and a signed `whole_planner_quote`; Prepare gains
+  purpose `whole_planner_create`; drain cohorts.
+- 2026-12-03: protocol 19 keeps the HDR10+ peak decision for remote starts
+  and recovery; a conflicting start retries with a new request ID.
+- 2026-12-01: protocol 18 carries the audio claim and delivery for muxed
+  fMP4 with qualified TrueHD.
 - 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
   prepared TrueHD proof.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
@@ -3391,18 +3394,14 @@ here. Newest first:
 - 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
   soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
 - 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
-  (one shared video, soundtracks as alternates); protocol 11 refuses it, so
-  drain by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
+  (one shared video, alternate soundtracks); 11 refuses it, so drain
+  by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
-  `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
+  `SessionRequest`, with 10's catalog provenance; drain by cohort.
   [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
-
-- 2026-11-13: protocol 10 — retain validated source, track and full-capability
-  catalog-query provenance in `CandidateCatalogContext` so processed commits
-  preserve Copy discovery after Encode normalization. This descriptive query
-  grants no execution authority. Follow the cohort/drain sequence above.
-  Old processed rows without provenance cannot commit; retain or reopen
-  ordinary playback instead.
+- 2026-11-13: protocol 10 — validated source, track and catalog-query
+  provenance in `CandidateCatalogContext` (no execution authority). Old
+  processed rows without it cannot commit; retain or reopen ordinary playback.
 - 2026-11-07 (recorded): protocol 9 — resolved audio claim and delivery on
   `SessionRequest`, `QualityCatalogRequest` and `RemoteStartResponse`.
 
@@ -4994,12 +4993,13 @@ renditions, subtitle caches and live playback scratch: an absent row means
 its own eligibility threshold; it never grants additional physical capacity.
 
 **Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
-up to 32 queued rows of each disabled kind without claiming them. Each one is
+up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
-(`output preparation disabled; cancelled queued row`) with its job id. A row a
-node claimed in the same moment goes to `cancelling` and is settled by its
-executor's heartbeat, or by store upkeep at lease expiry if that executor is
-gone. Activity shows the rows as cancelled.
+(`output preparation disabled; cancelled queued row`) with its job id. A row
+claimed meanwhile goes to `cancelling` and is settled by its executor's
+heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
+Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
+cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not

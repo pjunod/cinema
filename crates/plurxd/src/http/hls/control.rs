@@ -3350,20 +3350,35 @@ pub(super) fn processed_candidate_transition(
         .then(|| Box::new(transition))
 }
 
+/// Why a staged successor read produced no offer.
+///
+/// The two are answered differently, and the difference is the client's wait.
+/// `Unavailable` is a read that failed: the next exchange may succeed, so the
+/// exchange fails without advancing. `Invalid` is a read that succeeded and
+/// found a successor that can never be offered, because a durable route is
+/// immutable and every retry reads the same row. Failing that exchange too
+/// kept the client on 503s for its whole offer bound before it reopened.
+enum StagedSuccessorRefusal {
+    Unavailable,
+    Invalid(String),
+}
+
 async fn staged_successor_action(
     state: &AppState,
     predecessor: &MediaSessionRoute,
     staged: Option<plurx_core::domain::MediaSessionStagedGeneration>,
-) -> Result<Option<crate::playback_control::PreparedSuccessorAction>, ()> {
+) -> Result<Option<crate::playback_control::PreparedSuccessorAction>, StagedSuccessorRefusal> {
     let Some(staged) = staged else {
         return Ok(None);
     };
+    let staged_id = staged.staged_incarnation_id.clone();
+    let invalid = || StagedSuccessorRefusal::Invalid(staged_id.clone());
     if staged.expected_predecessor_incarnation_id != predecessor.incarnation_id {
         tracing::warn!(
             target: "plurxd::http::hls",
             "staged playback generation names the wrong predecessor"
         );
-        return Err(());
+        return Err(invalid());
     }
     if staged.deadline_ms <= unix_ms() {
         return Ok(None);
@@ -3377,12 +3392,14 @@ async fn staged_successor_action(
                 target: "plurxd::http::hls",
                 ?error, "staged media-session route read failed"
             );
+            StagedSuccessorRefusal::Unavailable
         })?
         .ok_or_else(|| {
             tracing::warn!(
                 target: "plurxd::http::hls",
                 "staged playback generation has no media-session route"
             );
+            invalid()
         })?;
     let active = super::preparation::active_preparation(&successor.incarnation_id);
     let remote_fel = successor.owner_node_id != state.node_id
@@ -3402,10 +3419,11 @@ async fn staged_successor_action(
             target: "plurxd::http::hls",
             "staged media-session route failed its authority checks"
         );
-        return Err(());
+        return Err(invalid());
     }
     let start = control_start_response(&successor).ok_or_else(|| {
         tracing::warn!(target: "plurxd::http::hls", "staged media-session response is unreadable");
+        invalid()
     })?;
     let recipe =
         serde_json::from_str::<RemoteStartRequest>(&successor.recipe_json).map_err(|_| {
@@ -3413,8 +3431,12 @@ async fn staged_successor_action(
                 target: "plurxd::http::hls",
                 "staged media-session recipe is unreadable"
             );
+            invalid()
         })?;
-    if !recipe.is_valid()
+    // A rolling successor is primed only on this node (`RollingRemoteOwner`),
+    // and a deferred FEL stage is VOD, so only a local owner may carry one.
+    let local = successor.owner_node_id == state.node_id && !remote_fel;
+    if !crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local)
         || recipe.incarnation_id != successor.incarnation_id
         || successor.principal != recipe.principal
         || recipe.request.playback_id != successor.playback_id
@@ -3429,7 +3451,7 @@ async fn staged_successor_action(
             target: "plurxd::http::hls",
             "staged media-session payload failed its identity checks"
         );
-        return Err(());
+        return Err(invalid());
     }
     let enhancement = if remote_fel {
         // The authenticated staged Adopt verified the response against its
@@ -3503,7 +3525,7 @@ async fn staged_successor_action(
             target: "plurxd::http::hls",
             "staged media-session action payload is invalid"
         );
-        return Err(());
+        return Err(invalid());
     }
     Ok(Some(prepared))
 }
@@ -3921,7 +3943,14 @@ async fn control_local_with_observation(
                 crate::playback_control::PreparedSuccessorObservation::Ready(Box::new(successor))
             }
             Ok(None) => crate::playback_control::PreparedSuccessorObservation::Absent,
-            Err(()) => crate::playback_control::PreparedSuccessorObservation::Unavailable,
+            Err(StagedSuccessorRefusal::Unavailable) => {
+                crate::playback_control::PreparedSuccessorObservation::Unavailable
+            }
+            Err(StagedSuccessorRefusal::Invalid(staged_incarnation_id)) => {
+                crate::playback_control::PreparedSuccessorObservation::Invalid {
+                    staged_incarnation_id,
+                }
+            }
         }
     };
     #[cfg(target_os = "linux")]

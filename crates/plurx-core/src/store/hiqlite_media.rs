@@ -14,12 +14,13 @@ use super::offload::MARK_KEPT_PREDICATE;
 use super::{
     directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
     item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, IdentityRepairBlocker, IdentityRepairFile,
-    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
-    MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
-    RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ArtworkInventoryItem, ArtworkRepairFence, BoundedPlaybackPlanningSnapshot,
+    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
+    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
+    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
+    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
+    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -469,30 +470,34 @@ const FILE_COLS: &str = concat!(
 
 fn planning_snapshot_from_rows(
     rows: Vec<PlanningSnapshotRow>,
-) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-    rows.into_iter()
-        .next()
-        .map(|row| {
-            let settings = serde_json::from_str(&row.settings)
-                .map_err(|error| StoreError::Database(error.to_string()))?;
-            let capacity = super::PlanningCapacity::from_statement(
-                &settings,
-                &row.capacity_catalog,
-                row.capacity_marker.as_deref(),
-            );
-            Ok(super::PlaybackPlanningSnapshot {
-                file: row.file.try_into()?,
-                probe_json: row.probe_json,
-                generation: row.generation,
-                settings,
-                capacity,
-                item_title: row.item_title,
-            })
-        })
-        .transpose()
+) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+    let row = match rows.into_iter().next() {
+        Some(PlanningSnapshotRow(Some(row))) => row,
+        Some(PlanningSnapshotRow(None)) => {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded)
+        }
+        None => return Ok(BoundedPlaybackPlanningSnapshot::Missing),
+    };
+    let settings = serde_json::from_str(&row.settings)
+        .map_err(|error| StoreError::Database(error.to_string()))?;
+    let capacity = super::PlanningCapacity::from_statement(
+        &settings,
+        &row.capacity_catalog,
+        row.capacity_marker.as_deref(),
+    );
+    Ok(BoundedPlaybackPlanningSnapshot::Found(Box::new(
+        super::PlaybackPlanningSnapshot {
+            file: row.file.try_into()?,
+            probe_json: row.probe_json,
+            generation: row.generation,
+            settings,
+            capacity,
+            item_title: row.item_title,
+        },
+    )))
 }
 
-struct PlanningSnapshotRow {
+struct PlanningSnapshotFields {
     file: FileRow,
     probe_json: Option<String>,
     generation: i64,
@@ -501,9 +506,15 @@ struct PlanningSnapshotRow {
     capacity_catalog: String,
     capacity_marker: Option<String>,
 }
+
+struct PlanningSnapshotRow(Option<PlanningSnapshotFields>);
+
 impl From<&mut Row<'_>> for PlanningSnapshotRow {
     fn from(row: &mut Row<'_>) -> Self {
-        Self {
+        if row.get::<i64>("planning_capacity_ok") == 0 {
+            return Self(None);
+        }
+        Self(Some(PlanningSnapshotFields {
             file: FileRow::from(&mut *row),
             probe_json: row.get("planning_probe"),
             generation: row.get("planning_generation"),
@@ -511,7 +522,7 @@ impl From<&mut Row<'_>> for PlanningSnapshotRow {
             item_title: row.get("planning_item_title"),
             capacity_catalog: row.get("planning_capacity_catalog"),
             capacity_marker: row.get("planning_capacity_marker"),
-        }
+        }))
     }
 }
 
@@ -1506,22 +1517,100 @@ impl HiqliteAuthStore {
             .collect())
     }
 
+    async fn read_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let keys = capacity::selected_keys(keys)?;
+        let method = if bounded {
+            "bounded_playback_planning_snapshot"
+        } else {
+            "playback_planning_snapshot"
+        };
+        let statement = if bounded {
+            capacity::bounded_statement
+        } else {
+            capacity::statement
+        };
+        let rows = match self
+            .client()
+            .query_planning_map::<PlanningSnapshotRow>(
+                method,
+                statement(FILE_COLS, false),
+                params!(file_id, keys.clone()),
+            )
+            .await?
+        {
+            Some(rows) => rows,
+            // Discard the entire failed optional-schema read. Never combine
+            // any setting or source data with the baseline statement.
+            None => {
+                self.client()
+                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
+                    .query_consistent_map::<PlanningSnapshotRow, _>(
+                        method,
+                        statement(FILE_COLS, true),
+                        params!(file_id, keys),
+                    )
+                    .await?
+            }
+        };
+        planning_snapshot_from_rows(rows)
+    }
+
     /// [`super::MediaStore::playback_planning_snapshot`] from this node's
-    /// replica: the same one statement, for the applied view's planning read
-    /// (D3b) under its proof and floors only.
+    /// replica, under the applied view's proof and floors.
     pub(super) async fn local_playback_planning_snapshot(
         &self,
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    /// The same replica read with the adaptive planning projection limits.
+    pub(super) async fn local_bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, true)
+            .await
+    }
+
+    async fn read_local_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
         use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
         let keys = capacity::selected_keys(keys)?;
+        let (method, statement): (&str, fn(&str, bool) -> String) = if bounded {
+            (
+                "local_bounded_playback_planning_snapshot",
+                capacity::bounded_statement,
+            )
+        } else {
+            ("local_playback_planning_snapshot", capacity::statement)
+        };
         let rows = self
             .client()
             .query_local_planning_map::<PlanningSnapshotRow>(
-                "local_playback_planning_snapshot",
-                capacity::statement(FILE_COLS, false),
-                capacity::statement(FILE_COLS, true),
+                method,
+                statement(FILE_COLS, false),
+                statement(FILE_COLS, true),
                 params!(file_id, keys),
             )
             .await?;
@@ -3394,32 +3483,18 @@ impl MediaStore for HiqliteAuthStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        use super::planning_capacity as capacity;
-        let keys = capacity::selected_keys(keys)?;
-        let rows = match self
-            .client()
-            .query_planning_map::<PlanningSnapshotRow>(
-                "playback_planning_snapshot",
-                capacity::statement(FILE_COLS, false),
-                params!(file_id, keys.clone()),
-            )
+        self.read_playback_planning_snapshot(file_id, keys, false)
             .await?
-        {
-            Some(rows) => rows,
-            // Discard the entire failed optional-schema read. Never combine
-            // any setting or source data with the baseline statement.
-            None => {
-                self.client()
-                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
-                    .query_consistent_map::<PlanningSnapshotRow, _>(
-                        "playback_planning_snapshot",
-                        capacity::statement(FILE_COLS, true),
-                        params!(file_id, keys),
-                    )
-                    .await?
-            }
-        };
-        planning_snapshot_from_rows(rows)
+            .into_unbounded()
+    }
+
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_playback_planning_snapshot(file_id, keys, true)
+            .await
     }
 
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError> {

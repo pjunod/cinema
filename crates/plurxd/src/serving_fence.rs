@@ -195,6 +195,8 @@ pub(crate) struct ServingState {
 #[derive(Clone)]
 pub(crate) struct ServingAuthority {
     word: AuthorityWord,
+    #[cfg(target_os = "linux")]
+    trial_loss: Arc<tokio::sync::Notify>,
     loss_transitions_pending: Arc<AtomicU64>,
     transition: Arc<tokio::sync::RwLock<()>>,
     restart_drain: Arc<RestartDrain>,
@@ -273,10 +275,47 @@ fn outage_baseline_of(word: AuthorityWordValue, pending: u64) -> Option<u64> {
     }
 }
 
+/// The exact serving generation held by an original distributed trial.
+#[cfg(target_os = "linux")]
+pub(crate) struct TrialServingGeneration {
+    authority: ServingAuthority,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for TrialServingGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrialServingGeneration")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TrialServingGeneration {
+    pub(crate) fn is_current(&self) -> bool {
+        self.authority.is_current(self.generation)
+    }
+
+    pub(crate) async fn lost(&self) {
+        loop {
+            let changed = self.authority.trial_loss.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.is_current() {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
 impl ServingAuthority {
     pub(crate) fn always_ready() -> Self {
         Self {
             word: AuthorityWord::new(true),
+            #[cfg(target_os = "linux")]
+            trial_loss: Arc::new(tokio::sync::Notify::new()),
             loss_transitions_pending: Arc::new(AtomicU64::new(0)),
             transition: Arc::new(tokio::sync::RwLock::new(())),
             restart_drain: Arc::new(RestartDrain::default()),
@@ -417,6 +456,14 @@ impl ServingAuthority {
 
     pub(crate) fn is_current(&self, admitted_generation: u64) -> bool {
         !self.state().authority_lost_since(admitted_generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn trial_generation(&self, generation: u64) -> Option<TrialServingGeneration> {
+        self.is_current(generation).then(|| TrialServingGeneration {
+            authority: self.clone(),
+            generation,
+        })
     }
 
     /// Serialize an EOF-side mutation before or after the synchronous quorum
@@ -840,6 +887,8 @@ pub(crate) struct ServingFence {
     metrics: PassiveRaftMetrics,
     quorum_managed: Arc<AtomicBool>,
     word: AuthorityWord,
+    #[cfg(target_os = "linux")]
+    trial_loss: Arc<tokio::sync::Notify>,
     loss_transitions_pending: Arc<AtomicU64>,
     transition: Arc<tokio::sync::RwLock<()>>,
     state: tokio::sync::watch::Sender<ServingState>,
@@ -868,6 +917,8 @@ impl ServingFence {
             metrics,
             quorum_managed: Arc::new(AtomicBool::new(quorum_managed)),
             word: AuthorityWord::new(ready),
+            #[cfg(target_os = "linux")]
+            trial_loss: Arc::new(tokio::sync::Notify::new()),
             loss_transitions_pending: Arc::new(AtomicU64::new(0)),
             transition,
             state,
@@ -907,6 +958,8 @@ impl ServingFence {
     pub(crate) fn authority(&self) -> ServingAuthority {
         ServingAuthority {
             word: self.word.clone(),
+            #[cfg(target_os = "linux")]
+            trial_loss: Arc::clone(&self.trial_loss),
             loss_transitions_pending: Arc::clone(&self.loss_transitions_pending),
             transition: Arc::clone(&self.transition),
             restart_drain: Arc::clone(&self.restart_drain),
@@ -1448,6 +1501,10 @@ impl ServingFence {
         // another publisher's pending fence.
         let _pending_loss = (self.word.load().ready && !desired)
             .then(|| PendingLossTransition::new(Arc::clone(&self.loss_transitions_pending)));
+        #[cfg(target_os = "linux")]
+        if _pending_loss.is_some() {
+            self.trial_loss.notify_waiters();
+        }
         let _transition = self.transition.write().await;
         // One store: `ready` and the bumped generation become visible
         // together (`ServingAuthority::outage_baseline` relies on it).
@@ -2697,6 +2754,47 @@ mod tests {
         assert!(fence.restart_drain_status(0).await.new_admissions_blocked);
         tokio::time::advance(Duration::from_secs(61)).await;
         assert!(fence.try_restart_admission().await.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn distributed_trial_observes_pending_serving_loss_before_commit_guard_releases() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let authority = fence.authority();
+        let generation = authority.admit().expect("initial serving generation");
+        let trial = authority
+            .trial_generation(generation)
+            .expect("original trial serving proof");
+        let commit = authority
+            .commit_guard_before(
+                generation,
+                std::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .expect("in-flight commit guard");
+        let lost = trial.lost();
+        tokio::pin!(lost);
+        assert!(futures_util::poll!(&mut lost).is_pending());
+
+        let publisher = fence.clone();
+        let loss = tokio::spawn(async move { publisher.validation_set_ready(false).await });
+        tokio::time::timeout(Duration::from_secs(1), &mut lost)
+            .await
+            .expect("wake the original trial while loss is pending");
+        assert!(!trial.is_current());
+        assert!(
+            !loss.is_finished(),
+            "loss publication still waits for the commit"
+        );
+
+        drop(commit);
+        loss.await.expect("publish original loss");
+        fence.validation_set_ready(true).await;
+        assert!(authority.admit().is_some());
+        assert!(
+            !trial.is_current(),
+            "recovery cannot reauthorize the old trial"
+        );
     }
 
     #[tokio::test]
