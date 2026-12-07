@@ -4018,9 +4018,8 @@ full sweep walk measured it, is in `plurx_subtitle_source_store_bytes` and
 product, not only from metrics:
 
 - **Content analysis → live progress.** Every fragment-index pass has a
-  progress row: the durable analysis queue's worker builds every index, on a
-  single-node install as on a cluster (the node-local pass and its
-  `local-index:` rows were retired on 2026-12-06). A
+  progress row: the analysis queue's worker builds every index, on one node
+  as on a cluster (the node-local pass was retired 2026-12-06). A
   row whose pass is also keeping PGS tracks says *Also keeping N PGS tracks · X
   written*, with a link that lands on the switch in Settings → Maintenance. The byte count is
   the stage's size, re-measured at most once a second (the muxer writes a track
