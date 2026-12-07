@@ -399,7 +399,12 @@ impl TranscodeManager {
             return Err("encoded source changed before queue publication".to_owned());
         }
         // Allocation budget, never measured wire cost. Actual writes remain
-        // bounded by the same full-footprint preparation reservation.
+        // bounded by the same full-footprint preparation reservation. Unlike
+        // a copy's (`copy_preparation_footprint`), an encode's size is not
+        // bounded by its plan: the rate is a target the encoders do not hold
+        // over a whole title (`-qmax` has overridden `-maxrate` to 151 Mb/s),
+        // and a codec change can need more bits than the source spent, so
+        // the source-relative bound stays.
         let cap = u64::try_from(file.size)
             .ok()
             .and_then(|bytes| bytes.checked_mul(2))
@@ -867,23 +872,25 @@ impl TranscodeManager {
         if !source.unchanged().await {
             return Ok(None);
         }
-        let cap = u64::try_from(file.size)
-            .ok()
-            .and_then(|bytes| bytes.checked_mul(2))
-            .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024))
-            .map(|bytes| bytes.min(settings.output_budget_bytes))
-            .filter(|bytes| *bytes > 0)
-            .ok_or("copy preparation allocation cap unavailable")?;
-        // A copy keeps the source's bitstream, so it is at least the source's
-        // size. One larger than the whole retained-output budget can never be
-        // published; queuing it (its claim clamped to the budget) only left an
-        // unclaimable job behind for every playback of every such title.
-        if !crate::vodserve::retained::copy_fits_output_budget(
+        // The reservation is what the copy can write, not a multiple of the
+        // source: one copy of the source's bitstream, its fragment headers,
+        // any soundtrack it encodes and its metadata. Twice the source,
+        // clamped to the budget, reserved the whole budget for any source
+        // over half of it, so the row was claimable only while nothing else
+        // was retained.
+        let cap = crate::vodserve::retained::copy_output_cap(
             file.size,
-            settings.output_budget_bytes,
-        ) {
+            file.duration_ms,
+            &audio_delivery,
+        );
+        // One larger than the whole retained-output budget can never be
+        // admitted, and one whose encoded soundtrack has no known duration
+        // cannot be bounded; queuing either only left an unclaimable job
+        // behind for every playback of the title.
+        if !crate::vodserve::retained::copy_fits_output_budget(cap, settings.output_budget_bytes) {
             return Ok(None);
         }
+        let cap = cap.ok_or("copy preparation allocation cap unavailable")?;
         let intent = CopyOutputIntent {
             target_node_id: node.to_owned(),
             audio_index: request.audio_index,

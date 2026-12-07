@@ -664,9 +664,19 @@ async fn d2_queue_copy_row_with_id(
 }
 
 async fn d2_store_with_file() -> (Arc<dyn Store>, MediaFile, tempfile::TempDir) {
+    d2_store_with_source_len(None).await
+}
+
+/// [`d2_store_with_file`] with the source extended (sparsely) to `len`
+/// bytes, for a title as large as a real remux without writing one.
+async fn d2_store_with_source_len(len: Option<u64>) -> (Arc<dyn Store>, MediaFile, tempfile::TempDir) {
     let base = crate::test_tempdir().expect("d2");
     let path = base.path().join("source.mkv");
     std::fs::copy(fixture_file().path, &path).expect("owned source");
+    if let Some(len) = len {
+        std::fs::OpenOptions::new().write(true).open(&path).expect("owned source")
+            .set_len(len).expect("sparse source");
+    }
     let file = media_file_at(path, 12_000);
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let library = store.create_library(&plurx_core::domain::NewLibrary {
@@ -776,9 +786,17 @@ async fn the_output_drain_cancels_copies_the_budget_can_never_hold() {
         "a copy the budget can hold stays queued");
     assert_eq!(jobs.drain_output_preparation_from_store().await, 0, "the drain settles once");
 
-    // A budget the source fits keeps the row; the enqueue guard's predicate.
-    let kept = d2_queue_copy_row_sized(&store, &file, "test-local", "kept", 49 << 30, budget).await;
+    // A budget the copy's footprint fits keeps the row; the enqueue guard's predicate.
+    let kept_cap = super::retained::copy_preparation_footprint(49 << 30, 0).expect("footprint") as i64;
+    let kept = d2_queue_copy_row_sized(&store, &file, "test-local", "kept", 49 << 30, kept_cap).await;
     assert_eq!(jobs.drain_output_preparation_from_store().await, 0);
+    assert_eq!(d2_job_state(&store, &kept).await, JobState::Queued);
+
+    // A 30 GiB copy queued under the former cap, min(2 x source, budget),
+    // asks for the whole budget: superseded by its footprint, so retired.
+    let legacy = d2_queue_copy_row_sized(&store, &file, "test-local", "legacy", 30 << 30, budget).await;
+    assert_eq!(jobs.drain_output_preparation_from_store().await, 1);
+    assert_eq!(d2_job_state(&store, &legacy).await, JobState::Cancelled);
     assert_eq!(d2_job_state(&store, &kept).await, JobState::Queued);
 }
 
@@ -811,9 +829,10 @@ async fn the_oversized_copy_drain_reaches_rows_behind_a_full_tick_of_fitting_one
     store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "50").await.expect("budget");
     // More fitting rows than one tick examines (8 pages of 32), all ordered
     // ahead of the oversized row.
+    let fitting_cap = super::retained::copy_preparation_footprint(1 << 30, 0).expect("footprint") as i64;
     for n in 0..300 {
         d2_queue_copy_row_with_id(
-            &store, &file, "test-local", &format!("fits-{n}"), 1 << 30, 3 << 30,
+            &store, &file, "test-local", &format!("fits-{n}"), 1 << 30, fitting_cap,
             format!("00000000-0000-4000-8000-{n:012}"),
         ).await;
     }
@@ -890,6 +909,115 @@ async fn a_row_claimed_during_the_drain_settles_and_never_stays_cancelling() {
     store.maintain_jobs(now + 24 * 60 * 60 * 1_000).await.expect("upkeep");
     assert_ne!(d2_job_state(&store, &orphaned).await, JobState::Cancelling,
         "a cancelling row whose executor is gone settles at lease expiry");
+}
+
+/// Regression: a copy preparation reserved twice its source, clamped to the
+/// retained-output budget, so with `cache.max_gb = 50` every source over
+/// 25 GiB asked for the whole budget and was claimed only while nothing else
+/// was retained. A copy writes one re-wrapped copy of the source (publication
+/// hard-links it), so a 30 GiB copy a VOD start queues is claimed, and its
+/// reservation admitted, beside 12 GiB of retained output.
+#[tokio::test]
+async fn a_30_gib_copy_is_claimed_and_reserved_beside_retained_output() {
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    use plurx_core::store::background_jobs::*;
+    let source: u64 = 30 << 30;
+    let (store, file, work) = d2_store_with_source_len(Some(source)).await;
+    assert_eq!(file.size as u64, source);
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store), work.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
+    ).with_cache(work.path().join("cache"), "footprint-test".into(), "test-local".into());
+    let settings = settings();
+    let budget = settings.output_budget_bytes;
+    assert_eq!(budget, 50 << 30);
+
+    // Queued by the VOD start's own enqueue.
+    let mut manual = request("thirty", 0.0);
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+        muxed_copy: None, decoders: vec!["aac".into()], sinks: vec![],
+    });
+    manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
+        None, &manual.audio_claim.as_ref().expect("claim").profile(),
+        plurx_core::playback::audio::AudioRoute::Progressive, 0,
+    ));
+    manager.enqueue_copy_output(&manual, &file, &settings).await.expect("enqueue");
+    let row = store.list_jobs(JobQuery { node_id: None, state: Some(JobState::Queued),
+        kind: Some(JobKind::CopyOutputPrepare), after_id: None, limit: 10,
+    }).await.expect("jobs").jobs.pop().expect("a 30 GiB copy is queued");
+    let Ok(JobPayload::CopyOutputPrepare { scratch_bytes, intent, .. }) = row.supported_payload() else {
+        panic!("copy payload");
+    };
+    let cap = u64::try_from(scratch_bytes).expect("cap");
+    assert_eq!(Some(cap), super::retained::copy_output_cap(file.size, file.duration_ms, &intent.audio_delivery));
+    assert!(cap >= source + (64 << 20), "never less than the source and its metadata");
+    assert!(cap <= budget - (12 << 30), "not the whole budget: {cap}");
+
+    // Claimed against the remainder the preparation loop passes.
+    let base = crate::test_tempdir().expect("footprint");
+    let (serve, _) = serve_on_file(base.path(), fixture_file()).await;
+    let registry = &serve.shared.retained_artifacts;
+    registry.test_hold_retained_bytes(12 << 30);
+    let remaining = registry.remaining(budget);
+    assert_eq!(remaining, budget - (12 << 30));
+    let mut capabilities = manager.pretranscode_capabilities();
+    capabilities.scratch_bytes = i64::MAX;
+    match crate::background_jobs::claim_pretranscode(
+        Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
+        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, remaining as i64, &[],
+    ).await.expect("claim pass") {
+        Some(crate::background_jobs::PreparationClaim::Copy(job, active, _)) => {
+            assert_eq!(job.id, row.id);
+            active.finish().await;
+        }
+        _ => panic!("a 30 GiB copy is claimed beside 12 GiB of retained output"),
+    }
+
+    // And the executor's reservation is admitted beside the same bytes.
+    let allowance = super::retained::RetainedArtifactRegistry::reserve_preparation(&serve.shared, cap, budget)
+        .await
+        .expect("the reservation fits beside retained output");
+    assert_eq!(allowance.cap, cap);
+    drop(allowance);
+
+    // A soundtrack the copy encodes is reserved for its whole duration; one
+    // with no known duration cannot be bounded, so it is never queued.
+    let encoded = AudioDelivery {
+        action: AudioAction::Encode {
+            codec: "aac".into(), channels: 2, layout: None, bitrate_kbps: 256,
+            sample_rate: plurx_core::playback::audio::AUDIO_SAMPLE_RATE,
+        },
+        downmix: None, reason: "encode".into(),
+    };
+    assert_eq!(super::retained::copy_added_audio_bytes(&encoded, Some(8_000)), Some(256_000));
+    assert_eq!(super::retained::copy_output_cap(file.size, None, &encoded), None);
+    assert!(!super::retained::copy_fits_output_budget(None, budget));
+}
+
+/// The drain retires queued copy rows the new cap would not have queued: one
+/// still asking for the former clamped cap waits beside the row the next
+/// playback queues with its footprint, and one whose footprint (not just its
+/// source) exceeds the budget can never be admitted.
+#[test]
+fn the_drain_judges_queued_copy_caps_by_the_current_footprint() {
+    use super::retained::{copy_preparation_footprint, queued_copy_cap, QueuedCopyCap};
+    let budget: u64 = 50 << 30;
+    let source: i64 = 30 << 30;
+    let current = copy_preparation_footprint(source, 0);
+    let fits = current.expect("footprint") as i64;
+    assert_eq!(queued_copy_cap(fits, current, true, budget), QueuedCopyCap::Keep);
+    // Queued under min(2 x source + 64 MiB, budget).
+    assert_eq!(queued_copy_cap(budget as i64, current, true, budget), QueuedCopyCap::Superseded);
+    // Only a floor (duration unreadable): never superseded on a guess.
+    assert_eq!(queued_copy_cap(budget as i64, current, false, budget), QueuedCopyCap::Keep);
+    // A source the budget holds whose footprint it does not.
+    let edge = copy_preparation_footprint(budget as i64 - (1 << 20), 0);
+    assert_eq!(queued_copy_cap(budget as i64, edge, true, budget), QueuedCopyCap::Unpublishable);
+    assert_eq!(queued_copy_cap(budget as i64, edge, false, budget), QueuedCopyCap::Unpublishable);
+    // Unboundable (encoded soundtrack, unknown duration) or a bad cap.
+    assert_eq!(queued_copy_cap(fits, None, true, budget), QueuedCopyCap::Unpublishable);
+    assert_eq!(queued_copy_cap(-1, current, true, budget), QueuedCopyCap::Unpublishable);
+    assert_eq!(queued_copy_cap(budget as i64 + 1, current, true, budget), QueuedCopyCap::Unpublishable);
 }
 
 #[tokio::test]
