@@ -273,6 +273,17 @@ JVM_PLAYBACK_ADAPTIVE_FILES = {
 }
 
 
+# The desktop child-reaping merge changes only the server ownership ledger.
+# Android's playback fixture bytes are identical in these two trees.
+JVM_PLAYBACK_DESKTOP_CHILDREN_TREES = ('30473fe22258cd9fe0b4ad11ef6727007920d95f',
+                                      '699b85d1011eaec930928313d1514d1f675a0796')
+JVM_PLAYBACK_DESKTOP_CHILDREN_FILES = {
+    'rolling-producer-owners.toml': (
+        'd22accd39effb6076da9fb4aded8f06ed95996a49113e74538039a10ceba1b5f',
+        'e2afb009642587223672ba6b4b480f33cd567c7fe4a5aadbc39c9e9cf2dba706'),
+}
+
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -284,6 +295,7 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
         JVM_PLAYBACK_TAGS_OWNERSHIP_TREES: JVM_PLAYBACK_TAGS_OWNERSHIP_FILES,
         JVM_PLAYBACK_HEVC_OWNERSHIP_TREES: JVM_PLAYBACK_HEVC_OWNERSHIP_FILES,
         JVM_PLAYBACK_ADAPTIVE_TREES: JVM_PLAYBACK_ADAPTIVE_FILES,
+        JVM_PLAYBACK_DESKTOP_CHILDREN_TREES: JVM_PLAYBACK_DESKTOP_CHILDREN_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None

@@ -349,6 +349,23 @@ class NativeJvmSourceOnlyPlaybackCase(unittest.TestCase):
 
                 self.assertFalse(native.same_jvm_fixture_tree(prior, merged, 'tests/playback', altered))
 
+    def test_desktop_child_reaping_retains_the_exact_android_fixture_tree(self):
+        trees = native.JVM_PLAYBACK_DESKTOP_CHILDREN_TREES
+
+        def read_ledger(revision, path):
+            tree = trees[0] if revision == PRIOR else trees[1]
+            return retention.git_bytes(tree, path.removeprefix('tests/playback/'))
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertTrue(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, 'tests/playback', read_ledger))
+
+        def altered_ledger(revision, path):
+            raw = read_ledger(revision, path)
+            return raw + b'\n' if revision == CANDIDATE else raw
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, 'tests/playback', altered_ledger))
+
     def test_unknown_resource_tree_or_modified_reviewed_file_is_refused(self):
         import subprocess
         prior = '5ca3abcb0259b401b7da3716c41f6026e2b95415'

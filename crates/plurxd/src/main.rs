@@ -2194,9 +2194,12 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
             .await
             .context("closing the selected store")
     };
+    // Nothing this process started may outlive it, whoever stopped it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let children = desktop_control::end_children().await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(desktop) = desktop {
-        desktop.finish(shutdown.is_ok()).await?;
+        desktop.finish(shutdown.is_ok(), children).await?;
     }
     result.and(shutdown)
 }
