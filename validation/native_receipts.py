@@ -128,7 +128,9 @@ BUILD_SPECS = {
     # activity-browser-check target; no native recipe changes.
     # The Library channel stage fix adds library-channel-stage-browser-check;
     # no native recipe changes.
-    'Makefile': '04fd59d6ce7fb3ba62cf307636314adbc1a7651da6681db39153ea8690bbc91f',
+    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
+    # browser journey to the browser recipe; no native recipe changes.
+    'Makefile': 'ff39b9838f1225baa6b0a7e3de8fd4a6c1665a299cfdfb303bd1dd3b470778a7',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
