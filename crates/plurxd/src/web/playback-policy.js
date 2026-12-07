@@ -828,6 +828,107 @@
     return result;
   }
 
+  // The canonical spelling of an audio route claim (`audio_sinks`), so two
+  // claims that say the same thing compare equal however they were built:
+  // order, case, duplicate rates and an absent-versus-empty list say nothing
+  // the server reads. AUDIO-TRANSPORT-PARITY-PLAN.md §3.5.
+  function audioSinkClaimKey(sinks) {
+    const list = Array.isArray(sinks) ? sinks : [];
+    return JSON.stringify(
+      list
+        .map((sink) => {
+          const evidence = sink && sink.evidence;
+          return [
+            String((sink && sink.codec) || "").trim().toLowerCase(),
+            Number(sink && sink.max_channels) || 0,
+            !!(sink && sink.passthrough),
+            [
+              ...new Set(
+                ((sink && sink.sample_rates_hz) || []).map(Number),
+              ),
+            ].sort((a, b) => a - b),
+            evidence
+              ? [
+                  !!evidence.decode,
+                  !!evidence.offload,
+                  !!evidence.passthrough,
+                  !!evidence.objects,
+                ]
+              : null,
+          ];
+        })
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    );
+  }
+
+  function audioRouteChanged(previousSinks, nextSinks) {
+    return audioSinkClaimKey(previousSinks) !== audioSinkClaimKey(nextSinks);
+  }
+
+  // Only a server session negotiated audio from the claim: a transcode, or a
+  // copy-video HLS session (remux with `copyHls`). Direct play and the
+  // progressive remux hand the browser the source's audio and have no
+  // session to replace, so a route change cannot be renegotiated there (a
+  // known limitation shared with Apple). Live TV never enters this player.
+  function audioRouteServerSession({ sessionId = null, method = null, copyHls = false } = {}) {
+    return (
+      !!sessionId &&
+      (method === "transcode" || (method === "remux" && !!copyHls))
+    );
+  }
+
+  // Decide what an output-route change does to the current playback. Pure:
+  // the caller owns the state (`inFlight`, `refused`) and the timer.
+  //
+  // * `none` — no server session, the claims are equal, a route reopen is
+  //   already in flight, or this exact (session, claim) attempt was just
+  //   refused (only a new session or a new claim can answer differently;
+  //   anything else would be a hot loop).
+  // * `restart_open` — the open has not produced a session yet; restarting it
+  //   asks the decision again with the new claim.
+  // * `reopen` — replace the running session with a typed `route` reopen.
+  //
+  // `key` names the attempt so a refusal can be remembered.
+  function audioRouteReopenAction({
+    pendingOpen = false,
+    sessionId = null,
+    method = null,
+    copyHls = false,
+    installedSinks = null,
+    currentSinks = null,
+    inFlight = false,
+    refused = null,
+  } = {}) {
+    const claim = audioSinkClaimKey(currentSinks);
+    const none = { action: "none", key: null };
+    if (inFlight || !audioRouteChanged(installedSinks, currentSinks)) return none;
+    if (pendingOpen) {
+      return method === "transcode" || method === "remux"
+        ? { action: "restart_open", key: null }
+        : none;
+    }
+    if (!audioRouteServerSession({ sessionId, method, copyHls })) return none;
+    const key = `${sessionId}|${claim}`;
+    if (refused === key) return none;
+    return { action: "reopen", key };
+  }
+
+  // The create options of a route reopen: the session being replaced and the
+  // typed reason, only when there is a server session to replace.
+  function routeReopenSessionOptions({
+    options = {},
+    sessionId = null,
+    method = null,
+    copyHls = false,
+  } = {}) {
+    const result = { ...options };
+    if (audioRouteServerSession({ sessionId, method, copyHls })) {
+      result.previous_session_id = sessionId;
+      result.reopen_reason = "route";
+    }
+    return result;
+  }
+
   function fallbackResetBeforeOpen({ reason }) {
     return ["stall-recovery", "stall-manual", "auto-supply"].includes(reason);
   }
@@ -2423,6 +2524,10 @@ function decideCandidateTransition({state, sample, candidates, currentId, target
     stallRecoveryAction,
     stallRecoveryTargetHeight,
     stallReopenSessionOptions,
+    audioSinkClaimKey,
+    audioRouteChanged,
+    audioRouteReopenAction,
+    routeReopenSessionOptions,
     fallbackResetBeforeOpen,
     parseStreamFailure,
     classifyStreamFailure,

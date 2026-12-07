@@ -3545,6 +3545,10 @@ mod tests {
         assert_eq!(routed_plan.plan_digest(), continuous_plan.plan_digest());
         let mut audio_source = source.clone();
         audio_source.audio_streams.push(crate::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 0,
             codec: "aac".into(),
             channels: Some(2),

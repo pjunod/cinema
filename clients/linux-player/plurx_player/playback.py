@@ -42,6 +42,34 @@ NATIVE_TARGET = re.compile(
 NATIVE_TARGET_STATE = "native-dovi-target-state"
 HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]+)')
 SPLIT_CHILD = re.compile(r'([a-z]+)/[0-9a-f]{64}/index\.m3u8')
+# How long the PipeWire route must hold still before its claim is compared:
+# a receiver handshake or a default-sink switch arrives as a burst of updates.
+ROUTE_SETTLE_S = 1.0
+ROUTE_REOPEN_FAILED = "The new audio output needs a new stream, which could not start; kept the current one"
+
+
+def claim_key(caps):
+    """A canonical spelling of a caps document, for equality and refusal memory."""
+    return json.dumps(caps, sort_keys=True, separators=(",", ":"))
+
+
+def route_reopen_action(*, installed_caps, route_caps, session_id, mode, ready, in_flight, refused):
+    """The refusal key of a session replacement a settled route calls for, else None.
+
+    Only a route-dependent claim is ever offered (``route_caps`` is None
+    otherwise). A replacement is due when the route's caps differ from those
+    the playing session was created with, playback is steady (``ready``), no
+    replacement is in flight, the session is a server session (direct play
+    has nothing to renegotiate), and the server has not already refused this
+    claim for this session.
+    """
+    if route_caps is None or not ready or in_flight or mode == "direct" or not session_id:
+        return None
+    current = claim_key(route_caps)
+    if current == claim_key(installed_caps):
+        return None
+    key = f"{session_id}|{current}"
+    return None if key == refused else key
 
 
 @dataclass(frozen=True)
@@ -123,11 +151,18 @@ def _float(text):
 
 class Playback:
     def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
-                 routes=None):
+                 routes=None, caps_for=None):
         self.http = http
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
+        # caps_for(route) -> caps, given only when the claim depends on the
+        # route (scoped Cinema); otherwise the route is followed locally only.
+        self.caps_for = caps_for
+        self._route_seen = None
+        self._route_seen_at = None
+        self._route_caps = None
+        self.route_refused = None
         self.audio_spdif = None
         self.clock = clock
         self.sleep = sleep
@@ -225,6 +260,27 @@ class Playback:
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)
+
+    def follow_route_claim(self):
+        """Replace the session once a settled route changes this player's claim."""
+        if self.caps_for is None or self.routes is None:
+            return
+        route, now = self.routes.current, self.clock()
+        if route != self._route_seen:
+            self._route_seen, self._route_seen_at, self._route_caps = route, now, None
+            return
+        if now - self._route_seen_at < ROUTE_SETTLE_S:
+            return
+        if self._route_caps is None:
+            self._route_caps = self.caps_for(route)
+        key = route_reopen_action(
+            installed_caps=self.caps, route_caps=self._route_caps,
+            session_id=(self.session or {}).get("session_id"), mode=self.mode,
+            ready=self.started and not self.loading and self.next_handoff is None,
+            in_flight=self.changing or self.pending_quality is not None, refused=self.route_refused)
+        if key is not None:
+            self.log("the audio output route changed this player's claim; replacing the session")
+            self.replace_session(caps=self._route_caps, route_key=key)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -678,17 +734,31 @@ class Playback:
             self.chrome_error = "That quality is not available for this title"
             self.publish_chrome()
             return
+        self.replace_session(quality=choice)
+
+    def replace_session(self, *, quality=None, caps=None, route_key=None):
+        """Admit a replacement at the current position while mpv keeps the incumbent.
+
+        A quality change passes ``quality``; a route change passes the new
+        ``caps`` and its refusal key. A refusal restores the incumbent.
+        """
         requested_position = self.position_ms() or 0
         saved = {key: getattr(self, key) for key in (
-            "quality", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
+            "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
             "audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
         self.progress("seek")
-        self.quality = choice
+        if quality is not None:
+            self.quality = quality
+        if caps is not None:
+            self.caps = caps
         replacement = None
         frozen = False
-        # Provisional creation must never supersede the incumbent on admission failure.
+        # Provisional creation must never supersede the incumbent on admission
+        # failure. That is also why a route replacement sends no
+        # previous_session_id/reopen_reason: the server binds a typed reopen
+        # to its predecessor's playback_id and refuses one under another.
         self.playback_id = f"plurx-player:{uuid.uuid4()}"
         try:
             # Policy and session admission happen before the old media is detached.
@@ -721,7 +791,10 @@ class Playback:
         except (ApiError, PlaybackError, MpvError) as error:
             for key, value in saved.items():
                 setattr(self, key, value)
-            self.chrome_error = str(error)
+            self.chrome_error = ROUTE_REOPEN_FAILED if route_key else str(error)
+            if route_key:
+                self.route_refused = route_key
+                self.log(f"route replacement refused: {error}")
             try:
                 if frozen:
                     self.mpv.set("pause", False)
@@ -732,7 +805,8 @@ class Playback:
         else:
             # Own both sessions before the first fallible mpv operation.
             self.pending_quality = {"saved": saved, "position": position, "paused": paused,
-                                    "deadline": self.clock() + 25, "candidate": replacement, "loaded": False}
+                                    "deadline": self.clock() + 25, "candidate": replacement, "loaded": False,
+                                    "route_key": route_key}
             self.session = replacement
             self.origin_ms = origin
             self.last_position_ms = position
@@ -754,6 +828,8 @@ class Playback:
             return
         self.pending_quality = None
         if error:
+            if pending.get("route_key"):
+                self.route_refused, error = pending["route_key"], ROUTE_REOPEN_FAILED
             self.delete_session(pending["candidate"])
             for key, value in pending["saved"].items():
                 setattr(self, key, value)
@@ -768,7 +844,7 @@ class Playback:
             self.delete_session(pending["saved"]["session"])
             self.retryable = False
             self.chrome_error = None
-            if self.preferences:
+            if self.preferences and not pending.get("route_key"):
                 try:
                     self.preferences.set_quality(self.quality)
                 except OSError:
@@ -1180,6 +1256,7 @@ class Playback:
             if self.mpv.closed:
                 return
             self.follow_audio_route()
+            self.follow_route_claim()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
             now = self.clock()

@@ -1823,6 +1823,15 @@ mod tests {
             // view. The source-tail rewind steps its ordinal back and the lease
             // rewind restores the published view by name.
             "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
         ];
 
         assert!(

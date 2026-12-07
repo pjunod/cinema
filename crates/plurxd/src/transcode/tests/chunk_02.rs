@@ -648,6 +648,7 @@ async fn effective_qvbr_identity_matches_live_speculative_and_offline_paths() {
 
 fn d1_sink(codec: &str, channels: u8) -> plurx_core::playback::audio::AudioSink {
     plurx_core::playback::audio::AudioSink {
+        evidence: None,
         codec: codec.to_owned(),
         max_channels: channels,
         passthrough: false,

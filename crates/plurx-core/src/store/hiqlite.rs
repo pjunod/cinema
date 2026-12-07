@@ -2553,6 +2553,8 @@ impl HiqliteAuthStore {
         store.install_dv_m7_attempt_schema(None).await?;
         store.install_dv_m7_outcome_schema(None).await?;
         store.install_dv_m7_supersession_schema(None).await?;
+        store.install_apply_indexes_schema(None).await?;
+        store.install_analysis_history_sweep_schema(None).await?;
         store.install_later_run_indexes(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
@@ -2791,6 +2793,9 @@ impl HiqliteAuthStore {
                     self.install_dv_m7_attempt_schema(admission).await?;
                     self.install_dv_m7_outcome_schema(admission).await?;
                     self.install_dv_m7_supersession_schema(admission).await?;
+                    self.install_apply_indexes_schema(admission).await?;
+                    self.install_analysis_history_sweep_schema(admission)
+                        .await?;
                     self.install_later_run_indexes(admission).await?;
                     return self.install_source_leases_schema(admission, false).await;
                 }
@@ -5439,6 +5444,126 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn apply_indexes_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed apply-index shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "apply_indexes_schema_version",
+                super::apply_indexes::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::apply_indexes::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "apply_indexes_schema_version",
+                    super::apply_indexes::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "apply index schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Indexes for lookups replicated applies make on every node. They read
+    /// tables the frozen ladder already installed, so they come after every
+    /// other extension except the source-lease step.
+    async fn install_apply_indexes_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::apply_indexes::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "apply index schema install did not settle".into(),
+        ))
+    }
+
+    async fn analysis_history_sweep_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed history-sweep shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::analysis_history_sweep::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker and cursor paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "analysis_history_sweep_schema_version",
+                    super::analysis_history_sweep::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "terminal history sweep marker or cursor missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Terminal analysis history swept behind a replicated cursor. It
+    /// replaces the trigger the frozen ladder's v47 step published, under
+    /// the same name.
+    async fn install_analysis_history_sweep_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::analysis_history_sweep::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "terminal history sweep schema install did not settle".into(),
+        ))
+    }
+
     async fn delegation_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -5556,21 +5681,26 @@ impl HiqliteAuthStore {
     }
 
     async fn dv_refit_schema_version(&self) -> Result<Option<i64>, StoreError> {
-        let rows = self
-            .client()
-            // authority: committed F+ shape fences extension migration and admission.
-            .query_consistent_map::<RemoteShapeRow, _>(
-                "dv_refit_schema_version",
-                super::dv_refit_jobs::SHAPE_SQL,
-                params!(),
-            )
-            .await?;
-        let shape = rows
-            .into_iter()
-            .map(|r| (r.name, r.sql))
-            .collect::<Vec<_>>();
-        let version = super::dv_refit_jobs::version(&shape)?;
-        if version == Some(1) {
+        // A concurrent upgrade can commit between the catalogue and the
+        // marker read; such a read sees an older shape with a newer marker,
+        // and reads both again once.
+        for _ in 0..2 {
+            let rows = self
+                .client()
+                // authority: committed F+ shape fences extension migration and admission.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "dv_refit_schema_version",
+                    super::dv_refit_jobs::SHAPE_SQL,
+                    params!(),
+                )
+                .await?;
+            let shape = rows
+                .into_iter()
+                .map(|r| (r.name, r.sql))
+                .collect::<Vec<_>>();
+            let Some(version) = super::dv_refit_jobs::version(&shape)? else {
+                return Ok(None);
+            };
             let rows = self
                 .client()
                 // authority: admission must observe the committed marker paired with the shape.
@@ -5580,32 +5710,36 @@ impl HiqliteAuthStore {
                     params!(),
                 )
                 .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == 1) {
-                return Err(StoreError::Migration(
-                    "F+ curve schema marker missing".into(),
-                ));
+            match rows.as_slice() {
+                [row] if row.count == version => return Ok(Some(version)),
+                [row] if row.count > version => continue,
+                _ => break,
             }
         }
-        Ok(version)
+        Err(StoreError::Migration(
+            "F+ curve schema marker does not match its catalogue".into(),
+        ))
     }
 
     /// F+ curve fits: an independently recognized, additive extension. Nodes
-    /// that predate it never read or write it.
+    /// that predate it never read or write it. A version-1 catalogue is
+    /// upgraded in place to the current generation.
     async fn install_dv_refit_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
-        if self.dv_refit_schema_version().await? == Some(1) {
+        let version = self.dv_refit_schema_version().await?;
+        if version == Some(super::dv_refit_jobs::VERSION) {
             return Ok(());
         }
-        let statements = super::dv_refit_jobs::statements()
+        let statements = super::dv_refit_jobs::migration_statements(version)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.dv_refit_schema_version().await? == Some(1) {
+        if self.dv_refit_schema_version().await? == Some(super::dv_refit_jobs::VERSION) {
             return Ok(());
         }
         result?;
@@ -5711,7 +5845,7 @@ impl HiqliteAuthStore {
     }
 
     /// Indexes only, all `IF NOT EXISTS`, for the Activity view's later-run
-    /// lookups (SQLite v154): one small Raft entry each voter applies by
+    /// lookups (SQLite v157): one small Raft entry each voter applies by
     /// building the indexes from its own tables.
     async fn install_later_run_indexes(
         &self,

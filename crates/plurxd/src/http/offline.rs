@@ -429,7 +429,8 @@ pub async fn create(
                 .find(|stream| stream.index == index)
         })
         .or_else(|| file.audio_streams.first());
-    let audio_delivery = plurx_core::playback::audio::resolve_audio(
+    let audio_delivery = plurx_core::playback::audio::resolve_program_audio(
+        &file.audio_streams,
         selected_audio,
         &plurx_core::playback::DeviceProfile::from_caps_v2(
             &plurx_core::playback::DeviceCaps::default(),

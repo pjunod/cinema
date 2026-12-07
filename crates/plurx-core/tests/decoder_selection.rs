@@ -1183,6 +1183,7 @@ fn current_main_geometry_composes_with_independent_audio_and_codec_identity() {
     let mut media = options(Pipeline::Cpu);
     media.target_height = 720;
     media.audio = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "ac3".into(),
             channels: 6,

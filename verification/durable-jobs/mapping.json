@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "d4f541d18a2da56c20c6f88167ca99346c25f6275fe819151773246110db6155"
+        "item_sha256": "f9b49da5967ef11ee8bf52bb1421b6777ebcad3a4a9ee8df3888aa809a757c14"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "404ba03171946cc694e258072bf614b622550b6a46dbcff3f3c5b42a5b7e3c5c"
+        "item_sha256": "0e172143d82e352fb4ec7873eb4dec46b411715a78085850ea73d4a3d4b949d6"
       },
       {
         "anchor": "async fn insert_item_fenced(",

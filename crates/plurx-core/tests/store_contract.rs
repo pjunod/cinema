@@ -14767,6 +14767,53 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
+/// The apply-path index extension and the terminal history sweep sit on
+/// `analysis_requests` and the fragment tables the historical downgrade
+/// rebuilds. Remove both whole (the indexes and marker; the cursor, its
+/// marker and the replacement trigger, restoring the trigger the v47 step
+/// published) so the reopen finds neither half-present and reinstalls both.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn rewind_apply_path_extensions(client: &Client) {
+    let legacy = queue_fixture::source_extensions_fixture::published_terminal_history_trigger();
+    client
+        .txn([
+            (
+                "DROP INDEX analysis_requests_source_identity".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_heads_generation".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX cluster_fragment_index_jobs_file".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE apply_indexes_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
+                hiqlite::params!(),
+            ),
+            (legacy, hiqlite::params!()),
+            (
+                "DROP TABLE analysis_history_sweep".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE analysis_history_sweep_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+        ])
+        .await
+        .expect("remove apply-path extensions from historical fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit apply-path extension removal");
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
     [
@@ -14803,6 +14850,7 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
+    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
@@ -15829,11 +15877,192 @@ async fn assert_migrated_fragment_prune_budget(client: &Client) {
         conn.execute_batch(&row.value)
             .expect("copy actual migrated schema object");
     }
+    assert_replicated_apply_indexes(&conn);
     fragment_prune_budget::assert_plans_and_work(
         &conn,
         plurx_core::store::FRAGMENT_PRUNE_CANDIDATES,
         plurx_core::store::FRAGMENT_PRUNE_TERMINAL_JOBS,
     );
+}
+
+/// The replicated schema carries the apply-path index extension, and the
+/// prediction admission's source-identity probe seeks through it.
+#[cfg(feature = "hiqlite-contract-tests")]
+fn assert_replicated_apply_indexes(conn: &rusqlite::Connection) {
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='apply_indexes_schema'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("apply index marker table");
+    assert_eq!(marker, 1, "replicated schema lacks the apply index marker");
+    let plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM analysis_requests prior \
+             WHERE prior.file_id=?1 AND prior.source_size=?2 AND prior.source_mtime=?3 \
+               AND prior.component=?4 AND prior.pipeline_version=?5 \
+               AND prior.state IN ('queued','running','submitted','ready')",
+        )
+        .expect("source identity probe")
+        .query_map([1, 2, 3, 4, 5], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details")
+        .join("\n");
+    assert!(
+        plan.contains("USING COVERING INDEX analysis_requests_source_identity"),
+        "{plan}"
+    );
+    for index in [
+        "cluster_fragment_index_heads_generation",
+        "cluster_fragment_index_jobs_file",
+    ] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .expect("apply index");
+        assert_eq!(present, 1, "replicated schema lacks {index}");
+    }
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+const HISTORY_SWEEP_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history') AND sql IS NOT NULL ORDER BY name";
+#[cfg(feature = "hiqlite-contract-tests")]
+const DV_REFIT_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'background_dv_refit_*' AND sql IS NOT NULL ORDER BY name";
+
+/// A cluster that runs the published terminal-history trigger and version 1
+/// of the F+ curve extension upgrades both in place on the next start, two
+/// starting nodes at once included: it ends with the shape a fresh cluster
+/// bootstraps, stored curve tables and requests kept, and the sweep working.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
+    use queue_fixture::source_extensions_fixture::{
+        published_terminal_history_trigger, published_trigger,
+    };
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("history sweep upgrade client");
+    let telemetry = cluster._root.path().join("history-sweep-upgrade.db");
+    let current = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap current replicated store");
+    current
+        .validation_reset_contract_state()
+        .await
+        .expect("empty owned fixture");
+    let store: Arc<dyn Store> = Arc::new(current);
+    let (_, file_id) = seed_file(&store, "history-sweep-upgrade").await;
+    drop(store);
+    let fresh_sweep = extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL).await;
+    let fresh_refit = extension_shape(&client, DV_REFIT_SHAPE_SQL).await;
+    assert_eq!(fresh_sweep.len(), 3, "{fresh_sweep:?}");
+    require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
+
+    // The published shapes: the v47 trigger alone, and F+ version 1.
+    const V1: &str = include_str!("../src/store/dv_refit_jobs.sql");
+    let v1_marker = V1
+        .split("-- next statement")
+        .find(|sql| sql.contains("CREATE TABLE IF NOT EXISTS background_dv_refit_schema"))
+        .expect("published F+ marker table")
+        .trim()
+        .to_owned();
+    let mut rewind = vec![
+        "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
+        published_terminal_history_trigger(),
+        "DROP TABLE analysis_history_sweep".to_owned(),
+        "DROP TABLE analysis_history_sweep_schema".to_owned(),
+    ];
+    for trigger in ["background_dv_refit_publish", "background_dv_refit_prune"] {
+        rewind.push(format!("DROP TRIGGER {trigger}"));
+        rewind.push(published_trigger(V1, trigger));
+    }
+    rewind.push("DROP TABLE background_dv_refit_schema".to_owned());
+    rewind.push(v1_marker);
+    rewind.push("INSERT INTO background_dv_refit_schema VALUES (1, 1)".to_owned());
+    let request = |id: &str, updated: i64| {
+        format!(
+            "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,\
+               requested_generation,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) \
+             VALUES('{id}',{file_id},10000,1,'fragment_index','upgrade','g',0,'node-a','ready',1,1,{updated})"
+        )
+    };
+    rewind.push(request("sweep-old", 1));
+    // Thirty days and 1 ms later: the older request is past the age gate.
+    rewind.push(request("sweep-new", 2_592_000_002));
+    client
+        .txn(
+            rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("published extension fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("atomic published extension fixture");
+    assert_eq!(
+        extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL)
+            .await
+            .len(),
+        1,
+        "only the published trigger stands"
+    );
+    require_replicated_fixture_marker(&client, "background_dv_refit_schema", 1).await;
+    assert_ne!(
+        extension_shape(&client, DV_REFIT_SHAPE_SQL).await,
+        fresh_refit
+    );
+
+    let peer = cluster._root.path().join("history-sweep-upgrade-peer.db");
+    let (first, second) = tokio::try_join!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+        HiqliteAuthStore::open_or_migrate(client.clone(), &peer),
+    )
+    .expect("concurrent starts settle both upgrades");
+    drop((first, second));
+    assert_eq!(
+        extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL).await,
+        fresh_sweep
+    );
+    assert_eq!(
+        extension_shape(&client, DV_REFIT_SHAPE_SQL).await,
+        fresh_refit
+    );
+    require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 1).await;
+
+    // The upgraded trigger sweeps: the older of two ready requests with one
+    // identity goes when the newer one, 30 days on, transitions.
+    client
+        .execute(
+            "UPDATE analysis_requests SET state = state WHERE request_id = 'sweep-new'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("terminal transition");
+    let left: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM analysis_requests WHERE request_id GLOB 'sweep-*'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("swept requests");
+    assert_eq!(left.iter().map(|row| row.value).collect::<Vec<_>>(), [1]);
 }
 
 /// A fixture rewound to a pre-v92 marker must not keep the composed v92/v93
@@ -40109,6 +40338,7 @@ async fn offline_audio_snapshot_survives_claim_and_server_policy_retry() {
     for_each_backend(|store, backend| async move {
         let (user_id, file_id) = seed_file(&store, "offline-audio-snapshot").await;
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode { codec: "aac".into(), channels: 6, layout: Some("5.1".into()), bitrate_kbps: 320, sample_rate: 48_000 },
             downmix: None, reason: "accepted audio route".into(),
         };
