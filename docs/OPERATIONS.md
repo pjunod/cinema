@@ -4999,17 +4999,8 @@ counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`output preparation disabled; cancelled queued row`) with its job id. A row a
 node claimed in the same moment goes to `cancelling` and is settled by its
 executor's heartbeat, or by store upkeep at lease expiry if that executor is
-gone. Activity shows the rows as cancelled.
-
-**Copies larger than the budget.** A copy keeps the source's bitstream, so a
-VOD start never queues one whose source is larger than `cache.max_gb`. Rows
-queued before that rule existed, or before the budget was lowered, would ask
-for the whole budget and never be claimed. The same loop tick cancels them
-too: it scans up to 256 queued copy rows a tick, resuming where the last tick
-stopped. Each one is counted in
-`plurx_output_preparation_oversized_copy_drained_total` and logged with reason
-`copy_larger_than_output_budget`. While the cache is off, or `cache.max_gb` is
-unusable, nothing is cancelled for size; the rows wait.
+gone. Activity shows the rows as cancelled. Copies over `cache.max_gb` go
+too (`plurx_output_preparation_oversized_copy_drained_total`).
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
