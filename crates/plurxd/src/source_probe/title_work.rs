@@ -317,8 +317,10 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
+        // Not gated on an empty page: a helper-bundle change rebuilds the
+        // title backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
-        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
+        if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
             requalify_stale_fel_titles(state, &tools, &scanner).await;
         }
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
@@ -867,16 +869,17 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 }
 
 /// A reconstruction, recipe or encoder-class change leaves every FEL verdict
-/// measured under the old identity. While no title work waits: carry over
-/// this node's own pre-v4 verdicts measured under exactly its current
-/// configuration (a store write, no measurement); then, only while FEL
-/// re-encoding is on, ask for a bounded batch of the still-stale titles to be measured on
-/// their existing aggregate: no rescan. Each title is asked at most once per
-/// throttle interval on this node; a title still waiting keeps its queued
-/// job and is not listed again.
+/// measured under the old identity. Once per stale-FEL interval, whatever
+/// title work waits: retire the pre-v4 verdicts, requests and v1 verdicts no
+/// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
+/// then, only while FEL re-encoding is on, ask for a bounded batch of the
+/// stale titles to be measured on their existing aggregate: no rescan. Each
+/// title is asked at most once per throttle interval on this node; a title
+/// still waiting keeps its queued job and is not listed again.
 #[cfg(target_os = "linux")]
 async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
     const REQUESTS_PER_PASS: usize = 16;
+    retire_pre_v4_fel(state).await;
     if !state.transcode.fel_qualification_capable() {
         return;
     }
@@ -891,7 +894,6 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
             return;
         }
     };
-    carry_over_exact_v3_fel_verdicts(state, tools, &identity).await;
     match state
         .store
         .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
@@ -947,76 +949,22 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
     }
 }
 
-/// Carry this node's own pre-v4 verdicts over to `identity`: only rows whose
-/// v3 backend identity is exactly this node's current one (same DV bundle,
-/// recipe, ffmpeg, driver and device), which measured what a v4 measurement
-/// here would. Storing a v4 row retires the title's pre-v4 rows.
+/// Drain the store's pre-v4 FEL rows a bounded page at a time. Every node
+/// runs it; the write is idempotent, so concurrent passes only shorten it.
 #[cfg(target_os = "linux")]
-async fn carry_over_exact_v3_fel_verdicts(state: &AppState, tools: &ToolSet, identity: &str) {
-    use plurx_core::transcode::dv_fel_qualification as q;
-    let legacy = match state
-        .transcode
-        .fel_legacy_v3_identity(&tools.backend_digest())
-        .await
-    {
-        Ok(legacy) => legacy,
-        Err(error) => {
-            tracing::debug!(%error, "no v3 FEL identity to carry verdicts over from");
-            return;
-        }
-    };
-    let class = match state
-        .transcode
-        .fel_encoder_class(match state.transcode.fel_qualification_encoder().await {
-            Ok(encoder) => encoder,
-            Err(_) => return,
-        })
-        .await
-    {
-        Ok(class) => class,
-        Err(error) => {
-            tracing::debug!(%error, "no FEL encoder class to carry verdicts over to");
-            return;
-        }
-    };
-    let rows = match state.store.dv_fel_legacy_verdicts(&legacy, 64).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(%error, "listing pre-v4 FEL verdicts to carry over");
-            return;
-        }
-    };
-    for (file_id, row) in rows {
-        let Some(carried) = q::carried_from_v3(&row, identity.to_owned(), class.clone()) else {
-            continue;
-        };
-        let value = match serde_json::to_value(&carried) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(file_id, %error, "encoding a carried FEL verdict");
-                continue;
+async fn retire_pre_v4_fel(state: &AppState) {
+    const PAGE: u32 = 64;
+    const PAGES_PER_PASS: usize = 8;
+    for _ in 0..PAGES_PER_PASS {
+        match state.store.retire_pre_v4_dv_fel(PAGE).await {
+            Ok(0) => return,
+            Ok(retired) => {
+                tracing::info!(target: "plurxd::dv", retired, "retired pre-v4 FEL verdicts")
             }
-        };
-        match state
-            .store
-            .put_dv_fel_verdict(
-                file_id,
-                carried.request.source_size,
-                carried.request.source_mtime,
-                &value,
-            )
-            .await
-        {
-            Ok(true) => tracing::info!(
-                target: "plurxd::dv",
-                file_id,
-                from = %row.request.identity,
-                to = %carried.request.identity,
-                admitted = carried.verdict.admitted,
-                "carried a pre-v4 FEL verdict over"
-            ),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(file_id, %error, "storing a carried FEL verdict"),
+            Err(error) => {
+                tracing::warn!(%error, "retiring pre-v4 FEL verdicts");
+                return;
+            }
         }
     }
 }
