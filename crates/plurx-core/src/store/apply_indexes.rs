@@ -81,6 +81,7 @@ pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreErro
     Ok(())
 }
 
+/// Plan and work helpers other apply-path tests share.
 #[cfg(test)]
 #[path = "apply_indexes_tests.rs"]
-mod tests;
+pub(crate) mod tests;

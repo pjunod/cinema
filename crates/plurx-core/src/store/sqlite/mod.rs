@@ -159,7 +159,10 @@ pub(crate) const PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION: i64 = 153;
 pub(super) const JOB_RESOURCES_VERSION: i64 = 153;
 const APPLY_INDEXES_VERSION: i64 = 154;
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION: i64 = APPLY_INDEXES_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 155;
+const ANALYSIS_HISTORY_SWEEP_VERSION: i64 = 155;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION: i64 =
+    ANALYSIS_HISTORY_SWEEP_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 157;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -168,6 +171,10 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     APPLY_INDEXES_VERSION,
     super::apply_indexes::SCHEMA
+));
+const _: () = assert!(migration_is(
+    ANALYSIS_HISTORY_SWEEP_VERSION,
+    super::analysis_history_sweep::SCHEMA
 ));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1442,7 +1449,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::source_leases::JOB_RESOURCES_MIGRATION,
     // v154: indexes for lookups that replicated applies make on every node.
     super::apply_indexes::SCHEMA,
-    // v155: database identity and generation bound by the native storage manifest.
+    // v155: terminal analysis history is swept a window at a time behind a
+    // replicated cursor, not rescanned on every terminal transition.
+    super::analysis_history_sweep::SCHEMA,
+    // v156: F+ curve retention drives from the expired tables, by key.
+    super::dv_refit_jobs::MIGRATION_V2,
+    // v157: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2099,7 +2111,10 @@ impl SqliteStore {
                 }
                 super::access_tokens::verify_sqlite(&tx)?;
             }
-            if matches!(version, APPLY_INDEXES_VERSION | NATIVE_AUTHORITY_VERSION) {
+            if matches!(
+                version,
+                APPLY_INDEXES_VERSION | ANALYSIS_HISTORY_SWEEP_VERSION | NATIVE_AUTHORITY_VERSION
+            ) {
                 if !super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
                     return Err(StoreError::Migration(
                         "per-job required resources view is missing".into(),
@@ -2107,8 +2122,18 @@ impl SqliteStore {
                 }
                 super::access_tokens::verify_sqlite(&tx)?;
             }
-            if version == NATIVE_AUTHORITY_VERSION {
+            if matches!(
+                version,
+                ANALYSIS_HISTORY_SWEEP_VERSION | NATIVE_AUTHORITY_VERSION
+            ) {
                 super::apply_indexes::verify_sqlite(&tx)?;
+            }
+            if version == ANALYSIS_HISTORY_SWEEP_VERSION
+                && super::analysis_history_sweep::sqlite_installed(&tx)?
+            {
+                return Err(StoreError::Migration(
+                    "incompatible terminal history sweep predecessor".into(),
+                ));
             }
             let native_already_installed =
                 version == NATIVE_AUTHORITY_VERSION && Self::native_authority_schema_exists(&tx)?;
@@ -2128,6 +2153,9 @@ impl SqliteStore {
         }
         if version == APPLY_INDEXES_VERSION {
             super::apply_indexes::verify_sqlite(&tx)?;
+        }
+        if version == ANALYSIS_HISTORY_SWEEP_VERSION {
+            super::analysis_history_sweep::verify_sqlite(&tx)?;
         }
         // Foreign keys are OFF for the step (see the caller), so integrity is
         // checked here, before the step can commit.
@@ -2211,8 +2239,20 @@ impl SqliteStore {
             && !super::apply_indexes::sqlite_schema_present(conn)?
         {
             // The private v154 carried native identity and per-job resources.
-            // Install the published v154 indexes before preserving that binding at v155.
+            // Install the published v154 indexes before preserving that binding at v157.
             APPLY_INDEXES_VERSION - 1
+        } else if current == ANALYSIS_HISTORY_SWEEP_VERSION {
+            if super::analysis_history_sweep::sqlite_installed(conn)? {
+                current
+            } else if Self::native_authority_schema_exists(conn)? {
+                // The prior native candidate used v155 for its identity table.
+                // Replay the published history sweep with the native row intact.
+                APPLY_INDEXES_VERSION
+            } else {
+                return Err(StoreError::Migration(
+                    "terminal history sweep schema missing".into(),
+                ));
+            }
         } else {
             current
         };
@@ -2284,6 +2324,7 @@ impl SqliteStore {
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
+        super::analysis_history_sweep::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

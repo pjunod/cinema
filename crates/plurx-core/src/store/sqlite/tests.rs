@@ -886,9 +886,11 @@ async fn v6_rebuild_preserves_everything() {
     // v152 adds personal access tokens and API-key end dates.
     // v153 searches a job's required resources per job.
     // v154 indexes lookups that replicated applies make on every node.
-    // v155 records native storage identity and generation.
+    // v155 sweeps terminal analysis history behind a replicated cursor.
+    // v156 drives F+ curve retention from the expired tables.
+    // v157 records native storage identity and generation.
     assert_eq!(
-        version, 155,
+        version, 157,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2603,6 +2605,89 @@ fn sqlite_v154_damaged_lineages_do_not_advance() {
             APPLY_INDEXES_VERSION
         );
     }
+}
+
+#[test]
+fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            APPLY_INDEXES_VERSION
+        } else {
+            ANALYSIS_HISTORY_SWEEP_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v155 predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install the prior native identity table");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=155;",
+            )
+            .expect("stamp and bind the prior native candidate");
+        } else {
+            db.execute_batch(
+                "UPDATE analysis_history_sweep SET after_request_id='kept' WHERE id=1;",
+            )
+            .expect("advance the published sweep cursor");
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v155");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep");
+            super::super::dv_refit_jobs::verify_sqlite(&db).expect("F+ retention");
+            if private_native {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("original native binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let cursor: String = db
+                    .query_row(
+                        "SELECT after_request_id FROM analysis_history_sweep WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("original history cursor");
+                assert_eq!(cursor, "kept");
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v155_refuses_partial_history_before_advancing() {
+    let db = SqliteStore::open_migrated_through(APPLY_INDEXES_VERSION as usize)
+        .expect("open the prior native predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install the prior native identity table");
+    db.execute_batch(
+        "CREATE TABLE analysis_history_sweep_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=155;",
+    )
+    .expect("add a partial published catalogue to the prior native candidate");
+    let before = catalogue(&db).expect("ambiguous predecessor catalogue");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("terminal history sweep schema is partial")
+    ));
+    assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        ANALYSIS_HISTORY_SWEEP_VERSION
+    );
 }
 
 #[test]

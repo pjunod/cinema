@@ -127,6 +127,7 @@ fn native_authority_without_records(
                 schema,
                 crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION
                     | crate::store::PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION
+                    | crate::store::PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION
             ) && identity_kind.is_some())))
         || (schema == crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
             && identity_kind.is_some())
@@ -478,6 +479,7 @@ mod tests {
             crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+            crate::store::PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
             crate::store::SQLITE_SCHEMA_VERSION,
         ] {
             let root = fixture();
@@ -516,6 +518,7 @@ mod tests {
             crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+            crate::store::PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
         ] {
             let published = fixture();
             let connection =
