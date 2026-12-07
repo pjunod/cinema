@@ -3690,12 +3690,13 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
             # Every heavy slot also serves the bounded compile pool.
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
-        # Exactly one heavy worker shares the Store role, on lab1.
-        primary = [row for row in carriers if "ci-nonvoter-store" in row["labels"]]
-        self.assertEqual(len(primary), 1, "one capacity-one worker must share heavy and Store roles")
-        self.assertEqual(primary[0]["host"], "lab1", "the heavy Store worker is bound to its verified physical nonvoter")
-        self.assertEqual(set(primary[0]["labels"]),
-                         {"ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"})
+        # Exactly one release carrier, on lab1, which also carries Store and incus.
+        release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
+        self.assertEqual(len(release), 1, "exactly one fixed build host may carry the release label")
+        self.assertEqual(release[0]["host"], "lab1", "the release worker is bound to its verified physical nonvoter")
+        self.assertEqual(set(release[0]["labels"]),
+                         {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64",
+                          "ci-nonvoter-store", "incus"})
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
@@ -3711,7 +3712,8 @@ assert.equal(context.ACT_TIMER, null);
         # Unit fixtures exercise the new aliases' affirmative host boundary;
         # they are not enrollment evidence for an actually registered worker.
         heavy = {"name": "fixture-heavy", "host": "lab1", "os": "Linux", "arch": "X64",
-                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"],
+                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+                            "ci-nonvoter-release-amd64"],
                  "implicit_labels": False}
         compile_carrier = {"name": "fixture-compile", "host": "lab5", "os": "Linux", "arch": "X64",
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
@@ -3729,6 +3731,37 @@ assert.equal(context.ACT_TIMER, null);
                               (heavy, {**store, "host": "lab1"})):
             with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
                 check_carriers(first, second)
+
+    def test_every_publishing_job_runs_on_the_one_release_host(self):
+        # A release image must not change build host with queue order. The
+        # heavy test pool may span hosts, so the publishing jobs that ran on
+        # heavy ask for the release label instead, and exactly one rostered
+        # runner carries it. Publishers on the general pools are not pinned yet.
+        release = ("ci-nonvoter-release-amd64",)
+        publishing = {
+            (".forgejo/workflows/ci.yml", "publish_main"),
+            (".forgejo/workflows/publish-release.yml", "image"),
+            (".forgejo/workflows/media-runtime.yml", "platform"),
+            (".forgejo/workflows/linux-player-apt.yml", "package"),
+            (".forgejo/workflows/linux-player-apt.yml", "release"),
+            (".forgejo/workflows/linux-player-jellyfin-apt.yml", "release"),
+        }
+        asking = set()
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            relative = path.relative_to(ROOT).as_posix()
+            if "\njobs:\n" not in read(relative):
+                continue
+            for name, block in workflow_job_blocks(relative).items():
+                label_sets = self_hosted_label_sets(block)
+                if any(release[0] in labels for labels in label_sets):
+                    asking.add((relative, name))
+                if (relative, name) in publishing:
+                    with self.subTest(workflow=relative, job=name):
+                        amd64 = [labels for labels in label_sets if "ARM64" not in labels]
+                        self.assertEqual(amd64, [release])
+        self.assertEqual(asking, publishing)
+        carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
+        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
@@ -4087,7 +4120,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_publisher_bounds_and_binds_all_four_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/publish-release.yml")["image"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD publisher builder before compilation"]
@@ -4112,7 +4145,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_media_runtime_bounds_and_binds_both_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/media-runtime.yml")["platform"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD media builder before compilation"]
@@ -4138,7 +4171,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_manual_main_publisher_binds_its_actual_docker_build(self):
         publisher = workflow_job_blocks(".forgejo/workflows/ci.yml")["publish_main"]
-        self.assertIn("    runs-on: [ci-nonvoter-heavy-amd64]", publisher)
+        self.assertIn("    runs-on: [ci-nonvoter-release-amd64]", publisher)
         self.assertTrue(publisher.split("    steps:\n", 1)[1].startswith(
             "      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the main publisher builder before compilation"]
@@ -5260,7 +5293,7 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name == "package_smoke":
                     expected = "    runs-on: ${{ fromJSON(matrix.runs_on) }}"
                 elif path == ".forgejo/workflows/ci.yml" and name == "publish_main":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                    expected = "    runs-on: [ci-nonvoter-release-amd64]"
                 elif (
                     path == ".forgejo/workflows/ci.yml"
                     and name == "cluster_store_legacy"
@@ -5344,7 +5377,7 @@ assert.equal(context.ACT_TIMER, null);
                     )
                     self.assertEqual(
                         {
-                            ("ci-nonvoter-heavy-amd64",),
+                            ("ci-nonvoter-release-amd64",),
                             ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
                         },
                         set(self_hosted_label_sets(block)),
@@ -5444,6 +5477,17 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotIn(label, labels_in_use)
             labels_in_use.add(label)
             ephemeral[key] = profile
+        # A scaler pool's labels are carried by no rostered runner: ci-fleet's AWS overflow
+        # scaler launches a VM for each job that asks. Only the job the pool names may ask, and
+        # that job must keep a rostered route for when the scaler is not to be used.
+        scaler = {}
+        for pool in runner_fleet_module.scaler_pools(runner_fleet()):
+            labels = tuple(pool["labels"])
+            self.assertNotIn(labels, scaler)
+            self.assertFalse([runner for runner, carried in runners if set(labels) & carried])
+            scaler[labels] = (pool["workflow"], pool["job"])
+        self.assertEqual(set(scaler), set(runner_fleet_module.SCALER_LABEL_SETS))
+        seen_scaler = set()
 
         workflow_paths = sorted(
             path.relative_to(ROOT).as_posix()
@@ -5491,9 +5535,19 @@ assert.equal(context.ACT_TIMER, null);
                                  else f"vars.{profile['switch_variable']} == '{profile['switch_value']}'")
                         expected = f"{main_only} && {route}"
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {expected} }}}}"])
-                for labels in self_hosted_label_sets(block):
+                routes = self_hosted_label_sets(block)
+                for labels in routes:
                     parsed.append(labels)
                     selections += 1
+                    if labels in scaler:
+                        # Not a subtest: a borrowed scaler label must stop the whole check.
+                        self.assertEqual(scaler[labels], (path, name),
+                                         f"{path}:{name} selects {list(labels)}, which only a "
+                                         "scaler-launched VM carries and another job owns")
+                        self.assertTrue([other for other in routes if other not in scaler],
+                                        f"{path}:{name} has no rostered route beside the scaler's")
+                        seen_scaler.add(labels)
+                        continue
                     with self.subTest(path=path, job=name, labels=labels):
                         self.assertTrue(
                             [
@@ -5532,6 +5586,29 @@ assert.equal(context.ACT_TIMER, null);
         # loop above passing vacuously.
         self.assertGreater(selections, 20)
         self.assertEqual(seen_ephemeral, set(ephemeral))
+        self.assertEqual(seen_scaler, set(scaler))
+
+    def test_a_scaler_pool_label_serves_only_the_job_its_pool_names(self):
+        pool = runner_fleet_module.scaler_pools(runner_fleet())[0]
+        original_read = read
+
+        def add_job(path):
+            workflow = original_read(path)
+            if path == pool["workflow"]:
+                sibling = f'\n  borrower:\n    runs-on: [{pool["labels"][0]}]\n'
+                workflow = workflow.replace("\njobs:\n", "\njobs:" + sibling, 1)
+            return workflow
+
+        with mock.patch(f"{__name__}.read", side_effect=add_job):
+            with self.assertRaisesRegex(AssertionError, "another job owns"):
+                self.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner()
+        for broken in ({**pool, "labels": ["ci-nonvoter-compile-amd64"]}, {**pool, "labels": []},
+                       {**pool, "job": ""}, {key: pool[key] for key in pool if key != "workflow"},
+                       {**pool, "max_vms": 2}):
+            with self.subTest(pool=broken), self.assertRaises(ValueError):
+                runner_fleet_module.scaler_pools({"scaler_pools": [broken]})
+        with self.assertRaises(ValueError):
+            runner_fleet_module.scaler_pools({"scaler_pools": [pool, pool]})
 
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
@@ -5691,7 +5768,8 @@ assert.equal(context.ACT_TIMER, null);
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
-                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
+                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]

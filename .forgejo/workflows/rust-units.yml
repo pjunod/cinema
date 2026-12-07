@@ -98,13 +98,22 @@ jobs:
     name: "Rust units: build archive"
     needs: select
     if: github.server_url != 'https://github.com' && (needs.select.outputs.build == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    # Where the archive is built (docs/ci/RUST-UNIT-ARCHIVE-VM.md). RUST_UNITS_ARCHIVE=aws
+    # (a repository variable, so switching it re-keys nothing) asks for a 16-CPU VM that
+    # ci-fleet's overflow scaler launches for this one job and terminates after it;
+    # anything else is the compile pool. The label, the container's options and the
+    # checked bounds each read the variable, and it is read from `vars`, not from a
+    # needed job's output: the forge can then place this job when the run is created,
+    # and a failed select skips it instead of failing the whole run. The forge reads it
+    # when the run is created and the runner when it takes the job; the second step
+    # fails the job if the two readings put it on the wrong machine.
+    runs-on: ${{ fromJSON(vars.RUST_UNITS_ARCHIVE == 'aws' && '["ci-nonvoter-archive-amd64"]' || '["ci-nonvoter-compile-amd64"]') }}
     # The same private CI image as ci.yml's full Rust lane: Rust 1.97.1, the
     # Jellyfin FFmpeg 8 build and the native libraries. Its digest is part of
     # every crate's key through this file.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: ${{ vars.RUST_UNITS_ARCHIVE == 'aws' && '--memory 56g --memory-swap 56g --cpus 16 --cpuset-cpus 0-15 --pids-limit 8192' || '--memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096' }}
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -130,7 +139,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in ${{ vars.RUST_UNITS_ARCHIVE == 'aws' && 'memory.max=60129542144 memory.swap.max=0 ''cpu.max=1600000 100000'' cpuset.cpus.effective=0-15 pids.max=8192' || 'memory.max=21474836480 memory.swap.max=0 ''cpu.max=400000 100000'' cpuset.cpus.effective=0-3 pids.max=4096' }}; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -139,11 +148,23 @@ jobs:
               exit 1
             fi
           done
+      - name: Refuse a runner that is not this route's
+        shell: sh
+        run: |
+          # The archive VM's runner names its pool to every job (CI_FLEET_OVERFLOW_POOL in
+          # its config); no other runner sets it. The VM's 56 GiB and 16 Cargo jobs must not
+          # run anywhere else, and the compile pool's one-job build must not run on the VM.
+          want=${{ vars.RUST_UNITS_ARCHIVE == 'aws' && 'archive' || 'none' }}
+          have="${CI_FLEET_OVERFLOW_POOL:-none}"
+          if [ "$have" != "$want" ]; then
+            echo "this job's bounds are for runner pool '$want', but its runner's pool is '$have'" >&2
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
         with:
@@ -176,15 +197,20 @@ jobs:
           python3 -m validation.rust_units check-graph --metadata target/rust-units/metadata.json
       # The whole unit workspace is built so feature unification is exactly
       # `make unit`'s (plurx-core gets hiqlite-store from plurxd); the archive
-      # holds only the due crates' test binaries. Unchanged crates are fresh
-      # in the persistent target directory, so this costs what changed.
+      # holds only the due crates' test binaries. On the compile pool unchanged
+      # crates are fresh in the persistent target directory, so this costs what
+      # changed; the archive VM starts empty and builds everything.
       - name: Build the due crates' tests into one nextest archive
         run: |
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
+          started="$(date +%s)"
           cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
+          # Each build measures the rule that sized it (scripts/ci-cargo-jobs). The line is
+          # a measurement, never a verdict: --report prints what it could read and exits 0.
+          python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"
       - name: Plan the shards
         id: plan
         # RUST_UNITS_FANOUT=aws (a repository variable, so switching it re-keys nothing) runs a plan
