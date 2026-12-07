@@ -62,7 +62,19 @@ impl Runtime {
     /// same revision resumes its held prefix instead of rehashing from zero.
     pub(crate) fn park_verification(&self, paused: runtime::PausedVerification) {
         let mut entries = self.paused();
-        entries.retain(|entry| entry.revision().file_id != paused.revision().file_id);
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.revision().file_id == paused.revision().file_id)
+        {
+            // Concurrent attempts for one file each park their own prefix; a
+            // shorter one never displaces the longer verified prefix.
+            if entries[index].revision() == paused.revision()
+                && entries[index].hashed_bytes() >= paused.hashed_bytes()
+            {
+                return;
+            }
+            entries.remove(index);
+        }
         entries.push_back(paused);
         while entries.len() > 8 {
             entries.pop_front();

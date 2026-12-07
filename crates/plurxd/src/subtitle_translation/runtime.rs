@@ -665,6 +665,9 @@ impl PausedVerification {
     pub(crate) fn revision(&self) -> &SourceRevision {
         &self.revision
     }
+    pub(crate) fn hashed_bytes(&self) -> u64 {
+        self.hash.bytes
+    }
 }
 
 fn is_interruption(error: &StoreError) -> bool {
@@ -681,18 +684,25 @@ pub(crate) async fn verify_source(
     manager_cancel: &CancellationToken,
 ) -> Result<VerifiedSource, StoreError> {
     let cancel = manager_cancel.child_token();
+    // Set only by the pressure and capacity arms below. Any other
+    // interruption (shutdown, lost demand, a stopped job) abandons the work
+    // and must not keep its held source open in the parked set.
+    let pausing = std::sync::atomic::AtomicBool::new(false);
+    let paused = |error: &StoreError| {
+        is_interruption(error) && pausing.load(std::sync::atomic::Ordering::Relaxed)
+    };
     let operation = async {
         use plurx_core::store::background_jobs_transcription::SubtitlePhase;
         expected.validate()?;
         interrupted(&cancel)?;
         check_revision(state, file, expected, &cancel).await?;
         phase(fence, SubtitlePhase::CheckingSource, &cancel).await?;
-        let paused = state
+        let resumed = state
             .subtitle_models
             .translation
             .resume_verification(expected);
-        let (source, identity, hash) = match paused {
-            Some(paused) => (paused.fence, paused.identity, Some(paused.hash)),
+        let (source, identity, hash) = match resumed {
+            Some(resumed) => (resumed.fence, resumed.identity, Some(resumed.hash)),
             None => {
                 let source = tokio::select! {
                     () = cancel.cancelled() => return Err(failure("worker_interrupted")),
@@ -738,9 +748,9 @@ pub(crate) async fn verify_source(
         })
         .await
         .map_err(|_| failure("worker_source_unavailable"))?;
-        let sha256 = match (sha256, hash) {
-            (Ok(sha256), _) => sha256,
-            (Err(error), Some(hash)) if is_interruption(&error) => {
+        let (sha256, finished) = match (sha256, hash) {
+            (Ok(sha256), Some(hash)) => (sha256, hash),
+            (Err(error), Some(hash)) if paused(&error) => {
                 state
                     .subtitle_models
                     .translation
@@ -752,6 +762,7 @@ pub(crate) async fn verify_source(
                     });
                 return Err(error);
             }
+            (Ok(_), None) => return Err(failure("worker_source_unavailable")),
             (Err(error), _) => return Err(error),
         };
         let verified = VerifiedSource {
@@ -760,17 +771,41 @@ pub(crate) async fn verify_source(
             revision: expected.clone(),
             sha256,
         };
-        verified.recheck(state, file, &cancel).await?;
-        Ok(verified)
+        match verified.recheck(state, file, &cancel).await {
+            Ok(()) => Ok(verified),
+            // A hash at the end of the source finalizes again on resume, so
+            // an interrupted recheck never discards the completed digest.
+            Err(error) if paused(&error) => {
+                let VerifiedSource {
+                    fence,
+                    identity,
+                    revision,
+                    ..
+                } = verified;
+                state
+                    .subtitle_models
+                    .translation
+                    .park_verification(PausedVerification {
+                        revision,
+                        fence,
+                        identity,
+                        hash: finished,
+                    });
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     };
     let source_budget = crate::background_jobs::source_budget();
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
         ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{
+            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel(); operation.await
         },
         () = crate::subtitle_transcription::watch_speech_capacity(&state.transcode, admission) => {
+            pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel();
             match operation.await {
                 Err(error) if is_interruption(&error) => Err(failure("waiting_for_playback_capacity")),

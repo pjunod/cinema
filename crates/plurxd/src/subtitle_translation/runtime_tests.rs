@@ -720,9 +720,43 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
     assert_eq!(resumed.sha256(), hex::encode(expected.finalize()));
     assert!(translation.resume_verification(&f.revision).is_none());
 
-    // An attempt interrupted before it resumes leaves the parked prefix for
-    // the next attempt instead of discarding it.
-    let cancelled = CancellationToken::new();
+    // A hash parked at the end of the source (its recheck was interrupted)
+    // finalizes again on resume instead of rehashing.
+    let (fence, identity, mut hash) = open().await;
+    let digest =
+        hash_source_budgeted(&mut hash, &CancellationToken::new(), None).expect("complete hash");
+    translation.park_verification(PausedVerification {
+        revision: f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    });
+    let finished = verify_source(
+        &f.state,
+        &f.file,
+        &f.revision,
+        &f.fence(),
+        &admission,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("finished hash resumes");
+    assert_eq!(finished.sha256(), digest);
+    assert!(translation.resume_verification(&f.revision).is_none());
+
+    // A concurrent attempt's shorter prefix never displaces a longer one.
+    let (fence, identity, mut hash) = open().await;
+    assert!(hash
+        .step(&CancellationToken::new())
+        .expect("first chunk")
+        .is_none());
+    let longer = hash.bytes;
+    translation.park_verification(PausedVerification {
+        revision: f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    });
     let (fence, identity, hash) = open().await;
     translation.park_verification(PausedVerification {
         revision: f.revision.clone(),
@@ -730,20 +764,13 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
         identity,
         hash,
     });
-    cancelled.cancel();
-    reason(
-        verify_source(
-            &f.state,
-            &f.file,
-            &f.revision,
-            &f.fence(),
-            &admission,
-            &cancelled,
-        )
-        .await,
-        "worker_interrupted",
+    assert_eq!(
+        translation
+            .resume_verification(&f.revision)
+            .expect("longer prefix kept")
+            .hashed_bytes(),
+        longer
     );
-    assert!(translation.resume_verification(&f.revision).is_some());
 
     // A prefix parked for another revision of the file is never resumed.
     let (fence, identity, hash) = open().await;
