@@ -494,6 +494,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     assert!(names.contains(&"access_tokens_personal"));
     assert!(names.contains(&"access_tokens_key_expiry"));
     assert!(!names.contains(&"access_tokens_schema"));
+    // Apply-path indexes carry no data; their marker is installed, not imported.
+    assert!(!names.contains(&"apply_indexes_schema"));
     // SQLite v122 preserves source reservations, suspended work and its
     // service credits; v133 replaces the two v1 owner tables with leases.
     assert!(!names.contains(&"foreground_source_owners"));

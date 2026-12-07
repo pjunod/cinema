@@ -885,8 +885,9 @@ async fn v6_rebuild_preserves_everything() {
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 adds personal access tokens and API-key end dates.
     // v153 searches a job's required resources per job.
+    // v154 indexes lookups that replicated applies make on every node.
     assert_eq!(
-        version, 153,
+        version, 154,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

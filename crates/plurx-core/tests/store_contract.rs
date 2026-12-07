@@ -15827,11 +15827,56 @@ async fn assert_migrated_fragment_prune_budget(client: &Client) {
         conn.execute_batch(&row.value)
             .expect("copy actual migrated schema object");
     }
+    assert_replicated_apply_indexes(&conn);
     fragment_prune_budget::assert_plans_and_work(
         &conn,
         plurx_core::store::FRAGMENT_PRUNE_CANDIDATES,
         plurx_core::store::FRAGMENT_PRUNE_TERMINAL_JOBS,
     );
+}
+
+/// The replicated schema carries the apply-path index extension, and the
+/// prediction admission's source-identity probe seeks through it.
+#[cfg(feature = "hiqlite-contract-tests")]
+fn assert_replicated_apply_indexes(conn: &rusqlite::Connection) {
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='apply_indexes_schema'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("apply index marker table");
+    assert_eq!(marker, 1, "replicated schema lacks the apply index marker");
+    let plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM analysis_requests prior \
+             WHERE prior.file_id=?1 AND prior.source_size=?2 AND prior.source_mtime=?3 \
+               AND prior.component=?4 AND prior.pipeline_version=?5 \
+               AND prior.state IN ('queued','running','submitted','ready')",
+        )
+        .expect("source identity probe")
+        .query_map([1, 2, 3, 4, 5], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details")
+        .join("\n");
+    assert!(
+        plan.contains("USING COVERING INDEX analysis_requests_source_identity"),
+        "{plan}"
+    );
+    for index in [
+        "cluster_fragment_index_heads_generation",
+        "cluster_fragment_index_jobs_file",
+    ] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .expect("apply index");
+        assert_eq!(present, 1, "replicated schema lacks {index}");
+    }
 }
 
 /// A fixture rewound to a pre-v92 marker must not keep the composed v92/v93

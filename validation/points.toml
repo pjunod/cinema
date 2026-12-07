@@ -713,6 +713,8 @@ paths = [
   "crates/plurx-core/src/store/subtitle_managed_resources_v5.sql",
   "crates/plurx-core/src/store/subtitle_managed_resources_v6.sql",
   "crates/plurx-core/src/store/subtitle_managed_resources_v7.sql",
+  "crates/plurx-core/src/store/apply_indexes{,_tests}.rs",
+  "crates/plurx-core/src/store/apply_indexes.sql",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "database-upgrades", "cluster-auth"]

@@ -73,7 +73,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
     // Enhancement admin priority settles its additive table in the committed catalogue.
     // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
-    ("hiqlite.rs", 104),
+    // Apply-path indexes check their shape and marker: two more.
+    ("hiqlite.rs", 106),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -588,6 +589,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
     ("access_tokens_schema_version", STARTUP),
+    ("apply_indexes_schema_version", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
