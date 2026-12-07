@@ -656,6 +656,112 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
 }
 
 #[tokio::test]
+async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_rehashing() {
+    // Regression: a viewer playing the same root raises source pressure every
+    // few seconds. Each prepare attempt used to rehash from byte zero, so the
+    // job yielded `worker_interrupted` forever and the operation stayed queued.
+    let mut f = fixture(false).await;
+    let admission = f
+        .state
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle admission");
+    let translation = &f.state.subtitle_models.translation;
+    let open = || async {
+        let fence = open_source_playback_fence(&f.file, None)
+            .await
+            .expect("held source");
+        let identity = plurx_core::media_io::identity(&fence.handle)
+            .await
+            .expect("held identity");
+        let hash = SourceHash::new(fence.handle.try_clone().expect("held"), identity)
+            .expect("source hash");
+        (fence, identity, hash)
+    };
+
+    // Pressure interrupts the hash after one bounded chunk; the settled
+    // prefix survives the interruption.
+    let (fence, identity, mut hash) = open().await;
+    assert!(hash
+        .step(&CancellationToken::new())
+        .expect("first chunk")
+        .is_none());
+    let pressure = CancellationToken::new();
+    pressure.cancel();
+    reason(
+        hash_source_budgeted(&mut hash, &pressure, None),
+        "worker_interrupted",
+    );
+    let prefix = hash.bytes;
+    assert!(prefix > 0 && prefix < f.file.size as u64);
+    // Mark the parked digest state: only a resumed hash can produce it.
+    hash.hash = Sha256::new();
+    hash.hash.update(b"parked prefix");
+    translation.park_verification(PausedVerification {
+        revision: f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    });
+    let resumed = verify_source(
+        &f.state,
+        &f.file,
+        &f.revision,
+        &f.fence(),
+        &admission,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("resumed verification completes");
+    let mut expected = Sha256::new();
+    expected.update(b"parked prefix");
+    expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
+    assert_eq!(resumed.sha256(), hex::encode(expected.finalize()));
+    assert!(translation.resume_verification(&f.revision).is_none());
+
+    // An attempt interrupted before it resumes leaves the parked prefix for
+    // the next attempt instead of discarding it.
+    let cancelled = CancellationToken::new();
+    let (fence, identity, hash) = open().await;
+    translation.park_verification(PausedVerification {
+        revision: f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    });
+    cancelled.cancel();
+    reason(
+        verify_source(
+            &f.state,
+            &f.file,
+            &f.revision,
+            &f.fence(),
+            &admission,
+            &cancelled,
+        )
+        .await,
+        "worker_interrupted",
+    );
+    assert!(translation.resume_verification(&f.revision).is_some());
+
+    // A prefix parked for another revision of the file is never resumed.
+    let (fence, identity, hash) = open().await;
+    let mut stale = f.revision.clone();
+    stale.source_mtime += 1;
+    translation.park_verification(PausedVerification {
+        revision: stale,
+        fence,
+        identity,
+        hash,
+    });
+    assert!(translation.resume_verification(&f.revision).is_none());
+    assert!(translation.resume_verification(&f.revision).is_none());
+    drop(admission);
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or_changed_pcm() {
     let mut f = fixture(false).await;
     let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nA & B <literal>\n\n";

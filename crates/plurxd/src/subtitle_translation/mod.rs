@@ -28,6 +28,7 @@ use tokio::sync::{Notify, RwLock};
 
 pub(crate) struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
+    paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub(crate) wake: Notify,
     operation_cursor: RwLock<Option<String>>,
@@ -43,6 +44,7 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         Self {
             sources: RwLock::new(VecDeque::new()),
+            paused: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
@@ -50,6 +52,34 @@ impl Runtime {
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
         }
+    }
+    fn paused(&self) -> std::sync::MutexGuard<'_, VecDeque<runtime::PausedVerification>> {
+        self.paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Keeps an interrupted source verification so the next attempt for the
+    /// same revision resumes its held prefix instead of rehashing from zero.
+    pub(crate) fn park_verification(&self, paused: runtime::PausedVerification) {
+        let mut entries = self.paused();
+        entries.retain(|entry| entry.revision().file_id != paused.revision().file_id);
+        entries.push_back(paused);
+        while entries.len() > 8 {
+            entries.pop_front();
+        }
+    }
+    /// Takes the parked verification for exactly this revision. A parked
+    /// prefix for another revision of the file is stale and is dropped.
+    pub(crate) fn resume_verification(
+        &self,
+        revision: &plurx_core::store::subtitle_translation::SourceRevision,
+    ) -> Option<runtime::PausedVerification> {
+        let mut entries = self.paused();
+        let index = entries
+            .iter()
+            .position(|entry| entry.revision().file_id == revision.file_id)?;
+        let entry = entries.remove(index)?;
+        (entry.revision() == revision).then_some(entry)
     }
     pub(crate) async fn remember(&self, source: Arc<runtime::VerifiedSource>) {
         let mut entries = self.sources.write().await;
