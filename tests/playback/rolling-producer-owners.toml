@@ -3153,6 +3153,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurx-core/src/process/fixed_probe.rs" = 7
 # One test collector stays gated after timeout to verify that the waiter joins it.
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 8
+# The spawn-fence test's two threads: one holds a permit, one closes. No process.
+"crates/plurx-core/src/process/lifetime.rs" = 2
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 2
 "crates/plurx-core/src/scan/mod.rs" = 4
@@ -3183,7 +3185,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 12
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
-"crates/plurxd/src/desktop_control.rs" = 7
+# +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
+# daemon's descendants at stop; awaited before the shutdown receipt is written.
+"crates/plurxd/src/desktop_control.rs" = 8
 "crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/discovery.rs" = 3
 "crates/plurxd/src/dv_disk.rs" = 17
@@ -5067,6 +5071,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 5
 "crates/plurx-core/src/process/fixed_probe.rs" = 26
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 32
+# The spawn-fence test's 100 ms pause before checking that close still waits.
+"crates/plurx-core/src/process/lifetime.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 6
 "crates/plurx-core/src/process/observation.rs" = 3
 "crates/plurx-core/src/process/priority.rs" = 8
