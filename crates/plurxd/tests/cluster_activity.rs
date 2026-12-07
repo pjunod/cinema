@@ -3299,8 +3299,8 @@ async fn create_path_store_operations_are_pinned_per_shape() {
 
 /// A single voter with media placement enabled publishes its local route and
 /// serves a listed segment. Qualified native workers must adopt the original
-/// attempt. The stock x86 GNU Linux CI daemon is run as root, where the
-/// contained whole planner cannot start, and must publish the ordinary route.
+/// attempt. Other platforms and the root-owned x86 GNU Linux runner must
+/// publish the ordinary route because that native planner cannot start there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
@@ -3497,13 +3497,14 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    // The daemon inherits this test's effective UID. The x86 GNU Linux
-    // whole-planner startup check refuses UID 0 before looking for a root.
-    let ordinary = cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu"
-    )) && unsafe { libc::geteuid() == 0 };
+    // Adaptive preparation is Linux-only. The daemon inherits this test's
+    // effective UID, and the x86 GNU planner also refuses UID 0 at startup.
+    let ordinary = !cfg!(target_os = "linux")
+        || (cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) && unsafe { libc::geteuid() == 0 });
     let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
