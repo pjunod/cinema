@@ -392,7 +392,9 @@ struct SettingsView: View {
                     }
                 }
                 } else {
-                    Text("Meridian provides its own featured Home. Your Standard Home choice is remembered.")
+                    Text(model.layout == .marquee
+                         ? "Marquee provides its own Home. Your Standard Home choice is remembered."
+                         : "Meridian provides its own featured Home. Your Standard Home choice is remembered.")
                         .foregroundStyle(Palette.muted)
                 }
                 #endif

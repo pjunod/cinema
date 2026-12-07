@@ -291,9 +291,15 @@ enum LibraryGrouping: String, CaseIterable, Identifiable {
 /// Native themes shared with the Android viewer. Web-only catalogue themes can
 /// be added here once their tokens and platform treatment have an Apple port.
 enum ViewerLayout: String, CaseIterable, Identifiable {
-    case standard, meridian
+    case standard, meridian, marquee
     var id: String { rawValue }
-    var label: String { self == .standard ? "Standard" : "Meridian" }
+    var label: String {
+        switch self {
+        case .standard: return "Standard"
+        case .meridian: return "Meridian"
+        case .marquee: return "Marquee"
+        }
+    }
 }
 
 enum ViewerTheme: String, CaseIterable, Identifiable {
@@ -301,6 +307,7 @@ enum ViewerTheme: String, CaseIterable, Identifiable {
     case terminal
     case noirr
     case meridian
+    case marquee
 
     var id: String { rawValue }
     var label: String {
@@ -309,6 +316,7 @@ enum ViewerTheme: String, CaseIterable, Identifiable {
         case .terminal: return "Terminal"
         case .noirr: return "noirr"
         case .meridian: return "Meridian"
+        case .marquee: return "Marquee"
         }
     }
 }

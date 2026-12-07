@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.marquee-remote-order-follows-drawn-order"
+commits = ["22c8eef2da30032fb5b927440eb726d5ee67706a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
+source_anchor = "internal fun detailRemoteKeys(marquee: Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/DetailRemoteOrderTest.kt"
+test_anchor = "fun marqueePutsThePickersLastBecauseItDrawsThemLast()"

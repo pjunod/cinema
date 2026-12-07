@@ -35,10 +35,18 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
-# The merged inventory includes the standalone cluster recipes, cluster
-# Activity, and the Settings Maintenance and Activity controls Node suites.
-# The Library channel stage uses a separate browser target.
-MAKEFILE_SHA256 = '548aaca10ed32f1d0a2f378936a530d1d4b760cfdb3e04f4fb14649bd44c4586'
+# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
+# PR #2179 changes only the android and android-release recipes.
+# PR #2195 adds only the cluster features test to web-unit-check.
+# PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+# PR #2259 adds the Activity controls and Settings Maintenance Node tests to
+# web-unit-check, and the separate activity-browser-check target.
+# The Library channel stage fix adds only the separate
+# library-channel-stage-browser-check target.
+# PR #2318 adds the Marquee registry and contrast Node tests to
+# web-unit-check and the Marquee browser journey to the browser recipe.
+# Standalone storage adjusts independent Rust recipes without changing the Marquee inventory.
+MAKEFILE_SHA256 = 'fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

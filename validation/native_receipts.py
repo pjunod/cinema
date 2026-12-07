@@ -120,10 +120,18 @@ BUILD_SPECS = {
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
-    # The merged Makefile selects the cluster Rust backend explicitly and
-    # preserves the Settings and Activity checks and the Library channel browser target.
-    # Native recipes are unchanged.
-    'Makefile': '548aaca10ed32f1d0a2f378936a530d1d4b760cfdb3e04f4fb14649bd44c4586',
+    # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
+    # PR #2179 runs the Google TV feature gate in android and android-release.
+    # PR #2195 adds only the cluster features test to web-unit-check.
+    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+    # PR #2259 adds two Node tests to web-unit-check and the separate
+    # activity-browser-check target; no native recipe changes.
+    # The Library channel stage fix adds library-channel-stage-browser-check;
+    # no native recipe changes.
+    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
+    # browser journey to the browser recipe; no native recipe changes.
+    # Standalone storage adjusts independent Rust recipes without changing native commands.
+    'Makefile': 'fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
