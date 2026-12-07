@@ -141,7 +141,8 @@ async fn overview_pace_churn_and_causes_follow_known_attempts() {
             now - 2 * MINUTE,
             Some(("boom", now - 2 * MINUTE)),
         ),
-        // Failed 25 hours ago: no longer a cause.
+        // Failed 25 hours ago: outside `failed_24h`, still a cause, since
+        // causes cover every retained failure (the retry acts on them all).
         (
             "fragment_index_build",
             "b",
@@ -251,9 +252,11 @@ async fn overview_pace_churn_and_causes_follow_known_attempts() {
         .find(|cause| cause.code == "boom")
         .expect("boom cause");
     assert_eq!(
-        (boom.group, boom.count, boom.retryable),
-        ("analysis", 1, true)
+        (boom.group, boom.kind.as_str(), boom.count, boom.retry_count),
+        ("analysis", "fragment_index_build", 2, 2)
     );
+    assert!(boom.retryable);
+    assert_eq!(boom.request_only, 0);
     assert_eq!(boom.nodes, ["b"]);
     let gone = summary
         .causes
@@ -261,10 +264,28 @@ async fn overview_pace_churn_and_causes_follow_known_attempts() {
         .find(|cause| cause.code == "root_gone")
         .expect("library cause");
     assert_eq!(
-        (gone.group, gone.count, gone.retryable),
-        ("library", 1, false)
+        (gone.group, gone.count, gone.retry_count, gone.retryable),
+        ("library", 1, 0, false)
     );
     assert_eq!(summary.causes.len(), 2);
+    // Each group's share of the churn.
+    assert_eq!(
+        (
+            analysis.churn.retries,
+            analysis.churn.yields,
+            analysis.churn.lost_leases
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (
+            library.churn.retries,
+            library.churn.yields,
+            library.churn.lost_leases
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(group("dv").churn.retries, 0);
 }
 
 /// Pace over a queue: the queued count at the group's pace.
@@ -591,11 +612,14 @@ async fn failed_page(
         .expect("list")
 }
 
-/// Retry-by-cause pages by `(updated_at_ms, id)` and skips failed jobs an
-/// administrator retry is already replacing.
+/// Retry-by-cause pages by `(updated_at_ms, id)` and skips failed jobs a
+/// later run is already replacing. A `fragment_index_build` job is retried by
+/// an analysis request (`enqueue_analysis_request_with`), never by an
+/// `admin_retry` waiter, so its live retry is a later request for the same
+/// source.
 #[tokio::test]
 async fn failed_listing_pages_by_keyset_and_skips_live_retries() {
-    let store = SqliteStore::open_in_memory().expect("store");
+    let (_directory, store, db) = file_store();
     let mut failed = Vec::new();
     for at in [10, 10, 20] {
         let request = fragment_job(1);
@@ -640,15 +664,31 @@ async fn failed_listing_pages_by_keyset_and_skips_live_retries() {
     tied.sort();
     let expected = vec![failed[2].clone(), tied[0].clone(), tied[1].clone()];
     assert_eq!(seen, expected, "newest first, ties by id, each once");
-    // A live administrator retry of the newest hides it from the next pass.
-    let mut successor = fragment_job(31);
-    successor.request.consumer_kind = "admin_retry".to_owned();
-    successor.request.consumer_ref = failed[2].clone();
-    store.enqueue_job(successor).await.expect("successor");
-    let first = failed_page(&store, None, true).await;
+    // A live retry of the work (a request for the same source made after
+    // the failures) hides all three from the next pass: every one of them is
+    // being rebuilt by it.
+    insert_request(
+        &db,
+        RequestRow {
+            id: "retry",
+            mtime: 1,
+            component: "fragment_index",
+            target: "node-a",
+            state: "queued",
+            code: None,
+            created: 25,
+            updated: 25,
+        },
+    );
+    assert!(failed_page(&store, None, true).await.rows.is_empty());
+    let shown = failed_page(&store, None, false).await;
     assert_eq!(
-        first.rows[0].job.id, expected[1],
-        "the retried job is skipped"
+        shown.rows[0].retry,
+        Some(JobRetry {
+            job_id: None,
+            state: "queued".to_owned()
+        }),
+        "a row says it is being retried"
     );
 }
 
@@ -795,4 +835,592 @@ async fn a_yield_reason_is_recorded_on_its_attempt() {
             .and_then(|facts| facts.detail.as_deref()),
         Some("node_local_refusal")
     );
+}
+
+/// A store on disk plus a raw connection to seed rows the public API makes
+/// only through long flows (failures at given times, later runs).
+fn file_store() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("activity.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(&path).expect("fixture connection");
+    (directory, store, db)
+}
+
+/// An analysis request for file 1 (size 100) at `mtime`.
+struct RequestRow<'a> {
+    id: &'a str,
+    mtime: i64,
+    component: &'a str,
+    target: &'a str,
+    state: &'a str,
+    code: Option<&'a str>,
+    created: i64,
+    updated: i64,
+}
+
+fn insert_request(db: &rusqlite::Connection, row: RequestRow) {
+    db.execute(
+        "INSERT INTO analysis_requests
+           (request_id, file_id, source_size, source_mtime, component, pipeline_version,
+            video_identity, requested_generation, expected_predecessor_generation, priority,
+            trigger, force_rebuild, target_node_id, state, owner_node_id, fence,
+            lease_expires_ms, attempts, not_before_ms, result_cache_key, last_error_code,
+            cancel_requested, created_at_ms, updated_at_ms)
+         VALUES (?1, 1, 100, ?2, ?3, 'test-pipeline', '', ?1, '', 'normal', 'admin', 0, ?4, ?5,
+            NULL, 0, NULL, 0, ?6, NULL, ?7, 0, ?6, ?8)",
+        rusqlite::params![
+            row.id,
+            row.mtime,
+            row.component,
+            row.target,
+            row.state,
+            row.created,
+            row.code,
+            row.updated
+        ],
+    )
+    .expect("seed request");
+}
+
+/// A job of `kind` under `dedupe` in `state` (never running), created and
+/// last changed at the given times.
+#[allow(clippy::too_many_arguments)]
+async fn seeded_job(
+    store: &SqliteStore,
+    db: &rusqlite::Connection,
+    kind: &str,
+    dedupe: &str,
+    state: &str,
+    code: Option<&str>,
+    created: i64,
+    updated: i64,
+) -> String {
+    let request = fragment_job(1);
+    let id = request.id.clone();
+    store.enqueue_job(request).await.expect("seed job");
+    db.execute(
+        "UPDATE background_jobs SET kind = ?2, dedupe_key = ?3, state = ?4, last_error_code = ?5,
+           created_at_ms = ?6, updated_at_ms = ?7 WHERE id = ?1",
+        rusqlite::params![id, kind, dedupe, state, code, created, updated],
+    )
+    .expect("seed state");
+    id
+}
+
+async fn failed_with(store: &SqliteStore, code: &str, without_superseded: bool) -> Vec<JobListRow> {
+    store
+        .list_job_rows(JobListQuery {
+            state: Some(JobListState::Failed),
+            error_code: Some(code.to_owned()),
+            without_superseded,
+            limit: 50,
+            now_ms: 100 * 24 * 60 * MINUTE,
+            ..Default::default()
+        })
+        .await
+        .expect("list")
+        .rows
+}
+
+fn cause<'a>(summary: &'a ActivitySummary, group: &str, code: &str) -> Option<&'a CauseActivity> {
+    summary
+        .causes
+        .iter()
+        .find(|cause| cause.group == group && cause.code == code)
+}
+
+/// The cause filter lists every retained failure with that code (no 24-hour
+/// window), and a failure whose work later succeeded is superseded: neither
+/// counted nor listed by the cause view.
+#[tokio::test]
+async fn error_code_filter_lists_retained_failures_and_drops_superseded_ones() {
+    let (_directory, store, db) = file_store();
+    let now = 100 * 24 * 60 * MINUTE;
+    let old = seeded_job(
+        &store,
+        &db,
+        "transcode_prepare",
+        "old",
+        "failed",
+        Some("boom"),
+        now - 30 * 60 * MINUTE,
+        now - 25 * 60 * MINUTE,
+    )
+    .await;
+    let superseded = seeded_job(
+        &store,
+        &db,
+        "transcode_prepare",
+        "again",
+        "failed",
+        Some("boom"),
+        now - 10 * MINUTE,
+        now - 9 * MINUTE,
+    )
+    .await;
+    let later = seeded_job(
+        &store,
+        &db,
+        "transcode_prepare",
+        "again",
+        "succeeded",
+        None,
+        now - 5 * MINUTE,
+        now - 4 * MINUTE,
+    )
+    .await;
+    seeded_job(
+        &store,
+        &db,
+        "transcode_prepare",
+        "other",
+        "failed",
+        Some("other_code"),
+        now - MINUTE,
+        now - MINUTE,
+    )
+    .await;
+
+    let listed = failed_with(&store, "boom", true).await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|row| row.job.id.clone())
+            .collect::<Vec<_>>(),
+        vec![old.clone()],
+        "only that code, the 25-hour-old failure included, the superseded one left out"
+    );
+    assert_eq!(listed[0].retry, None);
+    let everything = failed_with(&store, "boom", false).await;
+    let shown = everything
+        .iter()
+        .find(|row| row.job.id == superseded)
+        .expect("superseded row without the filter");
+    assert_eq!(
+        shown.retry,
+        Some(JobRetry {
+            job_id: Some(later.clone()),
+            state: "succeeded".to_owned()
+        })
+    );
+    assert_eq!(
+        store.latest_job_run(&superseded).await.expect("run"),
+        Some(JobRetry {
+            job_id: Some(later),
+            state: "succeeded".to_owned()
+        })
+    );
+    assert_eq!(store.latest_job_run(&old).await.expect("run"), None);
+
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let boom = cause(&summary, "prep", "boom").expect("boom");
+    assert_eq!((boom.count, boom.retry_count), (1, 1));
+    assert_eq!(
+        cause(&summary, "prep", "other_code").map(|cause| cause.count),
+        Some(1)
+    );
+}
+
+/// `retry_count` is what a cause retry acts on: kinds that take the
+/// administrator retry, without a live later run.
+#[tokio::test]
+async fn retry_count_leaves_out_kinds_without_retry_and_live_retries() {
+    let (_directory, store, db) = file_store();
+    let now = 100 * 24 * 60 * MINUTE;
+    for dedupe in ["a", "b"] {
+        seeded_job(
+            &store,
+            &db,
+            "transcode_prepare",
+            dedupe,
+            "failed",
+            Some("worker_failed"),
+            now - 10 * MINUTE,
+            now - 9 * MINUTE,
+        )
+        .await;
+    }
+    // Same group and code, a kind the administrator retry does not take.
+    seeded_job(
+        &store,
+        &db,
+        "encoded_output_prepare",
+        "c",
+        "failed",
+        Some("worker_failed"),
+        now - 10 * MINUTE,
+        now - 9 * MINUTE,
+    )
+    .await;
+    // "b" is being retried.
+    let retry = seeded_job(
+        &store,
+        &db,
+        "transcode_prepare",
+        "b",
+        "queued",
+        None,
+        now - 2 * MINUTE,
+        now - 2 * MINUTE,
+    )
+    .await;
+
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let failed = cause(&summary, "prep", "worker_failed").expect("cause");
+    assert_eq!((failed.count, failed.retry_count), (3, 1));
+    assert!(failed.retryable);
+    assert_eq!(
+        failed.kind, "transcode_prepare",
+        "the kind with most failures"
+    );
+
+    let retryable = store
+        .list_job_rows(JobListQuery {
+            state: Some(JobListState::Failed),
+            error_code: Some("worker_failed".to_owned()),
+            retryable_only: true,
+            without_live_retry: true,
+            without_superseded: true,
+            limit: 50,
+            now_ms: now,
+            ..Default::default()
+        })
+        .await
+        .expect("list")
+        .rows;
+    assert_eq!(retryable.len(), 1, "what a cause retry acts on");
+    assert_eq!(retryable[0].job.dedupe_key, "a");
+    let rows = failed_with(&store, "worker_failed", false).await;
+    let being_retried = rows
+        .iter()
+        .find(|row| row.job.dedupe_key == "b")
+        .expect("row");
+    assert_eq!(
+        being_retried.retry,
+        Some(JobRetry {
+            job_id: Some(retry),
+            state: "queued".to_owned()
+        })
+    );
+
+    // Once nothing is retryable the cause offers no retry.
+    db.execute(
+        "DELETE FROM background_jobs WHERE kind = 'transcode_prepare'",
+        [],
+    )
+    .expect("clear");
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let failed = cause(&summary, "prep", "worker_failed").expect("cause");
+    assert_eq!((failed.count, failed.retry_count), (1, 0));
+    assert!(!failed.retryable);
+    assert_eq!(failed.kind, "encoded_output_prepare");
+}
+
+/// A `fragment_index_build` failure's later run is a later analysis request
+/// for the same source; when that succeeds the failure leaves the causes.
+#[tokio::test]
+async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
+    let (_directory, store, db) = file_store();
+    let now = 100 * 24 * 60 * MINUTE;
+    let failed = seeded_job(
+        &store,
+        &db,
+        "fragment_index_build",
+        "fragment",
+        "failed",
+        Some("index_budget_exceeded"),
+        now - 10 * MINUTE,
+        now - 9 * MINUTE,
+    )
+    .await;
+    // A request from before the failure is not a later run.
+    insert_request(
+        &db,
+        RequestRow {
+            id: "earlier",
+            mtime: 1,
+            component: "fragment_index",
+            target: "node-a",
+            state: "cancelled",
+            code: None,
+            created: now - 11 * MINUTE,
+            updated: now - 11 * MINUTE,
+        },
+    );
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let budget = cause(&summary, "analysis", "index_budget_exceeded").expect("cause");
+    assert_eq!((budget.count, budget.retry_count), (1, 1));
+    assert_eq!(store.latest_job_run(&failed).await.expect("run"), None);
+
+    insert_request(
+        &db,
+        RequestRow {
+            id: "retry",
+            mtime: 1,
+            component: "fragment_index",
+            target: "node-a",
+            state: "submitted",
+            code: None,
+            created: now - 2 * MINUTE,
+            updated: now - 2 * MINUTE,
+        },
+    );
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let budget = cause(&summary, "analysis", "index_budget_exceeded").expect("cause");
+    assert_eq!((budget.count, budget.retry_count), (1, 0), "a live retry");
+    assert_eq!(
+        store.latest_job_run(&failed).await.expect("run"),
+        Some(JobRetry {
+            job_id: None,
+            state: "running".to_owned()
+        })
+    );
+
+    db.execute(
+        "UPDATE analysis_requests SET state = 'ready' WHERE request_id = 'retry'",
+        [],
+    )
+    .expect("ready");
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    assert!(cause(&summary, "analysis", "index_budget_exceeded").is_none());
+    assert!(failed_with(&store, "index_budget_exceeded", true)
+        .await
+        .is_empty());
+}
+
+/// A failed analysis request that never had a job is a cause of the
+/// analysis group, and a cause retry finds it; a later request for the same
+/// source retries it and, once ready, supersedes it.
+#[tokio::test]
+async fn request_only_analysis_failures_are_causes_until_a_later_request_succeeds() {
+    let (_directory, store, db) = file_store();
+    let now = 100 * 24 * 60 * MINUTE;
+    insert_request(
+        &db,
+        RequestRow {
+            id: "markers",
+            mtime: 10,
+            component: "skip_markers",
+            target: "",
+            state: "failed",
+            code: Some("source_unavailable"),
+            created: now - 10 * MINUTE,
+            updated: now - 9 * MINUTE,
+        },
+    );
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let unavailable = cause(&summary, "analysis", "source_unavailable").expect("cause");
+    assert_eq!(
+        (
+            unavailable.kind.as_str(),
+            unavailable.count,
+            unavailable.retry_count,
+            unavailable.request_only
+        ),
+        ("skip_markers", 1, 1, 1)
+    );
+    // A skip-marker request names no node (any node may run it).
+    assert!(unavailable.nodes.is_empty());
+    assert_eq!(
+        store
+            .analysis_request_failures("source_unavailable", None, 10)
+            .await
+            .expect("failures"),
+        vec![RequestFailure {
+            request_id: "markers".to_owned(),
+            updated_at_ms: now - 9 * MINUTE,
+        }]
+    );
+    assert!(store
+        .analysis_request_failures("other", None, 10)
+        .await
+        .expect("failures")
+        .is_empty());
+    // Never listed as a job.
+    assert!(failed_with(&store, "source_unavailable", false)
+        .await
+        .is_empty());
+
+    insert_request(
+        &db,
+        RequestRow {
+            id: "markers-again",
+            mtime: 10,
+            component: "skip_markers",
+            target: "",
+            state: "queued",
+            code: None,
+            created: now - 2 * MINUTE,
+            updated: now - 2 * MINUTE,
+        },
+    );
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let unavailable = cause(&summary, "analysis", "source_unavailable").expect("cause");
+    assert_eq!((unavailable.count, unavailable.retry_count), (1, 0));
+    assert!(store
+        .analysis_request_failures("source_unavailable", None, 10)
+        .await
+        .expect("failures")
+        .is_empty());
+
+    db.execute(
+        "UPDATE analysis_requests SET state = 'ready' WHERE request_id = 'markers-again'",
+        [],
+    )
+    .expect("ready");
+    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    assert!(cause(&summary, "analysis", "source_unavailable").is_none());
+}
+
+/// Per-group churn, and an ETA that counts only queued work that can start.
+#[tokio::test]
+async fn group_eta_leaves_out_blocked_work_and_churn_is_per_group() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let now = 10 * 60 * MINUTE;
+    for _ in 0..3 {
+        store.enqueue_job(fragment_job(now)).await.expect("queued");
+    }
+    let mut observation = store.job_overview(now).await.expect("overview");
+    for row in &mut observation.kinds {
+        if row.kind == "fragment_index_build" {
+            row.blocked = 1;
+        }
+    }
+    let window = |kind: &str, retries: i64, yields: i64| KindAttemptWindow {
+        kind: kind.into(),
+        paced: 6,
+        retries,
+        yields,
+        lost_leases: 0,
+        succeeded: 6,
+        failed: 0,
+        cancelled: 0,
+        last: None,
+        nodes: Vec::new(),
+    };
+    observation
+        .attempts
+        .push(window("fragment_index_build", 2, 0));
+    observation.attempts.push(window("dv_refit", 0, 3));
+    let summary = summarize_activity(&observation);
+    let group = |id: &str| {
+        summary
+            .groups
+            .iter()
+            .find(|group| group.id == id)
+            .expect("group")
+            .clone()
+    };
+    let analysis = group("analysis");
+    assert_eq!((analysis.queued, analysis.blocked), (3, 1));
+    // Six per 15 minutes: the two that can start take five minutes.
+    assert_eq!(analysis.eta_ms, Some(5 * MINUTE));
+    assert_eq!((analysis.churn.retries, analysis.churn.yields), (2, 0));
+    assert_eq!(
+        (group("dv").churn.retries, group("dv").churn.yields),
+        (0, 3)
+    );
+    assert_eq!((summary.churn.retries, summary.churn.yields), (2, 3));
+}
+
+/// Draining declines new work of the group at admission, keeps its queue
+/// running, and never declines a viewer's request; analysis requests are
+/// declined the same way.
+#[tokio::test]
+async fn a_draining_group_declines_new_work_and_keeps_its_queue() {
+    use crate::error::{AnalysisAdmissionRefusal, StoreError};
+    use crate::store::fragment_index_cluster::{ClusterFragmentIndexStore, NewAnalysisRequest};
+
+    let (_directory, store, db) = file_store();
+    let queued = fragment_job(1);
+    let id = queued.id.clone();
+    assert!(matches!(
+        store.enqueue_job(queued).await.expect("enqueue"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    for key in [job_drain_key(Some("analysis")), job_drain_key(None)] {
+        store.put_setting(&key, "true").await.expect("drain");
+        assert!(
+            matches!(
+                store.enqueue_job(fragment_job(2)).await.expect("enqueue"),
+                EnqueueOutcome::GroupDraining
+            ),
+            "{key}"
+        );
+        store.put_setting(&key, "false").await.expect("undrain");
+    }
+    store
+        .put_setting(&job_drain_key(Some("analysis")), "true")
+        .await
+        .expect("drain");
+    // A viewer waits on urgent work: never declined.
+    let mut urgent = fragment_job(2);
+    urgent.priority = 3;
+    assert!(matches!(
+        store.enqueue_job(urgent).await.expect("urgent"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    let mut playback = fragment_job(2);
+    playback.request.consumer_kind = "playback_fragment".to_owned();
+    assert!(matches!(
+        store.enqueue_job(playback).await.expect("playback"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    // Queued work is still claimed.
+    assert!(listed(&store, "node-a", 3).await.contains(&id));
+    let job = store.background_job(&id).await.expect("read").expect("job");
+    assert!(matches!(
+        store
+            .claim_job(claim(&job, "node-a", 3))
+            .await
+            .expect("claim"),
+        ClaimOutcome::Claimed { .. }
+    ));
+
+    db.execute_batch(
+        "INSERT INTO libraries (id, name, kind, paths) VALUES (1, 'films', 'movies', '[]');
+         INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (1, 1, 'movie', 'one', 'one');
+         INSERT INTO files (id, item_id, path, size, mtime) VALUES (1, 1, '/one.mkv', 100, 10);",
+    )
+    .expect("seed file");
+    let analysis = NewAnalysisRequest {
+        request_id: "drained".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "skip_markers".to_owned(),
+        pipeline_version: "test-pipeline".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "test-generation".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: String::new(),
+        not_before_ms: 4,
+        created_at_ms: 4,
+    };
+    assert!(matches!(
+        store.enqueue_analysis_request(&analysis).await,
+        Err(StoreError::AnalysisAdmission(
+            AnalysisAdmissionRefusal::Draining
+        ))
+    ));
+    // Another group's drain leaves analysis alone.
+    store
+        .put_setting(&job_drain_key(Some("analysis")), "false")
+        .await
+        .expect("undrain");
+    store
+        .put_setting(&job_drain_key(Some("dv")), "true")
+        .await
+        .expect("drain dv");
+    assert!(matches!(
+        store.enqueue_job(fragment_job(5)).await.expect("enqueue"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    store
+        .enqueue_analysis_request(&analysis)
+        .await
+        .expect("accepted once analysis is not draining");
 }

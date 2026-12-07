@@ -127,8 +127,11 @@ async fn intake_for_an_unknown_node_is_refused_without_touching_this_one() {
         serde_json::json!({"accepting": false}),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "node_not_found");
+    // This fixture is a standalone server: no node can take its work, so
+    // the refusal is `intake_needs_cluster` before any node lookup (it was
+    // `node_not_found`, a 404 that named the wrong cause).
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "intake_needs_cluster");
     assert!(!state.cluster.maintenance_active());
 }
 
