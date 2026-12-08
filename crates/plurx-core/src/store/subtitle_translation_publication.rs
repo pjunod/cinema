@@ -14,6 +14,11 @@ pub struct BindTranslationSource {
     pub source_sha256: String,
     #[serde(default, skip_serializing_if = "SourceProofKind::is_sha256")]
     pub proof: SourceProofKind,
+    /// The complete content digest of a local proof's file, hashed by this
+    /// boot. It lets the preparation join the operation's asset that an
+    /// earlier boot promoted to that digest; a bare local proof never can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     pub local_identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_language: Option<String>,
@@ -140,15 +145,15 @@ fn continuation() -> String {
 }
 fn success_sql() -> String {
     let continuation = continuation();
-    // A local proof cannot settle a preparation for an already promoted asset;
-    // its remaining ranges keep publishing under the same provisional key.
+    // A local proof settles a preparation for an already promoted asset only
+    // with its complete digest; ranges keep publishing under the same key.
     format!(
         r#"UPDATE background_jobs AS job SET state='succeeded',result_ref=json_extract($1,'$.result_ref'),
  owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,revision=revision+1,updated_at_ms=json_extract($1,'$.now_ms')
  WHERE {OWNS} AND {continuation} AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {CURRENT} AND op.asset_id=json_extract($1,'$.recipe.asset_id'))
  AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL
   AND a.source_sha256=json_extract($1,'$.recipe.source_sha256') AND a.source_proof_kind={RECIPE_PROOF}
-  AND (job.kind='subtitle_translation_range' OR a.promoted_sha256 IS NULL))
+  AND (job.kind='subtitle_translation_range' OR a.promoted_sha256 IS NULL OR a.promoted_sha256=json_extract($1,'$.content_sha256')))
  AND (job.kind='subtitle_translation_prepare' OR EXISTS(SELECT 1 FROM subtitle_translation_segments s
   WHERE s.asset_id=json_extract($1,'$.recipe.asset_id') AND s.core_index=json_extract($1,'$.recipe.core_index')
   ))
@@ -182,6 +187,10 @@ pub(super) async fn bind<T: QueueSql>(
         return Err(StoreError::Task("not a translation preparation".into()));
     };
     if !super::subtitle_translation::valid_digest(&input.source_sha256)
+        || input.content_sha256.as_deref().is_some_and(|content| {
+            input.proof != SourceProofKind::Local
+                || !super::subtitle_translation::valid_digest(content)
+        })
         || input.local_identity.is_empty()
         || input.local_identity.len() > 256
         || input.now_ms < 0
@@ -226,7 +235,7 @@ pub(super) async fn bind<T: QueueSql>(
     recipe.asset_id = recipe.expected_asset_id()?;
     recipe.validate()?;
     let body = encode(
-        &json!({"token":input.token,"source":input.source,"recipe":recipe,"local_identity":input.local_identity,"profile_id":recipe.profile.id()?,"core_count":recipe.core_count(),"result_ref":recipe.asset_id,"now_ms":input.now_ms}),
+        &json!({"token":input.token,"source":input.source,"recipe":recipe,"local_identity":input.local_identity,"content_sha256":input.content_sha256,"profile_id":recipe.profile.id()?,"core_count":recipe.core_count(),"result_ref":recipe.asset_id,"now_ms":input.now_ms}),
     )?;
     body_size(&body)?;
     let progress = operation_progress();
@@ -239,32 +248,36 @@ pub(super) async fn bind<T: QueueSql>(
             "op.spoken_language=json_extract($1,'$.recipe.spoken_language')",
             "op.spoken_language=json_extract($1,'$.source.spoken_language')",
         );
-    let owner = format!("{before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS})");
+    let owner = format!("{before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND op.operation_epoch<9223372036854775806 AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS})");
     // A provisional proof holds only on the node and boot that attested it.
     // This fenced preparation retires the operation's other unpromoted
-    // provisional asset, and that asset's bindings, before binding its own
-    // proof. A promoted or full-digest asset is never replaced this way.
+    // provisional asset and that asset's bindings, then suspends the
+    // operation into a new epoch, as for any retired asset: range rows are
+    // keyed by epoch, so none of the dead asset's can reach a new one. The
+    // preparation does not bind; the next request re-proves the source. A
+    // promoted or full-digest asset is never replaced this way.
     let stale = r#"a.id=op.asset_id AND a.operation_id=op.id AND a.id!=json_extract($1,'$.recipe.asset_id')
  AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings held WHERE held.operation_id=op.id
   AND held.operation_epoch=op.operation_epoch AND held.node_id=json_extract($1,'$.token.node_id')
   AND held.boot_id=json_extract($1,'$.token.boot_id') AND held.source_proof_kind='local' AND held.source_sha256=a.source_sha256)"#;
     let mismatched = format!("NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND (b.source_sha256!=json_extract($1,'$.recipe.source_sha256') OR b.source_proof_kind!={RECIPE_PROOF}))");
-    // A local proof never binds into an asset that already holds a complete digest.
-    let proved = format!("a.source_proof_kind={RECIPE_PROOF} AND a.promoted_sha256 IS NULL");
+    // A local proof binds into an asset that already holds a complete digest
+    // only with that same digest, hashed by this boot.
+    let proved = format!("a.source_proof_kind={RECIPE_PROOF} AND (a.promoted_sha256 IS NULL OR a.promoted_sha256=json_extract($1,'$.content_sha256'))");
     let guard=format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND {mismatched})");
     store.queue_transaction(vec![
  (format!(r#"UPDATE subtitle_translation_assets AS a SET retired_at_ms=json_extract($1,'$.now_ms'),manifest_revision=manifest_revision+1
  WHERE a.retired_at_ms IS NULL AND a.manifest_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {owner} AND {stale})"#),body.clone()),
  (format!(r#"DELETE FROM subtitle_translation_source_bindings WHERE source_proof_kind='local' AND EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN subtitle_translation_assets a ON {stale}
  WHERE {owner} AND subtitle_translation_source_bindings.operation_id=op.id AND subtitle_translation_source_bindings.source_sha256=a.source_sha256)"#),body.clone()),
- (format!(r#"UPDATE subtitle_translation_operations AS op SET asset_id=NULL,view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
+ (format!(r#"UPDATE subtitle_translation_operations AS op SET asset_id=NULL,state='suspended',operation_epoch=operation_epoch+1,view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
  WHERE {owner} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE {stale})"#),body.clone()),
  (format!(r#"INSERT INTO subtitle_translation_assets(id,operation_id,file_id,source_json,source_sha256,source_proof_kind,profile_json,profile_id,audio_index,spoken_language,duration_ms,core_count,created_at_ms,last_read_at_ms)
  SELECT json_extract($1,'$.recipe.asset_id'),json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.source.file_id'),json(json_extract($1,'$.recipe.source')),json_extract($1,'$.recipe.source_sha256'),{RECIPE_PROOF},json(json_extract($1,'$.recipe.profile')),json_extract($1,'$.profile_id'),json_extract($1,'$.recipe.audio_index'),json_extract($1,'$.recipe.spoken_language'),json_extract($1,'$.recipe.duration_ms'),json_extract($1,'$.core_count'),json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms') WHERE {guard} AND (SELECT count(*) FROM subtitle_translation_assets working
  JOIN subtitle_translation_operations operation ON operation.id=working.operation_id
  WHERE working.retired_at_ms IS NULL AND operation.state!='complete'
- AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks stored WHERE stored.asset_id=working.id))<128 ON CONFLICT(id) DO UPDATE SET retired_at_ms=NULL,last_read_at_ms=excluded.last_read_at_ms WHERE subtitle_translation_assets.retired_at_ms IS NOT NULL AND subtitle_translation_assets.operation_id=excluded.operation_id AND subtitle_translation_assets.source_json=excluded.source_json AND subtitle_translation_assets.source_sha256=excluded.source_sha256 AND subtitle_translation_assets.source_proof_kind=excluded.source_proof_kind AND subtitle_translation_assets.promoted_sha256 IS NULL AND subtitle_translation_assets.profile_json=excluded.profile_json"#),body.clone()),
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks stored WHERE stored.asset_id=working.id))<128 ON CONFLICT(id) DO UPDATE SET retired_at_ms=NULL,last_read_at_ms=excluded.last_read_at_ms WHERE subtitle_translation_assets.retired_at_ms IS NOT NULL AND subtitle_translation_assets.operation_id=excluded.operation_id AND subtitle_translation_assets.source_json=excluded.source_json AND subtitle_translation_assets.source_sha256=excluded.source_sha256 AND subtitle_translation_assets.source_proof_kind=excluded.source_proof_kind AND (subtitle_translation_assets.promoted_sha256 IS NULL OR subtitle_translation_assets.promoted_sha256=json_extract($1,'$.content_sha256')) AND subtitle_translation_assets.profile_json=excluded.profile_json"#),body.clone()),
  (format!(r#"INSERT INTO subtitle_translation_source_bindings(operation_id,operation_epoch,node_id,boot_id,local_identity,source_sha256,source_proof_kind,verified_at_ms)
  SELECT json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.operation_epoch'),json_extract($1,'$.token.node_id'),json_extract($1,'$.token.boot_id'),json_extract($1,'$.local_identity'),json_extract($1,'$.recipe.source_sha256'),{RECIPE_PROOF},json_extract($1,'$.now_ms') WHERE {guard} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL AND a.source_sha256=json_extract($1,'$.recipe.source_sha256') AND {proved})
  ON CONFLICT(operation_id,operation_epoch,node_id) DO UPDATE SET boot_id=excluded.boot_id,local_identity=excluded.local_identity,source_sha256=excluded.source_sha256,source_proof_kind=excluded.source_proof_kind,verified_at_ms=excluded.verified_at_ms"#),body.clone()),
@@ -383,11 +396,15 @@ pub(super) async fn promote<T: QueueSql>(
         "recipe": {"asset_id": input.asset_id},
         "now_ms": input.now_ms,
     }))?;
+    // The asset promotes only while its operation can still announce it. A
+    // repeated promotion re-announces it, which readers treat as a refresh.
     store.queue_transaction(vec![
-        (format!("UPDATE subtitle_translation_operations AS op SET view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
- WHERE op.view_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE {PROMOTABLE})"), body.clone()),
         (format!("UPDATE subtitle_translation_assets AS a SET promoted_sha256=json_extract($1,'$.sha256')
- WHERE EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {PROMOTABLE})"), body.clone()),
+ WHERE EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE op.view_revision<9223372036854775807 AND {PROMOTABLE})"), body.clone()),
+        (r#"UPDATE subtitle_translation_operations AS op SET view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
+ WHERE op.id=json_extract($1,'$.operation_id') AND op.asset_id=json_extract($1,'$.asset_id') AND op.view_revision<9223372036854775807
+ AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=op.asset_id AND a.operation_id=op.id AND a.retired_at_ms IS NULL
+  AND a.source_proof_kind='local' AND a.source_sha256=json_extract($1,'$.revision_key') AND a.promoted_sha256=json_extract($1,'$.sha256'))"#.into(), body.clone()),
         (super::subtitle_translation_tracks::store_inline(), body.clone()),
         (super::subtitle_translation_tracks::store_asset_reference(), body.clone()),
     ]).await?;
@@ -409,14 +426,24 @@ pub(super) async fn promote<T: QueueSql>(
         .map(|promoted| promoted.unwrap_or(false))
 }
 
-// An operation on a retired unpromoted provisional asset re-proves its source
-// in a new epoch, as for any retired asset.
-const SUSPEND_RETIRED_PROVISIONAL: &str = r#"UPDATE subtitle_translation_operations
+// An operation on a provisional asset this command retired re-proves its
+// source in a new epoch, as for any retired asset. Callers close the asset
+// subquery `a` with the scope of what they retired.
+macro_rules! suspend_retired_provisional {
+    ($scope:literal) => {
+        concat!(
+            r#"UPDATE subtitle_translation_operations
  SET asset_id=NULL,state=CASE WHEN stopped=1 THEN 'stopped' WHEN state='failed' THEN 'failed' ELSE 'suspended' END,
- operation_epoch=operation_epoch+1,view_revision=view_revision+1
- WHERE asset_id IN(SELECT id FROM subtitle_translation_assets WHERE retired_at_ms IS NOT NULL
-  AND source_proof_kind='local' AND promoted_sha256 IS NULL)
- AND view_revision<9223372036854775807 AND operation_epoch<9223372036854775806"#;
+ operation_epoch=operation_epoch+1,view_revision=view_revision+1,
+ updated_at_ms=max(updated_at_ms,(SELECT retired.retired_at_ms FROM subtitle_translation_assets retired WHERE retired.id=subtitle_translation_operations.asset_id))
+ WHERE view_revision<9223372036854775807 AND operation_epoch<9223372036854775806
+ AND asset_id IN(SELECT a.id FROM subtitle_translation_assets a WHERE a.retired_at_ms IS NOT NULL
+  AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.operation_id=subtitle_translation_operations.id "#,
+            $scope,
+            ")"
+        )
+    };
+}
 
 /// An imported cluster holds no source binding, so no imported provisional
 /// proof can be re-attested. Run after parity, like the legacy supersession.
@@ -425,7 +452,7 @@ pub(super) const RETIRE_IMPORTED_PROVISIONAL: &[&str] = &[
     r#"UPDATE subtitle_translation_assets SET retired_at_ms=last_read_at_ms,manifest_revision=manifest_revision+1
  WHERE retired_at_ms IS NULL AND source_proof_kind='local' AND promoted_sha256 IS NULL
  AND manifest_revision<9223372036854775807"#,
-    SUSPEND_RETIRED_PROVISIONAL,
+    suspend_retired_provisional!(""),
 ];
 
 /// Retire this node's unpromoted provisional assets that another boot
@@ -461,6 +488,9 @@ pub(super) async fn discard_provisional<T: QueueSql>(
  AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=a.operation_id
   AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id!=json_extract($1,'$.boot_id')
   AND b.source_proof_kind='local' AND b.source_sha256=a.source_sha256)"#.into(), body.clone()),
-        (format!("{SUSPEND_RETIRED_PROVISIONAL} AND json_extract($1,'$.now_ms')>=0"), body),
+        (suspend_retired_provisional!(r#"AND a.retired_at_ms=json_extract($1,'$.now_ms')
+  AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=a.operation_id
+  AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id!=json_extract($1,'$.boot_id')
+  AND b.source_proof_kind='local' AND b.source_sha256=a.source_sha256)"#).into(), body),
     ]).await
 }

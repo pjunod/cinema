@@ -99,6 +99,7 @@ async fn automatic_language_is_resolved_by_fenced_preparation_before_asset_publi
         source: job.supported_payload().expect("auto prepare"),
         source_sha256: "c".repeat(64),
         proof: SourceProofKind::Sha256,
+        content_sha256: None,
         local_identity: "held-model-and-source".into(),
         resolved_language: Some("en".into()),
         now_ms: 1200,
@@ -618,6 +619,7 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
             source: source.clone(),
             source_sha256: b,
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "held-B".into(),
             now_ms: 1200
@@ -630,6 +632,7 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
             source,
             source_sha256: a,
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "held-A".into(),
             now_ms: 1250
@@ -693,6 +696,7 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
             source: serde_json::from_value(job.payload).expect("payload"),
             source_sha256: "c".repeat(64),
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "fresh-held-A".into(),
             now_ms: 1700
@@ -923,6 +927,7 @@ async fn finish_demand_publishes_each_core_after_the_viewer_leaves() {
             token: preparation.token.expect("fenced producer"),
             source_sha256: recipe.source_sha256.clone(),
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "owned-source".into(),
             now_ms: 22_200,
@@ -1382,6 +1387,7 @@ async fn prepared_from(
             source,
             source_sha256: recipe.source_sha256.clone(),
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "verified-held-source".into(),
             now_ms: 1200
@@ -1798,6 +1804,7 @@ async fn expired_preparation_and_existing_asset_can_acquire_fresh_owned_preparat
             source: owned.supported_payload().expect("owned payload"),
             source_sha256: recipe.source_sha256.clone(),
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "new-boot-held-source".into(),
             now_ms: 1800,
@@ -2707,6 +2714,7 @@ async fn final_readable_core_completes_without_gaps_or_loser_downgrade_and_cache
             source: prep.supported_payload().expect("new preparation"),
             source_sha256: recipe.source_sha256.clone(),
             proof: SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "fresh owned source attestation".into(),
             now_ms: 2800
@@ -3882,6 +3890,7 @@ async fn bind_proof(
             source,
             source_sha256: key.into(),
             proof,
+            content_sha256: None,
             local_identity: identity.into(),
             resolved_language: None,
             now_ms: now,
@@ -4039,6 +4048,70 @@ async fn reprepare(
         boot,
     )
     .await
+}
+
+/// Stop a refused preparation and request the suspended operation again on
+/// `node`, as the next viewer request does, then claim its new preparation.
+async fn resume_on(
+    store: &SqliteStore,
+    operation_id: &str,
+    node: &str,
+    boot: &str,
+    now: i64,
+    refused: plurx_core::store::background_jobs::BackgroundJob,
+) -> plurx_core::store::background_jobs::BackgroundJob {
+    use plurx_core::store::background_jobs::{JobSettlement, SettleJob};
+    assert!(store
+        .settle_job(SettleJob {
+            token: refused.token.expect("refused preparation"),
+            settlement: JobSettlement::Stop {
+                error_code: "source_rebound".into(),
+            },
+            now_ms: now,
+        })
+        .await
+        .expect("stop the refused preparation"));
+    let receipt = store
+        .mutate_subtitle_translation(finish_start(0, node, now + 1))
+        .await
+        .expect("request again");
+    assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+    let operation = operation_row(store, operation_id, now + 2).await;
+    claim_as(
+        store,
+        operation["preparation_job_id"]
+            .as_str()
+            .expect("new preparation"),
+        JobKind::SubtitleTranslationPrepare,
+        now + 3,
+        node,
+        boot,
+    )
+    .await
+}
+
+/// Bind a local proof together with the complete digest this boot hashed.
+async fn bind_content(
+    store: &SqliteStore,
+    job: &plurx_core::store::background_jobs::BackgroundJob,
+    key: &str,
+    content: &str,
+    now: i64,
+) -> bool {
+    use plurx_core::store::subtitle_translation_publication::BindTranslationSource;
+    store
+        .bind_translation_source(BindTranslationSource {
+            token: job.token.clone().expect("preparation token"),
+            source: job.supported_payload().expect("typed preparation"),
+            source_sha256: key.into(),
+            proof: SourceProofKind::Local,
+            content_sha256: Some(content.into()),
+            local_identity: format!("{}-content", job.token.as_ref().expect("token").node_id),
+            resolved_language: None,
+            now_ms: now,
+        })
+        .await
+        .expect("fenced bind")
 }
 
 fn retired(conn: &rusqlite::Connection, asset_id: &str) -> bool {
@@ -4405,15 +4478,26 @@ async fn retarget_bind_replaces_dead_provisional_asset_but_cannot_join_promoted_
     let first = start_bound(&store, 0, "worker", OLD_BOOT, local, &"1".repeat(64), 1000).await;
     assert_eq!(shared_asset(&store, &first.asset_id, 1500).await, 0);
 
-    // The peer cannot vouch for the worker's provisional key: its own proof
-    // replaces the asset and the worker's binding.
+    // The peer cannot vouch for the worker's provisional key: its preparation
+    // retires the asset and the worker's binding, and suspends the operation
+    // into a new epoch so no range row of the dead asset carries over.
     let job = reprepare(&store, &first.operation_id, "peer", NEW_BOOT, 2000, None).await;
-    let (bound, second) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 2100).await;
-    assert!(bound);
+    let (bound, _) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 2100).await;
+    assert!(
+        !bound,
+        "the dead asset's operation re-proves in a new epoch"
+    );
     assert!(retired(&conn, &first.asset_id));
     let operation = operation_row(&store, &first.operation_id, 2200).await;
+    assert!(operation["asset_id"].is_null());
+    assert_eq!(operation["operation_epoch"], "2");
+    assert_eq!(operation["state"], "suspended");
+    let job = resume_on(&store, &first.operation_id, "peer", NEW_BOOT, 2300, job).await;
+    let (bound, second) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 2400).await;
+    assert!(bound, "the new epoch binds the peer's own proof");
+    assert_eq!(second.operation_epoch, 2);
+    let operation = operation_row(&store, &first.operation_id, 2450).await;
     assert_eq!(operation["asset_id"], second.asset_id.as_str());
-    assert_eq!(operation["operation_epoch"], "1");
     let old_bindings: i64 = conn
         .query_row(
             "SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_sha256=?1",
@@ -4459,6 +4543,42 @@ async fn retarget_bind_replaces_dead_provisional_asset_but_cannot_join_promoted_
     assert!(!retired(&conn, &second.asset_id));
     let operation = operation_row(&store, &first.operation_id, 4200).await;
     assert_eq!(operation["asset_id"], second.asset_id.as_str());
+
+    // After a restart the attesting node rejoins its promoted asset only by
+    // presenting the complete digest it promoted to.
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "worker",
+        DEFAULT_BOOT,
+        4300,
+        Some(job),
+    )
+    .await;
+    let bound = bind_content(&store, &job, &"2".repeat(64), &"8".repeat(64), 4400).await;
+    assert!(!bound, "a different content digest cannot join");
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "peer",
+        DEFAULT_BOOT,
+        4500,
+        Some(job),
+    )
+    .await;
+    let bound = bind_content(&store, &job, &"2".repeat(64), &"7".repeat(64), 4600).await;
+    assert!(bound, "the promoted digest rejoins the same asset");
+    assert!(!retired(&conn, &second.asset_id));
+    let operation = operation_row(&store, &first.operation_id, 4700).await;
+    assert_eq!(operation["asset_id"], second.asset_id.as_str());
+    let boot: String = conn
+        .query_row(
+            "SELECT boot_id FROM subtitle_translation_source_bindings WHERE operation_id=?1 AND node_id='peer' AND operation_epoch=2",
+            [&first.operation_id],
+            |row| row.get(0),
+        )
+        .expect("rejoined binding");
+    assert_eq!(boot, DEFAULT_BOOT);
 
     // A full-digest asset is never replaced by a provisional proof.
     let full = start_bound(

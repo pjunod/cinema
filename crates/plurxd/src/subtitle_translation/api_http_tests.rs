@@ -312,6 +312,7 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
             source,
             source_sha256: f.sha256.clone(),
             proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            content_sha256: None,
             resolved_language: None,
             local_identity: "synthetic-claimed-source-publication".into(),
             now_ms: crate::state::clock_ms()
