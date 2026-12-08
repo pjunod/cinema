@@ -753,14 +753,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    // At 2 fps, four frames are a two-second GOP. The fixture can go
-    // through rolling copy if the other voter built the fragment index.
-    write_av_fixture_sized(
-        &fixture,
-        30,
-        "96x64",
-        &["libx264", "-preset", "ultrafast", "-g", "4"],
-    );
+    write_av_fixture(&fixture);
 
     // Keep the whole set reserved at once so it contains no duplicates. The
     // proxy takes ownership of its listener; each daemon's three reservations
@@ -930,12 +923,56 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let file_id = wait_for_file_id(&client, &mut node_a, &a_base, &token, item_id).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
 
-    // Activity needs a live HLS copy delivery. Both indexed VOD and rolling
-    // copy publish that method, so wait only for the file on the serving node.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
-    // The joined voter has applied the file row, but its short-lived serving
-    // fence may still be refreshing after quorum startup.
+    // The test needs direct and HLS copy deliveries at the same time. Prepare
+    // the index on the serving voter so rolling copy cannot consume the CPU
+    // capacity used by the real-daemon fixture for serving the two deliveries.
+    let analysis = client
+        .post(format!("{b_base}/api/v1/files/{file_id}/analysis"))
+        .bearer_auth(&token)
+        .json(&json!({"force": true, "components": ["fragment_index"]}))
+        .send()
+        .await
+        .expect("request node B index preparation");
+    assert_eq!(analysis.status(), StatusCode::ACCEPTED);
+    let analysis = analysis
+        .json::<Value>()
+        .await
+        .expect("analysis request JSON");
+    let request_id = analysis["request_id"]
+        .as_str()
+        .expect("analysis request ID");
+    let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
+    let analysis_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        node_b.assert_running("waiting for the requested index on node B");
+        let job = client
+            .get(&analysis_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("read node B index preparation")
+            .error_for_status()
+            .expect("node B index preparation exists")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        assert_eq!(job["target_node_id"], remote_node, "analysis target: {job}");
+        if job["preparation"]["local_available"] == true {
+            break;
+        }
+        assert!(
+            Instant::now() < analysis_deadline
+                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            "node B did not publish the requested index: {job}\n{}",
+            node_b.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The joined voter may still be refreshing its short-lived serving fence
+    // after quorum startup.
     // That explicit refusal is correct product behavior, so wait for the
     // prerequisite instead of making scheduler timing decide this transport
     // test. Any other response still fails immediately.
@@ -956,6 +993,8 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             .await
             .unwrap_or_else(|error| format!("<cannot read response body: {error}>"));
         if hls_status.is_success() {
+            let hls = serde_json::from_str::<Value>(&hls_body).expect("HLS start JSON");
+            assert_eq!(hls["vod"], true, "node B must serve indexed VOD: {hls}");
             break;
         }
         let waiting_for_authority = hls_status == StatusCode::SERVICE_UNAVAILABLE
