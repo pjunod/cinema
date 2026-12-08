@@ -1766,11 +1766,14 @@ impl TranscodeManager {
             })
     }
 
-    /// A queued maintenance turn on the heavy lane, for tests of the lane's
-    /// FIFO order. It waits behind the holder and any earlier waiter, and is
-    /// still refused when foreground work holds the pool once its turn
-    /// comes. Dropping the future leaves the queue.
-    #[cfg(test)]
+    /// A queued maintenance turn on the heavy lane. It waits in the lane's
+    /// FIFO queue behind the holder (a Dolby Vision title scan) and any
+    /// earlier waiter, and is still refused when foreground work holds the
+    /// pool once its turn comes. Workers that only try-acquire never get
+    /// ahead of a waiter. The shared-start qualifier takes one per title
+    /// (`http::shared_start_qualifier`), so a qualification run
+    /// yields to playback instead of competing with it. Dropping the future
+    /// leaves the queue.
     pub(crate) async fn admit_fragment_queued(&self) -> Option<FragmentAdmission> {
         let heavy = self.queued_maintenance_turn().await?;
         self.admit_source_work_with_heavy(self.software_budget().await.max(1), heavy)
