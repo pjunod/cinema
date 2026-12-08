@@ -201,6 +201,34 @@ fn digest(value: &str) -> bool {
 fn bad() -> StoreError {
     StoreError::Task("invalid translation read".into())
 }
+/// [`TranslationQuery::Promotable`]: the unpromoted provisional assets this
+/// node and boot bind in the current epoch that a promotion would accept now
+/// (the same guards as the promotion's own statement), demanded first.
+///
+/// The plan drives from this node and boot's bindings: `CROSS JOIN` keeps
+/// SQLite's join order, so it scans only `subtitle_translation_source_bindings`
+/// (one row per operation epoch and node, so bounded by this node's working
+/// operations), then looks up each operation, asset and file by primary key
+/// and each demand through `subtitle_translation_demand_expiry`. No asset
+/// table scan, and no index beyond the existing schema.
+#[doc(hidden)]
+pub fn promotable_sql() -> String {
+    let demanded = r#"EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id
+ AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms'))"#;
+    format!(
+        r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
+ FROM subtitle_translation_source_bindings b
+ CROSS JOIN subtitle_translation_operations op ON op.id=b.operation_id AND op.operation_epoch=b.operation_epoch
+ CROSS JOIN subtitle_translation_assets a ON a.id=op.asset_id AND a.operation_id=op.id AND a.source_sha256=b.source_sha256
+ CROSS JOIN files f ON f.id=a.file_id
+ WHERE b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id') AND b.source_proof_kind='local'
+ AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.retired_at_ms IS NULL
+ AND op.stopped=0 AND op.state NOT IN ('failed','stopped') AND op.view_revision<9223372036854775807
+ AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id'))
+ ORDER BY {demanded} DESC,a.id LIMIT 128"#
+    )
+}
 pub(super) async fn read<T: QueueSql>(
     store: &T,
     input: TranslationRead,
@@ -464,17 +492,7 @@ pub(super) async fn read<T: QueueSql>(
             }
             body["node_id"] = node_id.into();
             body["boot_id"] = boot_id.into();
-            let demanded = r#"EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id
- AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms'))"#;
-            format!(
-                r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
- FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id AND op.asset_id=a.id
- JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256
- WHERE a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.retired_at_ms IS NULL
- AND op.stopped=0 AND op.state NOT IN ('failed','stopped')
- AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id') AND b.source_proof_kind='local'
- ORDER BY {demanded} DESC,a.id LIMIT 128"#
-            )
+            promotable_sql()
         }
         TranslationQuery::WorkerOperations { node_id, after } => {
             if input.user_id != 0
