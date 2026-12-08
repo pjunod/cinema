@@ -5,6 +5,7 @@ mod installer;
 mod manager;
 pub(crate) mod profile;
 pub(crate) use manager::{reconcile_after_demand, worker_pass};
+mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
@@ -16,7 +17,7 @@ use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::JobKind,
-        subtitle_translation::TranslationProfile,
+        subtitle_translation::{SourceProofKind, TranslationProfile},
         subtitle_translation_read::{TranslationQuery, TranslationRead},
     },
 };
@@ -29,6 +30,7 @@ use tokio::sync::{Notify, RwLock};
 pub(crate) struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
     paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
+    promotions: std::sync::Mutex<promotion::Promotions>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub(crate) wake: Notify,
     operation_cursor: RwLock<Option<String>>,
@@ -45,6 +47,7 @@ impl Runtime {
         Self {
             sources: RwLock::new(VecDeque::new()),
             paused: std::sync::Mutex::new(VecDeque::new()),
+            promotions: std::sync::Mutex::new(promotion::Promotions::default()),
             reads: read_attestation::ReadAttestations::new(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
@@ -479,6 +482,11 @@ pub(crate) async fn source_worker(state: &AppState, file: &MediaFile) -> Result<
     })?;
     Ok(state.node_id.clone())
 }
+fn hex_digest(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
 pub(crate) async fn authorize_asset_source(
     state: &AppState,
     asset_id: &str,
@@ -521,15 +529,33 @@ pub(crate) async fn authorize_asset_source(
     }
     // Same authenticated local-catalog scope as /files/{id}/direct. Source
     // references and remote-library credentials never enter this local route.
+    let key =
+        hex_digest(&asset["content_revision"]).ok_or(ApiError::NotFound("translation asset"))?;
+    let proof = serde_json::from_value::<SourceProofKind>(asset["source_proof_kind"].clone())
+        .map_err(|_| ApiError::NotFound("translation asset"))?;
+    // The complete digest: the key of a full-digest asset, or the promoted
+    // digest of a provisional one (absent until promotion).
+    let content = match proof {
+        SourceProofKind::Sha256 => Some(key),
+        SourceProofKind::Local => hex_digest(&asset["content_sha256"]),
+    };
     if let Some(source) = state.subtitle_models.translation.cached(&file).await {
-        if asset["content_revision"].as_str() == Some(source.sha256()) {
+        if source.vouches(proof, key)
+            || content.is_some_and(|content| source.content_sha256() == Some(content))
+        {
             return Ok(());
         }
     }
-    let content = asset["content_revision"]
-        .as_str()
-        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or(ApiError::NotFound("translation asset"))?;
+    // An unpromoted provisional asset holds only for the node and boot that
+    // attested it. Nothing else can vouch for it, and a read attestation has
+    // no digest to compare, so it never starts one.
+    let Some(content) = content else {
+        return Err(ApiError::typed(
+            axum::http::StatusCode::CONFLICT,
+            "source_unverified",
+            "The source is not verified on this server",
+        ));
+    };
     state
         .subtitle_models
         .translation

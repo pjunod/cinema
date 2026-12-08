@@ -344,7 +344,9 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         .fence()
         .bind_translation_source(
             f.prepare_payload.clone(),
-            source.sha256().into(),
+            source.content_sha256().expect("complete digest").into(),
+            plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            None,
             crate::subtitle_models::artifacts::identity_key(source.identity()),
             None,
         )
@@ -356,7 +358,7 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         operation_id: f.operation.clone(),
         operation_epoch: 1,
         source: f.revision.clone(),
-        source_sha256: source.sha256().into(),
+        source_sha256: source.content_sha256().expect("complete digest").into(),
         source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
         profile: f.profile.clone(),
         audio_index: 0,
@@ -558,7 +560,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
     let mut f = fixture(false).await;
     let source = verified(&f).await;
     assert_eq!(
-        source.sha256(),
+        source.content_sha256().expect("complete digest"),
         hex::encode(Sha256::digest(
             std::fs::read(&f.file.path).expect("source bytes")
         ))
@@ -718,7 +720,10 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
     let mut expected = Sha256::new();
     expected.update(b"parked prefix");
     expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
-    assert_eq!(resumed.sha256(), hex::encode(expected.finalize()));
+    assert_eq!(
+        resumed.content_sha256().expect("complete digest"),
+        hex::encode(expected.finalize())
+    );
     assert!(translation.resume_verification(&f.revision).is_none());
 
     // A hash parked at the end of the source (its recheck was interrupted)
@@ -742,7 +747,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
     )
     .await
     .expect("finished hash resumes");
-    assert_eq!(finished.sha256(), digest);
+    assert_eq!(finished.content_sha256().expect("complete digest"), digest);
     assert!(translation.resume_verification(&f.revision).is_none());
 
     // A concurrent attempt's shorter prefix never displaces a longer one.
@@ -925,7 +930,10 @@ async fn translate_range_uses_real_source_clock_and_decoder_then_removes_private
         .expect("typed cue publication contract");
     assert_eq!(draft.cues[0].text, "Synthetic recognized speech");
     assert_eq!((draft.start_ms, draft.end_ms), (0, 1000));
-    assert_eq!(draft.provenance.source_sha256, source.sha256());
+    assert_eq!(
+        draft.provenance.source_sha256,
+        source.content_sha256().expect("complete digest")
+    );
     assert_no_attempts(&f);
     drop(admission);
     f.finish().await;

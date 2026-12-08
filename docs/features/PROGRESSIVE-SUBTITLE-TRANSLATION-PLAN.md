@@ -236,13 +236,41 @@ refuse that source. Do not substitute a few matching samples and call them a
 content digest. A local cache-copy path alone proves neither provenance nor
 cross-node byte identity.
 
-This baseline may cost a full source read before first translation. P0 must
-measure cold large-file fingerprint latency and I/O under foreground playback,
-not hide it behind warm receipts. If it violates the approved useful startup
-budget, P1 must qualify a trustworthy precomputed fingerprint or verified
-content-addressed transfer/range protocol before broad support. Until then,
-show **Checking source** or restrict supported topology/source profiles;
-do not silently weaken equivalence to make startup numbers look better.
+That baseline cost a full source read before the first cue: minutes on a
+large file under playback. Live translation now uses a two-tier proof
+(decision A-1957DDFF) that keeps the equivalence rule above intact:
+
+1. **Provisional (node-local) proof.** A new operation's preparation holds the
+   source and binds it in milliseconds under a revision key
+   `K = sha256(canonical{"kind":"plurx-local-source-v1", node_id, boot_id,
+   held identity (dev, inode, size, ctime), SourceRevision})`. It reads no
+   content. The asset is keyed by `K` with `source_proof_kind = local`, so it
+   can never name the same asset as a content digest, and cues publish at once.
+   `K` proves nothing beyond the attesting node and boot: segments and leased
+   reads of an unpromoted local asset are served only while this process holds
+   the same-key attestation, and any other reader gets `409 source_unverified`
+   without starting a read attestation. Shared captions and stored tracks skip
+   it.
+2. **Promotion.** The worker then hashes the same held object completely in
+   the background: one hash per node, on the read-attestation source arbiter
+   (exact slot lease, source custody, the shared hash I/O lane). Playback
+   pressure parks its prefix and a later pass resumes it. Before recording the
+   digest it rechecks that the path still names the attested object; a
+   replaced object retires the asset instead. Promotion records the complete
+   digest beside `K`: the asset keeps its identity, so clients' stable
+   `content_revision` and every accepted segment's provenance stay valid, and
+   a complete promoted asset becomes an ordinary stored track. The hash stops
+   when its operation fails, stops, moves to a new epoch or loses this boot's
+   binding, and on shutdown.
+
+Each boot's first worker pass, and its periodic maintenance, retires this
+node's unpromoted local assets that an earlier boot attested and suspends
+their operations into a new epoch; a later request re-proves the source. Read
+leases do not protect them. A preparation for an operation whose asset already
+holds a complete digest (a full-digest asset, or a local asset an earlier boot
+promoted) keeps the full hash before binding; for a promoted asset it binds
+under the asset's own `K` with the digest it hashed, which must equal the
+promoted digest. A cluster import retires unpromoted local assets.
 Core/lead own the identity protocol and engine owns held-source enforcement.
 Test equal scanner metadata with different bytes on two nodes (refuse), same
 bytes/different inodes (allow after verification), replacement during hashing,

@@ -11,7 +11,7 @@ use plurx_core::{
             SettleJob,
         },
         subtitle_translation::{
-            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, TranslationCue,
+            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, SourceProofKind, TranslationCue,
         },
         subtitle_translation_publication::{BindTranslationSource, PublishTranslationSegment},
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
@@ -263,6 +263,11 @@ async fn claim(f: &Fixture, id: &str, kind: JobKind) -> BackgroundJob {
     }
 }
 async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
+    bound_with(f, language, SourceProofKind::Sha256, &f.sha256).await
+}
+/// Bind a fresh operation under `proof`: the complete digest, or a
+/// provisional revision key `key` attested by this node and boot.
+async fn bound_with(f: &Fixture, language: &str, proof: SourceProofKind, key: &str) -> RangeRecipe {
     let (_, receipt) = seed_operation(f, language).await;
     let job = claim(
         f,
@@ -295,8 +300,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
             source_size,
             source_mtime,
         },
-        source_sha256: f.sha256.clone(),
-        source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+        source_sha256: key.into(),
+        source_proof: proof,
         profile,
         audio_index,
         spoken_language,
@@ -310,8 +315,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
         .bind_translation_source(BindTranslationSource {
             token: job.token.expect("job token"),
             source,
-            source_sha256: f.sha256.clone(),
-            proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            source_sha256: key.into(),
+            proof,
             content_sha256: None,
             resolved_language: None,
             local_identity: "synthetic-claimed-source-publication".into(),
