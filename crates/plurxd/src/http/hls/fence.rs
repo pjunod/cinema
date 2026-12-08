@@ -194,15 +194,24 @@ pub(crate) async fn hold_for_outage_resolution(state: &AppState) {
 /// its failed row under a new incarnation, or joins the first incarnation
 /// until that row's settlement lands, so the claim keeps one owner; an
 /// unkeyed create claims under its new incarnation, exactly as a client's
-/// own re-post would. The wait is bounded by the grace and by the create's
-/// own work deadline, which after the first attempt's claim is that claim's
-/// owner window; an outage that expires, or a second refusal, is the
-/// create's answer as before. One re-admission per request, never a loop.
+/// own re-post would.
+///
+/// Before it waits, the create forgets everything the refused attempt set
+/// for itself ([`crate::media_pool::begin_create_readmission`]): that
+/// attempt's claim is settled, so the create is again the viewer's request,
+/// cancelled with it and bounded by its allowance, and the next attempt
+/// plans, re-plans after a stale view, and spends advisory time as a fresh
+/// arrival would. The wait is bounded by the grace and by that allowance. An
+/// outage that is still out when either runs out, or a second refusal, is the
+/// create's answer as before; authority that is already back, however the
+/// outage ended, makes the next admission valid. One re-admission per
+/// request, never a loop.
 ///
 /// Only refusals that name the cluster changing under the start qualify (a
 /// codeless 503, `media_owner_transition`, `serving_fenced`), and only when
-/// authority was lost after the attempt was admitted: an ordinary refusal is
-/// answered unchanged.
+/// authority was lost after the attempt began (observed here, just before
+/// the attempt's own admission, so a flap between the two costs at most this
+/// one extra attempt): an ordinary refusal is answered unchanged.
 pub(crate) async fn readmit_create_once_after_outage<T, F, Fut>(
     authority: &crate::serving_fence::ServingAuthority,
     transcode: &crate::transcode::TranscodeManager,
@@ -235,6 +244,7 @@ where
     if !names_cluster_change || !lost_since_admission {
         return Err(refusal);
     }
+    crate::media_pool::begin_create_readmission();
     if !wait_out_create_outage(authority, transcode).await {
         return Err(refusal);
     }

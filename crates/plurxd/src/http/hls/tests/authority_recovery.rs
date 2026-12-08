@@ -799,3 +799,99 @@ async fn a_create_arriving_inside_an_outage_waits_for_it_before_its_attempt() {
     assert_eq!(started.elapsed(), Duration::from_millis(300));
     assert!(authority.state().ready);
 }
+
+/// The re-admitted attempt starts as a fresh arrival: the refused attempt's
+/// claim ownership is gone, so its stages run to the viewer's allowance, not
+/// the settled claim's window.
+#[tokio::test(start_paused = true)]
+async fn a_readmitted_create_does_not_inherit_the_refused_attempts_claim() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let authority = fence.authority();
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let viewer_deadline = budget.deadline;
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let fence_ref = &fence;
+    let attempts_ref = &attempts;
+    let answer = budget
+        .scope(super::fence::readmit_create_once_after_outage(
+            &authority,
+            &manager,
+            || async move {
+                if attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // The lab3 shape: refused after the claim.
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    assert!(crate::media_pool::create_owner_deadline().is_some());
+                    fence_ref.validation_set_ready(false).await;
+                    fence_ref.validation_set_ready(true).await;
+                    settle().await;
+                    return Err(lost_authority_refusal());
+                }
+                assert_eq!(
+                    crate::media_pool::create_owner_deadline(),
+                    None,
+                    "the settled claim's window does not carry over"
+                );
+                assert!(
+                    crate::media_pool::create_stage_deadline(Duration::from_secs(60))
+                        < viewer_deadline,
+                    "the attempt runs on the viewer's allowance until its own claim"
+                );
+                Ok(())
+            },
+        ))
+        .await;
+    answer.expect("the re-admitted create answers");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A viewer that goes away while its create waits out the outage cancels it:
+/// the refused attempt's claim is settled, so nothing owns the create past
+/// the request, and no second attempt starts for nobody.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_leaving_during_the_outage_wait_cancels_the_readmission() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = {
+        let (authority, fence, attempts) = (fence.authority(), fence.clone(), attempts.clone());
+        let manager = std::sync::Arc::clone(&manager);
+        budget.scope(async move {
+            super::fence::readmit_create_once_after_outage(&authority, &manager, move || {
+                let (fence, attempts) = (fence.clone(), attempts.clone());
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    // Lost, and still out when the attempt refuses.
+                    fence.validation_set_ready(false).await;
+                    Err::<(), _>(lost_authority_refusal())
+                }
+            })
+            .await
+        })
+    };
+    let create = crate::media_pool::OwnedCreate::spawn(&budget, task);
+    while attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        settle().await;
+    }
+    settle().await;
+    assert_eq!(
+        budget.owner_deadline(),
+        None,
+        "waiting for the outage, the create is the viewer's request again"
+    );
+    drop(create);
+    settle().await;
+    fence.validation_set_ready(true).await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second attempt starts for a viewer that has gone"
+    );
+}
