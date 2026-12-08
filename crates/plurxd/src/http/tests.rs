@@ -9382,11 +9382,6 @@ async fn a_draining_group_declines_new_work_while_its_queue_is_claimed() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     let file = state
         .store
         .get_file(seeded.file)
