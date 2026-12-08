@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod net;
 pub mod playback;
 pub mod pms;
+pub mod subtitles;
 pub mod token;
 pub mod tv;
 

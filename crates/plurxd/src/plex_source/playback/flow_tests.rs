@@ -77,6 +77,71 @@ struct Pms {
     viewed: Arc<std::sync::atomic::AtomicBool>,
     /// Tokens whose read of movie 1 answers only after this long (T4d).
     slow_items: Arc<Mutex<Vec<(String, Duration)>>>,
+    /// Movie 1's video is SDR (its HDR10 colour fields stripped), so a
+    /// client's caps can cover it for direct play (T3b-3a).
+    sdr: Arc<std::sync::atomic::AtomicBool>,
+    /// A direct-play ask is answered with direct play of movie 1's part;
+    /// otherwise Plex answers it with a transcode (1001).
+    direct_play: Arc<std::sync::atomic::AtomicBool>,
+    /// The part's bytes answer with this total length in `Content-Range`
+    /// instead of their own: a file that changed under the decision.
+    part_total: Arc<Mutex<Option<u64>>>,
+}
+
+/// Movie 1's part as the capture lists it (T3b-3a).
+pub(super) const PART_KEY: &str = "/library/parts/1/1796338873/file.mkv";
+pub(super) const PART_SIZE: u64 = 140_944_212;
+
+/// The part's byte at `offset`: a pattern a range answer is checked by.
+pub(super) fn part_byte(offset: u64) -> u8 {
+    (offset % 251) as u8
+}
+
+/// Plex's direct-play decision (T0 capture of movie 2) rewritten to name
+/// movie 1's media and part.
+fn direct_play_decision() -> Response {
+    let mut body: Value =
+        serde_json::from_str(&fixture("pms-playback/decision-direct-play.json")).expect("decision");
+    let media = &mut body["MediaContainer"]["Metadata"][0]["Media"][0];
+    media["id"] = json!("1");
+    media["container"] = json!("mkv");
+    media["videoCodec"] = json!("hevc");
+    media["audioCodec"] = json!("eac3");
+    let part = &mut media["Part"][0];
+    part["id"] = json!("1");
+    part["key"] = json!(PART_KEY);
+    part["size"] = json!(PART_SIZE);
+    part["Stream"][0]["codec"] = json!("hevc");
+    part["Stream"][1]["codec"] = json!("eac3");
+    body["MediaContainer"]["Metadata"][0]["ratingKey"] = json!("1");
+    ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
+/// A closed `Range: bytes=a-b` of the part, as Plex answers one.
+fn part_range(h: &HeaderMap, total: Option<u64>) -> Response {
+    let Some((start, end)) = h
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .filter(|(a, b)| a <= b && *b < PART_SIZE)
+    else {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    };
+    let body: Vec<u8> = (start..=end).map(part_byte).collect();
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [
+            ("content-type", "video/x-matroska".to_owned()),
+            (
+                "content-range",
+                format!("bytes {start}-{end}/{}", total.unwrap_or(PART_SIZE)),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// A path prefix, a token, and the status that request is answered with.
@@ -194,6 +259,32 @@ fn viewed_body(viewer: bool) -> Response {
     ([("content-type", "application/json")], body.to_string()).into_response()
 }
 
+/// A catalogue answer with movie 1's video made SDR: no HDR transfer,
+/// no wide primaries, no depth above 8 bits named.
+fn sdr_body(name: &str) -> Response {
+    let mut body: Value = serde_json::from_str(&fixture(name)).expect("metadata");
+    for item in body["MediaContainer"]["Metadata"]
+        .as_array_mut()
+        .expect("items")
+    {
+        if item["ratingKey"] != json!("1") {
+            continue;
+        }
+        for stream in item["Media"][0]["Part"][0]["Stream"]
+            .as_array_mut()
+            .expect("streams")
+        {
+            if let Some(stream) = stream.as_object_mut() {
+                stream.remove("colorTrc");
+                stream.remove("colorPrimaries");
+                stream.remove("colorSpace");
+                stream.remove("bitDepth");
+            }
+        }
+    }
+    ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
 async fn serve() -> (String, Pms) {
     let pms = Pms::default();
     let app = axum::Router::new()
@@ -240,7 +331,9 @@ async fn serve() -> (String, Pms) {
                  uri: Uri,
                  h: HeaderMap| async move {
                     let viewer = viewer_token(&h);
+                    let sdr = p.sdr.load(std::sync::atomic::Ordering::SeqCst);
                     answer(&p, &uri, &h, || match keys.as_str() {
+                        "1,2" if sdr => sdr_body("pms/metadata-batch.json"),
                         "1,2" if viewer => json_body("pms/t4c-metadata-batch-Bs.json"),
                         "1,2" => json_body("pms/metadata-batch.json"),
                         "2" => json_body("pms/metadata-movie-2.json"),
@@ -270,8 +363,11 @@ async fn serve() -> (String, Pms) {
                     tokio::time::sleep(delay).await;
                 }
                 let viewed = p.viewed.load(std::sync::atomic::Ordering::SeqCst);
+                let sdr = p.sdr.load(std::sync::atomic::Ordering::SeqCst);
                 answer(&p, &uri, &h, || {
-                    if hidden {
+                    if sdr && !hidden && !viewer {
+                        sdr_body("pms/metadata-movie-1.json")
+                    } else if hidden {
                         html_not_found()
                     } else if viewed {
                         viewed_body(viewer)
@@ -321,7 +417,12 @@ async fn serve() -> (String, Pms) {
                 let gate = Arc::clone(&p.decision_gate);
                 let _open = gate.lock().await;
                 let remote = h.get("x-forwarded-for").is_some_and(|v| v == REMOTE);
+                let direct = uri.query().is_some_and(|q| q.contains("directPlay=1"))
+                    && p.direct_play.load(std::sync::atomic::Ordering::SeqCst);
                 answer(&p, &uri, &h, || {
+                    if direct && !remote {
+                        return direct_play_decision();
+                    }
                     json_body(if remote {
                         "pms-playback/decision-remote-refused.json"
                     } else {
@@ -359,6 +460,19 @@ async fn serve() -> (String, Pms) {
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
                 answer(&p, &uri, &h, || {
                     ([("content-type", "video/mp2t")], vec![0x47_u8; 188 * 4]).into_response()
+                })
+            }),
+        )
+        .route(
+            "/library/parts/{id}/{stamp}/{file}",
+            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                let total = *p.part_total.lock().expect("part total");
+                let path = uri.path().to_owned();
+                answer(&p, &uri, &h, || {
+                    if path != PART_KEY {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    part_range(&h, total)
                 })
             }),
         )
@@ -525,6 +639,11 @@ impl Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(false).await
+}
+
+/// A harness whose movie 1 is SDR from the first catalogue read on.
+async fn harness_with(sdr: bool) -> Harness {
     let receiver = receiver().await;
     let state = &receiver.state;
     state
@@ -597,6 +716,7 @@ async fn harness() -> Harness {
         .expect("record")
         .expect("present");
     let (base, pms) = serve().await;
+    pms.sdr.store(sdr, std::sync::atomic::Ordering::SeqCst);
     state.sharing.plex.pin_selection(
         import,
         ServerTarget {
@@ -1192,6 +1312,9 @@ mod accounts;
 /// T5: failure reasons and the rejected import token.
 mod failures;
 
+/// T3b-3a: direct play proxied from Plex's part bytes.
+mod direct;
+
 /// Gap 3: the pre-session decision for a Plex file, through the public
 /// router, then the Start it describes.
 mod decision {
@@ -1426,7 +1549,10 @@ mod forwarding {
         .expect("route")
     }
 
-    fn hop(route: &MediaSessionRoute, operation: PlexForwardOperation) -> PlexForwardEnvelope {
+    pub(super) fn hop(
+        route: &MediaSessionRoute,
+        operation: PlexForwardOperation,
+    ) -> PlexForwardEnvelope {
         PlexForwardEnvelope::to_owner(
             route,
             viewer(),
@@ -1436,7 +1562,10 @@ mod forwarding {
         .expect("a valid hop")
     }
 
-    async fn owner(h: &Harness, wire: PlexForwardEnvelope) -> Option<(StatusCode, Vec<u8>)> {
+    pub(super) async fn owner(
+        h: &Harness,
+        wire: PlexForwardEnvelope,
+    ) -> Option<(StatusCode, Vec<u8>)> {
         let response = answer_plex(h.state(), wire, Instant::now() + Duration::from_secs(5))
             .await
             .ok()?;
@@ -2109,7 +2238,7 @@ mod successors {
             .plex_sessions
             .get(session)
             .expect("registered");
-        serde_json::to_value(&held.served().expect("published").start).expect("answer")
+        serde_json::to_value(&held.hls().expect("published").start).expect("answer")
     }
 
     #[tokio::test]
@@ -2774,7 +2903,7 @@ mod progress {
             .get(session)
             .expect("registered");
         let start = held
-            .served()
+            .hls()
             .expect("served")
             .index
             .segment_start_ms(40)

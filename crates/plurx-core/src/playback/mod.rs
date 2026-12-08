@@ -305,7 +305,7 @@ impl DeviceProfile {
     /// this module's header rules out, and a black screen rather than a
     /// transcode. A client that reported one ceiling per codec is unaffected:
     /// its minimum is its ceiling.
-    fn codec_height_ceiling(&self, codec: &str, video_profile: Option<&str>) -> Option<i64> {
+    pub fn codec_height_ceiling(&self, codec: &str, video_profile: Option<&str>) -> Option<i64> {
         let codec = codec.to_ascii_lowercase();
         let by_profile = video_profile.and_then(|profile| {
             let normalized: String = profile

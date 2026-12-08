@@ -137,28 +137,65 @@ async fn sessions(State(f): State<Fake>, uri: Uri, h: HeaderMap) -> Response {
     json(fixture("transcode-sessions.json"))
 }
 
-async fn part(State(f): State<Fake>, uri: Uri, h: HeaderMap) -> Response {
+async fn part(
+    State(f): State<Fake>,
+    Path((id, _, _)): Path<(String, String, String)>,
+    uri: Uri,
+    h: HeaderMap,
+) -> Response {
     f.record(&uri, &h);
     if remote(&h) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let body: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-    match h.get("range").and_then(|v| v.to_str().ok()) {
-        Some("bytes=0-1023") => (
+    let closed = h
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+        .filter(|(a, b)| a <= b && *b < body.len());
+    // Misbehaving parts: 3 names another range, 4 redirects, 5 ignores
+    // the range, 6 ends short.
+    match (id.as_str(), closed) {
+        ("3", Some((a, b))) => {
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [("content-range", format!("bytes {a}-{b}/9999"))],
+                body[a..=b].to_vec(),
+            )
+                .into_response()
+        }
+        ("4", _) => {
+            return (StatusCode::FOUND, [("location", "http://elsewhere/")]).into_response()
+        }
+        ("5", _) => return body.into_response(),
+        ("6", Some((a, b))) => {
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [("content-range", format!("bytes {a}-{b}/4096"))],
+                body[a..b].to_vec(),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
+    match (h.get("range").and_then(|v| v.to_str().ok()), closed) {
+        (Some(_), Some((a, b))) => (
             StatusCode::PARTIAL_CONTENT,
             [
-                ("content-range", "bytes 0-1023/4096"),
-                ("content-type", "video/x-matroska"),
+                ("content-range", format!("bytes {a}-{b}/4096")),
+                ("content-type", "video/x-matroska".to_owned()),
             ],
-            body[..1024].to_vec(),
+            body[a..=b].to_vec(),
         )
             .into_response(),
-        Some(_) => (
+        (Some(_), None) => (
             StatusCode::RANGE_NOT_SATISFIABLE,
             [("content-range", "bytes */4096")],
         )
             .into_response(),
-        None => ([("content-type", "video/x-matroska")], body).into_response(),
+        (None, _) => ([("content-type", "video/x-matroska")], body).into_response(),
     }
 }
 
@@ -520,4 +557,139 @@ async fn a_rejected_token_and_a_refused_request_stay_distinct() {
             .expect_err("status refused");
         assert!(expected(&status), "{status:?}");
     }
+}
+
+#[tokio::test]
+async fn a_direct_play_decision_names_the_part_plex_chose() {
+    let (base, _) = serve().await;
+    let pms = client(&base);
+    let wire = SessionWire::new(SESSION, None).expect("wire");
+    let mut p = params();
+    p.direct_play = Some(DirectPlayProfile {
+        container: "mkv".into(),
+        video_codecs: vec!["h264".into()],
+        audio_codecs: vec!["aac".into()],
+    });
+    let DecisionOutcome::Accepted(decision) =
+        pms.decision(&token(), &wire, &p).await.expect("decision")
+    else {
+        panic!("direct play accepted");
+    };
+    assert_eq!(decision.delivery, Delivery::DirectPlay);
+    // Written as strings in the decision, read as the ids they are.
+    assert_eq!((decision.media_id, decision.part_id), (Some(2), Some(2)));
+    assert_eq!(
+        decision.part_key.as_deref(),
+        Some("/library/parts/2/1796338723/file.mkv")
+    );
+    assert_eq!(decision.part_size, Some(236_523_074));
+    // A transcode decision names its part too.
+    let DecisionOutcome::Accepted(hls) = pms
+        .decision(&token(), &wire, &params())
+        .await
+        .expect("decision")
+    else {
+        panic!("transcode accepted");
+    };
+    assert_ne!(hls.delivery, Delivery::DirectPlay);
+}
+
+#[tokio::test]
+async fn part_reads_carry_the_session_and_the_viewer_never_the_token_in_the_url() {
+    let (base, fake) = serve().await;
+    let pms = client(&base);
+    let wire = SessionWire::new(SESSION, Some(viewer())).expect("wire");
+    let key = "/library/parts/2/1796338723/file.mkv";
+    let mut body = pms
+        .part_range(&token(), &wire, key, 10, 1033, 4096)
+        .await
+        .expect("closed range");
+    assert_eq!(body.status(), 206);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("chunk") {
+        bytes.extend_from_slice(&chunk);
+    }
+    let expected: Vec<u8> = (0u8..=255).cycle().skip(10).take(1024).collect();
+    assert_eq!(bytes, expected);
+    let _ = pms
+        .part(&token(), &wire, key, Some("bytes=0-1023"), false)
+        .await
+        .expect("relayed range");
+    for (uri, headers) in fake.seen.lock().expect("lock").iter() {
+        assert!(
+            uri.contains(&format!("X-Plex-Session-Identifier={SESSION}")),
+            "{uri}"
+        );
+        assert!(!uri.contains("server-token"), "{uri}");
+        assert_eq!(
+            headers.get("x-plex-token").map(|v| v.as_bytes()),
+            Some(&b"server-token"[..])
+        );
+        assert_eq!(
+            headers.get("x-forwarded-for").map(|v| v.as_bytes()),
+            Some(viewer().to_string().as_bytes())
+        );
+    }
+    let ranges: Vec<_> = fake
+        .seen
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(_, h)| h.get("range").cloned())
+        .collect();
+    assert_eq!(
+        ranges[0].as_ref().map(|v| v.as_bytes()),
+        Some(&b"bytes=10-1033"[..])
+    );
+}
+
+#[tokio::test]
+async fn a_part_range_is_exactly_the_range_asked_or_an_error() {
+    let (base, _) = serve().await;
+    let pms = client(&base);
+    let wire = SessionWire::new(SESSION, None).expect("wire");
+    let part = |id: u32| format!("/library/parts/{id}/1796338723/file.mkv");
+    // Bounds are checked before Plex is asked.
+    for (start, end, length) in [
+        (5, 4, 4096),
+        (0, 4096, 4096),
+        (0, plurx_plex::playback::MAX_PART_RANGE_BYTES, u64::MAX),
+    ] {
+        assert!(matches!(
+            pms.part_range(&token(), &wire, &part(2), start, end, length)
+                .await,
+            Err(PmsError::Protocol(_))
+        ));
+    }
+    // Another range, a redirect, the whole file and a short body are each
+    // an error, never bytes.
+    let err = pms
+        .part_range(&token(), &wire, &part(3), 0, 99, 4096)
+        .await
+        .expect_err("another length");
+    assert!(matches!(err, PmsError::Protocol(_)), "{err:?}");
+    let err = pms
+        .part_range(&token(), &wire, &part(4), 0, 99, 4096)
+        .await
+        .expect_err("redirect");
+    assert!(matches!(err, PmsError::Status(302)), "{err:?}");
+    let err = pms
+        .part_range(&token(), &wire, &part(5), 0, 99, 4096)
+        .await
+        .expect_err("whole file");
+    assert!(matches!(err, PmsError::Status(200)), "{err:?}");
+    // A short body announced by its length is refused at its head (one
+    // that announces none fails at its end: the unit test in `playback`).
+    let err = pms
+        .part_range(&token(), &wire, &part(6), 0, 99, 4096)
+        .await
+        .expect_err("short");
+    assert!(matches!(err, PmsError::Protocol(_)), "{err:?}");
+    // A remote viewer's part is refused with Plex's entitlement answer.
+    let remote = SessionWire::new(SESSION, Some(PUBLIC.parse().expect("addr"))).expect("wire");
+    let err = pms
+        .part_range(&token(), &remote, &part(2), 0, 99, 4096)
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, PmsError::Forbidden), "{err:?}");
 }

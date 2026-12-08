@@ -368,7 +368,10 @@ fn is_test_path(rel: &str) -> bool {
         .next()
         .unwrap_or_default()
         .trim_end_matches(".rs");
-    rel.split('/').any(|part| part == "tests")
+    // A `*_tests` directory holds the submodules of a `*_tests.rs` test
+    // module (for example `plex_source/playback/flow_tests/`).
+    rel.split('/')
+        .any(|part| part == "tests" || part.ends_with("_tests"))
         || stem == "tests"
         || stem.ends_with("_tests")
         || stem.ends_with("_test")

@@ -144,13 +144,7 @@ impl ReceiverForwardOperation {
             Self::Control { canonical_body } => valid_control_body(canonical_body),
             Self::Direct {
                 demand, viewer_id, ..
-            } => {
-                *viewer_id > 0
-                    && demand.range.len() <= 2
-                    && demand.range.iter().all(|v| {
-                        v.len() <= 1024 && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-                    })
-            }
+            } => *viewer_id > 0 && valid_demand(demand),
         }
     }
     fn budget(&self) -> Duration {
@@ -999,10 +993,41 @@ async fn receive_custody(
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PlexForwardOperation {
-    Resource { relative: String },
+    Resource {
+        relative: String,
+    },
     Status,
-    Control { canonical_body: String },
+    Control {
+        canonical_body: String,
+    },
     End,
+    /// A direct play's byte request (T3b-3a): the owner re-checks the
+    /// locator's file against its session's recipe.
+    Direct {
+        demand: crate::http::sharing_direct_wire::DirectByteRequest,
+        reference: PlexDirectReference,
+    },
+}
+/// The file a direct byte request's locator named, carried over the hop.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlexDirectReference(ReceiverDirectReference);
+impl PlexDirectReference {
+    pub(crate) fn from_reference(
+        reference: &plurx_core::sharing_file_locators::FileLocatorReference,
+    ) -> Self {
+        Self(ReceiverDirectReference::from_reference(reference))
+    }
+    fn reference(&self) -> plurx_core::sharing_file_locators::FileLocatorReference {
+        self.0.reference()
+    }
+}
+fn valid_demand(demand: &crate::http::sharing_direct_wire::DirectByteRequest) -> bool {
+    demand.range.len() <= 2
+        && demand
+            .range
+            .iter()
+            .all(|v| v.len() <= 1024 && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
 }
 impl PlexForwardOperation {
     fn valid(&self) -> bool {
@@ -1010,6 +1035,7 @@ impl PlexForwardOperation {
             Self::Resource { relative } => valid_relative(relative),
             Self::Status | Self::End => true,
             Self::Control { canonical_body } => valid_control_body(canonical_body),
+            Self::Direct { demand, .. } => valid_demand(demand),
         }
     }
     fn budget(&self) -> Duration {
@@ -1020,7 +1046,7 @@ impl PlexForwardOperation {
         }
     }
     fn media(&self) -> bool {
-        matches!(self, Self::Resource { .. })
+        matches!(self, Self::Resource { .. } | Self::Direct { .. })
     }
 }
 
@@ -1271,7 +1297,27 @@ pub(crate) async fn answer_plex(
     if wire.owner_node_id != state.node_id {
         return Err(unavailable());
     }
+    let to = crate::plex_source::media::ForwardedTo {
+        session_id: wire.session_id,
+        incarnation: wire.incarnation_id,
+        owner_epoch: wire.owner_epoch,
+    };
     let (suffix, method, bytes) = match wire.operation {
+        PlexForwardOperation::Direct { demand, reference } => {
+            return tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                crate::plex_source::direct::serve_forwarded(
+                    state,
+                    to,
+                    wire.viewer,
+                    &reference.reference(),
+                    demand,
+                ),
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable);
+        }
         PlexForwardOperation::Resource { relative } => {
             (relative, axum::http::Method::GET, Vec::new())
         }
@@ -1291,17 +1337,7 @@ pub(crate) async fn answer_plex(
     let bare_suffix = suffix.split('?').next().unwrap_or(&suffix);
     tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
-        crate::plex_source::media::serve_forwarded(
-            state,
-            crate::plex_source::media::ForwardedTo {
-                session_id: wire.session_id,
-                incarnation: wire.incarnation_id,
-                owner_epoch: wire.owner_epoch,
-            },
-            wire.viewer,
-            bare_suffix,
-            request,
-        ),
+        crate::plex_source::media::serve_forwarded(state, to, wire.viewer, bare_suffix, request),
     )
     .await
     .map_err(|_| unavailable())?

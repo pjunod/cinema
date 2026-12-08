@@ -465,7 +465,7 @@ impl PlexSession {
                         .action_id
                         .get_or_insert_with(|| Uuid::new_v4().to_string())
                         .clone();
-                    match successor.served() {
+                    match successor.hls() {
                         Some(served) => {
                             response.action = ControlAction::Prepare {
                                 enhancement: None,

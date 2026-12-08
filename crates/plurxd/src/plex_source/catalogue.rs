@@ -126,7 +126,7 @@ fn codec(plex: &str) -> String {
     .to_owned()
 }
 
-fn dynamic_range(video: Option<&Stream>) -> (Option<String>, Option<String>) {
+pub(super) fn dynamic_range(video: Option<&Stream>) -> (Option<String>, Option<String>) {
     let Some(v) = video else {
         return (None, None);
     };

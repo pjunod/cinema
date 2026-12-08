@@ -36,8 +36,12 @@ const PLEX_SWITCH: &str = "EXISTS(SELECT 1 FROM settings WHERE key='plex_source_
 /// A Cinema import cannot mint or keep a Plex authority.
 const PLEX_KIND: &str =
     "EXISTS(SELECT 1 FROM sharing_plex_imports pi WHERE pi.import_id=json_extract($3,'$.import_id'))";
-/// Unsettled Plex sessions per import, counted across the cluster.
+/// Unsettled Plex transcodes per import, counted across the cluster.
 const PLEX_SESSION_BUDGET: i64 = 2;
+/// Unsettled Plex direct-play proxies per import, counted apart from the
+/// transcodes: a direct read costs the server no transcode (playback §5.1,
+/// T3b-3a).
+const PLEX_DIRECT_BUDGET: i64 = 4;
 /// The import's ceiling while a make-before-break successor prepares its
 /// replacement beside the predecessor it names (playback §5.1, A-17288344).
 const PLEX_SUCCESSOR_CEILING: i64 = 3;
@@ -64,19 +68,24 @@ fn exact_row(r: &str) -> String {
     format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.playing_account_uuid IS json_extract({r},'$.playing_account_uuid') AND (p.playing_user_id IS NULL OR p.playing_account_uuid IS NOT NULL) AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.predecessor IS json_extract({r},'$.predecessor') AND p.state='starting' AND p.end_settled IS NULL")
 }
 
-/// The import's transcode budget (playback §5.1). Parameters: $2 user,
-/// $3 scope, $6 incarnation, $9 row JSON.
+/// The import's budget (playback §5.1). Parameters: $2 user, $3 scope,
+/// $6 incarnation, $9 row JSON.
 ///
-/// An ordinary Start is admitted while fewer than 2 other rows of the import
-/// are unsettled. A successor names its predecessor P: P must be the same
-/// import's, user's and player's live session playing as the same account
-/// (T4b: a successor keeps its predecessor's), and no other unsettled row
-/// may name P. It is admitted while fewer than 2 rows other than P are
-/// unsettled and the import stays at or below 3 with it, so two players
-/// switching at once can never reach 4.
+/// Transcodes and direct-play proxies are counted apart, each against its
+/// own kind's unsettled rows (a row's delivery never changes: publication
+/// requires the delivery it was proposed with). A direct Start is admitted
+/// while fewer than 4 other direct rows of the import are unsettled, and is
+/// never a successor (successors are HLS only, §5.2). An ordinary transcode
+/// Start is admitted while fewer than 2 other transcode rows are unsettled.
+/// A successor names its predecessor P: P must be the same import's,
+/// user's and player's live session playing as the same account (T4b: a
+/// successor keeps its predecessor's), and no other unsettled row may name
+/// P. It is admitted while fewer than 2 transcode rows other than P are
+/// unsettled and the import's transcodes stay at or below 3 with it, so two
+/// players switching at once can never reach 4.
 fn plex_budget() -> String {
-    let unsettled = "SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6";
-    format!("CASE WHEN json_extract($9,'$.predecessor') IS NULL THEN ({unsettled})<{PLEX_SESSION_BUDGET} ELSE json_extract($9,'$.predecessor')<>$6 AND EXISTS(SELECT 1 FROM sharing_plex_sessions q JOIN media_sessions s ON s.incarnation_id=q.incarnation_id WHERE q.incarnation_id=json_extract($9,'$.predecessor') AND q.import_id=json_extract($3,'$.import_id') AND q.player_key=json_extract($9,'$.player_key') AND q.playing_account=json_extract($9,'$.playing_account') AND q.playing_account_uuid IS json_extract($9,'$.playing_account_uuid') AND q.state='active' AND s.user_id=$2 AND s.state='active') AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions q WHERE q.predecessor=json_extract($9,'$.predecessor') AND q.state<>'ended' AND q.incarnation_id<>$6) AND ({unsettled} AND p.incarnation_id<>json_extract($9,'$.predecessor'))<{PLEX_SESSION_BUDGET} AND ({unsettled})<{PLEX_SUCCESSOR_CEILING} END")
+    let unsettled = "SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6 AND p.delivery=json_extract($9,'$.delivery')";
+    format!("CASE WHEN json_extract($9,'$.delivery')='direct' THEN json_extract($9,'$.predecessor') IS NULL AND ({unsettled})<{PLEX_DIRECT_BUDGET} WHEN json_extract($9,'$.delivery')<>'transcode' THEN 0 WHEN json_extract($9,'$.predecessor') IS NULL THEN ({unsettled})<{PLEX_SESSION_BUDGET} ELSE json_extract($9,'$.predecessor')<>$6 AND EXISTS(SELECT 1 FROM sharing_plex_sessions q JOIN media_sessions s ON s.incarnation_id=q.incarnation_id WHERE q.incarnation_id=json_extract($9,'$.predecessor') AND q.import_id=json_extract($3,'$.import_id') AND q.player_key=json_extract($9,'$.player_key') AND q.playing_account=json_extract($9,'$.playing_account') AND q.playing_account_uuid IS json_extract($9,'$.playing_account_uuid') AND q.state='active' AND s.user_id=$2 AND s.state='active') AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions q WHERE q.predecessor=json_extract($9,'$.predecessor') AND q.state<>'ended' AND q.incarnation_id<>$6) AND ({unsettled} AND p.incarnation_id<>json_extract($9,'$.predecessor'))<{PLEX_SESSION_BUDGET} AND ({unsettled})<{PLEX_SUCCESSOR_CEILING} END")
 }
 
 /// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
@@ -98,8 +107,10 @@ fn playing_link(user: &str, uuid: &str) -> String {
 /// $3 user, $4 recipe, $5 session.
 const ROUTE: &str = "EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$1 AND s.user_id=$3 AND s.recipe_json=$4 AND s.session_id=$5 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM media_playback_pointers p WHERE p.user_id=$3 AND p.current_incarnation_id=s.incarnation_id))";
 
-/// Route, request and Plex row before the Start answer is published.
-const PLEX_UNPUBLISHED: &str = "s.publication_ready_at_ms=9223372036854775807 AND s.response_json='{}' AND r.state='starting' AND r.response_json IS NULL AND p.state='starting'";
+/// Route, request and Plex row before the Start answer is published. The
+/// answer publishes the delivery the row was proposed with ($10), so a row
+/// never moves between the transcode and the direct budgets.
+const PLEX_UNPUBLISHED: &str = "s.publication_ready_at_ms=9223372036854775807 AND s.response_json='{}' AND r.state='starting' AND r.response_json IS NULL AND p.state='starting' AND p.delivery=$10";
 /// The same three after publication of response $13 with delivery $10.
 const PLEX_PUBLISHED: &str = "s.publication_ready_at_ms=0 AND s.response_json=$13 AND r.state='resolved' AND r.response_json=$13 AND p.state='active' AND p.delivery=$10";
 
@@ -1296,6 +1307,109 @@ mod tests {
         assert!(!start("a4", 'a', Some(session(&a2))).await.1);
     }
 
+    /// Direct-play proxies are budgeted apart from transcodes (playback
+    /// §5.1, T3b-3a): fewer than 4 other unsettled direct rows, never as a
+    /// successor, and neither kind's rows count against the other.
+    #[tokio::test]
+    async fn direct_play_proxies_have_their_own_budget() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let start = |playback: String, delivery: PlexDelivery, predecessor: Option<Uuid>| {
+            let f = &f;
+            async move {
+                let authority = f
+                    .store
+                    .prepare_plex_session_authority(intent(f))
+                    .await
+                    .expect("prepare")
+                    .expect("authorized");
+                let activation = activation(f, &authority, &playback).await;
+                let mut row = row();
+                row.proposal = delivery;
+                row.predecessor = predecessor;
+                let admitted = f
+                    .store
+                    .activate_plex_media_session(&authority, &activation, &row, None)
+                    .await
+                    .expect("activation")
+                    .is_some();
+                (authority, admitted)
+            }
+        };
+        let mut transcodes = Vec::new();
+        for n in 0..2 {
+            let (authority, admitted) = start(format!("t{n}"), PlexDelivery::Transcode, None).await;
+            assert!(admitted, "transcode {n}");
+            transcodes.push(authority);
+        }
+        assert!(!start("t2".into(), PlexDelivery::Transcode, None).await.1);
+        let mut direct = Vec::new();
+        for n in 0..4 {
+            let (authority, admitted) = start(format!("d{n}"), PlexDelivery::Direct, None).await;
+            assert!(admitted, "direct {n} beside two transcodes");
+            direct.push(authority);
+        }
+        assert!(!start("d4".into(), PlexDelivery::Direct, None).await.1);
+        // A direct Start is never a successor.
+        let session = |a: &PlexSessionWriteAuthority| a.intent.recipe.plex_session;
+        assert!(
+            !start(
+                "d-successor".into(),
+                PlexDelivery::Direct,
+                Some(session(&direct[0]))
+            )
+            .await
+            .1
+        );
+        // A settled direct row frees a direct slot, not a transcode one.
+        assert_eq!(
+            f.store
+                .retire_plex_session(&owner(&direct[0], 1), "deleted", None)
+                .await
+                .expect("retire"),
+            PlexSessionWrite::Written
+        );
+        assert_eq!(
+            f.store
+                .settle_plex_session(
+                    session(&direct[0]),
+                    PlexEndSettled::Absent,
+                    super::super::sharing::wall_clock_ms().expect("clock"),
+                    None
+                )
+                .await
+                .expect("settle"),
+            PlexSessionWrite::Written
+        );
+        assert!(!start("t3".into(), PlexDelivery::Transcode, None).await.1);
+        assert!(start("d5".into(), PlexDelivery::Direct, None).await.1);
+        // A direct row publishes as direct only.
+        let current = f
+            .store
+            .prepare_plex_session_authority(direct[1].intent.clone())
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        for (delivery, written) in [
+            (PlexDelivery::Transcode, PlexSessionWrite::Refused),
+            (PlexDelivery::Direct, PlexSessionWrite::Written),
+        ] {
+            assert_eq!(
+                f.store
+                    .activate_plex_session(
+                        &current,
+                        &owner(&current, 1),
+                        delivery,
+                        r#"{"session":"direct"}"#,
+                        None
+                    )
+                    .await
+                    .expect("publish"),
+                written
+            );
+        }
+    }
+
     /// T4b: a session that plays under a user's own link activates and
     /// renews only while that link is still the account it chose. An
     /// unlink, a re-link to another Plex account, or a legacy row that
@@ -1528,7 +1642,7 @@ mod tests {
             .activate_plex_session(
                 &current,
                 &owner(&current, 1),
-                PlexDelivery::Direct,
+                PlexDelivery::Transcode,
                 "{}x",
                 None
             )
@@ -1547,7 +1661,7 @@ mod tests {
                     .activate_plex_session(
                         &current,
                         &owner(&current, 1),
-                        PlexDelivery::Direct,
+                        PlexDelivery::Transcode,
                         answer,
                         None
                     )
@@ -1562,7 +1676,7 @@ mod tests {
         let snapshot: serde_json::Value = serde_json::from_str(&snapshots[0][0]).expect("snapshot");
         assert_eq!(
             snapshot.as_array().expect("array")[..6],
-            serde_json::json!([0, answer, "resolved", answer, "active", "direct"])
+            serde_json::json!([0, answer, "resolved", answer, "active", "transcode"])
                 .as_array()
                 .expect("expected")[..]
         );
@@ -1574,9 +1688,11 @@ mod tests {
             }
             other => panic!("expected the published answer, got {other:?}"),
         }
+        // Another answer, or another delivery than the row was proposed
+        // with (a row never moves between budgets), refuses.
         for (delivery, response) in [
-            (PlexDelivery::Transcode, answer),
-            (PlexDelivery::Direct, r#"{"session":"other"}"#),
+            (PlexDelivery::Direct, answer),
+            (PlexDelivery::Transcode, r#"{"session":"other"}"#),
         ] {
             assert_eq!(
                 f.store
@@ -1591,7 +1707,7 @@ mod tests {
                 .activate_plex_session(
                     &current,
                     &owner(&current, 2),
-                    PlexDelivery::Direct,
+                    PlexDelivery::Transcode,
                     answer,
                     None
                 )
@@ -2004,7 +2120,7 @@ mod goldens {
         );
         assert_eq!(
             digest(&super::plex_activation_predicate("1")),
-            "ead89feca958b5a032ac310902db1261ad6625f215f9a27fbf37a35730e21010",
+            "0e0484d6ec630fbedbb2024761e1c76aa20f9c1e367e9867fce8fa461ca28388",
             "Plex activation guard changed; review it, then pin the new digest"
         );
         assert_eq!(
@@ -2013,7 +2129,7 @@ mod goldens {
                 super::PLEX_UNPUBLISHED,
                 super::PLEX_PUBLISHED
             ))),
-            "377939cfd692f0018301e496b812b56e99d9cd530c3c0131ce2bdbcf3d7aacb4",
+            "e23f54cccb926997f0d26ec818ce05fff33eae08ae44a9f92aec0e4e8bbd09f5",
             "Plex publication guard changed; review it, then pin the new digest"
         );
         assert_eq!(
