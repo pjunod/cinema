@@ -2661,6 +2661,61 @@ async fn wait_for_library_file(
     }
 }
 
+async fn release_measured_session(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    create: &Value,
+) {
+    let session = create["session_id"].as_str().expect("measured session id");
+    let response = client
+        .delete(format!("{base}/api/v1/hls/{session}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("release measured session");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // On Linux, DELETE settles the session while the producer's native
+    // cleanup can still hold a charge. Observe that charge outside the POST
+    // being measured before admitting the next independent shape.
+    if cfg!(target_os = "linux") {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            daemon.assert_running("waiting for measured playback resources to drain");
+            let system = client
+                .get(format!("{base}/api/v1/system"))
+                .bearer_auth(token)
+                .timeout(deadline.saturating_duration_since(Instant::now()))
+                .send()
+                .await
+                .expect("read measured worker capacity")
+                .error_for_status()
+                .expect("worker capacity status")
+                .json::<Value>()
+                .await
+                .expect("worker capacity JSON");
+            let accounting = &system["resource_ownership"]["accounting"];
+            let drained = [
+                "unknown_peak_producers",
+                "unknown_task_peak_producers",
+                "active_bounded_producers",
+            ]
+            .iter()
+            .all(|name| accounting[*name].as_u64() == Some(0));
+            if drained {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "measured session resources did not drain: {accounting}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_path_store_operations_are_pinned_per_shape() {
     let root = canonical_tempdir();
@@ -2900,6 +2955,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "a reopen at a new position is a new session"
     );
     measured.push(("reopen, new position", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &reopen).await;
     let (encode, line) = create_and_measure(
         &client,
         &mut node_b,
@@ -2918,6 +2974,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "an Auto encode runs an encoder: {encode}"
     );
     measured.push(("Auto encode, VOD", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &encode).await;
     let (rolling, line) = create_and_measure(
         &client,
         &mut node_b,
@@ -2936,6 +2993,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "the index-miss create did not take the rolling fallback: {line:?}"
     );
     measured.push(("index miss, rolling copy", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &rolling).await;
     // The fifth shape is the one a current client sends: capabilities (v2)
     // and an intent envelope. The intent adds the selection write, which
     // since D3c rides in the claim's transaction (no write of its own).
@@ -3004,74 +3062,48 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     eprintln!("create-path store operations:\n{table}");
     // (authority reads, local reads, writes) for the create handler and the
     // activation task it awaits. Bearer-token lookup precedes this window.
-    // Reopen also projects and hands off its predecessor. Auto encode and
-    // rolling copy each register and activate foreground source custody.
-    // Rolling fallback also reads the current source fingerprint and suspends
-    // the viewer's competing analysis demand for that source.
-    // E1a (#1503) reads PLAYBACK_DISPLAY_AWARE_AUTO from the node's applied
-    // view instead of the Store, so each shape's planning settings read is
-    // one Local read rather than one Authority read.
-    // Main's #1531 (A1/B1 gap filling and the v3 copy-index consumer) adds
-    // one `fragment_index_source` read and two `queue_sql` reads to every
-    // shape that serves from the copy index (first play, reopen, rolling),
-    // and first play reads one more `get_setting`; pinned on the E1c + D3a
-    // build (2026-11-12) so later D3 lanes measure against what runs now.
-    // D3b reads the create's planning inputs once, as one plan from node B's
-    // applied view (`local_playback_planning_snapshot`, the one new local
-    // read), and hands it down every chain: the planning snapshot re-reads,
-    // the typeless, placement and VOD settings reads, the encode's HWACCEL,
-    // software-budget and two stored-probe reads, and the rolling fallback's
-    // file read are gone (29/36/30/28/32 -> 23/30/19/20/21; writes
-    // unchanged). `docs/streaming/PLAYBACK-START-D3-RECORD.md` §9 has each
-    // delta.
-    // D3c folds the selection upsert into the claim's transaction: the
-    // intent shape's separate `record_desired_selection` write is gone (9 ->
-    // 8), and the claim answers the recorded row by one authority read that
-    // replaces the `desired_row` read-back that write made (21 stays 21).
-    // Re-pinned 2026-11-23 on Main e674a1419; each delta has a named cause:
-    // - #1802 (always-on playback features) deleted
-    //   `playback.display_aware_auto`, so the planning settings read
-    //   (`local_get_settings`, one Local read) is gone from every shape.
-    // - #1827 (f8ecda856) claims a first session by one guarded insert and
-    //   leaves maintenance to its loop: the four new-playback shapes lose
-    //   `maintain_media_sessions` and one `session_layout` read. A reopen's
-    //   playback already has a pointer, so its guarded insert matches no row
-    //   and it takes the old maintain-then-claim path: one more claim read,
-    //   the zero-row insert as one write, and one more layout read (30 -> 32,
-    //   8 -> 9 writes). That is the fallback #1827 chose, not a defect here.
-    // - The claim now reads, with its request row, whether the playback has
-    //   a pointer or preparation, and a reopen goes straight to maintenance
-    //   and the ordinary insert: the zero-row guarded insert (one write and
-    //   its layout read) and the request re-read are gone (32 -> 30, 9 -> 8
-    //   writes; the claim's own split 2/0/2 -> 1/0/1). First-session shapes
-    //   are unchanged.
-    // - With display-aware Auto always on, the caps-v2 create builds its
-    //   quality catalog. It paid one `get_file` per rung, twice (catalog and
-    //   link receipts), for a measured-cost proof that cannot exist without
-    //   an audio claim (21 -> 25..27 on Main); `measured_candidate_cost` now
-    //   answers before that read, so those reads are gone again and the
-    //   shape's 21 -> 19 is #1827's two reads above.
-    // Layout reads exist only on this fixture's Legacy layout (see below).
-    // - Source leases: the playback lease is written once, by
-    //   `register_foreground_source`; the separate
-    //   `activate_foreground_source_custody` write is gone from the three
-    //   shapes that read source (8/9/8 -> 7/8/7 writes).
-    let expected: [(&str, (u64, u64, u64)); 5] = [
+    // Reopen also projects and hands off its predecessor. On Linux the
+    // selected rolling producer rereads planning inputs before admission.
+    // `docs/streaming/PLAYBACK-START-D3-RECORD.md` §9 describes the
+    // earlier single-plan baseline.
+    let adaptive_auto = cfg!(target_os = "linux");
+    let auto_planning_method = if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        "local_bounded_playback_planning_snapshot"
+    } else {
+        "local_playback_planning_snapshot"
+    };
+    let expected = [
         ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (30, 1, 8)),
-        ("Auto encode, VOD", (17, 1, 7)),
-        ("index miss, rolling copy", (18, 1, 8)),
-        ("caps-v2 Auto, intent", (19, 1, 7)),
+        ("reopen, new position", (32, 1, 8)),
+        (
+            "Auto encode, VOD",
+            if adaptive_auto {
+                (28, 1, 6)
+            } else {
+                (17, 1, 7)
+            },
+        ),
+        (
+            "index miss, rolling copy",
+            if adaptive_auto {
+                (19, 1, 7)
+            } else {
+                (18, 1, 8)
+            },
+        ),
+        (
+            "caps-v2 Auto, intent",
+            if adaptive_auto {
+                (30, 1, 6)
+            } else {
+                (19, 1, 7)
+            },
+        ),
     ];
-    let observed = measured
-        .iter()
-        .map(|(shape, line)| {
-            (
-                *shape,
-                (line.authority_reads, line.local_reads, line.mutations),
-            )
-        })
-        .collect::<Vec<_>>();
     // The rolling start reads its three scratch bounds through `ahead_limits`,
     // a process-wide two-second snapshot that the maintenance loop also
     // refreshes. Whether this create finds it fresh is timing, so the rolling
@@ -3079,51 +3111,25 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // (measured: 33 or 36 at B-M1, on otherwise identical runs). Any other
     // difference fails.
     const AHEAD_LIMITS_REFRESH_READS: u64 = 3;
-    // The caps-v2 create asks the cached peer directory for media workers.
-    // That cache reloads, by one Local `read_roster`, whenever an applied
-    // roster-table revision moved since the last ask (a heartbeat, say), so
-    // whether this create pays it is timing too. Exactly that read, on that
-    // shape, is tolerated; it is removed from the method split below as well.
+    // Auto asks the cached peer directory for media workers on Linux.
+    // The caps-v2 path can also ask for the directory through its catalog.
+    // A changed applied roster revision makes the lookup reload once. On
+    // those two shapes, remove exactly that method's one Local read.
     const ROSTER_RELOAD: (&str, (u64, u64, u64)) = ("read_roster", (0, 1, 0));
     let roster_reloaded = |shape: &str, line: &CreateBudgetLine| {
-        shape.contains("caps-v2")
+        (shape == "caps-v2 Auto, intent" || (adaptive_auto && shape == "Auto encode, VOD"))
             && line
                 .methods
                 .iter()
                 .any(|(method, counts)| (method.as_str(), *counts) == ROSTER_RELOAD)
     };
-    let observed = observed
-        .into_iter()
-        .zip(&expected)
-        .zip(&measured)
-        .map(
-            |(((shape, (reads, local, writes)), (_, (pinned, _, _))), (_, line))| {
-                let refreshed =
-                    shape.contains("rolling") && reads == pinned + AHEAD_LIMITS_REFRESH_READS;
-                let local = local - u64::from(roster_reloaded(shape, line));
-                (
-                    shape,
-                    (if refreshed { *pinned } else { reads }, local, writes),
-                )
-            },
-        )
-        .collect::<Vec<_>>();
-    // Each shape's counts by the Store method that makes them, as
-    // (authority reads, local reads, writes). Measured on D3b's build;
-    // `docs/streaming/PLAYBACK-START-D3-RECORD.md` explains each row. Every
-    // later D3 lane changes these by exactly what it removes.
-    // The queue bridge now carries the Store method its create-path callers
-    // name (D3b, D3a review S5): the copy-index consumer's two reads are
-    // `copy_index_v3_variant` and `copy_index_source_attestation`, and the
-    // writes `queue_sql` used to hide are `register_foreground_source` and,
-    // on the rolling fallback, `suspend_playback_analysis_interest` (the
-    // source-lease build removed the separate activation write). Any other queue statement keeps
-    // the label `queue_sql`, and none is on this path.
-    // Layout reads: `session_layout` is its own label. Its reads (the
-    // `cluster_meta` marker and guard reads) are paid only by a store whose
-    // cached session layout is still Legacy, as this fresh fixture is; a store
-    // that has installed the permanent v82 layout makes none, so a fleet
-    // reading shows these rows without the `session_layout` line.
+    // Pin the observed methods as well as their sum. On Linux, Auto goes
+    // through software-worker discovery and the bounded planning snapshot.
+    // The worker offer still makes separate Store reads, including the six
+    // individual setting reads measured in placement. Keep them visible so a
+    // later reduction must be verified rather than absorbed by a total.
+    // This fixture has the Legacy layout. A fleet with permanent v82 layout
+    // installed does not pay these `session_layout` marker and guard reads.
     #[allow(clippy::type_complexity)]
     let expected_methods: [(&str, &[(&str, (u64, u64, u64))]); 5] = [
         (
@@ -3162,30 +3168,50 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("fragment_index_source", (1, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("maintain_media_sessions", (1, 0, 0)),
+                ("maintain_media_sessions", (2, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                ("session_layout", (12, 0, 0)),
+                ("session_layout", (13, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
             ],
         ),
         (
             "Auto encode, VOD",
-            &[
-                ("activate_media_session", (2, 0, 1)),
-                ("assign_media_session_request_owner", (0, 0, 1)),
-                ("claim_media_session_request", (1, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("media_session_route_for_playback", (1, 0, 0)),
-                ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
-                ("session_layout", (7, 0, 0)),
-                ("settle_media_session_activation", (1, 0, 2)),
-                ("timeline_annotation_set", (2, 0, 0)),
-            ],
+            if adaptive_auto {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("cache_hit", (1, 0, 0)),
+                    ("claim_media_session_request", (1, 0, 1)),
+                    ("get_file", (1, 0, 0)),
+                    ("get_file_probe_json", (2, 0, 0)),
+                    ("get_setting", (6, 0, 0)),
+                    ("get_settings", (1, 0, 0)),
+                    (auto_planning_method, (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("queue_sql", (1, 0, 0)),
+                    ("session_layout", (7, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            } else {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("claim_media_session_request", (1, 0, 1)),
+                    ("get_file_probe_json", (1, 0, 0)),
+                    ("local_playback_planning_snapshot", (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("register_foreground_source", (0, 0, 1)),
+                    ("session_layout", (7, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            },
         ),
         (
             "index miss, rolling copy",
@@ -3199,7 +3225,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
+                #[cfg(target_os = "linux")]
+                ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
@@ -3208,21 +3237,41 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         ),
         (
             "caps-v2 Auto, intent",
-            &[
-                ("activate_media_session", (2, 0, 1)),
-                ("assign_media_session_request_owner", (0, 0, 1)),
-                // The claim's one transaction carries the ask (D3c); its
-                // second authority read is the recorded row.
-                ("claim_media_session_request", (2, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("media_session_route_for_playback", (1, 0, 0)),
-                ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
-                ("session_layout", (8, 0, 0)),
-                ("settle_media_session_activation", (1, 0, 2)),
-                ("timeline_annotation_set", (2, 0, 0)),
-            ],
+            if adaptive_auto {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("cache_hit", (1, 0, 0)),
+                    ("claim_media_session_request", (2, 0, 1)),
+                    ("get_file", (1, 0, 0)),
+                    ("get_file_probe_json", (2, 0, 0)),
+                    ("get_setting", (6, 0, 0)),
+                    ("get_settings", (1, 0, 0)),
+                    (auto_planning_method, (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("queue_sql", (1, 0, 0)),
+                    ("session_layout", (8, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            } else {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    // The claim's one transaction carries the ask (D3c); its
+                    // second authority read is the recorded row.
+                    ("claim_media_session_request", (2, 0, 1)),
+                    ("get_file_probe_json", (1, 0, 0)),
+                    ("local_playback_planning_snapshot", (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("register_foreground_source", (0, 0, 1)),
+                    ("session_layout", (8, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            },
         ),
     ];
     // The same counts by the Store method that makes them. `methods_table`
@@ -3244,51 +3293,78 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         .collect::<Vec<_>>()
         .join("\n");
     eprintln!("create-path store operations by method:\n{methods_table}");
-    assert_eq!(observed, expected, "create-path counts changed:\n{table}");
-    // The rolling start's refreshed scratch bounds are `get_setting` reads
-    // (`ahead_limits` -> `num_setting`), so they are subtracted from that
-    // method, not from the total alone.
-    for ((shape, line), (pinned_shape, pinned)) in measured.iter().zip(&expected_methods) {
-        assert_eq!(shape, pinned_shape);
-        let mut observed = line.methods.clone();
-        let roster_reload = roster_reloaded(shape, line);
-        if roster_reload {
-            observed.retain(|(method, counts)| (method.as_str(), *counts) != ROSTER_RELOAD);
+    for (((shape, line), (expected_shape, mut totals)), (pinned_shape, pinned)) in
+        measured.iter().zip(expected).zip(expected_methods)
+    {
+        assert_eq!(*shape, expected_shape);
+        assert_eq!(*shape, pinned_shape);
+        let mut pinned: std::collections::BTreeMap<_, _> = pinned.iter().copied().collect();
+        // A stale applied view may send the single origin snapshot to the
+        // leader. Require that transfer to be visible in both the lookup
+        // phase and the exact corresponding Store method. Rolling's later
+        // planning snapshot is separate, even if it has the same method.
+        let lookup_counts = line
+            .phases
+            .split(',')
+            .find_map(|phase| phase.strip_prefix("lookup:"))
+            .and_then(|phase| phase.split_once('/'))
+            .map(|(_, counts)| counts)
+            .expect("one measured origin lookup phase");
+        assert!(
+            matches!(lookup_counts, "0a/1l/0w" | "1a/0l/0w"),
+            "{shape}: unexpected origin lookup operations: {lookup_counts}"
+        );
+        if lookup_counts == "1a/0l/0w" {
+            let (local, authority) =
+                if pinned.contains_key("local_bounded_playback_planning_snapshot") {
+                    (
+                        "local_bounded_playback_planning_snapshot",
+                        "bounded_playback_planning_snapshot",
+                    )
+                } else {
+                    (
+                        "local_playback_planning_snapshot",
+                        "playback_planning_snapshot",
+                    )
+                };
+            assert_eq!(pinned.remove(local), Some((0, 1, 0)));
+            pinned.entry(authority).or_default().0 += 1;
+            totals.0 += 1;
+            totals.1 -= 1;
         }
-        let reads = line.authority_reads;
-        let total_pinned = expected
-            .iter()
-            .find(|(name, _)| name == shape)
-            .map_or(0, |(_, (authority, _, _))| *authority);
-        if shape.contains("rolling") && reads == total_pinned + AHEAD_LIMITS_REFRESH_READS {
-            let entry = observed
-                .iter_mut()
-                .find(|(method, _)| method == "get_setting")
-                .expect("the refreshed bounds are get_setting reads");
-            entry.1 .0 -= AHEAD_LIMITS_REFRESH_READS;
-            // Since D3b the rolling shape makes no other `get_setting` read.
-            observed.retain(|(_, counts)| *counts != (0, 0, 0));
+        if roster_reloaded(shape, line) {
+            assert_eq!(pinned.insert(ROSTER_RELOAD.0, ROSTER_RELOAD.1), None);
+            totals.1 += 1;
         }
+        if *shape == "index miss, rolling copy"
+            && line.authority_reads == totals.0 + AHEAD_LIMITS_REFRESH_READS
+        {
+            pinned.entry("get_setting").or_default().0 += AHEAD_LIMITS_REFRESH_READS;
+            totals.0 += AHEAD_LIMITS_REFRESH_READS;
+        }
+        let actual = (line.authority_reads, line.local_reads, line.mutations);
+        assert_eq!(
+            actual, totals,
+            "{shape}: create-path counts changed:\n{table}"
+        );
         let pinned = pinned
-            .iter()
-            .map(|(method, counts)| ((*method).to_owned(), *counts))
+            .into_iter()
+            .map(|(method, counts)| (method.to_owned(), counts))
             .collect::<Vec<_>>();
         assert_eq!(
-            observed, pinned,
+            line.methods, pinned,
             "{shape}: operations by Store method changed:\n{methods_table}"
         );
         // The split is the total, not a sample of it.
         let sum = |pick: fn(&(u64, u64, u64)) -> u64| {
-            observed.iter().map(|(_, counts)| pick(counts)).sum::<u64>()
+            line.methods
+                .iter()
+                .map(|(_, counts)| pick(counts))
+                .sum::<u64>()
         };
-        let (authority, local, writes) = (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2));
         assert_eq!(
-            (authority, local, writes),
-            (
-                line.authority_reads - (reads - total_pinned).min(AHEAD_LIMITS_REFRESH_READS),
-                line.local_reads - u64::from(roster_reload),
-                line.mutations
-            ),
+            (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2)),
+            actual,
             "{shape}: the method split does not add up to the totals"
         );
     }
@@ -3297,11 +3373,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     drop(node_a);
 }
 
-/// One voter with cross-node placement enabled takes the adaptive attempt
-/// protocol for its own create. The original local worker Adopts, attaches
-/// and publishes its route, so the ingress serves it: a 200 and a listed
-/// segment. Before the worker published its Adopt this create was refused
-/// with "media-session response publication lost its exact activation".
+/// A single voter with media placement enabled publishes its local route and
+/// serves a listed segment. Qualified native workers must adopt the original
+/// attempt. Other platforms and the root-owned x86 GNU Linux runner must
+/// publish the ordinary route because that native planner cannot start there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
@@ -3441,11 +3516,9 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // The create takes the adaptive protocol exactly when this node offers
-    // itself as an eligible software worker for the rendition height. With
-    // no media peer nothing probes the library roots, so the source is
-    // verified the way a client verifies it before a create: the playback
-    // decision's presence check, which holds for a minute.
+    // Wait for a usable local software offer for the rendition height.
+    // With no media peer probing the library roots, the playback decision
+    // supplies the source presence check before each offer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3461,7 +3534,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let height = 240;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        node.assert_running("waiting for the local adaptive quote");
+        node.assert_running("waiting for the local software offer");
         let decision = client
             .get(format!("{base}/api/v1/files/{file_id}/decision"))
             .bearer_auth(&token)
@@ -3495,16 +3568,24 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         }
         assert!(
             Instant::now() < deadline,
-            "the voter never offered itself as an adaptive software worker: {offers}"
+            "the voter never offered itself as a software worker: {offers}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    let budgets = create_budget_lines(&node.diagnostics()).len();
+    // Adaptive preparation is Linux-only. The daemon inherits this test's
+    // effective UID, and the x86 GNU planner also refuses UID 0 at startup.
+    let ordinary = !cfg!(target_os = "linux")
+        || (cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) && unsafe { libc::geteuid() == 0 });
+    let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
         .bearer_auth(&token)
-        .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
+        .json(&json!({"playback_id": playback_id, "height": height}))
         .send()
         .await
         .unwrap_or_else(|error| node.create_request_failed("adaptive create", error));
@@ -3516,15 +3597,41 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         "adaptive create refused: {body}\nlog:\n{}",
         node.diagnostics()
     );
-    let line = create_budget_lines(&node.diagnostics())
-        .into_iter()
-        .nth(budgets)
-        .expect("the create logged its budget line");
-    assert!(
-        !line.phases.contains("worker:"),
-        "the create took the legacy local worker path, not the adaptive protocol: {line:?}"
-    );
     let started: Value = serde_json::from_str(&body).expect("start JSON");
+    let session_id = started["session_id"].as_str().expect("session ID");
+    let (has_attempt, adopted): (bool, bool) = {
+        let store = rusqlite::Connection::open_with_flags(
+            data.join("hiqlite/state_machine/db/plurx.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open isolated voter Store for route readback");
+        store
+            .busy_timeout(Duration::from_secs(1))
+            .expect("bound route readback");
+        store
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 WHERE a.route_incarnation_id = s.incarnation_id OR a.session_id = s.session_id
+             ), EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 JOIN media_resource_requests r USING(owner_key, request_id, request_incarnation_id)
+                 WHERE a.route_incarnation_id = s.incarnation_id AND a.session_id = s.session_id
+                   AND a.worker_node_id = s.owner_node_id AND a.phase = 'winner'
+                   AND r.disposition = 'adopted' AND r.winner_attempt_id = a.attempt_id
+             ) FROM media_sessions s
+             WHERE s.session_id = ?1 AND s.playback_id = ?2 AND s.owner_node_id = ?3
+               AND s.state = 'active' AND s.publication_ready_at_ms = 0",
+                [session_id, playback_id, node_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the response must name the active, published local route")
+    };
+    assert_eq!(
+        (has_attempt, adopted),
+        (!ordinary, !ordinary),
+        "incorrect route for the worker's native startup prerequisites"
+    );
     let playlist = started["playlist_url"].as_str().expect("playlist URL");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {

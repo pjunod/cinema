@@ -2905,7 +2905,10 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
 /// Retirement keeps only v4 FEL state on Profile 7 FEL titles: requests below
 /// recipe v4, verdict rows with no encoder class, the v1 verdict and any
 /// entry that is not a JSON object go, and only a title that held a verdict
-/// keeps a variants object. Other titles are never rewritten.
+/// keeps a variants object. A title whose complete scan rules out a full
+/// layer (MEL, or RPUs that disagree) loses every FEL key:
+/// its requests could never be measured and held its title scan back
+/// forever. Other titles are never rewritten.
 #[tokio::test]
 async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
     use crate::{
@@ -2931,6 +2934,11 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         ("verdicts", 7),
         ("clean", 7),
         ("profile8", 8),
+        ("mel", 7),
+        ("inconsistent-kind", 7),
+        ("unknown-kind", 7),
+        ("fel-scanned", 7),
+        ("mel-clean", 7),
     ] {
         let item = store
             .insert_item(&NewItem {
@@ -2971,6 +2979,11 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         r#"{"plurx_dv_fel_v1":{"admitted":true},"plurx_dv_fel_variants_v3":{"pre":{"request":{}},"v4":{"encoder":{}},"junk":"y"}}"#,
         r#"{"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
         r#"{"plurx_dv_fel_v1":{"admitted":true}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"mel"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}},"plurx_dv_fel_v1":{"admitted":false},"other":1}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"inconsistent"}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"unknown"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"fel"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"mel"}}}"#,
     ];
     for (file, document) in files.iter().zip(documents) {
         db.execute(
@@ -2979,9 +2992,9 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         )
         .expect("probe fixture");
     }
-    assert!(store.retire_pre_v4_dv_fel(0).await.is_err());
-    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("retire"), 2);
-    assert_eq!(store.retire_pre_v4_dv_fel(8).await.expect("drained"), 0);
+    assert!(store.retire_obsolete_dv_fel(0).await.is_err());
+    assert_eq!(store.retire_obsolete_dv_fel(8).await.expect("retire"), 4);
+    assert_eq!(store.retire_obsolete_dv_fel(8).await.expect("drained"), 0);
     let document = |file: i64| -> serde_json::Value {
         let text: String = db
             .query_row("SELECT probe_json FROM files WHERE id=?1", [file], |row| {
@@ -2999,10 +3012,53 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         document(files[1]),
         serde_json::json!({"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}})
     );
-    for (file, original) in [(files[2], documents[2]), (files[3], documents[3])] {
+    assert_eq!(
+        document(files[4]),
+        serde_json::json!({"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"mel"}},"other":1}),
+        "a MEL title keeps no FEL key, not even a once-qualified mark"
+    );
+    assert_eq!(
+        document(files[5]),
+        serde_json::json!({"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"inconsistent"}}})
+    );
+    for (file, original) in [
+        (files[2], documents[2]),
+        (files[3], documents[3]),
+        (files[6], documents[6]),
+        (files[7], documents[7]),
+        (files[8], documents[8]),
+    ] {
         assert_eq!(
             document(file),
             serde_json::from_str::<serde_json::Value>(original).expect("original")
         );
+    }
+}
+
+/// The SQL rule the FEL sweeps use agrees with the Rust one for every form of
+/// the title scan's record, and is never NULL: `NOT` of a NULL dropped every
+/// FEL title scanned before `el_kind` existed from re-qualification.
+#[test]
+fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
+    let db = rusqlite::Connection::open_in_memory().expect("database");
+    let rule = super::dv_title_jobs::TITLE_SCAN_RULES_OUT_FEL;
+    for document in [
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"fel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"mel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"inconsistent"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"unknown"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":"garbage"}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1}}"#,
+        r#"{}"#,
+    ] {
+        let sql: Option<i64> = db
+            .query_row(
+                &format!("SELECT {rule} FROM (SELECT ?1 AS probe_json) f"),
+                [document],
+                |row| row.get(0),
+            )
+            .expect("rule");
+        let rust = crate::scan::dv_title::title_scan_rules_out_fel(document);
+        assert_eq!(sql, Some(i64::from(rust)), "{document}");
     }
 }

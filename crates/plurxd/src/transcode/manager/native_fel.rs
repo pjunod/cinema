@@ -1024,6 +1024,9 @@ impl TranscodeManager {
         let Some(probe) = planning.probe_json.as_deref() else {
             return Ok(false);
         };
+        if plurx_core::scan::dv_title::title_scan_rules_out_fel(probe) {
+            return Ok(false);
+        }
         if self
             .warm_native_fel_head(file, planning.generation, Some(probe))
             .await

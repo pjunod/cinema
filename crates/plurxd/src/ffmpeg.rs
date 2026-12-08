@@ -516,6 +516,9 @@ struct ExecutableCaptureCache {
 /// Retained attestations, one per media tool path. A VOD start captures the
 /// held-source reporter and then the encoder; with a single slot each capture
 /// evicted the other, so every start re-hashed both binaries under this lock.
+/// Eviction is least recently used: evicting by first capture threw out the
+/// encoder, the tool every start uses, as soon as more tools than slots had
+/// been captured, and the next start re-hashed it inside its budget.
 const EXECUTABLE_CAPTURE_SLOTS: usize = 8;
 
 // Concurrent captures of one tool share its hash; every reuse still checks the
@@ -666,10 +669,19 @@ impl EncodedExecutable {
         cache: &tokio::sync::Mutex<ExecutableCaptureCache>,
     ) -> Result<Self, String> {
         let mut cache = cache.lock().await;
-        if let Some(captured) = cache.executables.iter().find(|value| value.path == path) {
-            let objects = vec![captured.attestation_object()].into();
+        if let Some(index) = cache
+            .executables
+            .iter()
+            .position(|value| value.path == path)
+        {
+            let objects = vec![cache.executables[index].attestation_object()].into();
             if engine_objects_are_current_batch(None, objects).await.0 {
-                return Ok(captured.clone());
+                // Least recently used goes first: a tool every start captures
+                // stays retained however many other tools come and go. The
+                // guard is still held, so `index` still names this entry.
+                let captured = cache.executables.remove(index);
+                cache.executables.push(captured.clone());
+                return Ok(captured);
             }
         }
         let (digest, object_version) = hash_engine_object(&path).await?;
