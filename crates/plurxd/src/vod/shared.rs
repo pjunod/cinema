@@ -1015,6 +1015,21 @@ impl Shared {
         }
     }
 
+    /// The refusal for a title this node recorded it will not index again,
+    /// or `None` while an attempt is still due or waiting. A start checks it
+    /// before queuing shared preparation, so a verdict the analysis worker
+    /// will not retry is never answered with a promise of pending work.
+    pub(super) async fn terminal_index_refusal(
+        &self,
+        file_id: i64,
+        identity: &plurx_core::segplan::SourceIdentity,
+    ) -> Option<(&'static str, String)> {
+        let (code, reason) = self
+            .local_index_refusal(file_id, identity, String::new())
+            .await;
+        (code == "vod_index_unavailable").then_some((code, reason))
+    }
+
     pub(super) async fn reconcile_obsolete_encoded_generations(&self) -> usize {
         // This lock belongs only to the cleanup loop. Holding it across the
         // exact Store delete and filesystem removal makes cancellation safe:

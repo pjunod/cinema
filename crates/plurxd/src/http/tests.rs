@@ -9723,7 +9723,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "create_plan_peer_catalogs",
             "create_plan_refusals",
             "create_plan_replans",
-            "durable_queue",
             "durable_role",
             "dv_target_cache",
             // Output preparation reports its default budget, current jobs,
@@ -9746,7 +9745,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "serving_domain_readers",
             "serving_live_waiters",
             "serving_slots_in_use",
-            "source_fencing",
             "stored_source_producer",
             "tuner_reserve",
             "watch_floor"

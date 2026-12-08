@@ -1933,6 +1933,15 @@ impl VodServe {
             source_object_version
         };
         if index.is_none() && prepared.encoding.is_none() {
+            if needs_attestation {
+                // A verdict this node will not retry refuses at once; queuing
+                // shared preparation would promise work nothing will do.
+                if let Some((code, reason)) =
+                    self.shared.terminal_index_refusal(file.id, &identity).await
+                {
+                    return Err(crate::transcode::vod_refusal_error(code, reason));
+                }
+            }
             let reason = if needs_attestation {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
@@ -4759,6 +4768,15 @@ impl VodServe {
             source_object_version
         };
         if index.is_none() && prepared.encoding.is_none() {
+            if needs_attestation {
+                // A verdict this node will not retry refuses at once; queuing
+                // shared preparation would promise work nothing will do.
+                if let Some((code, reason)) =
+                    self.shared.terminal_index_refusal(file.id, &identity).await
+                {
+                    return Err(crate::transcode::vod_refusal_error(code, reason));
+                }
+            }
             let reason = if needs_attestation && source_binding.is_none() {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
