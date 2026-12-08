@@ -8,22 +8,28 @@
 //!
 //! The store is the authority on what still needs promotion: every pass reads
 //! this node and boot's unpromoted provisional bindings in one query
-//! ([`TranslationQuery::Promotable`]). The in-memory queue only carries the
-//! held source of each, so an entry dropped by cancellation, a same-boot
-//! retry or a cleared queue is refilled from the store by re-holding the
-//! catalogued source; a re-held object that is not the attested one retires
-//! its asset. Demanded assets are hashed first.
+//! ([`TranslationQuery::Promotable`], with the store's own promotion guards).
+//! The in-memory queue only carries the held source of each, so an entry
+//! dropped by cancellation, a same-boot retry or a cleared queue is refilled
+//! from the store by re-holding the catalogued source; a re-held object that
+//! is not the attested one retires its asset.
 //!
 //! The hash runs inside the existing source arbiter, exactly like a read
 //! attestation ([`super::read_attestation::custodied_hash`]), on its own
 //! reserved lease slot. Playback pressure, a foreground read attestation
-//! waiting for the node's hash lane, and cancellation park its prefix through
-//! the runtime's paused verifications, and a later pass resumes it. A paused
-//! or failed source moves to the back of the queue and backs off on its own,
-//! so it never holds the others off.
+//! waiting for the node's hash lane, a demanded promotion waiting behind an
+//! undemanded one, and cancellation park its prefix in promotion's own
+//! parked prefixes, which other verifications never evict. Selection:
+//!
+//! - demanded assets first, and no undemanded hash starts while a demanded
+//!   one waits out a pause;
+//! - within that, the source with the longest parked prefix, so a paused
+//!   hash resumes instead of starting another from zero;
+//! - a paused source keeps its place; only a failed source moves to the back
+//!   of the queue, with its own doubling backoff, so it never starves others.
 use super::{
     manager,
-    read_attestation::{self, HashScope, Hashed, Work},
+    read_attestation::{self, HashScope, Hashed, Work, YieldSignal},
     runtime::{self, PausedVerification, SourceHash, VerifiedSource},
     AppState, StoreError, TranslationQuery,
 };
@@ -44,6 +50,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Re-held sources per pass: each opens and stats the catalogued source.
 const REFILLS_PER_PASS: usize = 8;
+/// Parked promotion prefixes. Each holds an open source description; when
+/// full, the shortest prefix is dropped, never a longer one.
+const MAX_PARKED: usize = 8;
 /// A hash yielded to playback or a reader resumes after this long.
 const PAUSE_RETRY: Duration = Duration::from_secs(2);
 /// The first retry after a failure; each further failure doubles it.
@@ -76,20 +85,39 @@ struct Entry {
 struct Running {
     source: Arc<VerifiedSource>,
     cancel: CancellationToken,
+    demanded: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Backoff {
     retry_at: Instant,
     failures: u32,
+    /// A pause (pressure, a waiting reader), not a failure.
+    paused: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct Promotions {
     queue: VecDeque<Entry>,
     running: Option<Running>,
     /// Per asset: when its next hash or re-hold may start.
     backoff: HashMap<String, Backoff>,
+    /// Prefixes of paused promotion hashes, owned here so that preparation
+    /// verifications parking their own prefixes never evict them.
+    parked: Vec<PausedVerification>,
+    /// Asks a running undemanded hash to yield to a demanded one.
+    demand_yield: Arc<YieldSignal>,
+}
+
+impl Default for Promotions {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            running: None,
+            backoff: HashMap::new(),
+            parked: Vec::new(),
+            demand_yield: Arc::new(YieldSignal::new()),
+        }
+    }
 }
 
 impl Promotions {
@@ -99,26 +127,89 @@ impl Promotions {
             .is_none_or(|backoff| backoff.retry_at <= now)
     }
 
-    /// Hold back every asset attested on `source` and move them to the back
-    /// of the queue. A failure doubles its wait; a pause waits briefly.
+    /// Hold back every asset attested on `source`. A failure doubles its wait
+    /// and moves it to the back of the queue; a pause waits briefly and keeps
+    /// its place, so its parked prefix is resumed first.
     fn hold_back(&mut self, source: &Arc<VerifiedSource>, failed: bool) {
         let now = Instant::now();
-        let mut back = VecDeque::new();
-        let mut rest = VecDeque::with_capacity(self.queue.len());
-        for entry in self.queue.drain(..) {
-            if Arc::ptr_eq(&entry.promotion.source, source) {
-                back.push_back(entry);
-            } else {
-                rest.push_back(entry);
-            }
-        }
-        for entry in &back {
-            let asset = entry.promotion.asset_id.clone();
+        let assets: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|entry| Arc::ptr_eq(&entry.promotion.source, source))
+            .map(|entry| entry.promotion.asset_id.clone())
+            .collect();
+        for asset in assets {
             let failures = self.backoff.get(&asset).map_or(0, |b| b.failures);
             self.backoff.insert(asset, backoff(now, failures, failed));
         }
-        rest.extend(back);
-        self.queue = rest;
+        if failed {
+            let (back, rest): (VecDeque<Entry>, VecDeque<Entry>) = self
+                .queue
+                .drain(..)
+                .partition(|entry| Arc::ptr_eq(&entry.promotion.source, source));
+            self.queue = rest;
+            self.queue.extend(back);
+        }
+    }
+
+    /// The parked prefix of `source`'s held object, if any.
+    fn parked_bytes(&self, source: &VerifiedSource) -> u64 {
+        self.parked
+            .iter()
+            .find(|parked| {
+                parked.revision() == source.revision() && parked.identity() == source.identity()
+            })
+            .map_or(0, PausedVerification::hashed_bytes)
+    }
+
+    fn take_parked(&mut self, source: &VerifiedSource) -> Option<PausedVerification> {
+        let index = self.parked.iter().position(|parked| {
+            parked.revision() == source.revision() && parked.identity() == source.identity()
+        })?;
+        Some(self.parked.swap_remove(index))
+    }
+
+    /// Keep a paused prefix. A shorter prefix of the same revision never
+    /// replaces a longer one, and when full the shortest prefix goes.
+    fn park(&mut self, paused: PausedVerification) {
+        if let Some(index) = self
+            .parked
+            .iter()
+            .position(|parked| parked.revision() == paused.revision())
+        {
+            if self.parked[index].identity() == paused.identity()
+                && self.parked[index].hashed_bytes() >= paused.hashed_bytes()
+            {
+                return;
+            }
+            self.parked.swap_remove(index);
+        }
+        self.parked.push(paused);
+        while self.parked.len() > MAX_PARKED {
+            let shortest = self
+                .parked
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, parked)| parked.hashed_bytes())
+                .map(|(index, _)| index)
+                .expect("a full parked set");
+            self.parked.swap_remove(shortest);
+        }
+    }
+
+    /// The selection facts of every queued entry, in queue order.
+    fn candidates(&self) -> Vec<Candidate> {
+        let running = self.running.as_ref().map(|running| &running.source);
+        self.queue
+            .iter()
+            .map(|entry| Candidate {
+                demanded: entry.demanded,
+                hashed: entry.promotion.source.content_sha256().is_some(),
+                running: running.is_some_and(|source| Arc::ptr_eq(source, &entry.promotion.source)),
+                backoff: self.backoff.get(&entry.promotion.asset_id).copied(),
+                parked: self.parked_bytes(&entry.promotion.source),
+            })
+            .collect()
     }
 }
 
@@ -127,6 +218,7 @@ fn backoff(now: Instant, failures: u32, failed: bool) -> Backoff {
         return Backoff {
             retry_at: now + PAUSE_RETRY,
             failures,
+            paused: true,
         };
     }
     let wait = FAILURE_RETRY
@@ -135,7 +227,60 @@ fn backoff(now: Instant, failures: u32, failed: bool) -> Backoff {
     Backoff {
         retry_at: now + wait,
         failures: failures.saturating_add(1),
+        paused: false,
     }
+}
+
+/// What selection knows about one queued entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct Candidate {
+    demanded: bool,
+    /// Its source's complete digest is known; only settlement remains.
+    hashed: bool,
+    /// Its source is the one being hashed now.
+    running: bool,
+    backoff: Option<Backoff>,
+    /// Bytes of its source's parked prefix.
+    parked: u64,
+}
+
+impl Candidate {
+    fn ready(&self, now: Instant) -> bool {
+        !self.hashed && !self.running && self.backoff.is_none_or(|b| b.retry_at <= now)
+    }
+    fn pausing(&self, now: Instant) -> bool {
+        !self.hashed && self.backoff.is_some_and(|b| b.paused && b.retry_at > now)
+    }
+}
+
+/// The entry to hash next: demanded before undemanded, then the longest
+/// parked prefix, then queue order. While a demanded entry waits out a pause,
+/// nothing undemanded starts.
+fn choose(candidates: &[Candidate], now: Instant) -> Option<usize> {
+    let demanded_waiting = candidates
+        .iter()
+        .any(|candidate| candidate.demanded && candidate.pausing(now));
+    let (index, best) = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.ready(now))
+        .min_by_key(|(index, candidate)| {
+            (
+                !candidate.demanded,
+                std::cmp::Reverse(candidate.parked),
+                *index,
+            )
+        })?;
+    (best.demanded || !demanded_waiting).then_some(index)
+}
+
+/// Whether a running undemanded hash should yield: a demanded entry of
+/// another source is ready to start.
+fn demand_waits(running_demanded: bool, candidates: &[Candidate], now: Instant) -> bool {
+    !running_demanded
+        && candidates
+            .iter()
+            .any(|candidate| candidate.demanded && candidate.ready(now))
 }
 
 impl super::Runtime {
@@ -153,13 +298,18 @@ pub(super) fn enqueue(state: &AppState, promotion: Promotion) {
     let translation = &state.subtitle_models.translation;
     {
         let mut promotions = translation.promotions();
-        promotions
+        if let Some(entry) = promotions
             .queue
-            .retain(|queued| queued.promotion.asset_id != promotion.asset_id);
-        promotions.queue.push_back(Entry {
-            promotion,
-            demanded: true,
-        });
+            .iter_mut()
+            .find(|queued| queued.promotion.asset_id == promotion.asset_id)
+        {
+            entry.promotion = promotion;
+        } else {
+            promotions.queue.push_back(Entry {
+                promotion,
+                demanded: true,
+            });
+        }
     }
     translation.wake.notify_one();
 }
@@ -209,9 +359,10 @@ impl Promotable {
 }
 
 /// One promotion pass from the translation worker: align the queue with the
-/// store's promotable set (cancelling a hash nobody needs and refilling what
-/// the queue lost), promote assets whose source is hashed, and start the
-/// next hash when the node's hash lane is free.
+/// store's promotable set (refilling what the queue lost and cancelling a
+/// hash nobody needs), promote assets whose source is hashed, ask a running
+/// undemanded hash to yield to a demanded one, and start the next hash when
+/// the node's hash lane is free.
 pub(super) async fn pass(state: &AppState) -> Result<(), StoreError> {
     let rows: Vec<Promotable> = manager::read(
         state,
@@ -238,16 +389,6 @@ pub(super) async fn pass(state: &AppState) -> Result<(), StoreError> {
         promotions
             .backoff
             .retain(|asset, _| rows.iter().any(|row| row.asset_id == *asset));
-        if let Some(running) = &promotions.running {
-            if !promotions
-                .queue
-                .iter()
-                .any(|entry| Arc::ptr_eq(&entry.promotion.source, &running.source))
-            {
-                // Nobody needs this hash any more; it parks its prefix.
-                running.cancel.cancel();
-            }
-        }
         let missing = rows
             .into_iter()
             .filter(|row| {
@@ -264,19 +405,55 @@ pub(super) async fn pass(state: &AppState) -> Result<(), StoreError> {
     for row in missing {
         refill(state, row).await;
     }
-    let hashed: Vec<Promotion> = state
-        .subtitle_models
-        .translation
-        .promotions()
-        .queue
-        .iter()
-        .filter(|entry| entry.promotion.source.content_sha256().is_some())
-        .map(|entry| entry.promotion.clone())
-        .collect();
+    {
+        let mut promotions = state.subtitle_models.translation.promotions();
+        let Promotions {
+            queue,
+            running,
+            parked,
+            ..
+        } = &mut *promotions;
+        // A prefix of an object nobody promotes any more is dropped.
+        parked.retain(|prefix| {
+            queue.iter().any(|entry| {
+                prefix.revision() == entry.promotion.source.revision()
+                    && prefix.identity() == entry.promotion.source.identity()
+            })
+        });
+        if let Some(running) = running {
+            if !queue
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.promotion.source, &running.source))
+            {
+                // Nobody needs this hash any more; it parks its prefix.
+                running.cancel.cancel();
+            }
+        }
+    }
+    let hashed: Vec<Promotion> = {
+        let promotions = state.subtitle_models.translation.promotions();
+        promotions
+            .queue
+            .iter()
+            .filter(|entry| {
+                entry.promotion.source.content_sha256().is_some()
+                    && promotions.ready(&entry.promotion.asset_id, now)
+            })
+            .map(|entry| entry.promotion.clone())
+            .collect()
+    };
     for promotion in hashed {
         if let Some(sha256) = promotion.source.content_sha256() {
             if let Err(error) = settle(state, &promotion, sha256.to_owned()).await {
                 tracing::warn!(%error, "provisional translation source promotion deferred");
+            }
+        }
+    }
+    {
+        let promotions = state.subtitle_models.translation.promotions();
+        if let Some(running) = &promotions.running {
+            if demand_waits(running.demanded, &promotions.candidates(), Instant::now()) {
+                promotions.demand_yield.signal();
             }
         }
     }
@@ -362,6 +539,7 @@ async fn retire(state: &AppState, asset_id: &str) {
 /// Recheck that the path still names the attested object, then promote. A
 /// source that changed under the attestation retires the asset instead.
 async fn settle(state: &AppState, promotion: &Promotion, sha256: String) -> Result<(), StoreError> {
+    let translation = &state.subtitle_models.translation;
     match promotion
         .source
         .recheck(state, &promotion.file, &CancellationToken::new())
@@ -380,12 +558,26 @@ async fn settle(state: &AppState, promotion: &Promotion, sha256: String) -> Resu
                     sha256,
                     now_ms: crate::state::clock_ms(),
                 })
-                .await?;
-            // A refused promotion lost its guards (epoch, binding, revision):
-            // the operation has moved on and re-proves its own source.
-            tracing::debug!(promoted, "provisional translation source promotion");
-            forget(state, &promotion.asset_id);
-            Ok(())
+                .await;
+            match promoted {
+                Ok(true) => {
+                    forget(state, &promotion.asset_id);
+                    Ok(())
+                }
+                // A refusal lost a guard the promotable set had a moment ago
+                // (epoch, binding, catalogue revision). Keep the entry and its
+                // digest under a failure backoff: the next pass drops it if
+                // the store no longer lists it, and nothing is hashed again.
+                Ok(false) => {
+                    tracing::debug!("provisional translation source promotion refused");
+                    translation.promotions().hold_back(&promotion.source, true);
+                    Ok(())
+                }
+                Err(error) => {
+                    translation.promotions().hold_back(&promotion.source, true);
+                    Err(error)
+                }
+            }
         }
         Err(StoreError::Task(reason)) if reason == "source_changed" => {
             discard(state, &promotion.source).await;
@@ -393,11 +585,7 @@ async fn settle(state: &AppState, promotion: &Promotion, sha256: String) -> Resu
         }
         // The recheck could not observe the source; retry it later.
         Err(_) => {
-            state
-                .subtitle_models
-                .translation
-                .promotions()
-                .hold_back(&promotion.source, true);
+            translation.promotions().hold_back(&promotion.source, true);
             Ok(())
         }
     }
@@ -420,23 +608,6 @@ async fn discard(state: &AppState, source: &Arc<VerifiedSource>) {
     }
 }
 
-/// The next source to hash: demanded assets first, then the rest, each in
-/// queue order (paused and failed sources were moved to the back).
-fn next(promotions: &Promotions) -> Option<Promotion> {
-    let now = Instant::now();
-    let ready = |entry: &&Entry| {
-        entry.promotion.source.content_sha256().is_none()
-            && promotions.ready(&entry.promotion.asset_id, now)
-    };
-    promotions
-        .queue
-        .iter()
-        .filter(|entry| entry.demanded)
-        .find(ready)
-        .or_else(|| promotions.queue.iter().find(ready))
-        .map(|entry| entry.promotion.clone())
-}
-
 enum Outcome {
     Hashed(String),
     Paused,
@@ -445,22 +616,45 @@ enum Outcome {
 }
 
 /// Start the one background hash when no foreground reader waits for the
-/// hash lane and the lane and read-attestation admission are free now.
+/// hash lane, the chosen source is not under foreground pressure, and the
+/// lane and read-attestation admission are free now.
 async fn start_next(state: &AppState) {
     let translation = &state.subtitle_models.translation;
     let yield_to = translation.reads.reader_waiting();
     if yield_to.waiting() {
         return;
     }
-    let promotion = {
-        let promotions = translation.promotions();
-        if promotions.running.is_some() {
-            return;
+    // Each pressured source is held back as paused and selection runs again;
+    // the queue bounds the loop.
+    let (promotion, demanded, demand_yield) = loop {
+        let chosen = {
+            let promotions = translation.promotions();
+            if promotions.running.is_some() {
+                return;
+            }
+            match choose(&promotions.candidates(), Instant::now()) {
+                Some(index) => {
+                    let entry = &promotions.queue[index];
+                    (
+                        entry.promotion.clone(),
+                        entry.demanded,
+                        Arc::clone(&promotions.demand_yield),
+                    )
+                }
+                None => return,
+            }
+        };
+        // Playback holds this source: starting would only take the lease
+        // and park a few bytes.
+        let pressured = state
+            .store
+            .foreground_source_pressure(chosen.0.file.id, crate::state::clock_ms())
+            .await
+            .unwrap_or(true);
+        if !pressured {
+            break chosen;
         }
-        match next(&promotions) {
-            Some(promotion) => promotion,
-            None => return,
-        }
+        translation.promotions().hold_back(&chosen.0.source, false);
     };
     let limits = state.transcode.read_attestation_limits().await;
     let Some(lane) = read_attestation::try_hash_lane() else {
@@ -475,9 +669,11 @@ async fn start_next(state: &AppState) {
         if promotions.running.is_some() {
             return;
         }
+        promotions.demand_yield.clear();
         promotions.running = Some(Running {
             source: Arc::clone(&promotion.source),
             cancel: cancel.clone(),
+            demanded,
         });
     }
     let state = state.clone();
@@ -494,6 +690,7 @@ async fn start_next(state: &AppState) {
             cancel,
             shutdown: state.shutdown.clone(),
             yield_to: Some(yield_to),
+            yield_demand: (!demanded).then_some(demand_yield),
         };
         let outcome = hash(&state, &promotion, scope, lane, permit).await;
         let translation = &state.subtitle_models.translation;
@@ -516,7 +713,8 @@ async fn start_next(state: &AppState) {
 }
 
 /// Hash the held object of `promotion.source` to its end on an independent
-/// file description, resuming a prefix parked for the same object.
+/// file description, resuming a prefix parked for the same object: its own,
+/// else one a preparation parked.
 async fn hash(
     state: &AppState,
     promotion: &Promotion,
@@ -526,12 +724,18 @@ async fn hash(
 ) -> Outcome {
     let source = &promotion.source;
     let translation = &state.subtitle_models.translation;
-    let work = match translation.resume_verification(source.revision()) {
-        Some(parked) if parked.identity() == source.identity() => {
+    let own = translation.promotions().take_parked(source);
+    let resumed = own.or_else(|| {
+        translation
+            .resume_verification(source.revision())
+            .filter(|parked| parked.identity() == source.identity())
+    });
+    let work = match resumed {
+        Some(parked) => {
             let (fence, hash) = parked.into_parts();
             Work { fence, hash }
         }
-        _ => match open(promotion).await {
+        None => match open(promotion).await {
             Some(work) => work,
             None => return changed_or_failed(state, promotion).await,
         },
@@ -539,7 +743,7 @@ async fn hash(
     match read_attestation::custodied_hash(scope, work, lane, permit).await {
         Hashed::Digest(sha256, _) => Outcome::Hashed(sha256),
         Hashed::Paused(work) => {
-            translation.park_verification(PausedVerification::new(
+            translation.promotions().park(PausedVerification::new(
                 source.revision().clone(),
                 work.fence,
                 source.identity(),
@@ -581,8 +785,10 @@ async fn open(promotion: &Promotion) -> Option<Work> {
 }
 
 /// Why the attested object could not be held again: the recheck reopens the
-/// path without expecting its version, so a replaced path is a change, not a
-/// source a later pass would retry forever.
+/// path without expecting its version, so another object of the same size
+/// and mtime at the path is a change. A deleted path, or a new size or mtime
+/// the catalogue has not seen yet, stays unavailable under backoff until a
+/// rescan moves the catalogue revision.
 async fn changed_or_failed(state: &AppState, promotion: &Promotion) -> Outcome {
     match promotion
         .source
@@ -622,4 +828,132 @@ pub(super) fn running(state: &AppState) -> bool {
         .promotions()
         .running
         .is_some()
+}
+
+/// Put every queued asset under a failure backoff, or lift every backoff.
+#[cfg(test)]
+pub(super) fn back_off(state: &AppState, on: bool) {
+    let mut promotions = state.subtitle_models.translation.promotions();
+    if on {
+        let now = Instant::now();
+        let assets: Vec<String> = promotions
+            .queue
+            .iter()
+            .map(|entry| entry.promotion.asset_id.clone())
+            .collect();
+        for asset in assets {
+            promotions.backoff.insert(asset, backoff(now, 0, true));
+        }
+    } else {
+        promotions.backoff.clear();
+    }
+}
+
+/// Park a promotion prefix and report the parked prefixes' sizes by file.
+#[cfg(test)]
+pub(super) fn park(state: &AppState, paused: PausedVerification) -> Vec<(i64, u64)> {
+    let mut promotions = state.subtitle_models.translation.promotions();
+    promotions.park(paused);
+    promotions
+        .parked
+        .iter()
+        .map(|parked| (parked.revision().file_id, parked.hashed_bytes()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(now: Instant, seconds: u64) -> Instant {
+        now + Duration::from_secs(seconds)
+    }
+    fn paused(now: Instant) -> Option<Backoff> {
+        Some(Backoff {
+            retry_at: at(now, 2),
+            failures: 0,
+            paused: true,
+        })
+    }
+    fn failed(now: Instant) -> Option<Backoff> {
+        Some(Backoff {
+            retry_at: at(now, 5),
+            failures: 1,
+            paused: false,
+        })
+    }
+
+    #[test]
+    fn demanded_first_then_the_longest_parked_prefix_then_queue_order() {
+        let now = Instant::now();
+        let plain = Candidate::default();
+        let parked = |bytes| Candidate {
+            parked: bytes,
+            ..plain
+        };
+        let demanded = Candidate {
+            demanded: true,
+            ..plain
+        };
+        assert_eq!(choose(&[plain, plain], now), Some(0));
+        // A paused source keeps its place by its parked prefix: nine sources
+        // behind it never start from zero ahead of it.
+        let mut many = vec![plain; 9];
+        many.push(parked(1 << 30));
+        many.push(parked(1 << 10));
+        assert_eq!(choose(&many, now), Some(9));
+        many.push(demanded);
+        assert_eq!(choose(&many, now), Some(11), "demand outranks a prefix");
+        assert_eq!(choose(&[], now), None);
+        // Hashed, running and backed-off entries are not started.
+        let done = Candidate {
+            hashed: true,
+            ..plain
+        };
+        let running = Candidate {
+            running: true,
+            ..plain
+        };
+        let failing = Candidate {
+            backoff: failed(now),
+            ..plain
+        };
+        assert_eq!(choose(&[done, running, failing, plain], now), Some(3));
+        assert_eq!(choose(&[failing], at(now, 6)), Some(0));
+    }
+
+    #[test]
+    fn nothing_undemanded_starts_while_a_demanded_hash_pauses_or_runs() {
+        let now = Instant::now();
+        let plain = Candidate::default();
+        let demanded_paused = Candidate {
+            demanded: true,
+            backoff: paused(now),
+            ..plain
+        };
+        assert_eq!(choose(&[demanded_paused, plain], now), None);
+        // Once its pause lapses it is chosen, ahead of the undemanded one.
+        assert_eq!(choose(&[plain, demanded_paused], at(now, 3)), Some(1));
+        // A failing demanded entry does not hold the others off.
+        let demanded_failing = Candidate {
+            demanded: true,
+            backoff: failed(now),
+            ..plain
+        };
+        assert_eq!(choose(&[demanded_failing, plain], now), Some(1));
+        // A running undemanded hash yields once a demanded entry is ready,
+        // but not to its own source or to a demanded hash in a pause.
+        let demanded = Candidate {
+            demanded: true,
+            ..plain
+        };
+        assert!(demand_waits(false, &[plain, demanded], now));
+        assert!(!demand_waits(true, &[plain, demanded], now));
+        assert!(!demand_waits(false, &[demanded_paused], now));
+        let demanded_running = Candidate {
+            running: true,
+            ..demanded
+        };
+        assert!(!demand_waits(false, &[demanded_running], now));
+    }
 }

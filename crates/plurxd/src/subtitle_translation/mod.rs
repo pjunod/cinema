@@ -624,7 +624,7 @@ pub(crate) async fn authorize_asset_source(
 /// Whether this node and boot bound the unpromoted provisional asset keyed
 /// by `key` and still hold that object: the held source fell out of the
 /// cache, so hold the catalogued source again and compare its local key. It
-/// reads no content.
+/// reads no content. Another object at the path retires the asset.
 async fn attested_here(
     state: &AppState,
     asset_id: &str,
@@ -669,7 +669,15 @@ async fn attested_here(
         Err(_) => return Ok(false),
     };
     if held.local_key() != key {
-        return Ok(false);
+        // The path now names another object than the one this boot attested:
+        // retire the asset the way a retried preparation does, so later
+        // reads find it gone instead of re-holding the source each time.
+        manager::discard_provisional(state, asset_id).await?;
+        return Err(ApiError::typed(
+            axum::http::StatusCode::GONE,
+            "source_changed",
+            "The source changed",
+        ));
     }
     state
         .subtitle_models

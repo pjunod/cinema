@@ -249,7 +249,8 @@ large file under playback. Live translation now uses a two-tier proof
    `K` proves nothing beyond the attesting node and boot: segments and leased
    reads of an unpromoted local asset are served only by the attesting node
    and boot: from its held attestation, or after re-holding the catalogued
-   source and finding the same key (a stat, no content read). Any other
+   source and finding the same key (a stat, no content read; a different key
+   retires the asset, as a retried preparation would). Any other
    reader gets `409 source_unverified` without starting a read attestation.
    Shared captions and stored tracks skip it.
 2. **Promotion.** The worker then hashes the same held object completely in
@@ -257,18 +258,31 @@ large file under playback. Live translation now uses a two-tier proof
    (source custody, the shared hash I/O lane, and a lease slot reserved for
    promotion so it never takes a read-preparation slot from playback). The
    store is the authority on what needs promotion: each worker pass lists, in
-   one query, the unpromoted local assets this node and boot still bind in
-   the current epoch, whether or not their preparation is ready, so a
-   same-boot retry keeps its promotion and an entry the in-memory queue lost
-   is refilled by re-holding the source. Assets with a live viewer demand are
-   hashed first. Playback pressure, a foreground read attestation waiting for
-   the hash lane, and cancellation park the prefix and a later pass resumes
-   it; a paused or failed source moves to the back of the queue and backs off
-   on its own (failures up to five minutes), so it never starves the others.
+   one query driven by this node and boot's bindings, the unpromoted local
+   assets they still bind in the current epoch that the promotion statement
+   would accept now (catalogue revision and probe current, owner not removed),
+   whether or not their preparation is ready. A same-boot retry therefore
+   keeps its promotion, an entry the in-memory queue lost is refilled by
+   re-holding the source, and a refused promotion is neither forgotten and
+   refilled nor hashed again. Assets with a live viewer demand are hashed
+   first: no undemanded hash starts while a demanded one waits out a pause,
+   and a running undemanded hash yields when a demanded one is ready.
+   Playback pressure (checked before the hash takes its lease, and while it
+   runs), a foreground read attestation waiting for the hash lane, a demanded
+   promotion and cancellation park the prefix in promotion's own parked
+   prefixes, which preparation verifications never evict and where a shorter
+   prefix never displaces a longer one. A paused source keeps its place and
+   the longest parked prefix resumes first, so large files finish under
+   sustained pressure; only a failed source moves to the back of the queue,
+   with its own backoff (up to five minutes), so it never starves the others.
    Before recording the digest it rechecks that the path still names the
-   attested object, reopening the path without expecting the held version; a
-   replaced object retires the asset instead of retrying. Promotion records
-   the complete digest beside `K`: the asset keeps its identity, so clients'
+   attested object, reopening the path without expecting the held version: a
+   different object of the same size and mtime at the path retires the asset
+   at once. A deleted path, or a new size or mtime the catalogue has not seen,
+   is reported unavailable and retried under that backoff until a rescan
+   moves the catalogue revision; from then on the store no longer lists the
+   asset as promotable, so the retries stop. Promotion records the complete
+   digest beside `K`: the asset keeps its identity, so clients'
    stable `content_revision` and every accepted segment's provenance stay
    valid, and a complete promoted asset becomes an ordinary stored track. The
    hash stops when its operation fails, stops, moves to a new epoch or loses

@@ -36,38 +36,55 @@ static HASH_IO: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::
 pub(super) fn try_hash_lane() -> Option<tokio::sync::OwnedSemaphorePermit> {
     Arc::clone(&HASH_IO).try_acquire_owned().ok()
 }
+/// Wait for the node's hash lane: tests that must hold it queue behind any
+/// other test's hash instead of polling.
+#[cfg(test)]
+pub(super) async fn hash_lane() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::clone(&HASH_IO)
+        .acquire_owned()
+        .await
+        .expect("the hash lane is never closed")
+}
 /// The coordinator lease resource of the node's one promotion hash.
 pub(super) fn promotion_resource(node_id: &str) -> String {
     format!("subtitle-read-attest:{node_id}:{PROMOTION_SLOT}")
 }
 
-/// A foreground read attestation found the hash lane held. A background
-/// promotion that holds it parks its prefix and yields the lane, the way it
-/// yields to playback pressure. The signal lapses on its own, so a reader
-/// that never retries cannot hold promotion off.
-pub(super) struct ReaderWaiting {
-    until_ms: std::sync::atomic::AtomicI64,
+/// A request that a background hash yield the node's hash lane: a
+/// foreground read attestation found the lane held, or a demanded promotion
+/// waits behind an undemanded one. The hash parks its prefix and yields, the
+/// way it yields to playback pressure. A request lapses on its own after a
+/// few seconds (on the monotonic clock), so a waiter that never retries
+/// cannot hold the hash off.
+pub(super) struct YieldSignal {
+    /// Nanoseconds after [`EPOCH`] until which the request stands.
+    until_ns: std::sync::atomic::AtomicU64,
     notify: tokio::sync::Notify,
 }
-impl ReaderWaiting {
-    fn new() -> Self {
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+const YIELD_FOR: Duration = Duration::from_secs(3);
+fn monotonic_ns() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+impl YieldSignal {
+    pub(super) fn new() -> Self {
         Self {
-            until_ms: std::sync::atomic::AtomicI64::new(0),
+            until_ns: std::sync::atomic::AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
         }
     }
     pub(super) fn signal(&self) {
-        self.until_ms
-            .store(crate::state::clock_ms() + 3_000, Ordering::Release);
+        let until = monotonic_ns().saturating_add(YIELD_FOR.as_nanos() as u64);
+        self.until_ns.store(until, Ordering::Release);
         self.notify.notify_waiters();
     }
-    fn clear(&self) {
-        self.until_ms.store(0, Ordering::Release);
+    pub(super) fn clear(&self) {
+        self.until_ns.store(0, Ordering::Release);
     }
     pub(super) fn waiting(&self) -> bool {
-        crate::state::clock_ms() < self.until_ms.load(Ordering::Acquire)
+        monotonic_ns() < self.until_ns.load(Ordering::Acquire)
     }
-    /// Resolves once a reader is waiting.
+    /// Resolves once a yield is requested.
     async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
@@ -80,9 +97,9 @@ impl ReaderWaiting {
         }
     }
 }
-async fn reader_waiting(yield_to: Option<&ReaderWaiting>) {
-    match yield_to {
-        Some(waiting) => waiting.wait().await,
+async fn yield_requested(signal: Option<&YieldSignal>) {
+    match signal {
+        Some(signal) => signal.wait().await,
         None => std::future::pending().await,
     }
 }
@@ -116,7 +133,7 @@ pub(crate) struct ReadAttestations {
     entries: Mutex<VecDeque<Entry>>,
     borrowed_slot: AtomicU8,
     cancel: CancellationToken,
-    waiting: Arc<ReaderWaiting>,
+    waiting: Arc<YieldSignal>,
 }
 pub(crate) struct ReadPreparationSlot {
     owner: Arc<ReadAttestations>,
@@ -159,7 +176,7 @@ impl ReadAttestations {
             entries: Mutex::new(VecDeque::new()),
             borrowed_slot: AtomicU8::new(NO_BORROWED_SLOT),
             cancel: CancellationToken::new(),
-            waiting: Arc::new(ReaderWaiting::new()),
+            waiting: Arc::new(YieldSignal::new()),
         })
     }
     /// Allocation shares the subtitle cache lock and its existing lease keys.
@@ -183,7 +200,7 @@ impl ReadAttestations {
         self.entries().len()
     }
     /// The signal a promotion hash yields the hash lane to.
-    pub(super) fn reader_waiting(&self) -> Arc<ReaderWaiting> {
+    pub(super) fn reader_waiting(&self) -> Arc<YieldSignal> {
         Arc::clone(&self.waiting)
     }
     fn entries(&self) -> std::sync::MutexGuard<'_, VecDeque<Entry>> {
@@ -355,6 +372,7 @@ impl ReadAttestations {
             cancel: self.cancel.child_token(),
             shutdown: state.shutdown.clone(),
             yield_to: None,
+            yield_demand: None,
         };
         // The owned task survives request cancellation. It holds no AppState or
         // strong cache owner; dropping Runtime cancels it without an Arc cycle.
@@ -394,7 +412,9 @@ pub(super) struct HashScope {
     pub(super) cancel: CancellationToken,
     pub(super) shutdown: CancellationToken,
     /// A background hash yields to waiting foreground readers.
-    pub(super) yield_to: Option<Arc<ReaderWaiting>>,
+    pub(super) yield_to: Option<Arc<YieldSignal>>,
+    /// An undemanded promotion hash also yields to a demanded one.
+    pub(super) yield_demand: Option<Arc<YieldSignal>>,
 }
 /// How a custodied hash ended. Every read has joined and the source custody
 /// and lease are settled before this is returned.
@@ -431,6 +451,7 @@ pub(super) async fn custodied_hash(
         cancel,
         shutdown,
         yield_to,
+        yield_demand,
     } = scope;
     use plurx_core::cluster::coordination::{LeaseClaim, StoreCoordinator};
     use plurx_core::store::background_jobs_resources::{
@@ -506,7 +527,8 @@ pub(super) async fn custodied_hash(
                 ()=shutdown.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
                 ()=cancel.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
                 ()=&mut pressure=>{pause=true;chunk_cancel.cancel();break chunk.await;},
-                ()=reader_waiting(yield_to.as_deref())=>{pause=true;chunk_cancel.cancel();break chunk.await;},
+                ()=yield_requested(yield_to.as_deref())=>{pause=true;chunk_cancel.cancel();break chunk.await;},
+                ()=yield_requested(yield_demand.as_deref())=>{pause=true;chunk_cancel.cancel();break chunk.await;},
                 _=renewal.tick()=>{
                     match coordinator.renew(&lease,Duration::from_secs(30)).await {
                         Ok(Some(next))=>lease=next,
