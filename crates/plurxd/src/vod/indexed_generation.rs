@@ -23,6 +23,10 @@ pub(super) enum Refusal {
     Census(String),
     Init,
     Launch(String),
+    /// The generation reading the duplex stopped; only its own failure says why.
+    Downstream(String),
+    /// The generation failed while this writer was feeding it.
+    Generation(String),
     Verification(String),
     Reap(String),
 }
@@ -39,6 +43,8 @@ impl Refusal {
             Self::Census(_) => "census",
             Self::Init => "init",
             Self::Launch(_) => "launch",
+            Self::Downstream(_) => "downstream",
+            Self::Generation(_) => "generation",
             Self::Verification(_) => "verification",
             Self::Reap(_) => "reap",
         }
@@ -48,6 +54,8 @@ impl Refusal {
         let detail = match self {
             Self::Census(detail)
             | Self::Launch(detail)
+            | Self::Downstream(detail)
+            | Self::Generation(detail)
             | Self::Verification(detail)
             | Self::Reap(detail) => Some(detail.as_str()),
             _ => None,
@@ -357,6 +365,10 @@ async fn supervise(
     });
     let cancelled = retirement.is_cancelled();
     let refusal = match (observed, outcome.as_ref()) {
+        // A closed duplex is the generation having stopped; say why it did.
+        (Err(Refusal::Downstream(_)), Some(Outcome::Failed(failure))) => {
+            Some(Refusal::Generation(format!("{failure:?}")))
+        }
         (Err(refusal), _) => Some(refusal),
         (
             Ok(()),
@@ -485,7 +497,7 @@ async fn emit(
         };
         tokio::select! { biased;
             () = stop.cancelled() => return Err(Refusal::Owner),
-            result = writer.write_all(&bytes) => result.map_err(|error| Refusal::Launch(error.to_string()))?,
+            result = writer.write_all(&bytes) => result.map_err(|error| Refusal::Downstream(error.to_string()))?,
         }
     }
     Ok(())
@@ -547,10 +559,11 @@ mod tests {
             audio_delivery: None,
         };
         let plan = plurx_core::segplan::plan_copy(&index, &policy, &recipe.tracks(&file));
-        let at = 1;
-        let entry = plan.entry(at).expect("a second video entry");
-        let row = plurx_core::segplan::entry_row(&index, entry).expect("indexed seek entry");
-        for corrupt in [false, true] {
+        // Entry 0 is the title head, where the fixture's audio leads its
+        // first video frame; entry 1 is a seek.
+        for (at, corrupt) in [(0, false), (0, true), (1, false), (1, true)] {
+            let entry = plan.entry(at).expect("a planned video entry");
+            let row = plurx_core::segplan::entry_row(&index, entry).expect("indexed entry");
             let mut index = (*index).clone();
             if corrupt {
                 // The ordinary writer can still verify the bytes and slices.
@@ -559,9 +572,10 @@ mod tests {
             let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
                 .await
                 .expect("source fence");
-            let scratch = root
-                .path()
-                .join(if corrupt { "refused" } else { "verified" });
+            let scratch = root.path().join(format!(
+                "{}-{at}",
+                if corrupt { "refused" } else { "verified" }
+            ));
             let mut rendition = synthetic_rendition(&scratch).await;
             let task = Arc::get_mut(&mut rendition).expect("owned test rendition");
             task.recipe.file = file.clone();
@@ -669,6 +683,22 @@ mod tests {
                 .track(init.video().expect("video track").id)
                 .expect("video fragment");
             assert_eq!(video.base_decode_time, entry.start_ticks);
+            if at == 0 && !corrupt {
+                // The indexed head keeps the source's A/V offset: the audio
+                // that led video was dropped whole, so the first kept frame
+                // starts inside one AAC frame after film zero, not at it.
+                let audio = init
+                    .tracks
+                    .iter()
+                    .find(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+                    .expect("audio track");
+                let audio = media.track(audio.id).expect("audio fragment");
+                assert!(
+                    (1..1024).contains(&audio.base_decode_time),
+                    "head audio at {}",
+                    audio.base_decode_time
+                );
+            }
         }
     }
 }

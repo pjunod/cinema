@@ -2926,6 +2926,129 @@ fn a_generation_that_would_start_before_the_film_is_refused_not_clamped() {
     assert!(message.contains("negative"), "{message}");
 }
 
+/// A muxed fragment whose audio samples carry distinct bytes, so a trim can
+/// be checked to keep exactly the samples it did not drop.
+fn muxed_with_distinct_audio(video_base: u64, audio_base: u64) -> Fragment {
+    let mut fragment = synthetic(1, video_base, 1_000, 24, 4_000);
+    let mut audio = synthetic(2, audio_base, 1_024, 40, 300);
+    for (index, byte) in audio.bytes.iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let shift = fragment.bytes.len();
+    fragment.bytes.extend_from_slice(&audio.bytes);
+    fragment.mdat_payload = 8..fragment.bytes.len();
+    for run in &mut audio.tracks[0].runs {
+        run.data_offset += shift;
+    }
+    fragment.tracks.extend(audio.tracks);
+    fragment
+}
+
+fn head_segmenter(max_lead: Option<u64>) -> Segmenter {
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let segmenter = Segmenter::resuming_at(muxed_init(), policy, 0, 0).expect("video-bearing init");
+    match max_lead {
+        Some(max_lead) => segmenter.trimming_head_audio(max_lead),
+        None => segmenter,
+    }
+}
+
+#[test]
+fn a_title_head_drops_the_audio_that_leads_its_first_frame_and_moves_nothing() {
+    // The indexed writer keeps the source clock: audio at 0, video 21 ms
+    // (1008 audio ticks, 504 video ticks) later. Film zero is the first
+    // video frame, so the first AAC frame [-1008, 16) has nowhere to go.
+    let incoming = muxed_with_distinct_audio(504, 0);
+    let kept = track_samples(&incoming, 2)[1..].to_vec();
+    let mut segmenter = head_segmenter(Some(24_000));
+    segmenter.push(incoming).expect("the head is placed");
+    let placed = &segmenter.pending[0];
+    assert_eq!(placed.track(1).expect("video").base_decode_time, 0);
+    let audio = placed.track(2).expect("audio");
+    assert_eq!(
+        audio.base_decode_time, 16,
+        "the next frame keeps its exact time"
+    );
+    assert_eq!(
+        track_samples(placed, 2),
+        kept,
+        "the kept frames are untouched"
+    );
+    assert_eq!(
+        segmenter.take_head_audio_trim(),
+        Some(HeadAudioTrim {
+            samples: 1,
+            video_ticks: 512
+        })
+    );
+    assert_eq!(segmenter.take_head_audio_trim(), None, "reported once");
+
+    let error = head_segmenter(None)
+        .push(muxed_with_distinct_audio(504, 0))
+        .expect_err("without the declared trim the head still refuses");
+    assert!(error.to_string().contains("track 2"), "{error}");
+}
+
+#[test]
+fn a_lead_of_whole_frames_lands_the_first_kept_frame_on_zero() {
+    let mut segmenter = head_segmenter(Some(24_000));
+    segmenter
+        .push(muxed_with_distinct_audio(512, 0))
+        .expect("the head is placed");
+    let audio = segmenter.pending[0].track(2).expect("audio");
+    assert_eq!(audio.base_decode_time, 0);
+    assert_eq!(audio.sample_count(), 39);
+}
+
+#[test]
+fn leading_audio_only_fragments_before_film_zero_are_dropped_with_the_anchor() {
+    let mut segmenter = head_segmenter(Some(24_000));
+    // Audio [0, 1024) alone, then the anchor: video at 1024 video ticks
+    // (2048 audio ticks) with audio continuing at 1024.
+    assert!(segmenter
+        .push(synthetic(2, 0, 1_024, 1, 300))
+        .expect("audio-only fragment")
+        .is_none());
+    segmenter
+        .push(muxed_with_distinct_audio(1_024, 1_024))
+        .expect("the head is placed");
+    assert_eq!(
+        segmenter.pending.len(),
+        1,
+        "the wholly early fragment is gone"
+    );
+    assert_eq!(segmenter.pending_bytes, segmenter.pending[0].len());
+    assert_eq!(
+        segmenter.pending[0]
+            .track(2)
+            .expect("audio")
+            .base_decode_time,
+        0
+    );
+    assert_eq!(
+        segmenter.take_head_audio_trim().map(|trim| trim.samples),
+        Some(2)
+    );
+}
+
+#[test]
+fn the_head_trim_declines_for_a_long_lead_a_seek_or_a_non_sync_frame() {
+    // A lead past the declared bound is not a muxer offset.
+    assert!(head_segmenter(Some(100))
+        .push(muxed_with_distinct_audio(504, 0))
+        .is_err());
+    // Away from film zero a negative track is a misplacement, not a lead.
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let mut seek = Segmenter::resuming_at(muxed_init(), policy, 3, 100)
+        .expect("video-bearing init")
+        .trimming_head_audio(u64::MAX);
+    assert!(seek.push(muxed_with_distinct_audio(12_000, 0)).is_err());
+    // Dropping a frame some later frame depends on would lose decoder state.
+    let mut dependent = muxed_with_distinct_audio(504, 0);
+    dependent.tracks[1].runs[0].samples[1].flags = 0x0001_0000;
+    assert!(head_segmenter(Some(24_000)).push(dependent).is_err());
+}
+
 #[test]
 fn a_repositioned_generation_needs_a_video_track_to_anchor_against() {
     let mut init = muxed_init();

@@ -6902,6 +6902,19 @@ pub struct Segmenter {
     encoded_audio_boundaries: bool,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
+    /// The most leading audio, in video ticks, a title-head placement may
+    /// drop; `None` refuses any lead. See [`Segmenter::trimming_head_audio`].
+    head_audio_trim: Option<u64>,
+    head_audio_trimmed: Option<HeadAudioTrim>,
+}
+
+/// What a title-head placement dropped: whole audio samples that would have
+/// started before film time zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadAudioTrim {
+    pub samples: u64,
+    /// The dropped span in video ticks, rounded up.
+    pub video_ticks: u64,
 }
 
 impl Segmenter {
@@ -6920,7 +6933,34 @@ impl Segmenter {
             encoded_audio_boundaries: false,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
+            head_audio_trim: None,
+            head_audio_trimmed: None,
         }
+    }
+
+    /// Let a generation placed at film time zero drop the audio that the
+    /// source plays before its first video frame, up to `max_lead` video
+    /// ticks.
+    ///
+    /// A plan's film zero is its first video decode time, so audio that
+    /// leads it has no non-negative `tfdt`. Moving that audio would shift it
+    /// against picture, which [`Segmenter::refuse_if_any_track_lands_before_zero`]
+    /// refuses. Dropping whole samples that start before zero, including the
+    /// one that straddles it, moves nothing: every kept sample stays at its
+    /// exact time, as an edit list would present it. Only a generation that
+    /// carries the source's own A/V offset (the indexed writer's source
+    /// clock) and is placed at the plan's first entry asks for this. Every
+    /// other placement still refuses. The trim also declines, so the refusal
+    /// stands, for non-audio tracks, for audio whose dropped or first kept
+    /// sample is not a sync sample, and for a lead longer than `max_lead`.
+    pub fn trimming_head_audio(mut self, max_lead: u64) -> Segmenter {
+        self.head_audio_trim = Some(max_lead);
+        self
+    }
+
+    /// The head audio this generation dropped, once, after the anchor.
+    pub fn take_head_audio_trim(&mut self) -> Option<HeadAudioTrim> {
+        self.head_audio_trimmed.take()
     }
 
     /// Keep every video sample's in-band HEVC parameter sets when merging.
@@ -7327,7 +7367,15 @@ impl Segmenter {
                         media.start_ticks
                     ))
                 })?;
+                if media.start_ticks == 0 {
+                    if let Some(max_lead) = self.head_audio_trim {
+                        self.trim_head_audio(fragment, delta, max_lead)?;
+                    }
+                }
                 self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
+                for earlier in &self.pending {
+                    self.refuse_if_any_track_lands_before_zero(earlier, delta)?;
+                }
                 if let Some(media) = self.media_time.as_mut() {
                     media.delta = Some(delta);
                 }
@@ -7401,6 +7449,56 @@ impl Segmenter {
         Ok(())
     }
 
+    /// Drop the audio samples that `delta` would place before film zero, in
+    /// the pending fragments and `fragment`, or leave everything as it was
+    /// (and let the refusal answer) when the trim does not apply.
+    fn trim_head_audio(
+        &mut self,
+        fragment: &mut Fragment,
+        delta: i64,
+        max_lead: u64,
+    ) -> Result<(), Fmp4Error> {
+        let mut trimmed = HeadAudioTrim::default();
+        let mut pending = self.pending.clone();
+        let mut current = fragment.clone();
+        for candidate in pending.iter_mut().chain(std::iter::once(&mut current)) {
+            for track in &mut candidate.tracks {
+                let timescale = self.timescale_of(track.track_id);
+                let shift = scale_signed(delta, self.video_timescale, timescale);
+                if i128::from(track.base_decode_time) + i128::from(shift) >= 0 {
+                    continue;
+                }
+                let audio = self
+                    .init
+                    .tracks
+                    .iter()
+                    .any(|info| info.id == track.track_id && info.kind == TrackKind::Audio);
+                if !audio {
+                    return Ok(());
+                }
+                let Some((samples, ticks)) = drop_samples_before_zero(track, shift)? else {
+                    return Ok(());
+                };
+                trimmed.samples += samples;
+                trimmed.video_ticks = trimmed.video_ticks.saturating_add(scale_ticks(
+                    ticks,
+                    timescale,
+                    self.video_timescale,
+                ));
+            }
+            candidate.tracks.retain(|track| track.sample_count() > 0);
+        }
+        if trimmed.samples == 0 || trimmed.video_ticks > max_lead {
+            return Ok(());
+        }
+        pending.retain(|earlier| !earlier.tracks.is_empty());
+        self.pending_bytes = pending.iter().map(Fragment::len).sum();
+        self.pending = pending;
+        *fragment = current;
+        self.head_audio_trimmed = Some(trimmed);
+        Ok(())
+    }
+
     fn flush(&mut self, reason: CutReason) -> Result<Published, Fmp4Error> {
         let index = self.next_index;
         let seconds = self.seconds_for(&self.pending, reason);
@@ -7431,6 +7529,58 @@ impl Segmenter {
             seconds,
         })
     }
+}
+
+/// Drop `track`'s leading samples that start before zero once `shift` (in
+/// the track's own ticks) is added, the straddling one included. Returns the
+/// samples and track ticks dropped, or `None` when a dropped or the first
+/// kept sample is not a sync sample, so no decoder state is lost with them.
+fn drop_samples_before_zero(
+    track: &mut TrackFragment,
+    shift: i64,
+) -> Result<Option<(u64, u64)>, Fmp4Error> {
+    let mut start = i128::from(track.base_decode_time) + i128::from(shift);
+    let mut samples = 0u64;
+    let mut ticks = 0u64;
+    let mut dropped_all = true;
+    for run in &mut track.runs {
+        let mut count = 0usize;
+        let mut length = 0usize;
+        for sample in &run.samples {
+            if start >= 0 {
+                break;
+            }
+            if !sample.is_sync() {
+                return Ok(None);
+            }
+            start += i128::from(sample.duration);
+            ticks = ticks.saturating_add(u64::from(sample.duration));
+            length = length
+                .checked_add(sample.size as usize)
+                .ok_or_else(|| Fmp4Error::Malformed("head audio size overflow".into()))?;
+            count += 1;
+        }
+        samples += count as u64;
+        if count > 0 {
+            run.samples.drain(..count);
+            run.data_offset = run
+                .data_offset
+                .checked_add(length)
+                .ok_or_else(|| Fmp4Error::Malformed("head audio offset overflow".into()))?;
+            run.data_offset_at = None;
+        }
+        if !run.samples.is_empty() {
+            dropped_all = false;
+            if !run.samples[0].is_sync() {
+                return Ok(None);
+            }
+            break;
+        }
+    }
+    track.runs.retain(|run| !run.samples.is_empty());
+    track.base_decode_time = track.base_decode_time.saturating_add(ticks);
+    debug_assert!(dropped_all == (track.sample_count() == 0));
+    Ok(Some((samples, ticks)))
 }
 
 /// Move complete AAC packets whose start precedes the next presentation
