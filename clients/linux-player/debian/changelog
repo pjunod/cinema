@@ -1,3 +1,9 @@
+plurx-player (0.5.11-1) stonking; urgency=medium
+
+  * Recognize ranged PipeWire HDMI carrier rates for muxed TrueHD and DTS-HD MA.
+
+ -- Codex <noreply@openai.com>  Tue, 08 Dec 2026 13:07:53 -0500
+
 plurx-player (0.5.10-1) stonking; urgency=medium
 
   * Preserve TrueHD and DTS-family audio in muxed HLS remux sessions for
