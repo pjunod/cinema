@@ -1122,54 +1122,125 @@ fn exact_packet_clock_is_scoped_to_a_third_output_on_the_same_input() {
     }
 }
 
-/// Regression (Countdown, file 1421, restarted at 18.493 s): Matroska stores
-/// no decode times, so FFmpeg synthesizes them after every input start and
-/// rounds each into its output's own time base. The MP4 track is 1/16000;
-/// a 1/1000 clock read 16016 ms where the MP4 wrote 256259 ticks, and no
-/// sample of the first fragment could be associated (`copy_clock_unknown`).
-/// The clock output, and only it, is retimed to the MP4 track's timescale.
+/// Regression (AC-1, lab FFmpeg 8.0.1): the clock output carried
+/// `setts=time_base=1/16000:pts=PTS:dts=DTS` to put it in the MP4 track's
+/// timescale. FFmpeg 8 only relabels the time base there (millisecond values
+/// read as 1/16000 ticks) and FFmpeg 9 rescales, so on 8 every packet after
+/// the first disagreed with the MP4 at the head and after a seek, and on 9 it
+/// added nothing. The clock stays in the source's time base; association
+/// rescales it into track ticks exactly.
 #[test]
-fn the_packet_clock_is_written_in_the_mp4_tracks_own_timescale() {
-    let probe = |time_base: &str| {
-        format!(
-            r#"{{"streams":[{{"codec_type":"audio","time_base":"1/48000"}},{{"codec_type":"video","time_base":"{time_base}"}},{{"codec_type":"video","time_base":"1/90000","disposition":{{"attached_pic":1}}}}]}}"#
-        )
-    };
-    for (time_base, timescale) in [
-        ("1/1000", Some(16000)),
-        ("1/90000", Some(90000)),
-        ("1/24000", Some(24000)),
-        ("1001/24000", Some(24000)),
-        ("1/25", Some(12800)),
-        ("0/1000", None),
-        ("1/0", None),
-    ] {
-        assert_eq!(
-            copy_mp4_video_timescale(Some(&probe(time_base))),
-            timescale,
-            "{time_base}"
-        );
-    }
-    // `-map 0:v:0` takes the first video stream, a cover picture included.
-    assert_eq!(
-        copy_mp4_video_timescale(Some(
-            r#"{"streams":[{"codec_type":"video","time_base":"1/90000","disposition":{"attached_pic":1}},{"codec_type":"video","time_base":"1/1000"}]}"#
-        )),
-        Some(90000)
-    );
-    assert_eq!(copy_mp4_video_timescale(None), None);
-    assert_eq!(copy_mp4_video_timescale(Some("{}")), None);
-
+fn the_packet_clock_stays_in_the_sources_own_time_base() {
     let mut file = hevc_dv();
     file.hdr = None;
     file.hdr_format = None;
-    for (codec, probe) in [("hevc", probe("1/1000")), ("h264", probe("1/1000"))] {
+    let probe = r#"{"streams":[{"codec_type":"audio","time_base":"1/48000"},{"codec_type":"video","time_base":"1/1000"}]}"#;
+    for codec in ["hevc", "h264"] {
         file.video_codec = Some(codec.into());
-        let video = CopyVideoOptions::from_probe(&file, Some(&probe), false, false);
-        assert_eq!(video.packet_clock_timescale(), Some(16000));
+        let video = CopyVideoOptions::from_probe(&file, Some(probe), false, false);
+        for start in [0.0, 18.493] {
+            let args = copy_pipe_args_with_index_and_packet_clock(
+                &file,
+                start,
+                None,
+                false,
+                Pacing::unpaced(),
+                video,
+                None,
+                "pipe:6",
+                "pipe:7",
+            )
+            .expect("clocked recipe");
+            assert!(
+                !args.iter().any(|arg| arg.contains("setts")),
+                "no output is retimed: {args:?}"
+            );
+            let measurement = args
+                .iter()
+                .position(|arg| arg == "pipe:6")
+                .expect("canonical");
+            let clock = &args[measurement + 1..];
+            let copytb = clock
+                .iter()
+                .position(|arg| arg == "-copytb")
+                .expect("the clock keeps the source time base");
+            assert_eq!(clock[copytb + 1], "1");
+        }
+    }
+}
+
+/// The real child of the clocked recipe, at the head and after a seek, over
+/// a reordered H.264 Matroska whose format starts before its video (an audio
+/// lead, as AAC priming leaves it). Every fragment the canonical MP4 writes
+/// associates with the packet clock through the production assembler, the
+/// clock declares the source's own time base, and a fragment observed after
+/// the seek lands on the same title ticks as at the head. Run on the FFmpeg
+/// on PATH (8 in CI and on the lab, 9 on a workstation): FFmpeg 8 failed this
+/// on the second packet while the clock was relabelled with `setts`.
+#[test]
+fn the_real_clocked_child_associates_every_fragment_at_the_head_and_after_a_seek() {
+    use crate::segplan::observed_range::{ObservedRangeAssembler, ObservedUnit};
+    use crate::segplan::ranges::SourceTimestamp;
+    use std::process::{Command, Stdio};
+
+    crate::testfixtures::require_ffmpeg();
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let source = dir.path().join("audio-lead.mkv");
+    let base = crate::testfixtures::source("h264");
+    let base = base.to_str().expect("UTF-8 fixture path");
+    let out = Command::new(crate::testfixtures::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", base])
+        .args(["-itsoffset", "-0.021", "-i", base])
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy"])
+        .args(["-avoid_negative_ts", "disabled", "-f", "matroska"])
+        .arg(&source)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let probe = Command::new(crate::testfixtures::ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ])
+        .arg(&source)
+        .output()
+        .expect("ffprobe");
+    let probe = String::from_utf8(probe.stdout).expect("UTF-8 probe");
+    let document: serde_json::Value = serde_json::from_str(&probe).expect("probe JSON");
+    let start: f64 = document["format"]["start_time"]
+        .as_str()
+        .and_then(|start| start.parse().ok())
+        .expect("format start");
+    assert!(
+        start < 0.0,
+        "the fixture's format starts before its video: {start}"
+    );
+
+    let mut file = hevc_dv();
+    file.path = source.clone();
+    file.hdr = None;
+    file.hdr_format = None;
+    file.video_codec = Some("h264".into());
+    file.video_profile = Some("High".into());
+    file.bit_depth = Some(8);
+    file.audio_streams.clear();
+    let video = CopyVideoOptions::from_probe(&file, Some(&probe), false, false);
+
+    // (canonical dts, duration) of every fragment, as the assembler associates it.
+    let observe = |start_seconds: f64, origin: Option<SourceTimestamp>| {
+        let canonical = dir.path().join(format!("canonical-{start_seconds}.mp4"));
+        let clock = dir.path().join(format!("clock-{start_seconds}.crc"));
         let args = copy_pipe_args_with_index_and_packet_clock(
             &file,
-            18.493,
+            start_seconds,
             None,
             false,
             Pacing::unpaced(),
@@ -1179,33 +1250,94 @@ fn the_packet_clock_is_written_in_the_mp4_tracks_own_timescale() {
             "pipe:7",
         )
         .expect("clocked recipe");
-        let measurement = args
-            .iter()
-            .position(|arg| arg == "pipe:6")
-            .expect("canonical");
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| match arg.as_str() {
+                "pipe:6" => canonical.to_str().expect("UTF-8").to_owned(),
+                "pipe:7" => clock.to_str().expect("UTF-8").to_owned(),
+                _ => arg,
+            })
+            .collect();
+        let out = Command::new(crate::testfixtures::ffmpeg())
+            .args(&args)
+            .stdout(Stdio::null())
+            .output()
+            .expect("ffmpeg");
         assert!(
-            !args[..measurement].iter().any(|arg| arg.contains("setts")),
-            "the served and canonical MP4 outputs keep their bytes: {args:?}"
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        let clock = &args[measurement + 1..];
-        let filters = clock
-            .iter()
-            .rposition(|arg| arg == "-bsf:v")
-            .map(|at| clock[at + 1].as_str())
-            .expect("the clock carries a filter chain");
+        let media = std::fs::read(&canonical).expect("canonical MP4");
+        let clocks = std::fs::read(&clock).expect("packet clock");
+        let text = String::from_utf8_lossy(&clocks);
+        let declared = text
+            .lines()
+            .find_map(|line| line.strip_prefix("#tb 0: "))
+            .expect("the clock declares its time base");
+        assert_eq!(declared, "1/1000", "the clock is in the source's time base");
+        // The whole title's origin is the first packet the head's clock reads.
+        let origin = origin.unwrap_or_else(|| {
+            let first = text
+                .lines()
+                .find(|line| line.starts_with("0,"))
+                .expect("a clock packet");
+            let dts = first.split(',').nth(1).expect("dts").trim();
+            SourceTimestamp {
+                dts: dts.parse().expect("integer dts"),
+                time_base_num: 1,
+                time_base_den: 1000,
+            }
+        });
+        let mut assembler = ObservedRangeAssembler::new(origin, 0, 4096, media.len() + 16)
+            .expect("bounded assembler");
+        let (mut m, mut c, mut rows) = (0, 0, Vec::new());
+        while m < media.len() || c < clocks.len() {
+            let before = (m, c);
+            let progress = assembler
+                .feed_media(&media[m..])
+                .unwrap_or_else(|error| panic!("start {start_seconds}: media at {m}: {error:?}"));
+            m += progress.consumed;
+            if let Some(ObservedUnit::Fragment { clock, .. }) = progress.event {
+                rows.push((clock.canonical_dts, clock.duration));
+            }
+            let progress = assembler.feed_clock(&clocks[c..]).unwrap_or_else(|error| {
+                panic!(
+                    "start {start_seconds}: clock at {c}, {} fragments in: {error:?}",
+                    rows.len()
+                )
+            });
+            c += progress.consumed;
+            if let Some(ObservedUnit::Fragment { clock, .. }) = progress.event {
+                rows.push((clock.canonical_dts, clock.duration));
+            }
+            if (m, c) == before {
+                break;
+            }
+        }
+        assembler.mark_media_eof().expect("media ends at a box");
+        assembler.mark_clock_eof().expect("clock ends at a record");
+        assert_eq!(assembler.finish(), Ok(()), "start {start_seconds}");
+        (origin, rows)
+    };
+
+    let (origin, head) = observe(0.0, None);
+    assert!(head.len() > 2, "{head:?}");
+    let (_, seeked) = observe(5.3, Some(origin));
+    assert!(!seeked.is_empty());
+    // The head writes the whole title. A seek opens on an open-GOP keyframe
+    // whose leading pictures it cannot decode, so its first row may start
+    // later but ends where the head's does; every later row is the head's.
+    let end = |&(dts, duration): &(u64, u64)| dts + duration;
+    assert!(
+        head.iter().any(|row| end(row) == end(&seeked[0])),
+        "seeked {:?} ends off the head's {head:?}",
+        seeked[0]
+    );
+    for row in &seeked[1..seeked.len() - 1] {
         assert!(
-            filters.ends_with(",setts=time_base=1/16000:pts=PTS:dts=DTS")
-                || filters == "setts=time_base=1/16000:pts=PTS:dts=DTS",
-            "{filters}"
-        );
-        assert_eq!(clock.iter().filter(|arg| *arg == "-bsf:v").count(), 1);
-        // The fragment-index identity is the video args, which do not move.
-        assert!(!copy_video_args(&file, video)
-            .iter()
-            .any(|arg| arg.contains("setts")));
-        assert_eq!(
-            copy_video_args(&file, video),
-            copy_video_args(&file, video.with_packet_clock_timescale(None))
+            head.contains(row),
+            "seeked {row:?} not in the head's {head:?}"
         );
     }
 }
