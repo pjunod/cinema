@@ -265,6 +265,7 @@ async fn activity_proxy(
     }
 
     if mode == KEY_LOOKUP_BURST {
+        let started = Instant::now();
         let responses = futures_util::future::join_all((0..5).map(|index| {
             let state = state.clone();
             let headers = headers.clone();
@@ -280,6 +281,28 @@ async fn activity_proxy(
             }
         }))
         .await;
+        let refusal_classes = responses
+            .iter()
+            .map(|(status, headers, _)| {
+                let class = headers
+                    .get("x-plurx-peer-auth-refusal")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|class| {
+                        matches!(
+                            *class,
+                            "invalid_proof"
+                                | "rate_limited"
+                                | "replay_capacity"
+                                | "authority_unavailable"
+                        )
+                    });
+                (*status, class)
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "node B cold-key fixture refusals after {:?}: {refusal_classes:?}",
+            started.elapsed()
+        );
         assert!(responses
             .iter()
             .all(|(status, _, _)| *status == StatusCode::UNAUTHORIZED));
@@ -1468,7 +1491,13 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         "plurx_cluster_activity_key_lookup_refusals_total",
     )
     .await;
+    let key_wave = proxy.request_count();
     let key_refused = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(
+        proxy.request_count(),
+        key_wave + 1,
+        "the cold-key check needs one fresh peer wave: {key_refused}"
+    );
     assert!(key_refused["activity_nodes"]
         .as_array()
         .expect("activity nodes")
@@ -1483,14 +1512,15 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .await,
         auth_before
     );
+    let key_after = metric_value(
+        &client,
+        &b_base,
+        "plurx_cluster_activity_key_lookup_refusals_total",
+    )
+    .await;
     assert!(
-        metric_value(
-            &client,
-            &b_base,
-            "plurx_cluster_activity_key_lookup_refusals_total",
-        )
-        .await
-            > key_before
+        key_after > key_before,
+        "node B key-lookup refusals: before {key_before}, after {key_after}"
     );
 
     proxy.set(HTTP_ERROR);
