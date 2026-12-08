@@ -926,6 +926,21 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         })
         .expect("remote node id");
 
+    // The fixture needs media delivery, so keep background analysis from
+    // taking admission capacity for the newly scanned file.
+    let paused = client
+        .post(format!("{a_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "analysis", "paused": true}))
+        .send()
+        .await
+        .expect("pause background analysis");
+    assert!(
+        paused.status().is_success(),
+        "pausing background analysis failed: {}",
+        paused.text().await.unwrap_or_default()
+    );
+
     let library = client
         .post(format!("{a_base}/api/v1/libraries"))
         .bearer_auth(&token)
@@ -995,15 +1010,15 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     }
     assert_eq!(direct.bytes().await.expect("node B direct bytes").len(), 4);
 
-    // The joined voter may still be refreshing its short-lived serving fence
-    // after quorum startup.
-    // That explicit refusal is correct product behavior, so wait for the
-    // prerequisite instead of making scheduler timing decide this transport
-    // test. Any other response still fails immediately.
+    // The joined voter refreshes its serving fence after quorum startup.
+    // On a capped worker HLS create can also encounter temporary CPU pressure.
+    // Follow the server's Retry-After for its typed pending reply within the
+    // same deadline used for the serving fence.
     let hls_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let hls = client
             .post(format!("{b_base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(hls_deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(&token)
             .json(&json!({"playback_id":"cluster-activity-proof","copy":true}))
             .send()
@@ -1012,6 +1027,13 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 node_b.create_request_failed("start node B HLS session", error)
             });
         let hls_status = hls.status();
+        let retry_after = hls
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
         let hls_body = hls
             .text()
             .await
@@ -1019,15 +1041,26 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         if hls_status.is_success() {
             break;
         }
-        let waiting_for_authority = hls_status == StatusCode::SERVICE_UNAVAILABLE
-            && hls_body.contains("local media worker has no serving authority");
-        assert!(
-            waiting_for_authority && Instant::now() < hls_deadline,
-            "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
-            node_a.diagnostics(),
-            node_b.diagnostics(),
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let retry_delay = if hls_status != StatusCode::SERVICE_UNAVAILABLE {
+            None
+        } else if hls_body.contains("local media worker has no serving authority") {
+            Some(Duration::from_millis(100))
+        } else if serde_json::from_str::<Value>(&hls_body)
+            .is_ok_and(|body| body["code"] == "transcode_capacity_pending")
+        {
+            retry_after
+        } else {
+            None
+        };
+        let remaining = hls_deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = retry_delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
+                node_a.diagnostics(),
+                node_b.diagnostics(),
+            );
+        };
+        tokio::time::sleep(delay).await;
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
