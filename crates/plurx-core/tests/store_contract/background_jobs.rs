@@ -1197,15 +1197,16 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             priority: "normal".into(),
             trigger: "admin".into(),
             force_rebuild: false,
-            target_node_id: "node-a".into(),
+            // Skip markers are cluster-owned: no target node.
+            target_node_id: String::new(),
             not_before_ms: at,
             created_at_ms: at,
         };
-        store.enqueue_analysis_request(&request("markers", 2000)).await.expect("request");
+        store.enqueue_analysis_request(&request("markers", 2000)).await.unwrap_or_else(|error| panic!("{backend}: request: {error}"));
         let claimed = store
             .claim_analysis_request("node-a", 2001, 3001)
             .await
-            .expect("claim")
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
             .unwrap_or_else(|| panic!("{backend}: the request is claimable"));
         assert_eq!(claimed.request_id, "markers", "{backend}");
         assert!(store
@@ -1221,12 +1222,10 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             vec!["markers"],
             "{backend}"
         );
-        assert_eq!(
-            store.analysis_request_failures("source_unavailable", Some("node-a"), None, 10).await.expect("node failures"),
-            failures,
-            "{backend}: the node filter keeps its own requests"
+        assert!(
+            store.analysis_request_failures("source_unavailable", Some("node-a"), None, 10).await.expect("node failures").is_empty(),
+            "{backend}: a node filter keeps only requests targeted at that node"
         );
-        assert!(store.analysis_request_failures("source_unavailable", Some("node-b"), None, 10).await.expect("other node").is_empty(), "{backend}");
         assert!(store.analysis_request_failures("other", None, None, 10).await.expect("other code").is_empty(), "{backend}");
         assert!(store
             .analysis_request_failures("source_unavailable", None, Some(failures[0].clone()), 10)
