@@ -3689,6 +3689,15 @@ assert.equal(context.ACT_TIMER, null);
                 "Run format, Clippy, unit, and SQLite contracts"], "run"),
             "make ci-rust-gate",
         )
+        steps = workflow_step_blocks(job)
+        fixtures = steps["Prepare durable storage for Rust fixtures"]
+        full_suite = steps["Run format, Clippy, unit, and SQLite contracts"]
+        cleanup = steps["Remove temporary Rust fixture storage"]
+        self.assertEqual(workflow_step_scalar(fixtures, "if"), workflow_step_scalar(full_suite, "if"))
+        self.assertIn('mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.', fixtures)
+        self.assertIn("require_custody_filesystem(sys.argv[1])", fixtures)
+        self.assertIn("TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}", full_suite)
+        self.assertIn("always() && steps.rust-fixture-storage.outputs.path != ''", cleanup)
         self.assertNotIn("codegen-units", job)
         self.assertNotIn("CARGO_PROFILE_", job)
         self.assertNotIn("continue-on-error", job)

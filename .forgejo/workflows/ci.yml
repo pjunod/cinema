@@ -730,9 +730,28 @@ jobs:
           PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
           WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
         run: python3 -m validation.workspace_rust_continuation
+      - name: Prepare durable storage for Rust fixtures
+        id: rust-fixture-storage
+        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The custody store refuses the container's overlay or tmpfs /tmp.
+          scratch="$(mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          python3 -c 'import sys; from validation.workspace_rust_partitions import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
+          printf 'path=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+          trap - EXIT
       - name: Run format, Clippy, unit, and SQLite contracts
         if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
+        env:
+          TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}
         run: make ci-rust-gate
+      - name: Remove temporary Rust fixture storage
+        if: always() && steps.rust-fixture-storage.outputs.path != ''
+        env:
+          FIXTURE_SCRATCH: ${{ steps.rust-fixture-storage.outputs.path }}
+        run: rm -rf --one-file-system -- "$FIXTURE_SCRATCH"
       - name: Run the non-coverage Rust qualification checks
         if: needs.scope.outputs.measure_coverage == 'true'
         run: |
