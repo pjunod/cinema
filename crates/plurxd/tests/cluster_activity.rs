@@ -2861,14 +2861,14 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     .await;
     wait_for_fragment_index(&mut node_a, &mut node_b).await;
 
-    // The index-miss shape needs a title with no index that stays that way.
-    // `vod_index_mins = 0` is the operator's "Paused": with it stored, no
-    // node starts another background indexing pass, and with the cluster
-    // index cache at its default (off) an index miss enqueues nothing either.
+    // The index-miss shape needs a title with no index when it is created.
+    // Activity's pause of the analysis group is the one stop: with it stored,
+    // no node looks for new files to index, so the next fixture stays
+    // unindexed until a viewer asks for it.
     let paused = client
-        .put(format!("{a_base}/api/v1/settings"))
+        .post(format!("{a_base}/api/v1/cluster/jobs/pause"))
         .bearer_auth(&token)
-        .json(&json!({"vod_index_mins": 0}))
+        .json(&json!({"group": "analysis", "paused": true}))
         .send()
         .await
         .expect("pause background indexing");
@@ -3076,9 +3076,13 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     } else {
         "local_playback_planning_snapshot"
     };
+    // Reopen's session maintenance asks the committed catalogue for the
+    // adaptive attempt tables only until this store has seen them: they are
+    // permanent once installed, so the probe is cached (32 -> 31, and
+    // `maintain_media_sessions` 2 -> 1 below).
     let expected = [
         ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (32, 1, 8)),
+        ("reopen, new position", (31, 1, 8)),
         (
             "Auto encode, VOD",
             if adaptive_auto {
@@ -3168,7 +3172,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("fragment_index_source", (1, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("maintain_media_sessions", (2, 0, 0)),
+                ("maintain_media_sessions", (1, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),

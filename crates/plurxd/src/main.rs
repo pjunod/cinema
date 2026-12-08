@@ -3546,6 +3546,7 @@ async fn probe_system(
     let hwaccel_pref = hwaccel_override.clone().unwrap_or(hwaccel_pref);
     seed_switch_settings(store).await?;
     seed_always_on_playback_settings(store).await?;
+    retire_index_cluster_cache_switch(store).await?;
     // Admission reads only `subtitles.ai.v1`; derive it from the older
     // switches once per cluster before any worker claims.
     crate::ai_subtitles::settings::seed(store.as_ref())
@@ -3812,6 +3813,69 @@ async fn seed_always_on_playback_settings(
         .map(|key| (*key, "1"))
         .collect::<Vec<_>>();
     values.push((ALWAYS_ON_PLAYBACK_SETTINGS_SEEDED, "1"));
+    store.put_settings(&values).await?;
+    Ok(())
+}
+
+/// The retired `playback.vod_index_cluster_cache` switch. This build always
+/// uses the shared index cache and never reads the key; it is written `1`
+/// once so a binary from before 2026-12-06 behaves like this one during a
+/// rolling deploy.
+const RETIRED_INDEX_CLUSTER_CACHE: &str = "playback.vod_index_cluster_cache";
+
+/// Marks that [`retire_index_cluster_cache_switch`] has committed. A
+/// separate key rather than the switch's own `1`, because an older node's
+/// Settings page can still write the switch during a rolling deploy.
+const INDEX_CLUSTER_CACHE_RETIRED: &str = "migrations.index_cluster_cache_always_on_2026_12_06";
+
+/// Carry an install that kept analysis off into Activity's analysis pause,
+/// once per cluster (owner decision, 2026-12-06).
+///
+/// Analysis used to have two more stops besides Activity's group pause: the
+/// shared index cache switch (absent meant off) and a discovery cadence of
+/// `0`. Both are gone; a cadence under the 15 minute floor is raised to it. An install that had either off gets the nearest
+/// behaviour the one remaining control offers: `jobs.paused.analysis`, under
+/// which nothing is claimed in the background and a viewer waiting on a
+/// title is still served. An absent switch counts as off only on an install
+/// that already has a library; a new install starts with analysis running.
+///
+/// `put_setting_if_absent` keeps an operator's own Run or Pause (Activity
+/// stores `false` or `true`) over this inference. The marker commits last,
+/// with the switch's compatibility value and a valid cadence, so a node that
+/// dies part way repeats only idempotent writes on its next boot, and two
+/// nodes booting at once write the same values.
+async fn retire_index_cluster_cache_switch(
+    store: &Arc<dyn plurx_core::store::Store>,
+) -> anyhow::Result<()> {
+    if store
+        .get_setting(INDEX_CLUSTER_CACHE_RETIRED)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let stored = store
+        .get_settings(&[RETIRED_INDEX_CLUSTER_CACHE, keys::VOD_INDEX_MINS])
+        .await?;
+    let switch_off = match stored.get(RETIRED_INDEX_CLUSTER_CACHE) {
+        Some(value) => !plurx_core::store::stored_switch(Some(value.as_str()), false),
+        None => !store.list_libraries().await?.is_empty(),
+    };
+    // `0` (or less) was the stop. A cadence of 1 to 14 meant "look more
+    // often", never "stop", so it becomes the floor without a pause.
+    let cadence = stored
+        .get(keys::VOD_INDEX_MINS)
+        .and_then(|value| value.trim().parse::<i64>().ok());
+    let cadence_off = cadence.is_some_and(|mins| mins <= 0);
+    if switch_off || cadence_off {
+        let pause = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+        store.put_setting_if_absent(&pause, "true").await?;
+    }
+    let mut values = vec![(RETIRED_INDEX_CLUSTER_CACHE, "1")];
+    if cadence.is_some_and(|mins| mins < 15) {
+        values.push((keys::VOD_INDEX_MINS, "15"));
+    }
+    values.push((INDEX_CLUSTER_CACHE_RETIRED, "1"));
     store.put_settings(&values).await?;
     Ok(())
 }

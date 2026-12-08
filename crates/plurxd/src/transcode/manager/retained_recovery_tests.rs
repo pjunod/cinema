@@ -171,6 +171,7 @@ fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation(
         measured_at_ms: 1,
         windows: Vec::new(),
         derived_from: None,
+        refused: None,
     };
     assert_eq!(
         native_fel_start_preference(&request, Some(VerdictState::Current(declined))),
@@ -747,7 +748,6 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             block_budget: Duration::from_secs(30),
             materialize_budget: Duration::from_secs(30),
             blocked_get_cap: 100,
-            index_cluster_cache: false,
             hevc_unverified_copy: false,
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::CopyAndEncoded,

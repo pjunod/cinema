@@ -617,9 +617,8 @@ fn mutation_error(outcome: &str, now: i64) -> ApiError {
         "state_conflict" | "range_conflict" | "counter_exhausted" => {
             (StatusCode::CONFLICT, "epoch_conflict")
         }
-        "receipt_quota" | "rate_limited" | "demand_quota" | "operation_quota" => {
-            (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
-        }
+        "receipt_quota" | "rate_limited" | "demand_quota" | "operation_quota"
+        | "retry_cooldown" => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "network_error"),
     };
     config::failure(status, code, now)

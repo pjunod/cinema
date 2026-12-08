@@ -2491,10 +2491,6 @@ pub mod keys {
     /// `PLURX_CLUSTER_BOUNDED_REPLICA_READS` says otherwise); only an explicit
     /// "0"/"false"/"no"/"off" turns it off.
     pub const BOUNDED_REPLICA_READS: &str = "cluster.bounded_replica_reads";
-    /// Content-addressed cluster coordination for VOD indexes. Missing/zero is
-    /// off so an upgrade never starts full-library reads without the operator's
-    /// topology measurement and explicit opt-in.
-    pub const VOD_INDEX_CLUSTER_CACHE: &str = "playback.vod_index_cluster_cache";
     /// Durable analysis retry budget. The settings API constrains this to a
     /// small positive range so an operator can tune slow media without making
     /// a corrupt source retry forever.
@@ -6005,7 +6001,12 @@ pub trait MediaSessionStore: Send + Sync + 'static {
     ) -> Result<Option<crate::domain::MediaSessionRequestProgress>, StoreError>;
 
     /// Bind a Library-channel start's canonical worker recipe to its claimed
-    /// durable identity before producer placement.
+    /// durable identity: once before producer placement, so the purpose is
+    /// durable before anything can attach, and again with the sealed recipe
+    /// the session activates with. Only the incarnation the claim currently
+    /// names (state `starting`, unexpired) can write, so a retry that
+    /// reacquired the request rebinds the row and a superseded attempt's late
+    /// write changes nothing. `false` means no such claim.
     async fn record_library_channel_session_recipe(
         &self,
         principal: &crate::playback_principal::PlaybackPrincipal,

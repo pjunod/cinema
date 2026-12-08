@@ -603,11 +603,10 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Run 5447 failed after 88m50s; the two following serial FFmpeg checks
-    # never ran. Source fixture admission may also queue independent bodies.
-    # Preserve every command with a finite 120m cap. Passing full-gate duration
-    # remains unmeasured; this budget is not a completion guarantee.
-    timeout-minutes: 180
+    # Runs 13066 and 13073 reached the daemon's VOD tests at the 180-minute
+    # deadline after running about 6,000 of 6,247 cases. Leave up to one hour
+    # for the remaining cases on the same bounded workers.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
@@ -743,7 +742,12 @@ jobs:
         if: matrix.partition
         env:
           PARTITION: ${{ matrix.partition }}
-        run: python3 -m validation.workspace_rust_partitions --run "$PARTITION"
+          # The pinned image's general FFprobe cannot parse descriptor-bound
+          # media inside the held-source sandbox. Use its packaged static parser.
+          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
+        run: |
+          test -x "$PLURX_BOUND_FFPROBE"
+          python3 -m validation.workspace_rust_partitions --run "$PARTITION"
       - name: Keep the official Rust partition receipt
         if: matrix.partition
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -1654,8 +1658,10 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Cold builds, fixture setup and 104 captures need room for later browser gates.
-    timeout-minutes: 45
+    # Release runs 13066 and 13073 finished the 130 captures but exhausted
+    # 45 minutes before all browser contracts finished. A cold
+    # build and the captures alone took about 42 minutes in run 13066.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: "1"
     steps:

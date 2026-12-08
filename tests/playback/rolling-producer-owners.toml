@@ -3200,7 +3200,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/dv_segment/window_run.rs" = 7
 "crates/plurxd/src/dv_tools.rs" = 4
 "crates/plurxd/src/ffmpeg.rs" = 6
-"crates/plurxd/src/ffmpeg/tests.rs" = 9
+"crates/plurxd/src/ffmpeg/tests.rs" = 10
 "crates/plurxd/src/ffmpeg_support.rs" = 1
 "crates/plurxd/src/fontenv.rs" = 1
 "crates/plurxd/src/fontenv_tests.rs" = 2
@@ -3364,7 +3364,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/startup_tests.rs" = 27
 # The node starts one split TrueHD worker at a time under its working guard.
 "crates/plurxd/src/state.rs" = 26
-"crates/plurxd/src/state/tests.rs" = 21
+"crates/plurxd/src/state/tests.rs" = 17
 "crates/plurxd/src/storeprobe.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 1
@@ -5135,11 +5135,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/dv_segment/window_run.rs" = 13
 "crates/plurxd/src/ffmpeg.rs" = 11
 "crates/plurxd/src/ffmpeg/linux_dolby.rs" = 1
-"crates/plurxd/src/ffmpeg/tests.rs" = 12
+"crates/plurxd/src/ffmpeg/tests.rs" = 16
 "crates/plurxd/src/fontenv_tests.rs" = 6
 "crates/plurxd/src/fragindex.rs" = 7
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
-"crates/plurxd/src/fragindex/ride_along_tests.rs" = 8
+"crates/plurxd/src/fragindex/ride_along_tests.rs" = 9
 "crates/plurxd/src/fragindex/tests.rs" = 2
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
 # The native CRA preview deadline bounds the media slot wait before the source open.
@@ -5327,10 +5327,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
-"crates/plurxd/src/source_probe/title_work_tests.rs" = 12
+"crates/plurxd/src/source_probe/title_work_tests.rs" = 13
 "crates/plurxd/src/startup_tests.rs" = 32
-"crates/plurxd/src/state.rs" = 20
-"crates/plurxd/src/state/tests.rs" = 48
+"crates/plurxd/src/state.rs" = 19
+"crates/plurxd/src/state/tests.rs" = 40
 "crates/plurxd/src/store_result.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
@@ -7123,6 +7123,13 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Main adds bounded artwork, offline worker, voter and heartbeat fixture waits.
 # The scanner deadline fixture bounds cleanup after advancing the test clock.
 # The embedded placeholder source removes one test-only encoder setup site.
+# Index cache always on (2026-12-06): the node-local index pass is gone, and
+# with it local_index_until_foreground's production 100 ms observer sleep and
+# the local-pass tests' timers and spawns (state.rs 20 -> 19, state/tests.rs
+# 48 -> 40 and 21 -> 17 spawns). The fragindex ride-along and title-work tests
+# gain one test-only until_foreground poll each (+1, +1): a 100 ms sleep in the
+# test's own select, dropped with it; no task is detached and no production
+# owner is introduced.
 
 
 # Batch001 source union: +5 main #859 namespace fixture bounds (one pipe-reap

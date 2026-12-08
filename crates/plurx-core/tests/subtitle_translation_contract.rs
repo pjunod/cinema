@@ -706,6 +706,84 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
     assert_eq!(conn.query_row("SELECT count(*) FROM subtitle_translation_assets WHERE id=?1 AND retired_at_ms IS NULL",[asset],|r|r.get::<_,i64>(0)).expect("revived"),1);
 }
 
+#[tokio::test]
+async fn a_hard_failure_is_retryable_by_the_viewer_after_a_cooldown() {
+    // Regression: a prepare that failed with a non-retryable reason (here
+    // `decode_failed`) left its recipe resolving to the dead operation. Every
+    // later request for the same file was refused with `state_conflict`.
+    let (_dir, store, conn) = fixture();
+    let first = store
+        .mutate_subtitle_translation(create(1000))
+        .await
+        .expect("create");
+    let op = first["operation_id"]
+        .as_str()
+        .expect("operation")
+        .to_owned();
+    conn.execute(
+        "UPDATE background_jobs SET state='failed',last_error_code='decode_failed',updated_at_ms=2000 WHERE id=?1",
+        [first["job_id"].as_str().expect("prepare job")],
+    )
+    .expect("prepare fails");
+    let failed = |conn: &rusqlite::Connection| -> (String, String, i64, i64, i64) {
+        conn.query_row(
+            "SELECT state,coalesce(reason,''),retryable,operation_epoch,view_revision FROM subtitle_translation_operations WHERE id=?1",
+            [&op],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("operation row")
+    };
+    let (state, reason, retryable, epoch, view) = failed(&conn);
+    assert_eq!(
+        (state.as_str(), reason.as_str(), retryable),
+        ("failed", "decode_failed", 0)
+    );
+    let retry = |epoch: i64, view: i64, now: i64| {
+        mutate(
+            TranslationAction::RetryOperation {
+                operation_id: op.clone(),
+                expected_operation_epoch: epoch,
+                expected_view_revision: view,
+                expected_state: "failed".into(),
+                playback_id: uuid::Uuid::new_v4().to_string(),
+                position_ms: 0,
+                playback_rate: 1.0,
+                paused: false,
+                continuity_id: None,
+            },
+            now,
+        )
+    };
+    let early = store
+        .mutate_subtitle_translation(retry(epoch, view, 30_000))
+        .await
+        .expect("early retry");
+    assert_eq!(early["outcome"], "retry_cooldown");
+    let accepted = store
+        .mutate_subtitle_translation(retry(epoch, view, 62_001))
+        .await
+        .expect("retry after cooldown");
+    assert_eq!(accepted["outcome"], "accepted");
+    assert_ne!(accepted["job_id"], first["job_id"]);
+    let (state, _, _, next_epoch, _) = failed(&conn);
+    assert_eq!(state, "checking_source");
+    assert_eq!(next_epoch, epoch + 1);
+
+    // A failure because the file changed is never retried: that revision is gone.
+    conn.execute("UPDATE files SET size=101 WHERE id=1", [])
+        .expect("source changes");
+    let (state, reason, _, epoch, view) = failed(&conn);
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", "source_changed")
+    );
+    let refused = store
+        .mutate_subtitle_translation(retry(epoch, view, 500_000))
+        .await
+        .expect("retry of changed source");
+    assert_eq!(refused["outcome"], "state_conflict");
+}
+
 async fn prepared(store: &SqliteStore) -> plurx_core::store::subtitle_translation::RangeRecipe {
     prepared_from(store, create(1000)).await
 }

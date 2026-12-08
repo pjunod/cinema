@@ -346,12 +346,6 @@ impl TitleTask {
             let Some(file) = eligible_file(state, &demand, fel.as_deref()).await? else {
                 continue;
             };
-            // The local index pass reads this title next, and reads its RPUs
-            // in that same read: do not read the file twice.
-            #[cfg(target_os = "linux")]
-            if !demand.playback_requested && state.jobs.title_scan_awaits_index_pass(file.id) {
-                continue;
-            }
             let playback_recipe = if demand.playback_requested {
                 let selected = plurx_core::transcode::dv_fel_qualification::pending_recipes(
                     &demand.probe_json,
