@@ -2,7 +2,7 @@
 //! fake Plex Media Server serving the scrubbed T0 captures
 //! (`crates/plurx-plex/tests/fixtures/pms` and `pms-playback`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,9 +72,18 @@ struct Pms {
     /// Requests under a path prefix with a token answered with this status
     /// instead: one call refused while the others serve.
     refused_at: Arc<Mutex<Vec<RefusedAt>>>,
-    /// Movie 1 answers with the reading account's own view state (T4d,
-    /// `t4d-metadata-movie-1-viewed-synthetic`): `viewOffset` 41 s.
+    /// Every account's view state of movie 1 starts as shared viewer B's
+    /// captured partial stop (T6, `t4d-04-partial-Bs`): `viewOffset`
+    /// 108006 ms, `lastViewedAt`, no `viewCount`. Otherwise it starts
+    /// never watched.
     viewed: Arc<std::sync::atomic::AtomicBool>,
+    /// Each account's own view state, by (token, rating key), as Plex keeps
+    /// it (T6 F20-F23): a timeline at 90 % or more counts one view once per
+    /// Plex session, a scrobble counts one more, an unscrobble clears it.
+    /// Absent: as `viewed` seeds it.
+    views: Arc<Mutex<HashMap<(String, String), View>>>,
+    /// The (token, rating key, Plex session) whose timeline already counted.
+    counted: Arc<Mutex<HashSet<(String, String, String)>>>,
     /// Tokens whose read of movie 1 answers only after this long (T4d).
     slow_items: Arc<Mutex<Vec<(String, Duration)>>>,
     /// Movie 1's video is SDR (its HDR10 colour fields stripped), so a
@@ -87,6 +96,19 @@ struct Pms {
     /// instead of their own: a file that changed under the decision.
     part_total: Arc<Mutex<Option<u64>>>,
 }
+
+/// One account's own view state of one item on the fake (T6 F20): what its
+/// item read answers as `viewCount` (absent when 0), `viewOffset` (ms) and
+/// `lastViewedAt` (s).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct View {
+    count: i64,
+    offset: Option<i64>,
+    last_viewed_at: Option<i64>,
+}
+
+/// When the fake says a view happened, in seconds (B's capture).
+const VIEWED_AT: i64 = 1_796_733_415;
 
 /// Movie 1's part as the capture lists it (T3b-3a).
 pub(super) const PART_KEY: &str = "/library/parts/1/1796338873/file.mkv";
@@ -156,6 +178,49 @@ const VIEWER_TOKEN: &str = "viewer-server-token";
 type Asked = (String, Option<String>);
 
 impl Pms {
+    /// The view state an account starts with: B's captured partial stop
+    /// while `viewed` is set, otherwise never watched.
+    fn seed(&self) -> View {
+        if !self.viewed.load(std::sync::atomic::Ordering::SeqCst) {
+            return View::default();
+        }
+        let body: Value =
+            serde_json::from_str(&fixture("pms/t4d-04-partial-Bs.json")).expect("capture");
+        let item = &body["MediaContainer"]["Metadata"][0];
+        View {
+            count: item["viewCount"].as_i64().unwrap_or(0),
+            offset: item["viewOffset"].as_i64(),
+            last_viewed_at: item["lastViewedAt"].as_i64(),
+        }
+    }
+
+    /// `token`'s own view state of `rating_key` now.
+    fn view(&self, token: &str, rating_key: &str) -> View {
+        let seed = self.seed();
+        self.views
+            .lock()
+            .expect("views")
+            .get(&(token.to_owned(), rating_key.to_owned()))
+            .copied()
+            .unwrap_or(seed)
+    }
+
+    /// Change `token`'s own view state of `rating_key`.
+    fn change_view(&self, token: &str, rating_key: &str, change: impl FnOnce(&mut View)) {
+        let seed = self.seed();
+        let mut views = self.views.lock().expect("views");
+        change(
+            views
+                .entry((token.to_owned(), rating_key.to_owned()))
+                .or_insert(seed),
+        );
+    }
+
+    /// How often `token`'s account finished movie 1, as Plex would answer.
+    fn view_count(&self, token: &str) -> i64 {
+        self.view(token, "1").count
+    }
+
     fn asked(&self, prefix: &str) -> Vec<String> {
         self.forwarded(prefix)
             .into_iter()
@@ -243,26 +308,9 @@ fn html_not_found() -> Response {
         .into_response()
 }
 
-/// Movie 1 with the reading account's own view state (T4d). The viewer's
-/// answer is the synthetic fixture; the import's own is its capture with
-/// the same three fields, so an Admin read would show as a resume point.
-fn viewed_body(viewer: bool) -> Response {
-    if viewer {
-        return json_body("pms/t4d-metadata-movie-1-viewed-synthetic.json");
-    }
-    let mut body: Value =
-        serde_json::from_str(&fixture("pms/metadata-movie-1.json")).expect("metadata");
-    let item = &mut body["MediaContainer"]["Metadata"][0];
-    item["viewOffset"] = json!(41_000);
-    item["viewCount"] = json!(1);
-    item["lastViewedAt"] = json!(1_796_400_000);
-    ([("content-type", "application/json")], body.to_string()).into_response()
-}
-
-/// A catalogue answer with movie 1's video made SDR: no HDR transfer,
-/// no wide primaries, no depth above 8 bits named.
-fn sdr_body(name: &str) -> Response {
-    let mut body: Value = serde_json::from_str(&fixture(name)).expect("metadata");
+/// Movie 1's video made SDR in a catalogue answer: no HDR transfer, no
+/// wide primaries, no depth above 8 bits named.
+fn strip_hdr(body: &mut Value) {
     for item in body["MediaContainer"]["Metadata"]
         .as_array_mut()
         .expect("items")
@@ -282,7 +330,61 @@ fn sdr_body(name: &str) -> Response {
             }
         }
     }
+}
+
+/// A catalogue answer with movie 1's video made SDR.
+fn sdr_body(name: &str) -> Response {
+    let mut body: Value = serde_json::from_str(&fixture(name)).expect("metadata");
+    strip_hdr(&mut body);
     ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
+/// Movie 1 as the reading account sees it, with that account's own view
+/// state (T4d, T6 F20): `viewCount` only when 1 or more, as Plex answers.
+fn item_body(name: &str, sdr: bool, view: View) -> Response {
+    let mut body: Value = serde_json::from_str(&fixture(name)).expect("metadata");
+    if sdr {
+        strip_hdr(&mut body);
+    }
+    if let Some(item) = body["MediaContainer"]["Metadata"]
+        .as_array_mut()
+        .and_then(|items| items.iter_mut().find(|m| m["ratingKey"] == json!("1")))
+        .and_then(Value::as_object_mut)
+    {
+        for (field, value) in [
+            ("viewCount", Some(view.count).filter(|c| *c > 0)),
+            ("viewOffset", view.offset),
+            ("lastViewedAt", view.last_viewed_at),
+        ] {
+            match value {
+                Some(value) => {
+                    item.insert(field.to_owned(), json!(value));
+                }
+                None => {
+                    item.remove(field);
+                }
+            }
+        }
+    }
+    ([("content-type", "application/json")], body.to_string()).into_response()
+}
+
+/// Plex's answer to a mark on a key the token cannot see (T6 F24).
+fn mark_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [("content-type", "text/html")],
+        fixture("pms/t4d-15-scrobble-missing-Bs.txt"),
+    )
+        .into_response()
+}
+
+/// The token a request carried.
+fn token_of(h: &HeaderMap) -> String {
+    h.get("x-plex-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 async fn serve() -> (String, Pms) {
@@ -362,34 +464,64 @@ async fn serve() -> (String, Pms) {
                 if let Some(delay) = slow {
                     tokio::time::sleep(delay).await;
                 }
-                let viewed = p.viewed.load(std::sync::atomic::Ordering::SeqCst);
+                let view = p.view(&token_of(&h), "1");
                 let sdr = p.sdr.load(std::sync::atomic::Ordering::SeqCst);
                 answer(&p, &uri, &h, || {
-                    if sdr && !hidden && !viewer {
-                        sdr_body("pms/metadata-movie-1.json")
-                    } else if hidden {
+                    if hidden {
                         html_not_found()
-                    } else if viewed {
-                        viewed_body(viewer)
                     } else if viewer {
-                        json_body("pms/t4c-metadata-movie-1-Bs.json")
+                        item_body("pms/t4c-metadata-movie-1-Bs.json", false, view)
                     } else {
-                        json_body("pms/metadata-movie-1.json")
+                        item_body("pms/metadata-movie-1.json", sdr, view)
                     }
                 })
             }),
         )
         .route(
             "/:/scrobble",
-            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                answer(&p, &uri, &h, || StatusCode::OK.into_response())
-            }),
+            get(
+                |State(p): State<Pms>,
+                 Query(q): Query<HashMap<String, String>>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let token = token_of(&h);
+                    let key = q.get("key").cloned().unwrap_or_default();
+                    let hidden = key != "1" || p.hidden.lock().expect("hidden").contains(&token);
+                    answer(&p, &uri, &h, || {
+                        if hidden {
+                            return mark_not_found();
+                        }
+                        // F21, F22: one more view, the resume point cleared.
+                        p.change_view(&token, &key, |view| {
+                            view.count += 1;
+                            view.offset = None;
+                            view.last_viewed_at = Some(VIEWED_AT);
+                        });
+                        StatusCode::OK.into_response()
+                    })
+                },
+            ),
         )
         .route(
             "/:/unscrobble",
-            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                answer(&p, &uri, &h, || StatusCode::OK.into_response())
-            }),
+            get(
+                |State(p): State<Pms>,
+                 Query(q): Query<HashMap<String, String>>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let token = token_of(&h);
+                    let key = q.get("key").cloned().unwrap_or_default();
+                    let hidden = key != "1" || p.hidden.lock().expect("hidden").contains(&token);
+                    answer(&p, &uri, &h, || {
+                        if hidden {
+                            return mark_not_found();
+                        }
+                        // F22: count, resume point and time all cleared.
+                        p.change_view(&token, &key, |view| *view = View::default());
+                        StatusCode::OK.into_response()
+                    })
+                },
+            ),
         )
         .route(
             "/photo/:/transcode",
@@ -484,11 +616,56 @@ async fn serve() -> (String, Pms) {
         )
         .route(
             "/:/timeline",
-            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                answer(&p, &uri, &h, || {
-                    json_body("pms-playback/timeline-playing.json")
-                })
-            }),
+            get(
+                |State(p): State<Pms>,
+                 Query(q): Query<HashMap<String, String>>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let token = token_of(&h);
+                    let number = |name: &str| q.get(name).and_then(|v| v.parse::<i64>().ok());
+                    let key = q.get("ratingKey").cloned().unwrap_or_default();
+                    let session = q
+                        .get("X-Plex-Session-Identifier")
+                        .cloned()
+                        .unwrap_or_default();
+                    let (time, duration) = (number("time"), number("duration"));
+                    answer(&p, &uri, &h, || {
+                        let (Some(time), Some(duration)) = (time, duration) else {
+                            return json_body("pms-playback/timeline-playing.json");
+                        };
+                        if duration > 0 && time * 10 >= duration * 9 {
+                            // F23: near the end Plex counts the view itself
+                            // and drops the offset. The 90 % threshold, a
+                            // `playing` timeline counting and once per Plex
+                            // session are this fake's assumptions, not
+                            // measurements (F23 captured one stopped 97 %).
+                            let first = p.counted.lock().expect("counted").insert((
+                                token.clone(),
+                                key.clone(),
+                                session,
+                            ));
+                            if first {
+                                p.change_view(&token, &key, |view| {
+                                    view.count += 1;
+                                    view.offset = None;
+                                    view.last_viewed_at = Some(VIEWED_AT);
+                                });
+                            }
+                            json_body("pms/t4d-11-timeline-stopped-349220-Bs.json")
+                        } else if duration > 0 && time * 50 >= duration {
+                            // F20: a resume point (a position this early,
+                            // like the captured 5 s, is ignored).
+                            p.change_view(&token, &key, |view| {
+                                view.offset = Some(time);
+                                view.last_viewed_at = Some(VIEWED_AT);
+                            });
+                            json_body("pms/t4d-03-timeline-stopped-108006-Bs.json")
+                        } else {
+                            json_body("pms/t4d-03-timeline-playing-5000-Bs.json")
+                        }
+                    })
+                },
+            ),
         )
         .with_state(pms.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1428,9 +1605,10 @@ mod decision {
         assert_eq!(original["delivery"], plain["delivery"]);
         assert_eq!(original["delivered_audio"], plain["delivered_audio"]);
         let reasons = original["reasons"].as_array().expect("reasons");
-        assert!(reasons.iter().any(|r| r
-            .as_str()
-            .is_some_and(|r| r.contains("original is not offered"))));
+        assert!(reasons.iter().any(|r| {
+            r.as_str()
+                .is_some_and(|r| r.contains("original is not offered"))
+        }));
         // The rest of the decision is the plain transcode's.
         let mut without_reasons = original.clone();
         without_reasons["reasons"] = plain["reasons"].clone();

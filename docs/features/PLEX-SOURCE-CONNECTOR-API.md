@@ -247,11 +247,16 @@ play on.
 **Watched state and resume (T4d).** Progress beats and
 `POST …/items/{item}/watched` answer exactly as for a Cinema import, from
 Cinema's own history. When the viewer plays or marks a title under their own
-Plex account, Plex is told too: a playback whose last beat was watched
-scrobbles once, at the last End the viewer drives and only while Cinema
-still says watched, and the watched route scrobbles or unscrobbles in
-the background (unwatched clears that account's Plex view count and resume
-point). Under the administrator's account nothing is sent. `GET
+Plex account, Plex is told too, but only what it does not already say: each
+mark first reads that account's own Plex view count. A playback whose last
+beat was watched scrobbles at most once, at the last End the viewer drives,
+only while Cinema still says watched and only if Plex has not counted the
+view itself since the Start (past its own 90 %), so a view is never counted
+twice. The watched route scrobbles only a count of 0 and unscrobbles only a
+count of 1 or more, in the background; unwatching clears that account's
+Plex view count and resume point, and sends nothing while Plex holds only a
+resume point. Under the administrator's account nothing is sent
+([WATCHED-STATE](PLEX-SOURCE-CONNECTOR-WATCHED-STATE.md)). `GET
 …/items/{item}` of a movie or episode with no Cinema history may carry the
 viewer's own Plex resume point as `watch`: `watched: false`, `sequence: 0`,
 `updated_at_ms` from Plex's `lastViewedAt`. It is read best effort (2 s) and

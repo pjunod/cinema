@@ -400,6 +400,9 @@ pub(crate) struct PlayablePart {
     pub(crate) video_profile: Option<String>,
     pub(crate) sdr: bool,
     pub(crate) default_audio: Option<(i64, String)>,
+    /// How often the reading account (the import's) finished the item,
+    /// absent = 0: an Importer playback's baseline (T6 consult A).
+    pub(crate) view_count: i64,
 }
 
 /// Whether a part's video is known SDR, so a client's SDR-only caps cover
@@ -1187,25 +1190,32 @@ impl<'a> PlexReader<'a> {
                 .or_else(|| media.video_profile.clone()),
             sdr: plays_as_sdr(video),
             default_audio,
+            view_count: super::scrobble::view_count(m),
         })
     }
 
     /// Whether the account behind `token`, a viewer's own, sees the item
     /// `rating_key` on this server (T4b): Plex's own share filters decide
-    /// what a viewer's account may play. A 404 (Plex answers one with an
-    /// HTML body, never parsed) or a 403 hides it; a rejected token (401)
-    /// and any other failure are the caller's to answer. Not charged to the
-    /// viewer budget: a decision or Start is bounded by the transcode
-    /// admission already, and poster traffic must not refuse it. Logs never
-    /// carry the token.
+    /// what a viewer's account may play. `Some` with that account's own
+    /// view count (absent = 0; a Viewer playback's baseline, T6 consult A)
+    /// when it does. A 404 (Plex answers one with an HTML body, never
+    /// parsed) or a 403 hides it; a rejected token (401) and any other
+    /// failure are the caller's to answer. Not charged to the viewer
+    /// budget: a decision or Start is bounded by the transcode admission
+    /// already, and poster traffic must not refuse it. Logs never carry the
+    /// token.
     pub(crate) async fn item_visible(
         &self,
         token: &PlexToken,
         rating_key: &str,
-    ) -> Result<bool, PmsError> {
+    ) -> Result<Option<i64>, PmsError> {
         match self.client.item(token, rating_key).await {
-            Ok(Some(page)) => Ok(page.items.iter().any(|m| m.rating_key == rating_key)),
-            Ok(None) | Err(PmsError::NotFound | PmsError::Forbidden) => Ok(false),
+            Ok(Some(page)) => Ok(page
+                .items
+                .iter()
+                .find(|m| m.rating_key == rating_key)
+                .map(super::scrobble::view_count)),
+            Ok(None) | Err(PmsError::NotFound | PmsError::Forbidden) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1219,11 +1229,7 @@ impl<'a> PlexReader<'a> {
         token: &PlexToken,
         rating_key: &str,
     ) -> Result<Option<plurx_plex::pms::Metadata>, PmsError> {
-        Ok(self
-            .client
-            .item(token, rating_key)
-            .await?
-            .and_then(|page| page.items.into_iter().find(|m| m.rating_key == rating_key)))
+        super::scrobble::viewed(&self.client, token, rating_key).await
     }
 
     /// The import's Plex record this reader opened.

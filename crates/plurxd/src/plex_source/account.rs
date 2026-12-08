@@ -352,13 +352,15 @@ async fn choose_as(
 /// A reused token the server rejects is fetched again once; a fresh one
 /// rejected, an item the share hides, or a server plex.tv stopped listing
 /// refuses finally, never falling back to the administrator's account.
+/// Under a Viewer, also that account's own view count of the item from the
+/// same read (absent = 0; T6 consult A), `None` under the others.
 pub(crate) async fn confirm(
     state: &AppState,
     reader: &PlexReader<'_>,
     user: i64,
     viewer_admin: bool,
     rating_key: &str,
-) -> Result<PlayingAccount, ApiError> {
+) -> Result<(PlayingAccount, Option<i64>), ApiError> {
     let chosen = choose(state, reader, user, viewer_admin).await?;
     prove(state, reader, user, viewer_admin, chosen, rating_key).await
 }
@@ -373,14 +375,14 @@ pub(crate) async fn prove(
     viewer_admin: bool,
     (mut account, mut fresh): (PlayingAccount, bool),
     rating_key: &str,
-) -> Result<PlayingAccount, ApiError> {
+) -> Result<(PlayingAccount, Option<i64>), ApiError> {
     if account.source != TokenSource::Viewer {
-        return Ok(account);
+        return Ok((account, None));
     }
     loop {
         match reader.item_visible(&account.token, rating_key).await {
-            Ok(true) => return Ok(account),
-            Ok(false) => return Err(not_permitted()),
+            Ok(Some(view_count)) => return Ok((account, Some(view_count))),
+            Ok(None) => return Err(not_permitted()),
             Err(PmsError::Unauthorized) => {
                 account.rejected(state);
                 if fresh {
