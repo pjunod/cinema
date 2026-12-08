@@ -4457,7 +4457,7 @@ async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_r
     .await
     .is_empty());
 
-    // A named asset is retired only when it is that node's dead-boot proof.
+    // A named asset is retired only when that node attested it.
     store
         .discard_provisional_translation_sources(discard("peer", Some(&current.asset_id)))
         .await
@@ -4468,6 +4468,24 @@ async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_r
         .await
         .expect("peer's own dead boot");
     assert!(retired(&conn, &peer.asset_id));
+    // Naming it retires this boot's own proof too: the caller saw the
+    // attested object replaced, so no boot can vouch for it any more.
+    store
+        .discard_provisional_translation_sources(discard("worker", Some(&current.asset_id)))
+        .await
+        .expect("this boot's replaced source");
+    assert!(retired(&conn, &current.asset_id));
+    let suspended = operation_row(&store, &current.operation_id, 1800).await;
+    assert!(suspended["asset_id"].is_null());
+    assert_eq!(suspended["state"], "suspended");
+    // Promoted and full-digest assets are never retired by name.
+    for kept in [&promoted, &content] {
+        store
+            .discard_provisional_translation_sources(discard("worker", Some(&kept.asset_id)))
+            .await
+            .expect("named durable asset");
+        assert!(!retired(&conn, &kept.asset_id));
+    }
 }
 
 #[tokio::test]
