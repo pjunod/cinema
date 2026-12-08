@@ -7,14 +7,18 @@
 //! retired, Plex is told through the import's current verified connection
 //! (never the row's stored text) with the token of the account the row
 //! played as ([`token_for_row`]), and the row is settled. Ownership is the
-//! route lease, so any node may finish what a lapsed owner left.
+//! route lease, so any node may finish what a lapsed owner left. A direct
+//! row has no transcode to stop (F32): it is sent a `stopped` timeline at 0
+//! with the row's own token (harmless, F39; Plex delists it at once, F37)
+//! and settles `absent`. Without a token, or while Plex fails, it settles
+//! `absent` once Plex has reaped it, its lease plus 4 minutes (F33).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use plurx_core::sharing_plex_sessions::{
-    PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
+    PlexDelivery, PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
 };
 use plurx_plex::playback::SessionWire;
 use plurx_plex::{PlexToken, PmsError};
@@ -136,6 +140,10 @@ async fn end_orphan(
             }
         }
     }
+    // A direct play has nothing to stop (F32), and its position died with
+    // its owner: a `stopped` timeline at 0 delists it (F37, F39); without
+    // one Plex reaps it on its own (F33).
+    let direct = row.delivery == PlexDelivery::Direct;
     // Stopping is impossible once the import or its token is gone: nobody
     // holds a credential Plex would accept for this session.
     let stoppable = match state.store.plex_import(row.import_id).await {
@@ -158,6 +166,9 @@ async fn end_orphan(
         Err(_) => return None,
     };
     let Some(import) = import.filter(|_| stoppable) else {
+        if direct {
+            return super::end::direct_orphan(now, lease);
+        }
         return Some(Settlement::TokenRefused);
     };
     let wire = SessionWire::new(&row.plex_session.to_string(), forwarded(row)).ok()?;
@@ -165,6 +176,7 @@ async fn end_orphan(
     let reader =
         match PlexReader::open(&state.sharing.plex, &state.sharing.key, state, &import).await {
             Ok(reader) => reader,
+            Err(_) if direct => return super::end::direct_orphan(now, lease),
             Err(_) => {
                 return settled(decide(
                     Err(PmsError::Transport("no verified connection".into())),
@@ -176,6 +188,9 @@ async fn end_orphan(
         };
     let client = reader.playback_client(PLAYBACK_TIMEOUT).ok()?;
     let Some(token) = token_for_row(state, &reader, row).await else {
+        if direct {
+            return super::end::direct_orphan(now, lease);
+        }
         // No token of the row's own account: no stop is sent (another
         // account's could answer a misleading 404 and settle early). The row
         // ends `expired` once Plex's own idle expiry has passed.
@@ -188,6 +203,19 @@ async fn end_orphan(
             lease,
         ));
     };
+    if direct {
+        let sent = client
+            .timeline(
+                &token,
+                &wire,
+                &row.rating_key,
+                plurx_plex::playback::TimelineState::Stopped,
+                0,
+                0,
+            )
+            .await;
+        return super::end::direct_orphan_told(sent, now, lease);
+    }
     settled(end_once(&client, &token, &wire, None, attempt, now, lease).await)
 }
 

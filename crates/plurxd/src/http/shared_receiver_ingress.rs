@@ -75,6 +75,10 @@ pub(crate) const VIEWER_SENTENCES: &[(&str, &str)] = &[
     ("sharing_invalid_request", "This shared playback request is no longer valid. Reopen the item and try again."),
     ("startup_timeout", "The sharing host is still preparing this stream."),
     ("media_session_overloaded", "The sharing host is busy starting other streams. Retrying shortly."),
+    // A Plex server that will not play a file directly for this viewer. The
+    // client decides once more with force=transcode, so a viewer reads this
+    // only when that re-decide is refused too.
+    ("sharing_plex_direct_unavailable", "This Plex server will not play this file directly."),
 ];
 /// What a viewer reads for a code the table does not name: the web's own
 /// fallback for a Start it cannot explain.

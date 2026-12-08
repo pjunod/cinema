@@ -95,6 +95,50 @@ struct Pms {
     /// The part's bytes answer with this total length in `Content-Range`
     /// instead of their own: a file that changed under the decision.
     part_total: Arc<Mutex<Option<u64>>>,
+    /// A direct ask is answered with this captured decision instead (T6 D3:
+    /// the width refusal 3000, the bandwidth refusal 3001; F35).
+    direct_decision: Arc<Mutex<Option<&'static str>>>,
+    /// The part's bytes are refused as a remote viewer without a pass is,
+    /// with Plex's own body (F31).
+    pass_refused: Arc<std::sync::atomic::AtomicBool>,
+    /// The sessions Plex decided to play directly, and of those the ones a
+    /// timeline listed (F37: listed from the first timeline, gone at
+    /// `stopped`), as the owner's `/status/sessions` answers them.
+    direct_sessions: Arc<Mutex<HashSet<String>>>,
+    listed: Arc<Mutex<HashSet<String>>>,
+    /// The owner's list leaves direct sessions out (a session Plex never
+    /// listed), or classifies them `lan` instead of F29's `wan`.
+    unlisted: Arc<std::sync::atomic::AtomicBool>,
+    listed_lan: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The scrubbed direct session the T6 D3 listing capture names.
+const DIRECT_STATUS_SESSION: &str = "00000000-0000-4000-8000-0000000000d1";
+
+/// The owner's `/status/sessions`: the captured transcode listing, plus each
+/// listed direct session as the D3 capture lists one (`Session.id` our
+/// identifier, `wan`, Part decision `directplay`; F29, F37).
+fn status_body(listed: &[String], lan: bool) -> Response {
+    let mut body: Value =
+        serde_json::from_str(&fixture("pms-playback/status-sessions-owner.json")).expect("status");
+    let direct: Value =
+        serde_json::from_str(&fixture("pms-playback/status-sessions-direct.json")).expect("direct");
+    let template = &direct["MediaContainer"]["Metadata"][0];
+    assert_eq!(template["Session"]["id"], json!(DIRECT_STATUS_SESSION));
+    let metadata = body["MediaContainer"]["Metadata"]
+        .as_array_mut()
+        .expect("metadata");
+    for session in listed {
+        let mut entry = template.clone();
+        entry["Session"]["id"] = json!(session);
+        if lan {
+            entry["Session"]["location"] = json!("lan");
+        }
+        metadata.push(entry);
+    }
+    let size = metadata.len();
+    body["MediaContainer"]["size"] = json!(size);
+    ([("content-type", "application/json")], body.to_string()).into_response()
 }
 
 /// One account's own view state of one item on the fake (T6 F20): what its
@@ -538,30 +582,49 @@ async fn serve() -> (String, Pms) {
         .route(
             "/status/sessions",
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                answer(&p, &uri, &h, || {
-                    json_body("pms-playback/status-sessions-owner.json")
-                })
+                let listed: Vec<String> = if p.unlisted.load(std::sync::atomic::Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    p.listed.lock().expect("listed").iter().cloned().collect()
+                };
+                let lan = p.listed_lan.load(std::sync::atomic::Ordering::SeqCst);
+                answer(&p, &uri, &h, || status_body(&listed, lan))
             }),
         )
         .route(
             "/video/:/transcode/universal/decision",
-            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
-                let gate = Arc::clone(&p.decision_gate);
-                let _open = gate.lock().await;
-                let remote = h.get("x-forwarded-for").is_some_and(|v| v == REMOTE);
-                let direct = uri.query().is_some_and(|q| q.contains("directPlay=1"))
-                    && p.direct_play.load(std::sync::atomic::Ordering::SeqCst);
-                answer(&p, &uri, &h, || {
-                    if direct && !remote {
-                        return direct_play_decision();
-                    }
-                    json_body(if remote {
-                        "pms-playback/decision-remote-refused.json"
-                    } else {
-                        "pms-playback/decision-no-subtitles.json"
+            get(
+                |State(p): State<Pms>,
+                 Query(q): Query<HashMap<String, String>>,
+                 uri: Uri,
+                 h: HeaderMap| async move {
+                    let gate = Arc::clone(&p.decision_gate);
+                    let _open = gate.lock().await;
+                    let remote = h.get("x-forwarded-for").is_some_and(|v| v == REMOTE);
+                    let asked_direct = uri.query().is_some_and(|q| q.contains("directPlay=1"));
+                    let direct =
+                        asked_direct && p.direct_play.load(std::sync::atomic::Ordering::SeqCst);
+                    let refusal = *p.direct_decision.lock().expect("direct decision");
+                    let session = q.get("session").cloned().unwrap_or_default();
+                    answer(&p, &uri, &h, || {
+                        if let Some(name) = refusal.filter(|_| asked_direct && !remote) {
+                            return json_body(name);
+                        }
+                        if direct && !remote {
+                            p.direct_sessions
+                                .lock()
+                                .expect("direct sessions")
+                                .insert(session);
+                            return direct_play_decision();
+                        }
+                        json_body(if remote {
+                            "pms-playback/decision-remote-refused.json"
+                        } else {
+                            "pms-playback/decision-no-subtitles.json"
+                        })
                     })
-                })
-            }),
+                },
+            ),
         )
         .route(
             "/video/:/transcode/universal/start.m3u8",
@@ -600,9 +663,18 @@ async fn serve() -> (String, Pms) {
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
                 let total = *p.part_total.lock().expect("part total");
                 let path = uri.path().to_owned();
+                let pass = p.pass_refused.load(std::sync::atomic::Ordering::SeqCst);
                 answer(&p, &uri, &h, || {
                     if path != PART_KEY {
                         return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if pass {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            [("content-type", "text/plain")],
+                            fixture("pms-playback/part-remote-pass-refused-Bs.txt"),
+                        )
+                            .into_response();
                     }
                     part_range(&h, total)
                 })
@@ -629,6 +701,20 @@ async fn serve() -> (String, Pms) {
                         .cloned()
                         .unwrap_or_default();
                     let (time, duration) = (number("time"), number("duration"));
+                    // F37: a direct session is listed from its first
+                    // timeline and leaves the list at `stopped`.
+                    if p.direct_sessions
+                        .lock()
+                        .expect("direct sessions")
+                        .contains(&session)
+                    {
+                        let mut listed = p.listed.lock().expect("listed");
+                        if q.get("state").map(String::as_str) == Some("stopped") {
+                            listed.remove(&session);
+                        } else {
+                            listed.insert(session.clone());
+                        }
+                    }
                     answer(&p, &uri, &h, || {
                         let (Some(time), Some(duration)) = (time, duration) else {
                             return json_body("pms-playback/timeline-playing.json");

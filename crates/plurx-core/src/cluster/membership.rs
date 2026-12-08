@@ -231,6 +231,13 @@ pub const SHARING_SOURCE_LIVE_DISPATCH_CAPABILITY: &str = "sharing_source_live_d
 /// would treat a Plex import as a Cinema import and a Plex session as a Local
 /// one, so every such write embeds this floor.
 pub const PLEX_SOURCE_CAPABILITY: &str = "plex_source_v1";
+/// A fresh heartbeat row proves the running binary serves a Plex direct play
+/// (T6 slice C): the Start's direct proposal, part reads under a live leased
+/// session, the direct End and sweep. A rolling capability like the split
+/// live-TV one: a direct Start is offered only while every active member
+/// proves it, so a mixed-version cluster never hands a client a direct play a
+/// member cannot serve, forward or end.
+pub const PLEX_DIRECT_CAPABILITY: &str = "plex_direct_v1";
 
 /// Closed, bounded capability requirements. No caller-supplied identifier can
 /// become SQL, and an empty capability set cannot authorize a new writer.
@@ -7966,8 +7973,8 @@ impl MembershipManager {
         // capability row can carry this heartbeat's `last_seen_at` only if
         // this binary wrote both. A rollback to an older build advances
         // `cluster_nodes.last_seen_at` without touching these rows, and their
-        // readiness equality breaks. The validation harness omits all three
-        // current rolling capabilities when it emulates the older binary.
+        // readiness equality breaks. The validation harness omits the current
+        // rolling capabilities when it emulates the older binary.
         if !emulate_pre_learner_protocol_heartbeat() {
             statements.push((
                 "INSERT INTO cluster_node_capabilities \
@@ -8004,6 +8011,17 @@ impl MembershipManager {
                     CACHE_ADMIN_REVOCATION_CAPABILITY,
                     now
                 ),
+            ));
+            // Plex direct play (T6 slice C): a member emulating the older
+            // binary lacks it, so the harness can show a mixed-version
+            // cluster refusing direct Starts.
+            statements.push((
+                "INSERT INTO cluster_node_capabilities \
+                     (node_id, capability, last_seen_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT(node_id, capability) DO UPDATE SET \
+                       last_seen_at = excluded.last_seen_at"
+                    .to_owned(),
+                params!(inner.identity.node_id.as_str(), PLEX_DIRECT_CAPABILITY, now),
             ));
         }
         // Only the serving daemon registers this implemented protocol. Publish
@@ -13188,6 +13206,15 @@ impl MembershipManager {
     /// selected after a transport reconnect during a rolling upgrade.
     pub async fn live_tv_split_ready(&self) -> Result<bool, MembershipError> {
         self.live_tv_pending_nodes_for(LIVE_TV_SPLIT_CAPABILITY)
+            .await
+            .map(|pending| pending.is_empty())
+    }
+
+    /// Whether every active member serves a Plex direct play
+    /// ([`PLEX_DIRECT_CAPABILITY`]): a fresh heartbeat row from each, and no
+    /// absent member. An unclustered server serves it by construction.
+    pub async fn plex_direct_ready(&self) -> Result<bool, MembershipError> {
+        self.live_tv_pending_nodes_for(PLEX_DIRECT_CAPABILITY)
             .await
             .map(|pending| pending.is_empty())
     }

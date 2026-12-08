@@ -156,8 +156,11 @@ envelope:
 The request maps onto Plex's: `height` picks the Cinema ladder rung (its
 height, 16:9 width and bitrate), `audio` is a track index, and any selected
 subtitle (`subtitle_burn` or `subtitle`) is burned in. `start` is ignored.
-Direct play (`"presentation":"direct"`) is not offered yet
-(`422 sharing_start_unsupported`). An exact retry of a Start (the same
+Direct play (`"presentation":"direct"`) is not offered yet: until the native
+clients' re-decide release, every direct Start answers
+`422 sharing_start_unsupported`. Once offered, a direct ask that cannot play
+directly answers `422 sharing_plex_direct_unavailable`, and the client decides
+again once with `force=transcode`. An exact retry of a Start (the same
 `request_id` and body) returns the same answer while the authority still
 holds. A fresh Start (a new `request_id`) with the same `playback_id` is the
 same player starting again, as after a selection change: it stops that

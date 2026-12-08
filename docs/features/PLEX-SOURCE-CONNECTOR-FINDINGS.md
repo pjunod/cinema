@@ -59,3 +59,22 @@ They settle the rule in
 | F22 | Repeat and unscrobble | A second scrobble increments `viewCount` (1 → 2). `/:/unscrobble` → 200, empty body, and clears `viewCount`, `viewOffset` and `lastViewedAt` entirely. | A mark is never sent blind: Cinema reads the count first. Unwatching a resume point alone would erase it, so it sends nothing. |
 | F23 | Double count | A 97 % stopped timeline auto-scrobbles (`viewCount` 1; the timeline answers `complete`); T4d's explicit End scrobble then made it 2. | End compares the count with the Start's baseline and sends nothing once it rose. |
 | F24 | Unknown key | A scrobble on a key the token cannot see → 404 with an HTML body. | Counted `refused`, never parsed. |
+
+## T6 findings: direct play and subtitles (2026-12-08)
+
+Captured on the disposable spike server (owner-approved). Scrubbed fixtures:
+`crates/plurx-plex/tests/fixtures/pms-playback/*-Bs.*` (decisions, the
+direct listing, the remote-pass refusal and the 503 body). They settle
+[PLAYBACK](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) §5.3.
+
+| # | Question | Observed | Settles |
+|---|---|---|---|
+| F35 | Direct-ask bounds | `maxVideoBitrate` 1000000 (or none) at the file's frame → 1000. A bitrate below the file's → general 1001, direct 3001 (bandwidth). A frame below the file's → direct 3000 (width limitation). | Asks carry the client's true bounds and no bitrate cap below the file; 3000/3001 → `direct_unavailable`. |
+| F36 | Read without a direct decision | A part read under a session whose decision chose transcode → 503 `text/html`. With a direct decision → 206. | A part 503 is `direct_unavailable`, final, never retried. |
+| F37 | Listing | Absent after the decision and after a 1 MiB read; listed from the first timeline (`Session.id` = our identifier, `wan` on LAN, Part `directplay`); gone at once after `stopped`. | The Start sends a timeline at 0; D2 counts from it. |
+| F38 | View state | `playing` at 1 s records nothing; at 50 % a resume point; at 95 % `complete`, `viewCount` 1, offset cleared; `stopped` at 95 % on the same session stays 1. | No clamp; direct plays mark through `scrobble::reconcile`. Plex's threshold lies between 50 % and 95 %. |
+| F39 | Timeline at 0 | `playing`/`stopped` at 0 on an item with a resume point: ignored, offset kept. | The Start's timeline is harmless (as F34). |
+| F40 | Downloads off | With the share's downloads off, a LAN direct ask → 1000 and the read 206; a public forwarded address → 2013 and the remote-pass 403. | Plex does not enforce the downloads setting on LAN direct play; Cinema offers no saved copy (§5.3 rule 1). |
+| F41 | Sidecar subtitles | The transcoder's subtitle fetch answers only once the whole transcode completes; a throttled transcode never does (6 min to 2 h files, SRT/ASS/WebVTT). | Sidecar via the transcoder is unusable: burn-only (owner decision 5). |
+| F42 | Viewer-visible downloads flag | The PMS root's `allowSync` follows plex.tv lazily and may be stale; plex.tv resources show no per-share flag. The root names the owner's account. | Not a source for enforcing F40; never relayed to a client or a fixture. |
+| F43 | `subtitles=segmented` | The decision drops the subtitle stream and the master has no subtitle rendition, for SRT, ASS and WebVTT. | Burn-only stands; a selected subtitle never asks direct. |

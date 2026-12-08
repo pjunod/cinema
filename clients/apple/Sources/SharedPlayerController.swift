@@ -253,7 +253,8 @@ final class SharedPlayerController: ObservableObject {
             do {
                 guard permit(), !closing, !Task.isCancelled else { complete(.unavailable); return }
                 let client = try makeClient(); self.client = client
-                try await attach(plan, client: client, play: true, predecessor: nil, permit: permit)
+                // The initial ask (`AppModel.prepareSharedPlayback`) carries no selection.
+                try await attachRedecidingPlexDirect(plan, selection: .none, client: client, play: true, predecessor: nil, permit: permit)
                 complete(playing ? .applied : .unavailable)
             } catch { complete(.unavailable) }
         case .control(let intent): _ = await performControl(intent)
@@ -269,25 +270,50 @@ final class SharedPlayerController: ObservableObject {
         guard let plan else { return }
         do {
             let client = try makeClient(); self.client = client
-            try await attach(plan, client: client, play: true, predecessor: nil)
+            // The initial ask (`AppModel.prepareSharedPlayback`) carries no selection.
+            try await attachRedecidingPlexDirect(plan, selection: .none, client: client, play: true, predecessor: nil)
         } catch {
             if !closing, !(error is CancellationError) { failure = error.localizedDescription }
         }
         starting = false
     }
 
+    /// `attach`, except that a Plex server's refusal of a direct Start decides
+    /// once more with `force=transcode` and attaches that plan instead
+    /// (`SharedPlexDirectRedecide`). `selection` is the audio and subtitle ask
+    /// that decided `plan`; the re-decide repeats it. The re-decided attach is
+    /// not wrapped, so a second refusal surfaces as it is.
+    private func attachRedecidingPlexDirect(_ plan: SharedPlaybackPlan, selection: PrePlaySelection, client: SharedDecisionClient, play: Bool,
+                                            predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
+        // An initial Start's clock begins here and is kept by its re-decided
+        // Start: the viewer's start deadline counts from the first ask.
+        let began = SharedStartRetry.uptimeMs()
+        do {
+            try await attach(plan, client: client, play: play, predecessor: predecessor, permit: permit, began: began)
+        } catch let error where SharedPlexDirectRedecide.applies(error, to: plan) {
+            if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+            let next = try await SharedPlexDirectRedecide.plan(after: error, replacing: plan, selection: selection) { force, selection in
+                // A re-decide keeps the display its first decision admitted, as a reopen does.
+                try await client.decision(context: plan.subject.context, selection: selection, quality: .auto, force: force,
+                                          displayPeak: .auto, admittedDisplay: plan.caps.display)
+            }
+            try await attach(next, client: client, play: play, predecessor: predecessor, permit: permit, began: began)
+        }
+    }
+
     /// Start `plan`, put its media on the renderer at the plan's position, and
     /// only then release `predecessor`. A failed successor leaves the
     /// predecessor attached and serving.
     private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
-                        predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
+                        predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil,
+                        began: Int? = nil) async throws {
         if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
         // The initial Start carries the viewer's start clock and re-posts the
         // same request on B's typed "not yet", as Local's create does. A
         // reopen or change keeps one attempt: its predecessor still plays.
         let media: SharedStartedMedia
         if predecessor == nil {
-            media = try await SharedStartRetry.run {
+            media = try await SharedStartRetry.run(began: began) {
                 if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
                 return try await client.startMedia(context: plan.subject.context, request: plan.request)
             }
@@ -549,12 +575,12 @@ final class SharedPlayerController: ObservableObject {
                                                 resumeMs: Int64(max(0, positionMs)), watchSequence: plan.subject.watchSequence)
             // A reopen always carries the admitted display, which supplies the peak
             // (even an unknown one), so the setting is never consulted here.
-            let decided = try await client.decision(context: subject.context,
-                selection: PrePlaySelection(audioIndex: audio, subtitleIndex: subtitle ?? PrePlaySelection.subtitleOff),
+            let selection = PrePlaySelection(audioIndex: audio, subtitleIndex: subtitle ?? PrePlaySelection.subtitleOff)
+            let decided = try await client.decision(context: subject.context, selection: selection,
                 quality: quality, displayPeak: .auto, admittedDisplay: plan.caps.display)
             let next = try SharedPlaybackPlan.make(subject: subject, decision: decided.decision, caps: decided.caps,
                 quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
-            try await attach(next, client: client, play: play, predecessor: predecessor)
+            try await attachRedecidingPlexDirect(next, selection: selection, client: client, play: play, predecessor: predecessor)
         } catch is CancellationError {
         } catch {
             notice = "This Shared change could not start: \(error.localizedDescription)"

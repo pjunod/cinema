@@ -400,6 +400,11 @@ pub(crate) struct PlayablePart {
     pub(crate) video_profile: Option<String>,
     pub(crate) sdr: bool,
     pub(crate) default_audio: Option<(i64, String)>,
+    /// The default audio track's channels and the Media's bitrate in kb/s,
+    /// as Plex lists them: what direct-play coverage judges the audio route
+    /// and a client's bitrate ceiling by (T6 slice C, `coverage`).
+    pub(crate) default_audio_channels: Option<i64>,
+    pub(crate) bitrate_kbps: Option<i64>,
     /// How often the reading account (the import's) finished the item,
     /// absent = 0: an Importer playback's baseline (T6 consult A).
     pub(crate) view_count: i64,
@@ -1158,10 +1163,11 @@ impl<'a> PlexReader<'a> {
                 .iter()
                 .filter(|s| s.stream_type == 2 && s.key.is_none() && s.index.is_some())
         };
-        let default_audio = audio_tracks()
+        let default_track = audio_tracks()
             .find(|s| s.default == Some(true))
-            .or_else(|| audio_tracks().next())
-            .and_then(|s| Some((s.index?, s.codec.as_deref()?.to_ascii_lowercase())));
+            .or_else(|| audio_tracks().next());
+        let default_audio =
+            default_track.and_then(|s| Some((s.index?, s.codec.as_deref()?.to_ascii_lowercase())));
         Ok(PlayablePart {
             rating_key: m.rating_key.clone(),
             media_index: u32::try_from(media_index).map_err(|_| PeerError::InvalidResponse)?,
@@ -1190,6 +1196,8 @@ impl<'a> PlexReader<'a> {
                 .or_else(|| media.video_profile.clone()),
             sdr: plays_as_sdr(video),
             default_audio,
+            default_audio_channels: default_track.and_then(|s| s.channels).filter(|c| *c > 0),
+            bitrate_kbps: media.bitrate.filter(|b| *b > 0),
             view_count: super::scrobble::view_count(m),
         })
     }

@@ -9,6 +9,11 @@
 //! failure is retried with backoff until the lease has been past expiry for
 //! five minutes, and then settled as `expired`: Plex ends an unreported
 //! transcode on its own well within that time (F11).
+//!
+//! A direct play has no transcode to stop (F32: `stop` answers 404). Its End
+//! is the `stopped` timeline alone, which takes it out of Plex's session
+//! list at once (F37); a direct session Plex never hears from again is
+//! reaped within 4 minutes (F33).
 
 use std::time::Duration;
 
@@ -17,6 +22,10 @@ use plurx_plex::{PlexToken, PmsClient, PmsError};
 
 /// How long after lease expiry an unstoppable session is given up on.
 pub(crate) const EXPIRY_GRACE_MS: i64 = 5 * 60 * 1000;
+
+/// How long after lease expiry Plex has reaped a direct session nobody
+/// reads or reports (F33: still listed at 120 s, gone by 240 s).
+pub(crate) const DIRECT_REAP_MS: i64 = 4 * 60 * 1000;
 
 /// How a Plex session was settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +127,76 @@ pub(crate) fn decide(
     }
 }
 
+/// One direct End attempt: the `stopped` timeline at the viewer's last
+/// position (0 when none was reported: harmless, F34, F39), and no `stop`.
+pub(crate) async fn end_direct_once(
+    client: &PmsClient,
+    token: &PlexToken,
+    wire: &SessionWire,
+    position: &LastPosition,
+    attempt: u32,
+    now_ms: i64,
+    lease_expires_ms: i64,
+) -> EndAttempt {
+    let stopped = client
+        .timeline(
+            token,
+            wire,
+            &position.rating_key,
+            TimelineState::Stopped,
+            position.time_ms.clamp(0, position.duration_ms.max(0)),
+            position.duration_ms.max(0),
+        )
+        .await;
+    decide_direct(stopped, attempt, now_ms, lease_expires_ms)
+}
+
+/// The direct settlement rule, apart from the network: a `stopped`
+/// timeline Plex took settles `stopped`; a refused token can end nothing
+/// (`token_refused`); anything else is retried until Plex has reaped the
+/// session on its own, lease plus [`DIRECT_REAP_MS`], then `expired`.
+pub(crate) fn decide_direct(
+    stopped: Result<(), PmsError>,
+    attempt: u32,
+    now_ms: i64,
+    lease_expires_ms: i64,
+) -> EndAttempt {
+    match stopped {
+        Ok(()) => EndAttempt::Settled(Settlement::Stopped),
+        Err(PmsError::Unauthorized | PmsError::Forbidden) => {
+            EndAttempt::Settled(Settlement::TokenRefused)
+        }
+        Err(_) if now_ms >= lease_expires_ms.saturating_add(DIRECT_REAP_MS) => {
+            EndAttempt::Settled(Settlement::Expired)
+        }
+        Err(_) => EndAttempt::Retry(backoff(attempt)),
+    }
+}
+
+/// A direct row no actor holds and nothing could be sent for (no token of
+/// its account, no verified connection): it settles `absent` once Plex has
+/// reaped it, lease plus [`DIRECT_REAP_MS`] (F33). `None` until then.
+pub(crate) fn direct_orphan(now_ms: i64, lease_expires_ms: i64) -> Option<Settlement> {
+    (now_ms >= lease_expires_ms.saturating_add(DIRECT_REAP_MS)).then_some(Settlement::Absent)
+}
+
+/// A direct row no actor holds (the sweep, a supersession from another
+/// node), after its `stopped` timeline at 0 (its real position died with
+/// its owner; a timeline at 0 records nothing, F39): Plex took it and
+/// delisted the session at once (F37), `absent`; a refused token ends
+/// nothing, `token_refused`; anything else waits for Plex's own reap.
+pub(crate) fn direct_orphan_told(
+    sent: Result<(), PmsError>,
+    now_ms: i64,
+    lease_expires_ms: i64,
+) -> Option<Settlement> {
+    match sent {
+        Ok(()) => Some(Settlement::Absent),
+        Err(PmsError::Unauthorized | PmsError::Forbidden) => Some(Settlement::TokenRefused),
+        Err(_) => direct_orphan(now_ms, lease_expires_ms),
+    }
+}
+
 /// 2 s, 4 s, 8 s … capped at one minute.
 pub(crate) fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(2u64.saturating_pow(attempt.saturating_add(1)).min(60))
@@ -169,6 +248,68 @@ mod tests {
                 EndAttempt::Settled(Settlement::Expired)
             );
         }
+    }
+
+    #[test]
+    fn a_direct_end_is_its_stopped_timeline_and_never_a_stop() {
+        assert_eq!(
+            decide_direct(Ok(()), 0, 0, EXPIRES),
+            EndAttempt::Settled(Settlement::Stopped)
+        );
+        for refused in [PmsError::Unauthorized, PmsError::Forbidden] {
+            assert_eq!(
+                decide_direct(Err(refused), 0, 0, EXPIRES),
+                EndAttempt::Settled(Settlement::TokenRefused)
+            );
+        }
+        assert_eq!(
+            decide_direct(
+                Err(PmsError::Status(500)),
+                2,
+                EXPIRES + DIRECT_REAP_MS - 1,
+                EXPIRES
+            ),
+            EndAttempt::Retry(Duration::from_secs(8))
+        );
+        assert_eq!(
+            decide_direct(
+                Err(PmsError::Transport("down".into())),
+                2,
+                EXPIRES + DIRECT_REAP_MS,
+                EXPIRES
+            ),
+            EndAttempt::Settled(Settlement::Expired)
+        );
+    }
+
+    #[test]
+    fn an_orphaned_direct_row_settles_absent_once_plex_reaped_it() {
+        assert_eq!(direct_orphan(EXPIRES, EXPIRES), None);
+        assert_eq!(direct_orphan(EXPIRES + DIRECT_REAP_MS - 1, EXPIRES), None);
+        assert_eq!(
+            direct_orphan(EXPIRES + DIRECT_REAP_MS, EXPIRES),
+            Some(Settlement::Absent)
+        );
+        assert_eq!(
+            direct_orphan_told(Ok(()), EXPIRES, EXPIRES),
+            Some(Settlement::Absent)
+        );
+        assert_eq!(
+            direct_orphan_told(Err(PmsError::Unauthorized), EXPIRES, EXPIRES),
+            Some(Settlement::TokenRefused)
+        );
+        assert_eq!(
+            direct_orphan_told(Err(PmsError::Status(500)), EXPIRES, EXPIRES),
+            None
+        );
+        assert_eq!(
+            direct_orphan_told(
+                Err(PmsError::Status(500)),
+                EXPIRES + DIRECT_REAP_MS,
+                EXPIRES
+            ),
+            Some(Settlement::Absent)
+        );
     }
 
     #[test]

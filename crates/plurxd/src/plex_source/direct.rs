@@ -11,18 +11,29 @@
 //! still serves and still admits the viewer; Plex must answer each with
 //! exactly that range (`PmsClient::part_range`). No Plex header is relayed.
 //!
-//! Plex's answers never reach the viewer as they are: a 403 (F7) ends the
-//! session with a recorded reason and answers `422
-//! sharing_plex_remote_not_allowed` (a body already started is cut); a 401,
-//! 404, redirect or size mismatch ends it and answers 503; a 429 or 503 is
-//! 503 with `Retry-After` and the session goes on. Nothing is retried and
-//! nothing moves to HLS.
+//! Plex's answers never reach the viewer as they are, and each ends the
+//! session with a recorded reason its later requests answer (a body already
+//! started is cut): Plex's remote-pass 403 (F31) is `422
+//! sharing_plex_remote_not_allowed`, final; any other 403, and a 503 (a
+//! session Plex decided to transcode, F36), is `422
+//! sharing_plex_direct_unavailable`, final and never retried. A client reads
+//! that code off a byte request only as a media error, whose recovery is a
+//! fresh direct Start: the refusal is remembered on this node by player and
+//! part for a lease plus Plex's idle reap, and that Start answers
+//! `direct_unavailable`, so the client decides again for a transcode. A 401, 404, redirect or size
+//! mismatch ends it and answers 503; a 429 or another 5xx is 503 with
+//! `Retry-After` and the session goes on. Nothing moves to HLS.
+//!
+//! The bytes are a live playback's and nothing else (owner ask A-84BF9C50,
+//! "follow Plex's decision"): they are served only under a live leased
+//! session, with `no-store` and never a `Content-Disposition`, so a Plex
+//! part is never offered as a saved or offline copy.
 //!
 //! A request another node received is forwarded here over the T3b-2b hop
 //! with the viewer address that node computed; this node serves it exactly
-//! as if it had arrived directly. Every direct Start is still refused until
-//! captures T0-D1 and T0-D2 are measured (A-A6BC6BCF), so in production this
-//! route only ever answers for sessions that cannot exist yet.
+//! as if it had arrived directly. Every direct Start is still refused in
+//! production until the native clients' re-decide release (owner decision
+//! 2), so this route only ever answers for sessions that cannot exist yet.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -54,8 +65,21 @@ pub(crate) const MAX_OPEN_BODIES: u32 = 4;
 /// ended, and answered instead of a bare 404 (amendment 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectEnd {
-    /// Plex refused the part's bytes to this viewer (403, F7).
+    /// Plex refused the part's bytes to this viewer without a pass (its
+    /// remote-pass 403, F7, F31).
     RemoteNotAllowed,
+    /// Plex will not serve this part directly any more: any other 403, or a
+    /// 503 (F36). The client decides again for a transcode.
+    DirectUnavailable,
+}
+
+impl DirectEnd {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoteNotAllowed => "plex_remote_not_allowed",
+            Self::DirectUnavailable => "plex_direct_unavailable",
+        }
+    }
 }
 
 fn typed(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -93,16 +117,16 @@ fn retry_later() -> Response {
 
 /// What an ended direct session answers: its recorded reason, else 404.
 pub(crate) fn ended(reason: Option<DirectEnd>) -> Response {
-    match reason {
-        Some(DirectEnd::RemoteNotAllowed) => {
-            let mut response = super::playback::remote_not_allowed().into_response();
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        None => delivery_unavailable(StatusCode::NOT_FOUND),
-    }
+    let error = match reason {
+        Some(DirectEnd::RemoteNotAllowed) => super::playback::remote_not_allowed(),
+        Some(DirectEnd::DirectUnavailable) => super::playback::direct_unavailable(),
+        None => return delivery_unavailable(StatusCode::NOT_FOUND),
+    };
+    let mut response = error.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Whether a session's recipe plays exactly the file a locator names: its
@@ -351,29 +375,39 @@ async fn read(
 /// How a failed part read ends, before any byte was sent.
 fn failure(state: &AppState, session: &PlexSession, error: &PmsError) -> Response {
     match settle_failure(state, session, error) {
-        Outcome::RemoteNotAllowed => ended(Some(DirectEnd::RemoteNotAllowed)),
+        Outcome::Recorded(reason) => ended(Some(reason)),
         Outcome::Ended => delivery_unavailable(StatusCode::SERVICE_UNAVAILABLE),
         Outcome::Retry => retry_later(),
     }
 }
 
 enum Outcome {
-    RemoteNotAllowed,
+    Recorded(DirectEnd),
     Ended,
     Retry,
 }
 
-/// What a failed part read does to the session: a 403 ends it with its
-/// reason recorded, a 401 (which also forgets a viewer's rejected token),
-/// a 404, a redirect or a size mismatch ends it, anything else leaves it
-/// playing. Never retried; tokens never reach the log.
+/// What a failed part read does to the session: Plex's remote-pass 403
+/// ends it as `remote_not_allowed`; any other 403 or a 503 (F36) ends it as
+/// `direct_unavailable`, final (each recorded); a 401 (which also forgets
+/// a viewer's rejected token), a 404, a redirect or a size mismatch ends
+/// it; a 429 or another 5xx leaves it playing. Never retried; tokens never
+/// reach the log.
 fn settle_failure(state: &AppState, session: &PlexSession, error: &PmsError) -> Outcome {
     tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation, %error,
         "Plex part read failed");
     match error {
         PmsError::Forbidden => {
-            session.end_remote_not_allowed();
-            Outcome::RemoteNotAllowed
+            session.end_direct(DirectEnd::RemoteNotAllowed);
+            Outcome::Recorded(DirectEnd::RemoteNotAllowed)
+        }
+        PmsError::Status(403 | 503) => {
+            // Remembered by player and part: the client's Start recovery
+            // answers `direct_unavailable` and decides again for a
+            // transcode, never the same refused direct ask again.
+            session.refuse_direct_part(state);
+            session.end_direct(DirectEnd::DirectUnavailable);
+            Outcome::Recorded(DirectEnd::DirectUnavailable)
         }
         PmsError::Unauthorized => {
             session.access_refused(state, error);
@@ -459,6 +493,35 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorded_end_answers_its_own_final_code() {
+        for (reason, code) in [
+            (
+                DirectEnd::RemoteNotAllowed,
+                "sharing_plex_remote_not_allowed",
+            ),
+            (
+                DirectEnd::DirectUnavailable,
+                "sharing_plex_direct_unavailable",
+            ),
+        ] {
+            let response = ended(Some(reason));
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<crate::http::error::ApiErrorCode>()
+                    .map(|c| c.0),
+                Some(code)
+            );
+            assert!(response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .is_none());
+        }
+        assert_eq!(ended(None).status(), StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn sub_ranges_are_bounded_and_cover_the_range() {

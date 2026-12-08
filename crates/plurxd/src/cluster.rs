@@ -864,6 +864,11 @@ impl Cluster {
         self.membership.live_tv_split_ready().await
     }
 
+    /// Whether every active member serves a Plex direct play (T6 slice C).
+    pub(crate) async fn permits_plex_direct(&self) -> Result<bool, MembershipError> {
+        self.membership.plex_direct_ready().await
+    }
+
     /// This node's own hostname, when known.
     pub(crate) fn own_hostname(&self) -> Option<String> {
         self.membership.local_hostname()

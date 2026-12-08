@@ -20,6 +20,9 @@ import tv.plurx.app.data.SharedPlaybackPlan
 import tv.plurx.app.data.SharedPlaybackSubject
 import tv.plurx.app.data.SharedProgressResult
 import tv.plurx.app.data.PlaybackQuality
+import tv.plurx.app.data.RefusalException
+import tv.plurx.app.data.SHARING_PLEX_DIRECT_UNAVAILABLE
+import tv.plurx.app.data.plexDirectRedecidedPlan
 import tv.plurx.app.data.SharedSelection
 import tv.plurx.app.data.SharedStart
 import tv.plurx.app.data.SharedStartedDirect
@@ -653,7 +656,21 @@ internal class SharedPlaybackOwner(
         val ladder = if (previous == null) SharedStartLadder(clock) else null
         var started: SharedBoundSession
         if (next.direct) {
-            val direct = startOnce(ladder, permitted) { client.startDirect(next.subject.context, next.request) }
+            val direct = try {
+                startOnce(ladder, permitted) { client.startDirect(next.subject.context, next.request) }
+            } catch (refusal: RefusalException) {
+                if (refusal.code != SHARING_PLEX_DIRECT_UNAVAILABLE) throw refusal
+                // Plex will not play this file directly for this viewer: decide
+                // once more with force=transcode and start that plan. Its own
+                // refusal is not caught here, so this never loops. An initial
+                // Start keeps its ladder: the start clock counts from the first
+                // Start, not from the re-decide.
+                val redecided = plexDirectRedecidedPlan(refusal, next) { query -> client.redecide(next.subject.context, next.caps, query) }
+                check(permitted())
+                started = attachHls(redecided, positionMs, playWhenReady, permitted, ladder)
+                if (previous != null && previous.sessionId != started.sessionId) runCatching { client.end(previous) }
+                return
+            }
             if (direct.playable) {
                 started = direct
                 try {

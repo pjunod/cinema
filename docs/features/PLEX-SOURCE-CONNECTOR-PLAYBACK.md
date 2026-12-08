@@ -161,22 +161,23 @@ The wire is Cinema's shared successor wire (`http/shared_receiver_successor.rs`)
 - **Idle end.** Requests to an uncommitted successor count as activity for neither it nor its predecessor; its deadline bounds it. A commit starts its idle clock.
 - **Forwarding.** Successor control exchanges that arrive at a non-owner node go over the T3b-2b hop unchanged; the owner answers them through the same `media::serve`. A forwarding node cannot replay a commit answer once the predecessor's route is retired: it answers `410 session_ended` without a hop, so the client reopens, and the fresh Start supersedes the successor by player key.
 
-### 5.3 Direct play amendments (T3b-3a)
+### 5.3 Direct play amendments (T3b-3a, T6 slice C)
 
-1. Bytes go through `media::serve` (`still_admits`, `serving`) for local and forwarded requests alike. Revocation is bounded by one renew interval plus one 16 MiB chunk.
+1. Bytes go through `media::serve` (`still_admits`, `serving`) for local and forwarded requests alike, only under a live leased session. Revocation is bounded by one renew interval plus one 16 MiB chunk. No `Content-Disposition` and no download affordance: Plex bytes are never offered as a saved copy (A-84BF9C50).
 2. A Plex 403 mid-body aborts the body. The session ends with a recorded reason, and later requests answer that reason, not a bare 404.
-3. A part 403 gets a neutral final code unless T0-D2 shows a distinguishable body. It never reaches the client as 401 or 403, is never retried, and is never moved to HLS by Cinema.
-4. The timeline's state comes from byte activity, with a fixed position that cannot scrobble; T0-D1 measures its effect on `viewOffset`. The real position comes with T4 (§6 gives it to HLS sessions).
+3. A part read's refusal never reaches the client as 401 or 403 and is never retried. Plex's remote-pass 403 body (F31) answers `422 sharing_plex_remote_not_allowed`; any other 403, and a 503 (a session Plex decided to transcode, F36), answer `422 sharing_plex_direct_unavailable`, final. A client meets that only as a media error, so the node remembers the player and part for a lease plus 4 min: the player's next direct Start answers `direct_unavailable` without asking Plex, and the client decides again for a transcode.
+4. The Start sends the first timeline (`playing` at 0, harmless per F34/F39), so Plex lists the session (F37); Plex refusing the account there is the Start's answer. Later timelines wait for a beat: `playing` while bytes moved in the last 30 s, otherwise `paused`, at the viewer's real position (no clamp: F38 shows Plex records it as a transcode's). End is the stopped timeline alone: there is no transcode to stop (F32). A direct play marks through the same `scrobble::reconcile` End as HLS.
 5. The container comes from the catalogue's `Media.container`, and the part key's extension must agree.
 6. A Plex decision that names a different Media or Part is refused (multi-version test).
-7. A direct ask that Plex answers with 1001 (a transcode) answers `422 sharing_plex_direct_unavailable`; clients decide again with `force=transcode`.
-8. An owned-server direct session that Plex does not list is ended (fail closed). Direct play is not enabled on owned servers until T0-D1 is measured.
-9. A paused direct session has no activity: Cinema's direct idle rule is mirrored.
+7. Direct asks carry the client's true bounds (its codec ceiling, else the source frame) and no bitrate cap below the file (F35). One coverage check (`plex_source/coverage.rs`, core `decide_forced`, DTS-HD mapped to DTS) must find the client direct-plays the file, SDR only. A capped quality, a selected subtitle (burn-only), a non-default audio track, a coverage failure, a decision of 1001 or a direct code 3000/3001 answers `422 sharing_plex_direct_unavailable`; clients decide again once with `force=transcode`, never in a loop.
+8. On an owned server D2 finds a direct play by `Session.id` and ignores `location` (F29): only `lan` ends it. Its attempts count from the Start; each check first re-sends the timeline at 0 until Plex takes one. Three checks without a timeline taken, a listing, or a readable listing end it (fail closed).
+9. A paused direct session has no activity: Cinema's direct idle rule is mirrored. The sweep (and a supersession from another node) sends an orphaned direct row a `stopped` timeline at 0 with the row's token (F37, F39) and settles it `absent`; without a token, or while Plex fails, it settles `absent` at lease + 4 min, past Plex's idle reap (F33).
 10. An ended direct route answers `404 sharing_delivery_unavailable` only when no reason was recorded.
+11. A direct Start goes only to a cluster whose every live member reports `plex_direct_v1`; a member emulating the older binary omits it.
 
-Every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF).
+Every direct Start stays refused in production until the native clients' re-decide release ships (owner decision 2); that is the gate's only reason.
 
-**Status:** built in `plex_source/direct.rs` short of T0-D1/D2. Its timeline waits for a beat, then holds the position under 90 %; tests lift the gate by a `cfg(test)` seam.
+**Status:** built in `plex_source/{direct,coverage,end}.rs` and tested through the `cfg(test)` gate lift.
 
 ### 5.4 Sidecar subtitle amendments (T3b-3b)
 

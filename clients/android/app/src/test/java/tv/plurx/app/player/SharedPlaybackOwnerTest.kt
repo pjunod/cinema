@@ -309,6 +309,100 @@ class SharedPlaybackOwnerTest {
         assertEquals(f.body("start").getValue("playback_id"), f.body("start", 1).getValue("playback_id"))
         owner.stop()
     }
+    private fun plexRefusal(code: String = "sharing_plex_direct_unavailable") = buildJsonObject {
+        put("code", code)
+        put("message", if (code == "sharing_plex_direct_unavailable") "This Plex server will not play this file directly."
+            else "This Plex server does not allow playback away from its home network.")
+    }.toString()
+    /** A Plex server's refusal of a direct Start is not final: the owner
+     *  decides once more with force=transcode and starts that plan, at the
+     *  same place under the same playback id, as encoded HLS. */
+    @Test fun plexDirectRefusalReDecidesOnceWithForceTranscodeAndStartsThatPlan(): Unit = runBlocking {
+        val f = SharedFixture("212"); f.login()
+        f.startStatus = { index -> if (index == 1) 422 else 200 }
+        f.startReply = { index, _ -> if (index == 1) plexRefusal() else f.hlsReply(index) }
+        f.decisionWire = { f.decision("transcode") }
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, Renderer(f.log))
+        owner.start(f.plan(f.context(), "direct_play", allowDirect = true))
+        assertEquals(listOf("start", "decision?force=transcode", "start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @12500"), f.log)
+        assertEquals("direct", f.body("start").getValue("presentation").jsonPrimitive.content)
+        val redecided = f.body("start", 1)
+        assertEquals("vod", redecided.getValue("presentation").jsonPrimitive.content)
+        assertEquals(false, redecided.getValue("copy").jsonPrimitive.boolean)
+        assertEquals(12.5, redecided.getValue("start").jsonPrimitive.double, 0.0)
+        assertEquals(f.body("start").getValue("playback_id"), redecided.getValue("playback_id"))
+        assertNotEquals(f.body("start").getValue("request_id"), redecided.getValue("request_id"))
+        assertFalse(owner.direct.value)
+        assertEquals(f.session(2), owner.currentSession?.sessionId)
+        owner.stop()
+    }
+    /** Never twice: a forced decision that still offers direct play, or a
+     *  refused re-decided Start, surfaces the refusal; a remote-not-allowed
+     *  refusal is final and asks nothing. */
+    @Test fun plexDirectRefusalNeverReDecidesTwiceAndOtherRefusalsStayFinal(): Unit = runBlocking {
+        for (case in listOf("forced-direct", "refused-again", "remote-not-allowed")) {
+            val f = SharedFixture("213"); f.login()
+            f.startStatus = { 422 }
+            f.startReply = { _, _ -> plexRefusal(if (case == "remote-not-allowed") "sharing_plex_remote_not_allowed" else "sharing_plex_direct_unavailable") }
+            f.decisionWire = { f.decision(if (case == "forced-direct") "direct_play" else "transcode") }
+            val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, Renderer(f.log))
+            val error = runCatching { owner.start(f.plan(f.context(), "direct_play", allowDirect = true)) }.exceptionOrNull()
+            val refusal = error as? tv.plurx.app.data.RefusalException ?: return@runBlocking fail("$case: $error")
+            assertEquals(case, 422, refusal.status)
+            assertEquals(case, if (case == "remote-not-allowed") "sharing_plex_remote_not_allowed" else "sharing_plex_direct_unavailable", refusal.code)
+            assertEquals(case, when (case) { "forced-direct" -> 1; "refused-again" -> 2; else -> 1 }, f.starts)
+            assertEquals(case, if (case == "remote-not-allowed") 0 else 1, f.log.count { it.startsWith("decision") })
+            assertFalse(case, f.log.any { it.startsWith("attach") })
+            owner.stop()
+        }
+    }
+    /** The re-decided ask and its Start keep the refused plan's audio and
+     *  subtitle ask; only the force changes (to transcode, never the
+     *  quality's own force). */
+    @Test fun plexDirectReDecideKeepsTheOriginalAudioAndSubtitleAsk(): Unit = runBlocking {
+        val f = SharedFixture("214"); f.login()
+        val refusal = tv.plurx.app.data.RefusalException(422, "sharing_plex_direct_unavailable", "This Plex server will not play this file directly.", null)
+        for (quality in listOf(PlaybackQuality.Auto, PlaybackQuality.Original)) {
+            val refused = f.plan(f.context(), "direct_play", SharedSelection(quality), allowDirect = true)
+            assertTrue(refused.direct)
+            val queries = mutableListOf<Map<String, String>>()
+            val next = tv.plurx.app.data.plexDirectRedecidedPlan(refusal, refused) { query ->
+                queries.add(query); SharedDecisionClient.Result(tv.plurx.app.data.SharedDecision.decode(f.decision("transcode")), f.caps())
+            }
+            val asked = refused.selection.copy(quality = PlaybackQuality.Auto)
+            assertEquals(listOf(asked.decisionQuery() + ("force" to "transcode")), queries)
+            assertEquals(asked, next.selection)
+            assertNull(next.request.subtitle); assertNull(next.request.subtitle_burn); assertNull(next.request.native_subtitles)
+        }
+        // Through the owner: the re-decided Start carries no subtitle the
+        // direct Start did not, and the decision asks only force=transcode.
+        f.startStatus = { index -> if (index == 1) 422 else 200 }
+        f.startReply = { index, _ -> if (index == 1) plexRefusal() else f.hlsReply(index) }
+        f.decisionWire = { f.decision("transcode") }
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, Renderer(f.log))
+        owner.start(f.plan(f.context(), "direct_play", allowDirect = true))
+        assertEquals(listOf("decision?force=transcode"), f.log.filter { it.startsWith("decision") })
+        val redecided = f.body("start", 1)
+        for (field in listOf("subtitle", "subtitle_burn", "native_subtitles")) {
+            assertTrue(field, redecided[field] == null || redecided[field] is JsonNull)
+        }
+        assertNull(owner.selection.value?.subtitle); assertEquals(PlaybackQuality.Auto, owner.selection.value?.quality)
+        owner.stop()
+    }
+    /** A re-decided initial Start keeps the first Start's ladder: its clock
+     *  counts from the direct Start, never from the re-decide. */
+    @Test fun plexDirectReDecideKeepsTheInitialStartClock(): Unit = runBlocking {
+        val f = SharedFixture("215"); f.login()
+        var now = 0L
+        f.startStatus = { index -> if (index == 1) 422 else 200 }
+        f.startReply = { index, _ -> if (index == 1) { now += 5_000; plexRefusal() } else f.hlsReply(index) }
+        f.decisionWire = { now += 2_000; f.decision("transcode") }
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, Renderer(f.log), clock = { now })
+        owner.start(f.plan(f.context(), "direct_play", allowDirect = true))
+        assertEquals(2, f.starts)
+        assertEquals(listOf("60000", "53000"), f.startClocks)
+        owner.stop()
+    }
     /** Only the initial Start carries the start clock and re-posts B's "not
      *  yet"; a reopen keeps one clockless attempt, because its predecessor
      *  still plays. */
