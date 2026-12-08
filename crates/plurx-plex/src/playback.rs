@@ -32,6 +32,14 @@ pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Ceiling on one streamed request, whatever the client's default deadline.
 const STREAM_CEILING: Duration = Duration::from_secs(3600);
+/// Largest closed byte range one direct-play read asks Plex for: a viewer's
+/// range is read as sequential sub-requests of at most this many bytes
+/// (playback §5.3, §5.5; provisional, revisited at T6).
+/// The highest `maxVideoBitrate` a Start may send: what a direct ask
+/// names, so it never reads as a request for a small transcode.
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
+
+pub const MAX_PART_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One Plex playback session as it appears on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +171,7 @@ impl PlaybackParams {
             || self.part_index > 64
             || !(1..=16384).contains(&self.max_width)
             || !(1..=16384).contains(&self.max_height)
-            || !(64..=1_000_000).contains(&self.max_video_bitrate_kbps)
+            || !(64..=MAX_VIDEO_BITRATE_KBPS).contains(&self.max_video_bitrate_kbps)
             || self.audio_stream_id.is_some_and(|id| id < 1)
             || matches!(self.subtitles, SubtitleChoice::Burn(id) if id < 1)
         {
@@ -252,6 +260,13 @@ pub enum DecisionOutcome {
 pub struct Decision {
     pub general_code: i64,
     pub delivery: Delivery,
+    /// The Media and Part Plex chose, as its decision names them: a direct
+    /// play must be exactly the part Cinema asked for (another version of
+    /// the item is refused), with exactly the catalogue's key and size.
+    pub media_id: Option<i64>,
+    pub part_id: Option<i64>,
+    pub part_key: Option<String>,
+    pub part_size: Option<i64>,
     pub duration_ms: Option<i64>,
     pub container: Option<String>,
     pub video_codec: Option<String>,
@@ -279,6 +294,11 @@ pub struct DecisionStream {
     pub selected: Option<bool>,
     #[serde(default)]
     pub language_code: Option<String>,
+}
+
+/// An optional id, written either way.
+fn lenient_opt_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    lenient_id(d).map(Some)
 }
 
 /// Plex writes ids as numbers in some answers and strings in decisions.
@@ -319,6 +339,8 @@ struct DecisionMetadata {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DecisionMedia {
+    #[serde(default, deserialize_with = "lenient_opt_id")]
+    id: Option<i64>,
     #[serde(default)]
     selected: Option<bool>,
     #[serde(default)]
@@ -341,6 +363,12 @@ struct DecisionMedia {
 
 #[derive(Deserialize)]
 struct DecisionPart {
+    #[serde(default, deserialize_with = "lenient_opt_id")]
+    id: Option<i64>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    size: Option<i64>,
     #[serde(default)]
     decision: Option<String>,
     #[serde(default, rename = "Stream")]
@@ -422,6 +450,10 @@ fn classify(c: DecisionContainer, params: &PlaybackParams) -> Result<DecisionOut
     Ok(DecisionOutcome::Accepted(Box::new(Decision {
         general_code: code,
         delivery,
+        media_id: media.id,
+        part_id: part.id,
+        part_key: part.key,
+        part_size: part.size,
         duration_ms: media.duration,
         container: media.container,
         video_codec: media.video_codec,
@@ -550,6 +582,9 @@ pub struct PlexBody {
     res: reqwest::Response,
     limit: u64,
     read: u64,
+    /// The body must carry exactly `limit` bytes: ending short is a
+    /// protocol failure, not an end.
+    exact: bool,
 }
 
 impl std::fmt::Debug for PlexBody {
@@ -578,11 +613,17 @@ impl PlexBody {
             .await
             .map_err(|_| PmsError::Transport("the Plex server stalled".into()))?
             .map_err(|e| PmsError::Transport(e.without_url().to_string()))?;
-        if let Some(c) = &chunk {
-            self.read += c.len() as u64;
-            if self.read > self.limit {
-                return Err(PmsError::Protocol("response too large".into()));
+        match &chunk {
+            Some(c) => {
+                self.read += c.len() as u64;
+                if self.read > self.limit {
+                    return Err(PmsError::Protocol("response too large".into()));
+                }
             }
+            None if self.exact && self.read != self.limit => {
+                return Err(PmsError::Protocol("response ended short".into()));
+            }
+            None => {}
         }
         Ok(chunk)
     }
@@ -636,6 +677,7 @@ impl PmsClient {
             res,
             limit,
             read: 0,
+            exact: false,
         })
     }
 
@@ -752,6 +794,49 @@ impl PmsClient {
         Self::stream(req, u64::MAX, &[200, 206, 416]).await
     }
 
+    /// One closed byte range `start..=end` of a part `length` bytes long,
+    /// under an accepted direct-play session (playback §5.3). Plex must
+    /// answer exactly 206 with `Content-Range: bytes {start}-{end}/{length}`
+    /// and exactly that many bytes, at most [`MAX_PART_RANGE_BYTES`]; any
+    /// other answer is an error here and nothing of it is relayed. A 403 is
+    /// Plex's entitlement refusal for a remote viewer (F7), kept apart from a
+    /// 401; a redirect is never followed (`Status(3xx)`).
+    pub async fn part_range(
+        &self,
+        token: &PlexToken,
+        wire: &SessionWire,
+        part_key: &str,
+        start: u64,
+        end: u64,
+        length: u64,
+    ) -> Result<PlexBody, PmsError> {
+        if !valid_part_key(part_key)
+            || start > end
+            || end >= length
+            || end - start >= MAX_PART_RANGE_BYTES
+        {
+            return Err(PmsError::Protocol("invalid part range".into()));
+        }
+        let req = self
+            .session_request(part_key, token, wire)
+            .query(&[("X-Plex-Session-Identifier", wire.session.as_str())])
+            .header("Accept", "*/*")
+            .header("Range", format!("bytes={start}-{end}"));
+        let wanted = end - start + 1;
+        let mut body = Self::stream(req, wanted, &[206]).await?;
+        let range = format!("bytes {start}-{end}/{length}");
+        if body.header("content-range") != Some(range.as_str())
+            || body
+                .header("content-length")
+                .is_some_and(|n| n != wanted.to_string())
+            || body.header("content-encoding").is_some()
+        {
+            return Err(PmsError::Protocol("unexpected part range answer".into()));
+        }
+        body.exact = true;
+        Ok(body)
+    }
+
     /// Stop the session's transcode. 2xx and 404 both settle it (F9).
     pub async fn stop(
         &self,
@@ -842,6 +927,28 @@ mod tests {
         ] {
             assert!(!valid_part_key(bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_exact_body_that_ends_short_is_an_error_not_an_end() {
+        let body = |exact| PlexBody {
+            res: reqwest::Response::from(axum::http::Response::new("short")),
+            limit: 10,
+            read: 0,
+            exact,
+        };
+        let mut exact = body(true);
+        assert_eq!(
+            exact.next_chunk().await.expect("chunk").as_deref(),
+            Some(&b"short"[..])
+        );
+        assert!(matches!(
+            exact.next_chunk().await,
+            Err(PmsError::Protocol(_))
+        ));
+        let mut open = body(false);
+        assert!(open.next_chunk().await.expect("chunk").is_some());
+        assert!(open.next_chunk().await.expect("end").is_none());
     }
 
     #[test]

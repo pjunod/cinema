@@ -360,7 +360,17 @@ async fn serve(
             retry_later()
         };
     }
-    let Some(served) = session.served() else {
+    // A direct play is ended here like any session, but it has no
+    // playlist, segment, status or control (Cinema's rule).
+    if session.is_direct() {
+        return ApiError::typed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "sharing_resource_unsupported",
+            "This shared playback is direct play",
+        )
+        .into_response();
+    }
+    let Some(served) = session.hls() else {
         return retry_later();
     };
     if !session.serving(clock_ms()) {
@@ -464,7 +474,7 @@ async fn segment(state: &AppState, session: Arc<PlexSession>, number: u32) -> Re
 /// reference. Plex serves a finished VOD index: it reports vod, final and
 /// ready, with progress from the segments served.
 fn status(session: &PlexSession) -> Response {
-    let Some(served) = session.served() else {
+    let (Some(served), Some(hls)) = (session.served(), session.hls()) else {
         return retry_later();
     };
     let now = clock_ms();
@@ -473,14 +483,14 @@ fn status(session: &PlexSession) -> Response {
         .plex_position(Instant::now())
         .map(|(_, position)| position);
     let position = session.fetched_ms();
-    let segments = u64::from(served.index.segments());
+    let segments = u64::from(hls.index.segments());
     let status = SharedVodStatus {
         active_encode_milli_realtime: None,
         active_encode_age_ms: None,
         active_encode_active_ms: None,
         active_encode_segments: None,
         active_encode_candidate_id: None,
-        target_height: served.height,
+        target_height: hls.height,
         encoder: "plex".into(),
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
@@ -627,7 +637,7 @@ async fn control(
     let Ok(exchange) = serde_json::from_slice::<ControlRequestV1>(bytes) else {
         return invalid_control();
     };
-    let Some(served) = session.served() else {
+    let (Some(served), Some(hls)) = (session.served(), session.hls()) else {
         return retry_later();
     };
     if let Err(field) = exchange.validate(Some(served.duration_ms), 30_000) {
@@ -740,7 +750,7 @@ async fn control(
             owner_node_hash: pc::node_hash(&state.node_id),
             owner_epoch: epoch,
         },
-        effective_selection: served.effective.clone(),
+        effective_selection: hls.effective.clone(),
         action: ControlAction::None,
     };
     // A commit is applied only once its answer is valid and serialized: its

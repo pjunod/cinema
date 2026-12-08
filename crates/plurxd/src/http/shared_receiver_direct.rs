@@ -192,6 +192,43 @@ pub(super) async fn receiver_direct(
     let Ok(reference) = key.verify(&locator, import_id, import.summary.lifecycle_generation) else {
         return refusal(StatusCode::BAD_REQUEST, "sharing_invalid_request");
     };
+    // A Plex direct play (T3b-3a): its owner proxies the part's bytes from
+    // Plex; Cinema's receiver actor, relay and Local never see it.
+    if let Some(plex) = state.sharing.plex_sessions.get(session) {
+        if !authenticated_viewer_matches(&state, &mut parts, plex.user_id()).await {
+            return refusal(StatusCode::FORBIDDEN, "sharing_delivery_forbidden");
+        }
+        return crate::plex_source::direct::serve_public(&state, plex, &parts, &reference, demand)
+            .await;
+    }
+    // With no actor here, the route is read once: a Plex route is served
+    // by its owner, any other by Cinema's relay.
+    let route = if actor.is_some() {
+        None
+    } else {
+        match crate::media_sessions::read_media_session_route(
+            &*state.store,
+            crate::media_sessions::RouteReadSite::Verdict,
+            &session.to_string(),
+        )
+        .await
+        {
+            Ok(Some(route)) => Some(route),
+            Ok(None) => return refusal(StatusCode::NOT_FOUND, "sharing_delivery_unavailable"),
+            Err(_) => {
+                return refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sharing_delivery_unavailable",
+                )
+            }
+        }
+    };
+    if let Some(route) = route
+        .as_ref()
+        .filter(|route| crate::plex_source::media::is_plex_route(route))
+    {
+        return plex_elsewhere(&state, &mut parts, route, &reference, demand).await;
+    }
     let Some(connection) = parts
         .extensions
         .get::<crate::SharingConnectionCancellation>()
@@ -203,21 +240,11 @@ pub(super) async fn receiver_direct(
         );
     };
     let Some(actor) = actor else {
-        let route = match crate::media_sessions::read_media_session_route(
-            &*state.store,
-            crate::media_sessions::RouteReadSite::Verdict,
-            &session.to_string(),
-        )
-        .await
-        {
-            Ok(Some(route)) => route,
-            Ok(None) => return refusal(StatusCode::NOT_FOUND, "sharing_delivery_unavailable"),
-            Err(_) => {
-                return refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sharing_delivery_unavailable",
-                )
-            }
+        let Some(route) = route else {
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_delivery_unavailable",
+            );
         };
         let proof = match state.store.receiver_relay_read_authority(&route).await {
             Ok(Some(proof)) if proof.binds_file(&reference) => proof,
@@ -256,6 +283,25 @@ pub(super) async fn receiver_direct(
         None,
     )
     .await
+}
+
+/// A byte request for a Plex route this node holds no session for: the
+/// route's owner serves it, or its recorded end answers.
+async fn plex_elsewhere(
+    state: &AppState,
+    parts: &mut Parts,
+    route: &plurx_core::domain::MediaSessionRoute,
+    reference: &plurx_core::sharing_file_locators::FileLocatorReference,
+    demand: DirectByteRequest,
+) -> Response {
+    let plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id } = route.principal
+    else {
+        return refusal(StatusCode::FORBIDDEN, "sharing_delivery_forbidden");
+    };
+    if !authenticated_viewer_matches(state, parts, user_id).await {
+        return refusal(StatusCode::FORBIDDEN, "sharing_delivery_forbidden");
+    }
+    crate::plex_source::direct::elsewhere(state, route, parts, reference, demand).await
 }
 
 pub(super) async fn receiver_direct_actor(

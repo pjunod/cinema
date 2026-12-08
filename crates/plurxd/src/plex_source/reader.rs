@@ -379,11 +379,40 @@ pub(crate) struct PlayablePart {
     pub(crate) part_index: u32,
     pub(crate) part_key: String,
     pub(crate) source_height: Option<i64>,
+    /// The source's own width, which a direct ask names (playback §5.3).
+    pub(crate) source_width: Option<i64>,
     pub(crate) video_codec: Option<String>,
     /// Catalogue audio track index → Plex stream id.
     pub(crate) audio: BTreeMap<i64, i64>,
     /// Catalogue subtitle track index → Plex stream id.
     pub(crate) subtitles: BTreeMap<i64, i64>,
+    /// What a direct play is checked against (playback §5.3, T3b-3a): the
+    /// Media and Part ids Plex's decision must name, the catalogue's
+    /// `Media.container` (the part key's extension must agree), its size and
+    /// duration, the video's profile and dynamic range, and the default
+    /// audio track (its catalogue index and Plex's codec name), which a
+    /// direct play always plays.
+    pub(crate) media_id: i64,
+    pub(crate) part_id: i64,
+    pub(crate) container: Option<String>,
+    pub(crate) size: Option<i64>,
+    pub(crate) duration_ms: Option<i64>,
+    pub(crate) video_profile: Option<String>,
+    pub(crate) sdr: bool,
+    pub(crate) default_audio: Option<(i64, String)>,
+}
+
+/// Whether a part's video is known SDR, so a client's SDR-only caps cover
+/// it for direct play: a video stream with no HDR or Dolby Vision transfer,
+/// and, when Plex names no transfer, neither BT.2020 primaries nor more
+/// than 8 bits (an HDR file Plex has not fully analysed).
+pub(crate) fn plays_as_sdr(video: Option<&plurx_plex::pms::Stream>) -> bool {
+    video.is_some_and(|v| {
+        catalogue::dynamic_range(Some(v)).0.is_none()
+            && (v.color_trc.is_some()
+                || (v.color_primaries.as_deref() != Some("bt2020")
+                    && v.bit_depth.is_none_or(|depth| depth <= 8)))
+    })
 }
 
 /// Reads one Plex import's server: catalogue reads with the import's own
@@ -1119,6 +1148,17 @@ impl<'a> PlexReader<'a> {
                 .collect()
         };
         let video = part.streams.iter().find(|s| s.stream_type == 1);
+        // Without a default flag, Plex plays the part's first audio track,
+        // as the pre-session decision assumes.
+        let audio_tracks = || {
+            part.streams
+                .iter()
+                .filter(|s| s.stream_type == 2 && s.key.is_none() && s.index.is_some())
+        };
+        let default_audio = audio_tracks()
+            .find(|s| s.default == Some(true))
+            .or_else(|| audio_tracks().next())
+            .and_then(|s| Some((s.index?, s.codec.as_deref()?.to_ascii_lowercase())));
         Ok(PlayablePart {
             rating_key: m.rating_key.clone(),
             media_index: u32::try_from(media_index).map_err(|_| PeerError::InvalidResponse)?,
@@ -1128,11 +1168,25 @@ impl<'a> PlexReader<'a> {
                 .and_then(|v| v.height)
                 .or(media.height)
                 .filter(|h| *h > 0),
+            source_width: video
+                .and_then(|v| v.width)
+                .or(media.width)
+                .filter(|w| *w > 0),
             video_codec: video
                 .and_then(|v| v.codec.clone())
                 .or_else(|| media.video_codec.clone()),
             audio: streams(2),
             subtitles: streams(3),
+            media_id: media.id,
+            part_id: part.id,
+            container: media.container.as_deref().map(str::to_ascii_lowercase),
+            size: part.size.filter(|n| *n >= 0),
+            duration_ms: part.duration.or(media.duration).filter(|d| *d > 0),
+            video_profile: video
+                .and_then(|v| v.profile.clone())
+                .or_else(|| media.video_profile.clone()),
+            sdr: plays_as_sdr(video),
+            default_audio,
         })
     }
 
@@ -1288,6 +1342,44 @@ mod tests {
 
     use super::super::test_support::{serve, MOVIES_UUID};
     use crate::sharing::{CatalogueRead, CatalogueReply};
+
+    #[test]
+    fn only_a_known_sdr_video_plays_as_sdr() {
+        use plurx_plex::pms::Stream;
+        let video = |trc: Option<&str>, primaries: Option<&str>, depth: Option<i64>| Stream {
+            stream_type: 1,
+            color_trc: trc.map(str::to_owned),
+            color_primaries: primaries.map(str::to_owned),
+            bit_depth: depth,
+            ..Default::default()
+        };
+        assert!(!plays_as_sdr(None), "no video stream is no proof");
+        assert!(plays_as_sdr(Some(&video(
+            Some("bt709"),
+            Some("bt709"),
+            Some(8)
+        ))));
+        assert!(plays_as_sdr(Some(&video(None, None, Some(8)))));
+        assert!(plays_as_sdr(Some(&video(None, None, None))));
+        // A known SDR transfer decides, whatever the primaries or depth.
+        assert!(plays_as_sdr(Some(&video(
+            Some("bt709"),
+            Some("bt2020"),
+            Some(10)
+        ))));
+        assert!(!plays_as_sdr(Some(&video(Some("smpte2084"), None, None))));
+        assert!(!plays_as_sdr(Some(&video(
+            Some("arib-std-b67"),
+            None,
+            None
+        ))));
+        // No transfer named: wide primaries or high depth are refused.
+        assert!(!plays_as_sdr(Some(&video(None, Some("bt2020"), None))));
+        assert!(!plays_as_sdr(Some(&video(None, None, Some(10)))));
+        let mut dovi = video(Some("bt709"), None, Some(8));
+        dovi.dovi_present = Some(true);
+        assert!(!plays_as_sdr(Some(&dovi)));
+    }
 
     /// T4c: viewers' own tokens share one per-server budget of 20 requests
     /// a second, whichever viewer and import they read for; another server

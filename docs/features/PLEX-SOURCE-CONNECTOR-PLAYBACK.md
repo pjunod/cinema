@@ -176,11 +176,15 @@ The wire is Cinema's shared successor wire (`http/shared_receiver_successor.rs`)
 
 Every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF).
 
+**Status:** built in `plex_source/direct.rs` short of T0-D1/D2. Its timeline waits for a beat, then holds the position under 90 %; tests lift the gate by a `cfg(test)` seam.
+
 ### 5.4 Sidecar subtitle amendments (T3b-3b)
 
 - An over-size or unparseable subtitle is a typed refusal, not a missing track.
 - The whole-track route is bound to a live session. This is a deliberate difference from Cinema's pre-session asset route (plan §7.2 point 4).
 - External sidecar files (`Stream.key`) are out of scope.
+
+**Status:** SRT→WebVTT (`plurx_plex::subtitles`) and the rendition generator are built and tested; they serve nothing until T0-S1/S2.
 
 ### 5.5 Provisional constants
 

@@ -441,7 +441,7 @@ pub(super) async fn source_records(
     }
     Ok(items)
 }
-pub(super) async fn receiver_key(
+pub(crate) async fn receiver_key(
     state: &AppState,
 ) -> Result<Option<plurx_core::sharing_file_locators::FileLocatorKey>, super::error::ApiError> {
     let identity = state
