@@ -148,7 +148,7 @@ was accepted, and the design was rewritten as
 | 14–16 | nit | Playlist cap, index fixture, layer order. | 1 MiB; fixtures cover the exact tags; the Plex layer runs before `receiver_media`. |
 
 Slicing: T3b-1 foundations, T3b-2 single-owner transcode, T3b-2b forwarding,
-T3b-3 direct play, sidecar subtitles and successors.
+T3b-3 direct play and successors (sidecar subtitles were withdrawn: burn-only).
 
 ## Open items for the effort review
 

@@ -30,8 +30,6 @@ pub(crate) use playback::{
 
 #[path = "sharing_asset_client.rs"]
 mod asset;
-#[cfg(test)]
-pub(crate) use asset::receiver_accepts_subtitle;
 pub(crate) use asset::PeerFileAsset;
 
 const MANAGEMENT_RESPONSE_BYTES: usize = 128 * 1024;

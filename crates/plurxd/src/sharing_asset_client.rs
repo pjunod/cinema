@@ -67,15 +67,6 @@ fn representation(kind: Kind) -> Option<Representation> {
     })
 }
 
-/// Whether B would accept `bytes` as a subtitle body, by the same bound and
-/// leading-bytes check it applies to a Source's: the Plex connector's own
-/// WebVTT output is held to it in tests.
-#[cfg(test)]
-pub(crate) fn receiver_accepts_subtitle(bytes: &[u8]) -> bool {
-    representation(Kind::Subtitle { index: 0 })
-        .is_some_and(|r| bytes.len() <= r.limit && (r.leading)(bytes))
-}
-
 impl PeerConnection {
     pub(crate) async fn file_asset(
         &mut self,

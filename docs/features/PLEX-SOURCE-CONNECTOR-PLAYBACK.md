@@ -17,7 +17,7 @@ T3b measurements changed. The review itself is logged in
 | T3b-2 | Single-owner transcode playback end to end |
 | T3b-2b | Cluster forwarding of Plex media and control to the owner node, carrying the viewer address |
 | T3b-3c | Make-before-break successors for HLS (§5.2). Needs no capture; built first |
-| T3b-3b | Sidecar text subtitles (§5.4). The whole-track route needs capture T0-S1, and native HLS renditions also need T0-S2. SRT→WebVTT conversion and the rendition playlist generator can be built before them |
+| T3b-3b | Withdrawn (T6 slice B). Sidecar subtitles are unusable on Plex (F41, F43), so subtitles are burn-only (§5.4); the converter and rendition groundwork were removed |
 | T4a | Progress binding and the timeline position (§6). Needs no capture |
 | T4d | Scrobble at End, the watched route's marks and the resume fallback (§9), decided by Plex's own view count since the T6 captures (F20-F24) |
 | T3b-3a | Direct play, a range proxy (§5.3). Needs captures T0-D1 and T0-D2. The capture-independent parts (proposal, decided part key and size, range planner, chunking, the forwarded Direct operation, the split budget, client decoders) may be built first, but every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF) |
@@ -106,7 +106,7 @@ T3b measurements changed. The review itself is logged in
   - `token_refused` only on a 401 from `stop` itself. Any other failure retries with backoff, then `expired` at lease expiry plus 5 minutes.
   - Ownership is the `media_sessions` lease. A missing or lapsed route lets any node settle.
   - The sweep re-selects the connection through the verified selection, never the row's stored text.
-- **Subtitles.** T3b-2 burns any selected subtitle (`subtitle_burn` or `subtitle`) and reports it as burned. T3b-3 serves text subtitles as sidecars (A-D71FE0BC).
+- **Subtitles.** Every selected subtitle is burned in by Plex (`subtitle_burn` or `subtitle`) and reported as burned. A native text track is refused with `sharing_plex_subtitle_unsupported`; see §5.4.
 - **Codes.** Wire codes on the shared playback surface carry the `sharing_plex_` prefix. Unprefixed `plex_*` names are admin-route codes and log reasons (A-B67E92AA).
 - **Routing.**
   - The Plex media layer runs before `receiver_media`.
@@ -117,7 +117,7 @@ T3b measurements changed. The review itself is logged in
   - An unreachable owner answers 503 with `Retry-After` for resources and DELETE, and `control_unavailable` for control. A lapsed lease can never renew again (renewal requires a live lease), so its route answers as ended, with no hop, like an ended route; the sweep settles it. A Plex session never falls through to Local HLS.
   - Node drain and removal do not wait for Plex sessions. They use no local encoder, and a session never moves to another owner. A lapsed owner's sessions are stopped and settled by any node's sweep, and the viewer's client starts again (A-44B9A942).
 
-## 5. T3b-3: successors, direct play and sidecar subtitles
+## 5. T3b-3: successors and direct play
 
 Reviewed by Fable on 2026-12-04 (asks A-17288344 and A-A6BC6BCF). These rules amend the T3b-3 draft; where they disagree with the plan, they win.
 
@@ -179,13 +179,14 @@ Every direct Start stays refused in production until the native clients' re-deci
 
 **Status:** built in `plex_source/{direct,coverage,end}.rs` and tested through the `cfg(test)` gate lift.
 
-### 5.4 Sidecar subtitle amendments (T3b-3b)
+### 5.4 Subtitles are burn-only (T6 slice B)
 
-- An over-size or unparseable subtitle is a typed refusal, not a missing track.
-- The whole-track route is bound to a live session. This is a deliberate difference from Cinema's pre-session asset route (plan §7.2 point 4).
-- External sidecar files (`Stream.key`) are out of scope.
+Plex's transcoder offers two ways to deliver a text subtitle, and neither works for a shared play:
 
-**Status:** SRT→WebVTT (`plurx_plex::subtitles`) and the rendition generator are built and tested; they serve nothing until T0-S1/S2.
+- The sidecar file (the transcoder's subtitle fetch) answers only after the whole transcode completes. A throttled transcode never finishes, so it never answers, for 6 minute to 2 hour files and for SRT, ASS and WebVTT alike (F41).
+- `subtitles=segmented` makes the decision drop the subtitle stream, and the master has no subtitle rendition (F43).
+
+So a selected subtitle is burned into the video by Plex, a Start never asks direct play while one is selected, and a native text track is refused with `sharing_plex_subtitle_unsupported` (422). The SRT/ASS to WebVTT converter, the subtitle rendition generator and the `receiver_accepts_subtitle` test helper that T3b-3b built for sidecars were removed in T6 slice B. External sidecar files (`Stream.key`) are never listed as tracks.
 
 ### 5.5 Provisional constants
 
