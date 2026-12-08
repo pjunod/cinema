@@ -3427,7 +3427,8 @@ mod tests {
             None,
             stage,
         )
-        .await?;
+        .await
+        .map_err(|error| format!("{error:?}"))?;
         if pictures.len() != q::WINDOW_FRAMES as usize {
             return Err("fixture output picture lost".into());
         }
