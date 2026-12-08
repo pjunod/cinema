@@ -48,6 +48,14 @@ impl From<&mut Row<'_>> for SchemaCountRow {
     }
 }
 
+struct BuildInFlightRow(i64);
+
+impl From<&mut Row<'_>> for BuildInFlightRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(row.get("in_flight"))
+    }
+}
+
 struct SubtitleRepairCountsRow {
     lifetime: i64,
     recent: i64,
@@ -3089,6 +3097,37 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect())
+    }
+
+    async fn fragment_index_build_in_flight(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        target_node_id: &str,
+        pipeline_version: &str,
+    ) -> Result<bool, StoreError> {
+        // Advisory and local, like the per-file lookup: a demand that waits
+        // on a stale answer asks again on its next pass.
+        Ok(self
+            .client()
+            .query_map::<BuildInFlightRow, _>(
+                "fragment_index_build_in_flight",
+                super::fragment_index_cluster::fragment_index_build_in_flight_sql(&|n| {
+                    format!("${n}")
+                }),
+                params!(
+                    file_id,
+                    source_size,
+                    source_mtime,
+                    target_node_id,
+                    pipeline_version
+                ),
+            )
+            .await?
+            .into_iter()
+            .next()
+            .is_some_and(|row| row.0 != 0))
     }
 
     async fn fragment_index_requests_for_files(
