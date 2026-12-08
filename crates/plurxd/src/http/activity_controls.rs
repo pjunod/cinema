@@ -62,6 +62,8 @@ pub(crate) enum Control {
     StopOffline { id: String },
     SkipProducer,
     StopProducer,
+    /// Read a disk again now: lifts the node's back-off after a starved read.
+    RetryDisk { disk: String },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -140,6 +142,33 @@ pub(crate) struct OfflineStopBody {
     #[serde(default)]
     node_id: Option<String>,
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiskRetryBody {
+    #[serde(default)]
+    node_id: Option<String>,
+    disk: String,
+}
+
+/// POST /api/v1/activity/disks/retry (admin): the named node reads the disk
+/// again now instead of waiting out its back-off after a starved read.
+pub(crate) async fn retry_disk(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Json(body): Json<DiskRetryBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.disk.is_empty() || body.disk.len() > 512 {
+        return Err(ApiError::BadRequest("disk".into()));
+    }
+    run(
+        &state,
+        body.node_id.as_deref(),
+        Control::RetryDisk { disk: body.disk },
+    )
+    .await
+    .map(Json)
 }
 
 /// The optional body of the producer controls (skip, stop).
@@ -329,6 +358,13 @@ async fn run_here(state: &AppState, control: Control) -> Result<Value, ApiError>
             }
         }
         Control::StopProducer => super::system::stop_producer_here(state),
+        Control::RetryDisk { disk } => {
+            if crate::hdr10plus_generation::release_disk(&disk) {
+                Ok(serde_json::json!({ "ok": true, "note": "the disk is read again on the next tick" }))
+            } else {
+                Err(ApiError::NotFound("disk wait"))
+            }
+        }
     };
     result.map_err(plain)
 }

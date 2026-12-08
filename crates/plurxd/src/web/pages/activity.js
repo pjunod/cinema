@@ -14,7 +14,7 @@ const ACTIVITY_DATA={
   recEvents:new Map(),jobDetail:new Map(),
   acting:new Set(),
 };
-const ACTIVITY_TAB_IDS=["now","work","starts","nodes"];
+const ACTIVITY_TAB_IDS=["now","work","starts","nodes","disks"];
 // Bumped on sign-out. A read or a batch started under an older value belongs to
 // the previous account: it stores nothing and releases no busy flag of the new one.
 let ACTIVITY_EPOCH=0;
@@ -241,9 +241,9 @@ function activityPageHtml(){
     :ACTIVITY_UI.paused?`<span class="act-dot"></span>Paused · updated ${esc(actAgo(ACTIVITY_DATA.detailAt))}`:`<span class="act-dot good"></span>Live · updated ${esc(actAgo(ACTIVITY_DATA.detailAt))}`;
   const scope=clustered&&admin?`<label class="act-live">Show <select aria-label="Scope" onchange="activitySetScope(this.value)"><option value=""${ACTIVITY_UI.scope?"":" selected"}>All nodes</option>${Object.keys(names).sort((a,b)=>nodeLabel(names,a).localeCompare(nodeLabel(names,b))).map(id=>`<option value="${esc(id)}"${ACTIVITY_UI.scope===id?" selected":""}>${esc(nodeLabel(names,id))}</option>`).join("")}</select></label>`:"";
   const o=ACTIVITY_DATA.overview;
-  const tabs=admin?`<div class="act-tabs" role="tablist" aria-label="Activity views">${[["now","Now",""],["work","Work",o?activityWorkTabCount(o):""],["starts","Starts",""],["nodes",clustered?"Nodes":"Server",clustered?activityNodesAnswered(d):""]].map(([id,label,count])=>`<button role="tab" data-key="tab:${id}" aria-selected="${ACTIVITY_UI.tab===id}" onclick="activitySetTab('${id}')">${esc(label)}${count?`<span class="cnt">${esc(count)}</span>`:""}</button>`).join("")}</div>`:"";
+  const tabs=admin?`<div class="act-tabs" role="tablist" aria-label="Activity views">${[["now","Now",""],["work","Work",o?activityWorkTabCount(o):""],["starts","Starts",""],["nodes",clustered?"Nodes":"Server",clustered?activityNodesAnswered(d):""],["disks","Disks",""]].map(([id,label,count])=>`<button role="tab" data-key="tab:${id}" aria-selected="${ACTIVITY_UI.tab===id}" onclick="activitySetTab('${id}')">${esc(label)}${count?`<span class="cnt">${esc(count)}</span>`:""}</button>`).join("")}</div>`:"";
   const tab=admin?ACTIVITY_UI.tab:"now";
-  const body=tab==="work"?activityWorkHtml():tab==="starts"?activityStartsTabHtml():tab==="nodes"?activityNodesHtml():activityNowHtml();
+  const body=tab==="work"?activityWorkHtml():tab==="starts"?activityStartsTabHtml():tab==="nodes"?activityNodesHtml():tab==="disks"?activityDisksHtml():activityNowHtml();
   return `<div class="act-phead" data-key="head"><div><h1>Activity</h1><p>${clustered?"Everything Cinema is doing across the cluster, and the controls for it.":"Everything this server is doing, and the controls for it."}</p></div><span class="sp"></span>${scope}<span class="act-live">${updated} <button class="quiet" onclick="activityTogglePause()">${ACTIVITY_UI.paused?"Resume updates":"Pause updates"}</button></span></div>
     ${activityStripHtml(d)}${tabs}<div data-key="body:${tab}">${body}</div>`;
 }

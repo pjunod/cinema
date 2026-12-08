@@ -2286,3 +2286,49 @@ fn the_header_pill_counts_running_background_jobs_only() {
     let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
     assert_eq!(one.label, "1 background job running");
 }
+
+#[test]
+fn system_io_merges_an_export_across_nodes_and_keeps_its_worst_state() {
+    let reading = |mount: &str, pressure: &str| {
+        serde_json::json!({"source":"nas:/20T","mount_point":mount,"read_bytes_per_s":1,
+            "write_bytes_per_s":0,"read_ms":9,"write_ms":0,"pressure":pressure})
+    };
+    let nodes = vec![
+        (
+            "a".to_string(),
+            serde_json::json!({"scan":{"disk":"nas:/20T","title":"T","started_ms":5},
+                "waits":[],"disks":[reading("/mnt/20T","ok")]}),
+        ),
+        (
+            "b".to_string(),
+            serde_json::json!({"scan":null,"waits":[],"disks":[reading("/media/20T","strained")]}),
+        ),
+    ];
+    let doc = super::system_io_document(&nodes, 1_765_210_860_000);
+    assert_eq!(doc["generated_at"], "2025-12-08T16:21:00Z");
+    assert_eq!(doc["devices"][0]["label"], "20T");
+    let devices = doc["devices"].as_array().expect("devices");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], "nas:/20T");
+    assert_eq!(devices[0]["state"], "strained");
+    let paths: Vec<_> = devices[0]["stores"]
+        .as_array()
+        .expect("stores")
+        .iter()
+        .map(|store| store["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/mnt/20T", "/media/20T"]);
+    let claims = doc["claims"].as_array().expect("claims");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["device_id"], "nas:/20T");
+    assert_eq!(claims[0]["class"], "scan");
+    assert_eq!(claims[0]["started"], "1970-01-01T00:00:00Z");
+    assert_eq!(claims[0]["ttl"], 60);
+}
+
+#[test]
+fn constant_time_eq_needs_equal_bytes_and_length() {
+    assert!(super::constant_time_eq(b"key", b"key"));
+    assert!(!super::constant_time_eq(b"key", b"kez"));
+    assert!(!super::constant_time_eq(b"key", b"key2"));
+}

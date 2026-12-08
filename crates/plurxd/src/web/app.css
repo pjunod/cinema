@@ -4528,6 +4528,30 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .act-attn .act-dot{margin-top:7px}
 .act-attn .b{flex:1;min-width:0}.act-attn .b b{display:block}.act-attn .b span{font-size:12.5px;color:var(--muted)}
 .act-attn .acts{display:flex;gap:6px;flex-wrap:wrap}
+/* background disk reads (Work) and Activity › Disks */
+.act-dr,.act-dk{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);margin:12px 0 16px;overflow:hidden}
+.act-dr-row,.act-dk-row{display:grid;gap:10px;align-items:center;padding:10px 14px;border-top:1px solid var(--line)}
+.act-dr-row:first-child,.act-dk-row:first-child{border-top:0}
+.act-dr-row{grid-template-columns:18px minmax(0,1fr) auto}
+.act-dr-row>svg,.act-dk-row>svg{width:16px;height:16px;color:var(--muted)}
+.act-dr-row .b{min-width:0}
+.act-dr-row .h{display:flex;gap:8px;align-items:baseline}.act-dr-row .h b{font-weight:600}
+.act-dr-row .l{margin-top:4px}
+.act-dr-row .act-bar{height:4px;margin-top:6px}
+.act-dr-row .f{display:flex;justify-content:space-between;gap:10px;margin-top:6px;font-size:12.5px}
+.act-dr-row .dk{display:inline-flex;gap:5px;align-items:center}.act-dr-row .dk svg{width:14px;height:14px}
+.act-dr-row .acts{display:flex;gap:6px;align-items:center}
+.act-dr-row .acts button,.act-dr-row .acts button svg{display:inline-flex;gap:5px;align-items:center}.act-dr-row .acts svg{width:12px;height:12px}
+.act-dk-row{grid-template-columns:18px 160px minmax(0,1fr) 92px}
+.act-dk-row.hd{font-size:12.5px}
+.act-dk-row .n,.act-dk-row .r{min-width:0}.act-dk-row .n b{display:block;font-weight:600}
+.act-dk-row .muted{font-size:12.5px}
+.act-dk-row .u{text-align:right}.act-dk-row .u .act-bar{height:4px}
+.act-dr .el,.act-dk .el{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.act-dr .sm{font-size:12.5px}
+.act-dr .warn-t,.act-dk .warn-t{color:var(--warn)}.act-dk .bad-t{color:var(--bad)}
+.act-dk-note{font-size:12.5px;margin:8px 2px 0}
+@media (max-width:640px){.act-dk-row{grid-template-columns:18px minmax(0,1fr) 72px}.act-dk-row .r{display:none}}
 .act-new{margin:6px 14px}
 .act-newtag{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border:1px dashed var(--accent2);color:var(--accent2);border-radius:5px;padding:0 5px;margin-left:6px}
 /* Work */

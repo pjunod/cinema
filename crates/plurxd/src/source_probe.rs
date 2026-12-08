@@ -6,6 +6,8 @@ mod dv_title;
 #[cfg(target_os = "linux")]
 pub(crate) mod fel_qualification;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod hdr10plus_work;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod levels_work;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod m7_candidate;
@@ -203,6 +205,13 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
+    // Generated HDR10+ is below even the levels pass: a scan reads and
+    // decodes a whole title, keeps its finished spans, and resumes after any
+    // occupant above it has taken the lane.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus: Option<hdr10plus_work::Hdr10PlusTask> = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus_after = 0;
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -217,6 +226,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
             return;
@@ -292,6 +305,25 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 yielded = true;
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(work) = hdr10plus.as_mut() {
+            // Every other occupant of the lane, and any locally runnable
+            // ordinary probe, takes it from a generation scan.
+            let yield_now = title.is_some()
+                || refit.is_some()
+                || levels.is_some()
+                || work.should_yield(&state).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "HDR10+ generation priority observation unavailable");
+                    false
+                });
+            if yield_now {
+                if let Some(work) = hdr10plus.take() {
+                    work.stop().await;
+                }
+                cursor = None;
+                yielded = true;
+            }
+        }
         // The most recent native title uses the same ordinary admission but
         // must not wait for the general probe cursor to finish a library pass.
         #[cfg(target_os = "linux")]
@@ -343,7 +375,8 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let ordinary_idle = title.is_none() && refit.is_none() && levels.is_none();
+        let ordinary_idle =
+        title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ordinary_idle = true;
         let published = if ordinary_idle {
@@ -465,6 +498,14 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
                 }
             }
+            if title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none() {
+                match hdr10plus_work::Hdr10PlusTask::start(&state, &mut hdr10plus_after, &boot)
+                    .await
+                {
+                    Ok(work) => hdr10plus = work,
+                    Err(error) => tracing::warn!(%error, "HDR10+ generation demand unavailable"),
+                }
+            }
         }
         // Any title scan or F+ fit that started this tick (maintenance, native
         // prewarm or playback) takes the lane from a levels read at once, so
@@ -472,6 +513,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if (title.is_some() || refit.is_some() || levels.is_some()) && hdr10plus.is_some() {
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
         }
@@ -495,6 +542,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                     None => std::future::pending().await,
                 }
             };
+            let hdr10plus_poll = async {
+                match hdr10plus.as_mut() {
+                    Some(work) => work.work.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            };
             // Viewer admission (and its wake hint) exists only on Linux.
             #[cfg(target_os = "linux")]
             let viewer_wake = state.jobs.title_viewer_wake.notified();
@@ -506,6 +559,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 _ = title_poll => { title = None; },
                 _ = refit_poll => { refit = None; },
                 _ = levels_poll => { levels = None; },
+                _ = hdr10plus_poll => { hdr10plus = None; },
                 () = tokio::time::sleep(idle.after_completion(published)) => {},
             }
         }

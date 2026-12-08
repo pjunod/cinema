@@ -575,6 +575,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
         AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.dv_profile IN (7, 8) AND f.dv_bl_compat_id IN (1, 6) AND COALESCE(f.hdr_format, '') <> 'HDR10+'
+      AND NOT EXISTS(SELECT 1 FROM hdr10plus_generated_r1 g WHERE g.file_id=f.id AND g.size=f.size
+        AND g.mtime=f.mtime AND g.version=json_extract(body,'$.payload.version'))) THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='hdr10plus_generation'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
       SELECT 1 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
       WHERE d.revision=json_extract(body,'$.payload.probe_revision') AND d.file_id=json_extract(body,'$.payload.file_id')
@@ -1714,6 +1723,14 @@ pub enum LibraryTurnCapacity {
     Unavailable,
 }
 
+/// [`BackgroundJobs::hdr10plus_generation_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hdr10PlusGenerationCounts {
+    pub scanned: i64,
+    pub failed: i64,
+    pub waiting_on_storage: i64,
+}
+
 /// Closed registry. Supporting a payload version is an execution constraint,
 /// never a fleet-wide enablement prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1747,6 +1764,10 @@ pub enum JobKind {
     DvLevelsScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
+    /// Generated HDR10+ for a Dolby Vision title: reads its RPUs and decodes
+    /// its base layer, so it holds a background source reader like a levels
+    /// scan.
+    Hdr10plusGeneration,
 }
 
 impl JobKind {
@@ -1776,7 +1797,10 @@ impl JobKind {
             | Self::MediaProbe
             | Self::DvTitleScan
             | Self::DvRefit => true,
-            Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
+            Self::LibraryScan
+            | Self::MetadataRefresh
+            | Self::DvLevelsScan
+            | Self::Hdr10plusGeneration => false,
         }
     }
 }
@@ -2121,6 +2145,14 @@ pub enum JobPayload {
         source_size: i64,
         source_mtime: i64,
     },
+    /// One title's scan at one generation version, fenced to the file
+    /// identity it reads.
+    Hdr10plusGeneration {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        version: String,
+    },
     DvTitleScan {
         file_id: i64,
         source_size: i64,
@@ -2206,6 +2238,7 @@ impl JobPayload {
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
             Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
+            Self::Hdr10plusGeneration { .. } => JobKind::Hdr10plusGeneration,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
         }
@@ -2578,6 +2611,18 @@ impl JobPayload {
                 source_size,
                 ..
             } => *file_id > 0 && *source_size >= 0,
+            Self::Hdr10plusGeneration {
+                file_id,
+                source_size,
+                source_mtime,
+                version,
+            } => {
+                *file_id > 0
+                    && *source_size >= 0
+                    && *source_mtime >= 0
+                    && identifier(version)
+                    && version.len() <= 64
+            }
             Self::DvTitleScan {
                 file_id,
                 source_size,
@@ -3834,6 +3879,25 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         dedupe_key: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Generated HDR10+ at `version`, for the Activity page: titles scanned
+    /// and titles judged unscannable for their current identity, and scans
+    /// waiting because their storage starved them.
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError>;
+    /// Record a title's generated HDR10+ (or its failure verdict) and
+    /// complete its job, atomically and only under the job's running fence.
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     async fn publish_dv_levels_job(
         &self,
         token: JobToken,
@@ -5405,6 +5469,40 @@ LIMIT 1
     ) -> Result<bool, StoreError> {
         super::dv_levels_jobs::publish(self, token, record, now_ms).await
     }
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='hdr10plus_generation' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::hdr10plus_generation_jobs::publish(self, token, generation, now_ms).await
+    }
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError> {
+        let request = encode(&serde_json::json!({ "version": version }))?;
+        let rows = self
+            .queue_sql(
+                super::hdr10plus_generation_jobs::COUNTS.to_owned(),
+                request,
+                false,
+                false,
+            )
+            .await?;
+        rows.first()
+            .map(|row| serde_json::from_str(row).map_err(|error| StoreError::Task(error.to_string())))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
     async fn publish_dv_title_job(
         &self,
         request: super::dv_title_jobs::PublishTitleJob,
@@ -6930,6 +7028,7 @@ LIMIT 1
             JobPayload::TranscodePrepare { .. }
                 | JobPayload::ArtifactHydrate { .. }
                 | JobPayload::DvRefit { .. }
+                | JobPayload::Hdr10plusGeneration { .. }
         ) {
             return Err(invalid("retry requires a domain generation adapter"));
         }

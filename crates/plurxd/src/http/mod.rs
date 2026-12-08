@@ -1832,6 +1832,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/trakt/status", get(trakt::status))
         .route("/system", get(system::system_info))
+        .route("/system/io", get(system::system_io))
         .route("/system/logs", get(system::logs))
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
@@ -2241,6 +2242,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/activity/producer/stop",
             post(activity_controls::stop_producer),
+        )
+        .route(
+            "/activity/disks/retry",
+            post(activity_controls::retry_disk),
         )
         .route(
             "/cluster/nodes/{node_id}/intake",

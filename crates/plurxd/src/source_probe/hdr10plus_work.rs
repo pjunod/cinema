@@ -1,0 +1,490 @@
+//! Generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6 AC-4), as durable
+//! background work.
+//!
+//! Each title at each generation version is one durable job. Its claim owns
+//! a background source reader, so the scan counts against the library
+//! root's and storage domain's reader limits like every other source read:
+//! a USB disk mapped to a one-reader domain is read by one background job at
+//! a time, whichever kind it is, and playback goes first. The scan itself is
+//! `crate::hdr10plus_generation::scan_title`; every child it starts reads the
+//! title through its own budgeted input.
+//!
+//! A read that starves (no output for the stall time) yields the job and
+//! leaves that device alone for a while on this node, rather than handing the
+//! busy disk the next title. Finished RPU spans are kept on this node, so a
+//! yielded scan resumes where it stopped.
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
+use crate::fragment_index_cluster::{open_source_playback_fence, SourceFence};
+use crate::hdr10plus_generation::{OpenedTitle, ScanError, ScanTitle, TitleSource};
+use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
+use plurx_core::store::background_jobs::{
+    BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
+    JobSettlement, JobState, REQUEST_RETENTION_MS,
+};
+use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::source_input::SourceInput;
+use crate::state::AppState;
+
+/// A read that failed (not starved) is retried after 15 min, doubling to a
+/// day.
+const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
+const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+/// A starved title is tried again when its device is.
+const STARVED_RETRY: Duration = Duration::from_secs(30 * 60);
+/// Titles inspected a maintenance tick before the lane gives up for now.
+const PAGE: i64 = 16;
+
+fn retry_delay(failed_attempts: i64) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1 << failed_attempts.clamp(0, 16))
+        .min(RETRY_MAX)
+}
+
+/// The job's dedupe key: one job a title identity and generation version.
+pub(crate) fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
+    format!("hdr10plus-generation:{file_id}:{size}:{mtime}:{VERSION}")
+}
+
+pub(super) struct Hdr10PlusTask {
+    pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
+    cancel: CancellationToken,
+    probe_pipeline: String,
+    probe_after: Option<plurx_core::store::background_jobs::CandidateCursor>,
+}
+
+impl Hdr10PlusTask {
+    /// Starts at most one scan, after every other occupant of the title lane
+    /// found nothing to run. `after` walks the candidates across ticks.
+    pub(super) async fn start(
+        state: &AppState,
+        after: &mut i64,
+        boot: &str,
+    ) -> Result<Option<Self>, StoreError> {
+        if !state
+            .jobs
+            .execution_authority()
+            .may_run_cluster_jobs()
+            .await
+        {
+            return Ok(None);
+        }
+        let page = state
+            .store
+            .hdr10plus_generation_candidates(*after, VERSION, PAGE)
+            .await?;
+        if page.is_empty() {
+            *after = 0;
+            return Ok(None);
+        }
+        for candidate in page {
+            *after = candidate.id;
+            let path = std::path::PathBuf::from(&candidate.path);
+            // A device whose reads starved is not handed another title.
+            match crate::hdr10plus_generation::title_identity(&path).await {
+                Ok((identity, device)) if identity == (candidate.size, candidate.mtime) => {
+                    if crate::hdr10plus_generation::device_backing_off(device) {
+                        continue;
+                    }
+                }
+                // Changed or unreachable: the next library scan settles it.
+                _ => continue,
+            }
+            let Some(file) = state.store.get_file(candidate.id).await? else {
+                continue;
+            };
+            let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
+                return Ok(None);
+            };
+            if let Some(task) =
+                Self::start_one(state, file, candidate.probe_json, probe_pipeline, boot).await?
+            {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn start_one(
+        state: &AppState,
+        file: MediaFile,
+        probe_json: String,
+        probe_pipeline: String,
+        boot: &str,
+    ) -> Result<Option<Self>, StoreError> {
+        // The scan is the title scan's kind of work (software decode, no
+        // GPU), so it takes the title scan's admission.
+        let Some(admission) = state.transcode.admit_dv_title(false).await else {
+            return Ok(None);
+        };
+        // A node with a missing or stale mount leaves the job to a peer.
+        let Ok(source) = open_source_playback_fence(&file, None).await else {
+            return Ok(None);
+        };
+        let Some(job) = candidate(state, &file).await? else {
+            return Ok(None);
+        };
+        let now = super::now_ms();
+        if job.not_before_ms > now
+            || job.state == JobState::Cancelling
+            || job
+                .token
+                .as_ref()
+                .is_some_and(|token| token.lease_expires_ms > now)
+        {
+            return Ok(None);
+        }
+        if state
+            .store
+            .claim_verdict(&job.id, JobKind::Hdr10plusGeneration, &state.node_id, now)
+            .await?
+            .is_some_and(|verdict| verdict.block.is_some())
+        {
+            return Ok(None);
+        }
+        let Some((job, deadline)) = claim_with_resolution(
+            state.store.as_ref(),
+            &job,
+            ClaimJob {
+                job_id: job.id.clone(),
+                expected_revision: job.revision,
+                node_id: state.node_id.clone(),
+                boot_id: boot.to_owned(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::Hdr10plusGeneration,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            },
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let token = job
+            .token
+            .clone()
+            .ok_or_else(|| StoreError::Task("claimed HDR10+ job has no token".into()))?;
+        let active = ActiveBackgroundJob::start(
+            Arc::clone(&state.store),
+            state.jobs.execution_authority(),
+            token,
+            deadline,
+            JobKind::Hdr10plusGeneration,
+        )
+        .await?;
+        let cancel = CancellationToken::new();
+        let work = Box::pin(run(
+            state.clone(),
+            Scan {
+                file,
+                probe_json,
+                source,
+            },
+            Arc::new(admission),
+            cancel.clone(),
+            job,
+            active,
+        ));
+        Ok(Some(Self {
+            work,
+            cancel,
+            probe_pipeline,
+            probe_after: None,
+        }))
+    }
+
+    /// An ordinary probe or loss of voter authority preempts a scan; its
+    /// finished spans are kept for the next attempt.
+    pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
+        if !state
+            .jobs
+            .execution_authority()
+            .may_run_cluster_jobs()
+            .await
+        {
+            return Ok(true);
+        }
+        super::title_work::probe_preempts(state, None, &self.probe_pipeline, &mut self.probe_after)
+            .await
+    }
+
+    pub(super) async fn stop(mut self) -> bool {
+        self.cancel.cancel();
+        // Reap the children before releasing the lane, as the other lanes do.
+        self.work.as_mut().await
+    }
+}
+
+async fn candidate(
+    state: &AppState,
+    file: &MediaFile,
+) -> Result<Option<BackgroundJob>, StoreError> {
+    let key = job_key(file.id, file.size, file.mtime);
+    if let Some(existing) = state.store.active_hdr10plus_generation_job(&key).await? {
+        return Ok(Some(existing));
+    }
+    let now = super::now_ms();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::Hdr10plusGeneration {
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                version: VERSION.to_owned(),
+            },
+            dedupe_key: key.clone(),
+            priority: 0,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: "hdr10plus-generation".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
+                consumer_kind: "hdr10plus_generation".into(),
+                consumer_ref: file.id.to_string(),
+                target_node_id: None,
+                // Discovery renews demand while the title still lacks a scan.
+                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
+                retain_identity: false,
+            },
+        })
+        .await?;
+    match outcome {
+        EnqueueOutcome::Accepted { job_id, .. }
+        | EnqueueOutcome::Existing {
+            job_id,
+            cancelled: false,
+            ..
+        } => state.store.background_job(&job_id).await,
+        _ => Ok(None),
+    }
+}
+
+struct Scan {
+    file: MediaFile,
+    probe_json: String,
+    source: SourceFence,
+}
+
+/// The title through the claim's held source: one budgeted input a read.
+struct HeldTitle<'a> {
+    file: &'a MediaFile,
+    source: &'a SourceFence,
+    budget: Arc<crate::background_jobs::SourceReadBudget>,
+}
+
+impl TitleSource for HeldTitle<'_> {
+    fn open(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>> {
+        Box::pin(async move {
+            let held = SourceFence::clone_held(&self.source.handle, self.source.object_version())
+                .map_err(|error| ScanError::Transient(error.to_string()))?;
+            let input = SourceInput::open_background_held(
+                held,
+                crate::http::stream::file_content_type(&self.file.path),
+                Arc::clone(&self.budget),
+            )
+            .await
+            .map_err(ScanError::Transient)?;
+            Ok(OpenedTitle {
+                url: input.url().to_owned(),
+                input: Some(input),
+            })
+        })
+    }
+}
+
+async fn run(
+    state: AppState,
+    scan: Scan,
+    admission: Arc<crate::transcode::FragmentAdmission>,
+    shutdown: CancellationToken,
+    job: BackgroundJob,
+    active: ActiveBackgroundJob,
+) -> bool {
+    let fence = active.fence();
+    let cancel = fence.loss_token().child_token();
+    let file = &scan.file;
+    let path = file.path.clone();
+    let disk = crate::hdr10plus_generation::mount_of(&path);
+    let device = crate::hdr10plus_generation::title_identity(&path)
+        .await
+        .map_or(0, |(_, device)| device);
+    let resume = (!state.data_dir.as_os_str().is_empty()).then(|| {
+        crate::hdr10plus_generation::Resume::new(
+            &state.data_dir.join("hdr10plus-scan-progress"),
+            file.id,
+            file.size,
+            file.mtime,
+            VERSION,
+        )
+    });
+    crate::hdr10plus_generation::set_scan_status(Some(crate::hdr10plus_generation::ScanStatus {
+        job_id: job.id.clone(),
+        file_id: file.id,
+        title: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        device,
+        disk: disk.clone(),
+        spans_done: 0,
+        spans: 0,
+        resumed_from: 0,
+        step: "rpu",
+        started_ms: super::now_ms(),
+    }));
+    let held = HeldTitle {
+        file,
+        source: &scan.source,
+        budget: fence.source_budget(),
+    };
+    let started = std::time::Instant::now();
+    let read = super::run_source_admitted_probe(
+        &state.transcode,
+        &admission,
+        &cancel,
+        &shutdown,
+        None,
+        &fence,
+        || async {
+            crate::fragment_index_cluster::inspect_source(file)
+                .await
+                .as_deref()
+                == Ok(scan.source.object_version())
+        },
+        async {
+            let scanned = crate::hdr10plus_generation::scan_title(
+                std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                ScanTitle::of(file, &scan.probe_json),
+                &held,
+                // The runtime cache only places GPU driver caches, which the
+                // scan's software decode never uses (and which are disabled).
+                &std::env::temp_dir(),
+                resume.as_ref(),
+                &cancel,
+            )
+            .await;
+            // A scan can take hours: it stands only for the bytes it read.
+            if scanned.is_ok()
+                && (!scan.source.unchanged().await || scan.source.reopen(file).await.is_err())
+            {
+                return Err(ScanError::Transient(
+                    "the title changed during its scan".into(),
+                ));
+            }
+            scanned
+        },
+    )
+    .await;
+    crate::hdr10plus_generation::set_scan_status(None);
+    let now = super::now_ms();
+    let generation = |why: &str| {
+        Hdr10PlusGeneration::failed(file.id, file.size, file.mtime, VERSION, why)
+    };
+    let outcome = match read {
+        _ if cancel.is_cancelled() || shutdown.is_cancelled() => Err(JobSettlement::Yield {
+            error_code: Some("hdr10plus_preempted".into()),
+            checkpoint: None,
+            not_before_ms: now,
+        }),
+        Ok((time_base, shots)) => {
+            tracing::info!(
+                file_id = file.id,
+                shots = shots.len(),
+                seconds = started.elapsed().as_secs(),
+                "HDR10+ generation: scanned"
+            );
+            Ok(Hdr10PlusGeneration::succeeded(
+                file.id, file.size, file.mtime, VERSION, time_base, shots,
+            ))
+        }
+        Err(ScanError::Title(why)) => {
+            tracing::warn!(file_id = file.id, %why, "HDR10+ generation: no shots for this title");
+            Ok(generation(&why))
+        }
+        Err(ScanError::Starved(why)) => {
+            // The disk, not the title: leave the device alone on this node,
+            // and try the title again when the device is.
+            tracing::warn!(file_id = file.id, %disk, %why, "HDR10+ generation: the title's storage starved the scan");
+            crate::hdr10plus_generation::back_off_device(device, &disk, &why);
+            Err(JobSettlement::Yield {
+                error_code: Some("hdr10plus_storage_starved".into()),
+                checkpoint: None,
+                not_before_ms: now.saturating_add(STARVED_RETRY.as_millis() as i64),
+            })
+        }
+        Err(ScanError::Transient(why)) if job.failed_attempts + 1 >= job.attempt_limit => {
+            Ok(generation(&format!(
+                "{} scans did not finish; last: {why}",
+                job.failed_attempts + 1
+            )))
+        }
+        Err(ScanError::Transient(why)) => {
+            tracing::debug!(file_id = file.id, %why, "HDR10+ generation deferred");
+            Err(JobSettlement::Retry {
+                error_code: "hdr10plus_scan_failed".into(),
+                not_before_ms: now
+                    .saturating_add(retry_delay(job.failed_attempts).as_millis() as i64),
+            })
+        }
+    };
+    let settlement = match outcome {
+        Ok(generation) => match fence.publish_hdr10plus_generation(&generation).await {
+            Ok(true) => {
+                // Judged either way: the progress is needed no more.
+                if let Some(resume) = &resume {
+                    resume.clear().await;
+                }
+                None
+            }
+            Ok(false) => Some(JobSettlement::Stop {
+                error_code: "hdr10plus_source_changed".into(),
+            }),
+            Err(error) => {
+                tracing::warn!(file_id = file.id, %error, "HDR10+ generation publication unavailable");
+                None
+            }
+        },
+        Err(settlement) => Some(settlement),
+    };
+    if let Some(settlement) = settlement {
+        if let Err(error) = fence.settle(settlement).await {
+            tracing::warn!(file_id = file.id, %error, "HDR10+ generation settlement unavailable");
+        }
+    }
+    active.finish().await;
+    drop(admission);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_job_a_title_identity_and_version() {
+        assert_eq!(
+            job_key(7, 1000, 55),
+            format!("hdr10plus-generation:7:1000:55:{VERSION}")
+        );
+        assert_ne!(job_key(7, 1000, 55), job_key(7, 1001, 55));
+    }
+
+    #[test]
+    fn failed_reads_back_off_doubling_to_a_day() {
+        assert_eq!(retry_delay(0), Duration::from_secs(15 * 60));
+        assert_eq!(retry_delay(1), Duration::from_secs(30 * 60));
+        assert_eq!(retry_delay(10), RETRY_MAX);
+    }
+}

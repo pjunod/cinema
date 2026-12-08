@@ -13,7 +13,7 @@ const ACTIVITY_GROUP_BLURB={
   subtitles:"Prepares, translates and keeps subtitle tracks.",
   housekeeping:"Everything that keeps the server tidy: repairs, verification and clean-up.",
 };
-function activityKindLabel(kind){return ({library_scan:"library scan",metadata_refresh:"metadata refresh",fragment_index_build:"media index",fragment_index_publish:"index publish",dv_title_scan:"title scan",dv_refit:"curve fit"})[kind]||String(kind||"work").replace(/_/g," ");}
+function activityKindLabel(kind){return ({library_scan:"library scan",metadata_refresh:"metadata refresh",fragment_index_build:"media index",fragment_index_publish:"index publish",dv_title_scan:"title scan",dv_refit:"curve fit",hdr10plus_generation:"HDR10+ generation"})[kind]||String(kind||"work").replace(/_/g," ");}
 function activityCauseTitle(code){return analysisErrorInfo(code).title;}
 function activityCauseWhere(c){
   const nodes=(c.nodes||[]).map(activityNodeName).filter(Boolean);
@@ -414,10 +414,149 @@ function activityWorkTableHtml(o){
 function activityWorkHtml(){
   const o=ACTIVITY_DATA.overview,group=ACTIVITY_UI.work.group;
   const head=group==="all"?activityWorkTilesHtml(o)+activityAllControlHtml(o):group==="analysis"?activityAnalysisHeaderHtml(o):activityWorkTilesHtml(o)+activityGroupHeaderHtml(group,o);
-  return `<div>${activityGroupBarHtml(o)}${ACTIVITY_DATA.overviewError?`<p class="muted" role="status">Queue counts unavailable: ${esc(ACTIVITY_DATA.overviewError)}</p>`:""}${head}${activityWorkTableHtml(o)}</div>`;
+  const reads=group==="all"||group==="dv"?activityDiskReadsHtml():"";
+  return `<div>${activityGroupBarHtml(o)}${ACTIVITY_DATA.overviewError?`<p class="muted" role="status">Queue counts unavailable: ${esc(ACTIVITY_DATA.overviewError)}</p>`:""}${reads}${head}${activityWorkTableHtml(o)}</div>`;
 }
 // The Now lane's row for one running job: the same facts as its Work row.
 function activityJobLaneRow(j){
   return actRow({key:"job:"+j.id,icon:"work",t:j.title||activityKindLabel(j.kind),d:`${activityGroupLabel(j.group)} · ${activityKindLabel(j.kind)}${j.requested_by?` · requested by ${activityRequestedBy(j).toLowerCase()}`:""}`,
     mid:activityJobProgressHtml(j),where:actNode(activityNodeName(j.owner_node_id)),state:activityJobState(j),acts:activityAdmin()&&["queued","running"].includes(j.state)?`<button${activityBusy("job:"+j.id)} onclick='activityJobCancel(${esc(JSON.stringify(j.id))})'>Cancel</button>`:"",det:()=>activityJobDetailHtml(j)});
+}
+
+// ---- background disk reads --------------------------------------------------
+// Background work that reads whole titles, beside the disk it reads: what is
+// running and how far it got (a generation scan resumes at its next span), and
+// the disks a node is leaving alone after a read on them starved. Each node
+// reports its own (`nodes[id].disk_work`); the tally is the cluster's.
+const ACTIVITY_DISK_ICONS={
+  sun:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>',
+  disk:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/></svg>',
+  stop:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/></svg>',
+};
+function activityDiskWork(){
+  const nodes=(ACTIVITY_DATA.detail||{}).nodes||{};
+  return Object.keys(nodes).filter(id=>nodes[id]&&nodes[id].disk_work&&activityInScope(id)).map(id=>({node:id,work:nodes[id].disk_work}));
+}
+// "nas:/20T" reads as "20T": the export's last segment is what people call it.
+function activityDiskName(source){
+  const s=String(source||"").replace(/\/+$/,"");
+  const i=Math.max(s.lastIndexOf("/"),s.lastIndexOf(":"));
+  return i>=0&&i<s.length-1?s.slice(i+1):s||"its disk";
+}
+function activityDiskReading(source){
+  for(const {work} of activityDiskWork()){const r=(work.disks||[]).find(d=>d.source===source);if(r)return r;}
+  return null;
+}
+function actRate(bps){
+  const n=Number(bps)||0;
+  return n>=1e9?`${(n/1e9).toFixed(1)} GB/s`:n>=1e6?`${Math.round(n/1e6)} MB/s`:n>=1e3?`${Math.round(n/1e3)} KB/s`:`${n} B/s`;
+}
+// Why a disk is being left alone, in people's words.
+function activityDiskWhy(why){
+  const s=String(why||""),secs=/no output for (\d+) seconds/.exec(s);
+  if(secs)return `the disk is slow (no progress for ${secs[1]} s)`;
+  if(/ceiling/.test(s))return "the disk is slow (a read ran past its time limit)";
+  if(/pixel read stalled/.test(s))return "the disk is slow (the picture read stalled)";
+  return "the disk is slow";
+}
+function activityRetryDisk(node,disk){
+  return activityAct(`disk:${node}:${disk}`,"Reading the disk again",()=>api("/activity/disks/retry",{method:"POST",body:{node_id:node||null,disk}}));
+}
+function activityDiskTallyHtml(){
+  const c=(ACTIVITY_DATA.detail||{}).hdr10plus_generation;
+  if(!c)return "";
+  const waiting=Number(c.waiting_on_storage)||0;
+  return `<span class="muted">${esc(actNum(c.scanned))} scanned · ${waiting?`<span class="warn-t">${esc(actNum(waiting))} waiting on storage</span>`:"0 waiting on storage"} · ${esc(actNum(c.failed))} failed</span>`;
+}
+function activityDiskRunningRow(node,scan){
+  const spans=Number(scan.spans)||0,done=Number(scan.spans_done)||0;
+  const picture=scan.step==="pixels";
+  const where=spans?(picture?`all ${actNum(spans)} spans read · reading pictures`:`span ${actNum(Math.min(done+1,spans))} of ${actNum(spans)}`):"starting";
+  const resumed=Number(scan.resumed_from)>0?` <span class="muted">· resumed from span ${esc(actNum(Number(scan.resumed_from)+1))}</span>`:"";
+  const pct=spans?Math.round(100*(picture?1:done/spans)):0;
+  const reading=activityDiskReading(scan.disk);
+  const disk=`${ACTIVITY_DISK_ICONS.disk}${esc(activityDiskName(scan.disk))}${reading?` · reading ${esc(actRate(reading.read_bytes_per_s))}`:""}`;
+  const stop=activityAdmin()&&scan.job_id?`<button${activityBusy("job:"+scan.job_id)} onclick='activityJobCancel(${esc(JSON.stringify(scan.job_id))})'>${ACTIVITY_DISK_ICONS.stop} Stop</button>`:"";
+  return `<div class="act-dr-row" data-key="dr:run:${esc(node)}">${ACTIVITY_DISK_ICONS.sun}<div class="b">
+    <div class="h"><b>HDR10+ generation</b><span class="muted">Running on ${esc(activityNodeName(node)||"this server")}</span></div>
+    <div class="l el">${esc(scan.title||"A Dolby Vision title")} · ${esc(where)}${resumed}</div>
+    <div class="act-bar"><i style="width:${pct}%"></i></div>
+    <div class="f"><span class="muted dk">${disk}</span>${activityDiskTallyHtml()}</div></div>
+    <div class="acts">${stop}</div></div>`;
+}
+function activityDiskWaitRow(node,wait){
+  const retry=`<button${activityBusy(`disk:${node}:${wait.disk}`)} onclick='activityRetryDisk(${esc(JSON.stringify(node))},${esc(JSON.stringify(wait.disk))})'>Retry now</button>`;
+  const stop=`<button${activityBusy("pause:dv")} onclick="activityPauseGroup('dv',true)">${ACTIVITY_DISK_ICONS.stop} Stop</button>`;
+  return `<div class="act-dr-row" data-key="dr:wait:${esc(node)}:${esc(wait.disk)}">${ACTIVITY_DISK_ICONS.sun}<div class="b">
+    <div class="h"><b>HDR10+ generation</b><span class="warn-t sm">Paused</span></div>
+    <div class="l warn-t">Waiting for ${esc(activityDiskName(wait.disk))} — ${esc(activityDiskWhy(wait.why))}.</div>
+    <div class="muted sm">Retrying at ${esc(new Date(wait.retry_at_ms).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}))} · no title is marked failed</div></div>
+    <div class="acts">${activityAdmin()?retry+stop:""}</div></div>`;
+}
+function activityDiskReadsHtml(){
+  const rows=[];
+  for(const {node,work} of activityDiskWork()){
+    if(work.scan)rows.push(activityDiskRunningRow(node,work.scan));
+    for(const wait of work.waits||[])rows.push(activityDiskWaitRow(node,wait));
+  }
+  return rows.length?`<section class="act-dr" data-key="lane:disk-reads">${rows.join("")}</section>`:"";
+}
+
+// ---- Activity › Disks -------------------------------------------------------
+// One row a disk: a storage domain (the roots mapped to one physical disk or
+// pool) or an unmapped library root. Background reads are leases counted
+// against the row's reader limit; playback is never counted and always goes
+// first. The NFS export under the row says how the disk is answering.
+const ACTIVITY_DISKS={domains:null,at:0,busy:false};
+async function activityLoadDomains(){
+  if(ACTIVITY_DISKS.busy||Date.now()-ACTIVITY_DISKS.at<60000)return;
+  ACTIVITY_DISKS.busy=true;
+  try{const r=await api("/cluster/work/storage-domains");ACTIVITY_DISKS.domains=r.mappings||[];ACTIVITY_DISKS.at=Date.now();}
+  catch{ACTIVITY_DISKS.domains=ACTIVITY_DISKS.domains||[];ACTIVITY_DISKS.at=Date.now();}
+  finally{ACTIVITY_DISKS.busy=false;activityRepaint();}
+}
+function activityKindWords(kind){
+  return ({hdr10plus_generation:"HDR10+ generation",dv_levels_scan:"Dolby Vision levels",dv_title_scan:"Dolby Vision title scan",dv_refit:"Dolby Vision curve fit",library_scan:"Library scan",fragment_index_build:"Media index",media_probe:"Probe",transcode_prepare:"Pre-transcode"})[kind]||activityKindLabel(kind).replace(/^./,c=>c.toUpperCase());
+}
+// The export under a path: the reading whose mount point holds it, longest first.
+function activityExportFor(path){
+  let best=null;
+  for(const {work} of activityDiskWork())for(const r of work.disks||[]){
+    const m=String(r.mount_point||"");
+    if(m&&(path===m||String(path).startsWith(m.replace(/\/$/,"")+"/"))&&(!best||m.length>best.mount_point.length))best=r;
+  }
+  return best;
+}
+function activityDiskRowHtml(key,name,sub,holders,used,limit,playback,reading){
+  const pressure=reading&&reading.pressure!=="ok"?`<span class="${reading.pressure==="saturated"?"bad-t":"warn-t"}">${reading.pressure==="saturated"?"saturated":"slow"}${reading.read_ms!=null?` · reads take ${esc(actNum(reading.read_ms))} ms`:""}</span>`:"";
+  const reads=holders.length?holders.map(h=>`${esc(activityKindWords(h.origin_job_kind||h.kind))}${h.origin_node_id?` on ${esc(activityNodeName(h.origin_node_id))}`:""}`).join(", "):"";
+  const waits=reading?activityDiskWork().reduce((n,{work})=>n+(work.waits||[]).filter(w=>w.disk===reading.source).length,0):0;
+  const second=[waits?`<span class="warn-t">${esc(actPlural(waits,"server"))} waiting</span>`:"",pressure,playback?`yields to ${esc(actPlural(playback,"playback stream"))}`:""].filter(Boolean).join(" · ");
+  const pct=limit?Math.min(100,Math.round(100*used/limit)):0;
+  return `<div class="act-dk-row" data-key="${esc(key)}">${ACTIVITY_DISK_ICONS.disk}
+    <div class="n"><b class="el">${esc(name)}</b><div class="muted el">${esc(sub)}</div></div>
+    <div class="r">${reads?`<div class="el">${reads}</div>`:`<span class="muted">Idle</span>`}${second?`<div class="muted el">${second}</div>`:""}</div>
+    <div class="u"><div class="${used?"":"muted"}">${limit?`${esc(actNum(used))} of ${esc(actNum(limit))}`:`${esc(actNum(used))} · no limit`}</div><div class="act-bar"><i style="width:${pct}%"></i></div></div></div>`;
+}
+function activityDisksHtml(){
+  const a=(ACTIVITY_DATA.detail||{}).analysis||{},cap=a.source_capacity,holders=(a.source_io_holders||[]).filter(h=>h.counts_against&&h.counts_against!=="none");
+  if(!cap)return `<div class="empty">Disk use is not available${a.available===false?": analysis status could not be read":""}.</div>`;
+  activityLoadDomains();
+  const mappings=ACTIVITY_DISKS.domains||[],mapped=new Map(mappings.map(m=>[`${m.library_id}\u0000${m.root_path}`,m.domain_id]));
+  const rows=[];
+  for(const d of cap.domains||[]){
+    const roots=(cap.roots||[]).filter(r=>mapped.get(`${r.library_id}\u0000${r.root_path}`)===d.domain_id);
+    const reading=roots.map(r=>activityExportFor(r.root_path)).find(Boolean)||null;
+    const sub=[reading?reading.source:"",roots.length?actPlural(roots.length,"library root"):""].filter(Boolean).join(" · ");
+    const playback=roots.reduce((n,r)=>n+(Number(r.playback)||0),0);
+    rows.push(activityDiskRowHtml(`disk:domain:${d.domain_id}`,d.domain_id,sub,holders.filter(h=>h.resource_key===`source_io:${d.domain_id}`),Number(d.maintenance)||0,d.readers==null?null:Number(d.readers),playback,reading));
+  }
+  for(const r of cap.roots||[]){
+    if(mapped.has(`${r.library_id}\u0000${r.root_path}`))continue;
+    const reading=activityExportFor(r.root_path);
+    rows.push(activityDiskRowHtml(`disk:root:${r.root_id}`,activityDiskName(r.root_path)||r.library_name,[reading?reading.source:r.root_path,r.library_name].filter(Boolean).join(" · "),holders.filter(h=>h.resource_key===`source_io:root/${r.root_id}`),Number(r.maintenance)||0,Number(r.readers)||0,Number(r.playback)||0,reading));
+  }
+  const head=`<div class="act-dk-row hd muted"><span></span><span>Disk</span><span>Background reads</span><span style="text-align:right">In use</span></div>`;
+  const note=`Background reads per disk follow <a href="#/settings/system">Settings › Source readers</a>: ${esc(actPlural(Number(cap.per_root)||0,"read"))} a library root unless a storage domain sets its own. Playback always goes first.`;
+  return `<section class="act-dk" data-key="lane:disks">${head}${rows.length?rows.join(""):`<div class="act-idle">No library roots yet.</div>`}</section><p class="muted act-dk-note">${note}</p>`;
 }

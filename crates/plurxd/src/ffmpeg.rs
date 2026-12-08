@@ -4182,7 +4182,7 @@ pub(crate) async fn bounded_command_capture_cancellable(
 }
 
 async fn bounded_command_capture_descriptors_cancellable(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
     max_bytes: u64,
     label: &'static str,
@@ -4193,8 +4193,93 @@ async fn bounded_command_capture_descriptors_cancellable(
         crate::producer_spawn::ArgumentProfile,
     )>,
 ) -> Result<BoundedCommandOutcome, String> {
+    capture(
+        command,
+        Deadline::Total(timeout),
+        max_bytes,
+        label,
+        cancel,
+        work,
+        descriptors,
+    )
+    .await
+    .map_err(CaptureStop::into_message)
+}
+
+/// When a bounded child is given up on.
+#[derive(Debug, Clone, Copy)]
+enum Deadline {
+    /// After this long, however it is doing.
+    Total(Duration),
+    /// After `stall` with no output, or after `ceiling` in all. A read of a
+    /// slow source that keeps delivering is let finish; one that delivers
+    /// nothing is stopped soon.
+    Progress { stall: Duration, ceiling: Duration },
+}
+
+/// Why a bounded child was stopped before it exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaptureStop {
+    /// It stopped delivering output, or overran its time: what a source on
+    /// saturated storage looks like.
+    Starved(String),
+    /// It could not start, was cancelled, or its output could not be kept.
+    Failed(String),
+}
+
+impl CaptureStop {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Starved(why) | Self::Failed(why) => why,
+        }
+    }
+}
+
+/// [`bounded_command_output_cancellable`] with a progress deadline: the child
+/// is stopped after `stall` with no output on stdout or stderr, or after
+/// `ceiling` in all, and a stop says which kind it was.
+pub(crate) async fn bounded_command_output_progressing(
+    command: tokio::process::Command,
+    stall: Duration,
+    ceiling: Duration,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+) -> Result<BoundedOutput, CaptureStop> {
+    let outcome = capture(
+        command,
+        Deadline::Progress { stall, ceiling },
+        max_bytes,
+        label,
+        cancel,
+        work,
+        None,
+    )
+    .await?;
+    if !outcome.status.success() {
+        return Err(CaptureStop::Failed(format!(
+            "{label} exited {}",
+            outcome.status
+        )));
+    }
+    outcome.output.map_err(CaptureStop::Failed)
+}
+
+async fn capture(
+    mut command: tokio::process::Command,
+    deadline: Deadline,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+    descriptors: Option<(
+        crate::producer_spawn::Descriptors,
+        crate::producer_spawn::ArgumentProfile,
+    )>,
+) -> Result<BoundedCommandOutcome, CaptureStop> {
     if cancel.is_some_and(|token| token.is_cancelled()) {
-        return Err(format!("{label} cancelled"));
+        return Err(CaptureStop::Failed(format!("{label} cancelled")));
     }
     command
         .stdin(std::process::Stdio::null())
@@ -4205,7 +4290,9 @@ async fn bounded_command_capture_descriptors_cancellable(
     // empty plan must never hide it. Untagged bounded helpers own only stdio.
     let legacy = plurx_core::process::source_lifetime::has_descriptor_handoff(command.as_std());
     if legacy && descriptors.is_some() {
-        return Err("explicit probe descriptors cannot hide a legacy handoff".into());
+        return Err(CaptureStop::Failed(
+            "explicit probe descriptors cannot hide a legacy handoff".into(),
+        ));
     }
     let manifest = if legacy {
         None
@@ -4218,7 +4305,7 @@ async fn bounded_command_capture_descriptors_cancellable(
                     crate::producer_spawn::ChildStdios::CAPTURED,
                     profile,
                 )
-                .map_err(|error| error.to_string())?
+                .map_err(|error| CaptureStop::Failed(error.to_string()))?
         })
     };
     let (mut child, _child_job) = match &manifest {
@@ -4227,24 +4314,26 @@ async fn bounded_command_capture_descriptors_cancellable(
         }),
         None => crate::process_control::spawn_job_owned(&mut command, work),
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| CaptureStop::Failed(error.to_string()))?;
     drop((command, manifest));
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| format!("{label} has no stdout"))?;
+        .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stdout")))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| format!("{label} has no stderr"))?;
+        .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stderr")))?;
+    // Bytes the child has written on either pipe: its progress.
+    let delivered = std::sync::atomic::AtomicU64::new(0);
     let stopped = {
         let collect = async {
             let (stdout, stderr, status) = tokio::join!(
-                read_bounded_with_limit(stdout, max_bytes, label),
-                read_bounded_with_limit(stderr, max_bytes, label),
+                read_bounded_counting(stdout, max_bytes, label, &delivered),
+                read_bounded_counting(stderr, max_bytes, label, &delivered),
                 child.wait()
             );
-            let status = status.map_err(|e| e.to_string())?;
+            let status = status.map_err(|e| CaptureStop::Failed(e.to_string()))?;
             Ok(BoundedCommandOutcome {
                 status,
                 output: stdout.and_then(|stdout| {
@@ -4259,16 +4348,18 @@ async fn bounded_command_capture_descriptors_cancellable(
         tokio::pin!(collect);
         tokio::select! {
             result = &mut collect => return result,
-            () = tokio::time::sleep(timeout) => format!("{label} timed out after {} seconds", timeout.as_secs()),
-            () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => format!("{label} cancelled"),
+            stop = overrun(deadline, &delivered, label) => stop,
+            () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => CaptureStop::Failed(format!("{label} cancelled")),
         }
     };
     let _ = child.start_kill();
     // Keep the caller's admission alive until the child is reaped.
-    child
-        .wait()
-        .await
-        .map_err(|error| format!("{stopped}; waiting for child: {error}"))?;
+    child.wait().await.map_err(|error| {
+        CaptureStop::Failed(format!(
+            "{}; waiting for child: {error}",
+            stopped.clone().into_message()
+        ))
+    })?;
     Err(stopped)
 }
 
@@ -4277,17 +4368,87 @@ async fn read_bounded(input: impl AsyncRead + Unpin) -> Result<Vec<u8>, String> 
     read_bounded_with_limit(input, ENGINE_PROBE_MAX_BYTES, "engine probe").await
 }
 
+/// Resolves when `deadline` is overrun: at once for a total deadline's
+/// time, or when nothing was delivered for the stall time (checked four
+/// times a stall, so a stop comes within 1.25 stalls of the last byte).
+async fn overrun(
+    deadline: Deadline,
+    delivered: &std::sync::atomic::AtomicU64,
+    label: &'static str,
+) -> CaptureStop {
+    match deadline {
+        Deadline::Total(timeout) => {
+            tokio::time::sleep(timeout).await;
+            CaptureStop::Starved(format!(
+                "{label} timed out after {} seconds",
+                timeout.as_secs()
+            ))
+        }
+        Deadline::Progress { stall, ceiling } => {
+            let stalled = async {
+                let tick = stall / 4;
+                let mut seen = delivered.load(std::sync::atomic::Ordering::Relaxed);
+                let mut quiet_since = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(tick).await;
+                    let now = delivered.load(std::sync::atomic::Ordering::Relaxed);
+                    if now != seen {
+                        seen = now;
+                        quiet_since = tokio::time::Instant::now();
+                    } else if quiet_since.elapsed() >= stall {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = stalled => CaptureStop::Starved(format!(
+                    "{label} stalled: no output for {} seconds",
+                    stall.as_secs()
+                )),
+                () = tokio::time::sleep(ceiling) => CaptureStop::Starved(format!(
+                    "{label} overran its ceiling of {} seconds",
+                    ceiling.as_secs()
+                )),
+            }
+        }
+    }
+}
+
 async fn read_bounded_with_limit(
     input: impl AsyncRead + Unpin,
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, String> {
+    read_bounded_counting(
+        input,
+        max_bytes,
+        label,
+        &std::sync::atomic::AtomicU64::new(0),
+    )
+    .await
+}
+
+/// [`read_bounded_with_limit`], adding every byte read to `delivered`.
+async fn read_bounded_counting(
+    input: impl AsyncRead + Unpin,
+    max_bytes: u64,
+    label: &'static str,
+    delivered: &std::sync::atomic::AtomicU64,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    input
-        .take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut input = input.take(max_bytes + 1);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = input
+            .read(&mut chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        delivered.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if bytes.len() as u64 > max_bytes {
         // Name the bound. The last time this fired it read as "could not probe
         // ffmpeg", which sent three people looking for a missing binary.
