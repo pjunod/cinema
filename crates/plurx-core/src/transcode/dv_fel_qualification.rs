@@ -266,6 +266,11 @@ pub struct FelVerdict {
     /// [`verdict_for`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from: Option<String>,
+    /// Set when the FEL renderer refused this title's Dolby Vision content
+    /// (its own refusal message): a stored refusal with no windows, so the
+    /// title is not rendered again until its reconstruction identity changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// Admit reconstruction only if the served picture's mean Delta E ITP is at
@@ -311,6 +316,7 @@ impl FelVerdict {
             measured_at_ms,
             windows,
             derived_from: None,
+            refused: None,
         })
     }
 
@@ -337,11 +343,35 @@ impl FelVerdict {
             measured_at_ms,
             windows: Vec::new(),
             derived_from: None,
+            refused: None,
+        }
+    }
+
+    /// A title whose Dolby Vision content the FEL renderer refuses
+    /// (`reason` is the renderer's own refusal): a stored refusal, so it is
+    /// not rendered again until its source, renderer, recipe or encoder
+    /// changes.
+    pub fn renderer_refused(
+        identity: String,
+        source_size: i64,
+        source_mtime: i64,
+        measured_at_ms: i64,
+        reason: &str,
+    ) -> Self {
+        Self {
+            refused: Some(reason.to_owned()),
+            ..Self::unmeasurable(identity, source_size, source_mtime, measured_at_ms)
         }
     }
 
     /// Why a refused title plays the plain conversion, for its FEL row.
     pub fn refusal(&self) -> String {
+        if let Some(reason) = &self.refused {
+            return format!(
+                "the FEL renderer refuses this title's Dolby Vision metadata ({reason}), \
+                 so its enhancement layer cannot be reconstructed"
+            );
+        }
         if self.windows.len() < MIN_WINDOWS {
             return format!(
                 "too little of this title is lit to measure whether its enhancement layer \
@@ -855,6 +885,27 @@ mod tests {
             },
             encoder: Some(class("Mesa 26.0")),
         }
+    }
+
+    #[test]
+    fn a_renderer_refusal_answers_every_rate_and_says_why() {
+        let (low, high) = (recipe("a", 40_000), recipe("a", 90_000));
+        let mut refused = stored(&low, false, 0);
+        refused.verdict =
+            FelVerdict::renderer_refused(low.identity.clone(), 100, 1, 5, "fresh P7 FEL profile");
+        assert!(covers(&refused, &low));
+        assert!(covers(&refused, &high), "no rate changes the metadata");
+        let text = refused.verdict.refusal();
+        assert!(
+            text.contains("refuses this title's Dolby Vision metadata (fresh P7 FEL profile)"),
+            "{text}"
+        );
+        let json = serde_json::to_string(&refused.verdict).expect("serialize");
+        let back: FelVerdict = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.refused.as_deref(), Some("fresh P7 FEL profile"));
+        let plain = serde_json::to_string(&FelVerdict::unmeasurable("i".into(), 1, 2, 3))
+            .expect("serialize");
+        assert!(!plain.contains("refused"), "{plain}");
     }
 
     #[test]
