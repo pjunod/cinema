@@ -2871,7 +2871,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(workflow_step_scalar(
             full_compile_steps["Compile every Rust target without executing tests"], "run"
         ), "make effort-rust-check")
-        self.assertRegex(full_jobs["check"], r"(?m)^    timeout-minutes: 180$")
+        self.assertRegex(full_jobs["check"], r"(?m)^    timeout-minutes: 240$")
         fast_jobs = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")
         # Main must also finish the cold full-unit fallback when prior receipts
         # cannot authenticate; effort retains its separate finite budget.
@@ -3667,7 +3667,14 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
         self.assertIn('      RUST_MIN_STACK: "8388608"\n', header)
-        self.assertRegex(header, r"(?m)^    timeout-minutes: 180$")
+        self.assertRegex(header, r"(?m)^    timeout-minutes: 240$")
+        official_partition = workflow_step_blocks(job)["Run an official Rust partition"]
+        self.assertIn("          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", official_partition)
+        self.assertIn('          test -x "$PLURX_BOUND_FFPROBE"', official_partition)
+        self.assertIn(
+            '          python3 -m validation.workspace_rust_partitions --run "$PARTITION"',
+            official_partition,
+        )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
             "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
@@ -3794,7 +3801,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 180), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
                 # The serial Store suite is not a compiler lane; the full unit
