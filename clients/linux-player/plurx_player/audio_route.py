@@ -61,6 +61,18 @@ def _choices(value):
     return [value]
 
 
+def _carrier_rates(value):
+    rates = [rate for rate in _choices(value) if type(rate) is int and rate > 0]
+    if isinstance(value, dict):
+        minimum, maximum = value.get("min"), value.get("max")
+        step = value.get("step", 1)
+        if type(minimum) is int and type(maximum) is int and type(step) is int and minimum > 0 and step > 0:
+            # Cinema negotiates 48 kHz carriers and 192 kHz HBR carriers.
+            rates.extend(rate for rate in (48000, 192000)
+                         if minimum <= rate <= maximum and (rate - minimum) % step == 0)
+    return rates
+
+
 def default_sink_name(objects):
     for obj in objects:
         props = obj.get("props") or _props(obj)
@@ -98,8 +110,7 @@ def route_from_dump(objects):
             elif fmt.get("mediaSubtype") == "iec958":
                 formats = [codec for codec in _choices(fmt.get("iec958Codec")) if codec in CODECS]
                 encoded += [codec for codec in formats if codec not in encoded]
-                rates = [rate for rate in _choices(fmt.get("rate"))
-                         if type(rate) is int and rate > 0]
+                rates = _carrier_rates(fmt.get("rate"))
                 encoded_rates.extend((CODECS[codec], rate) for codec in formats for rate in rates)
         return Route(name, channels, encoded, encoded_rates)
     return NO_ROUTE

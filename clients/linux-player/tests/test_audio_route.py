@@ -55,6 +55,20 @@ class RouteReading(unittest.TestCase):
         self.assertEqual(route, RECEIVER)
         self.assertEqual(route.mpv_audio_spdif, "ac3,eac3,dts,dts-hd,truehd")
 
+    def test_iec958_ranges_select_only_supported_muxed_carriers(self):
+        for rate, expected in (
+            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "min": 32000, "max": 96000}, {"dts"}),
+            ({"default": 48000, "min": 48000, "max": 192000, "step": 32000}, {"dts"}),
+            ({"default": 48000, "alt1": 96000}, {"dts"}),
+            ({"default": 48000, "alt1": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+        ):
+            with self.subTest(rate=rate):
+                objects = [metadata("receiver"), sink(6, "receiver", [RAW_8, dict(IEC, rate=rate)])]
+                route = route_from_dump(objects)
+                caps = device_caps("test", split_truehd=True, route=route)
+                self.assertEqual({entry["codec"] for entry in caps["hls_audio_sinks"]}, expected)
+
     def test_speakers_pass_nothing(self):
         route = route_from_dump([metadata("speakers"), sink(5, "speakers", [RAW_2]),
                                  sink(6, "hdmi", [RAW_8, IEC])])
