@@ -3769,7 +3769,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
-        self.assertRegex(job, r"(?m)^    timeout-minutes: 45$")
+        self.assertRegex(job, r"(?m)^    timeout-minutes: 75$")
         steps = workflow_step_blocks(job)
         required = (
             ("Check every affected web layout", "make ui-check"),

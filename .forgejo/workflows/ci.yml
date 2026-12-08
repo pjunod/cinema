@@ -1654,8 +1654,10 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Cold builds, fixture setup and 104 captures need room for later browser gates.
-    timeout-minutes: 45
+    # Release runs 13066 and 13073 finished the 130 captures but exhausted
+    # 45 minutes before all browser contracts finished. A cold
+    # build and the captures alone took about 42 minutes in run 13066.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: "1"
     steps:

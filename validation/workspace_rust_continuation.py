@@ -319,6 +319,11 @@ RELEASE_CARRIER_WORKFLOW_SHA256 = 'cc261d5c37f741e4b554ae218fd4cf4616e874532dde8
 # This exact release-carrier variant builds the separately qualified VOD browser
 # fixture with cluster support and points its browser at that artifact.
 RELEASE_CARRIER_CLUSTER_VOD_WORKFLOW_SHA256 = 'fae491dc6faa506765b0c48dbedbbc457308d16ed0cffb2ce03e74094a9bd731'
+# PR #2352 changes only the deadline of the independently run web_layout job.
+WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256 = '1704cca997b5e3ea685d84caa202fa23b729b6aaf858ad71eca2ca0f8460bea2'
+# The merged browser deadline and VOD fixture leave the preflight producer
+# untouched. Pin the version before the exact cluster-doctest projection.
+RELEASE_CARRIER_CLUSTER_VOD_WITH_WEB_BUDGET_WORKFLOW_SHA256 = '673ae3c915857b8065b0698414d74e8142ab646e84e5e637b38eaa5707822021'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -386,6 +391,12 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     RELEASE_CARRIER_CLUSTER_VOD_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_CLUSTER_VOD_WITH_WEB_BUDGET_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
