@@ -885,6 +885,68 @@ async fn a_local_demand_is_held_once_and_is_done_when_its_head_is_healthy() {
     ));
 }
 
+/// A row-less demand does not fill while a fragment-index build of the same
+/// source is on its way to this node: that pass reads the whole source once
+/// and the copy index rides it. Filling first read the title twice back to
+/// back (lab3 L2 ledger, 3.14x the title). The demand's own request is made,
+/// so a restart keeps it, but nothing is claimed or charged while it waits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_demand_waits_for_its_sources_fragment_index_pass_instead_of_filling() {
+    let fixture = store_fixture().await;
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    fixture
+        .context
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: "discovery-build".into(),
+            file_id: 100,
+            source_size: 4096,
+            source_mtime: 77,
+            component: "fragment_index".into(),
+            pipeline_version: engine,
+            video_identity: String::new(),
+            requested_generation: "discovery-generation".into(),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: NODE.into(),
+            not_before_ms: NOW,
+            created_at_ms: NOW,
+        })
+        .await
+        .expect("a queued build of the source");
+
+    let mut pending = PendingSources::default();
+    pending.fold(local_demand(NODE), NO_WAIT);
+    let (key, mut source) = pending
+        .start_ready(std::time::Instant::now())
+        .pop()
+        .expect("the unit");
+    assert!(matches!(
+        publish_source(&fixture.context, &key, &mut source, None).await,
+        Attempt::Busy
+    ));
+    let rows: Vec<(String, String, i64)> = fixture
+        .sql()
+        .prepare("SELECT request_id, state, attempts FROM analysis_requests ORDER BY request_id")
+        .expect("query")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("requests");
+    assert_eq!(
+        rows.len(),
+        2,
+        "the build and the demand's own request: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, state, attempts)| state == "queued" && *attempts == 0),
+        "waiting claims and charges nothing: {rows:?}"
+    );
+}
+
 /// The head decision of a demand, which holds no rows: nothing to build on a
 /// healthy head, the repair generation of a quarantined one adopted on the
 /// same condition as for a set, any other desire refused.

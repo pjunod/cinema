@@ -222,6 +222,28 @@ pub(crate) fn fragment_index_requests_for_files_sql(files: &str, columns: &str) 
     )
 }
 
+/// Whether a fragment-index build for this exact source version is in flight
+/// on `target_node_id` under `pipeline_version`: queued, running or
+/// submitted. Copy coordinators (their own `fragment_index` rows, under
+/// [`super::analysis_coordination::PIPELINE_PREFIX`]) are not builds. The
+/// placeholders bind file id, size, mtime, node and engine, in that order.
+pub(crate) fn fragment_index_build_in_flight_sql(placeholder: &dyn Fn(usize) -> String) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM analysis_requests
+            WHERE component = 'fragment_index'
+              AND file_id = {} AND source_size = {} AND source_mtime = {}
+              AND target_node_id = {} AND pipeline_version = {}
+              AND pipeline_version NOT GLOB '{coordinator}*'
+              AND state IN ('queued', 'running', 'submitted')) AS in_flight",
+        placeholder(1),
+        placeholder(2),
+        placeholder(3),
+        placeholder(4),
+        placeholder(5),
+    )
+}
+
 /// Validate a per-file lookup and bind its file ids as one JSON array.
 pub(crate) fn file_request_lookup_json(file_ids: &[i64]) -> Result<String, StoreError> {
     if file_ids.len() > MAX_FILE_REQUEST_LOOKUP || file_ids.iter().any(|id| *id <= 0) {
@@ -2526,6 +2548,20 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         &self,
         file_ids: &[i64],
     ) -> Result<Vec<AnalysisRequest>, StoreError>;
+
+    /// Whether a fragment-index build of this exact source version is in
+    /// flight on `target_node_id` under `pipeline_version`. Its pass reads
+    /// the whole source once and can carry the copy index with it, so a
+    /// copy-index demand that would read the same source waits for it. An
+    /// advisory read from this node's replica.
+    async fn fragment_index_build_in_flight(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        target_node_id: &str,
+        pipeline_version: &str,
+    ) -> Result<bool, StoreError>;
 
     /// Complete keyset inventory of active requests, including older work.
     async fn analysis_reconciliation_page(
