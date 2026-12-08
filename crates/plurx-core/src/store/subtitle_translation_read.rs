@@ -127,6 +127,13 @@ pub enum TranslationQuery {
         node_id: String,
         after: Option<String>,
     },
+    /// Worker-only: the unpromoted provisional assets this node and boot
+    /// still hold a current-epoch binding for, which it may promote. Viewer-
+    /// demanded assets come first.
+    Promotable {
+        node_id: String,
+        boot_id: String,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct TranslationRead {
@@ -444,6 +451,29 @@ pub(super) async fn read<T: QueueSql>(
  FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
  WHERE op.target_node_id!=json_extract($1,'$.node_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete')
  AND {FINISH_HAS_SLOT} ORDER BY op.id LIMIT 16"#
+            )
+        }
+        TranslationQuery::Promotable { node_id, boot_id } => {
+            if input.user_id != 0
+                || node_id.is_empty()
+                || node_id.len() > 128
+                || boot_id.is_empty()
+                || boot_id.len() > 128
+            {
+                return Err(bad());
+            }
+            body["node_id"] = node_id.into();
+            body["boot_id"] = boot_id.into();
+            let demanded = r#"EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id
+ AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms'))"#;
+            format!(
+                r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
+ FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id AND op.asset_id=a.id
+ JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256
+ WHERE a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.retired_at_ms IS NULL
+ AND op.stopped=0 AND op.state NOT IN ('failed','stopped')
+ AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id') AND b.source_proof_kind='local'
+ ORDER BY {demanded} DESC,a.id LIMIT 128"#
             )
         }
         TranslationQuery::WorkerOperations { node_id, after } => {

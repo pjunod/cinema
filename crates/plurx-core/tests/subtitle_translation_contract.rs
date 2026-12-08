@@ -4489,6 +4489,51 @@ async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_r
 }
 
 #[tokio::test]
+async fn promotable_lists_only_this_boots_unpromoted_provisional_bindings() {
+    use plurx_core::store::subtitle_translation_read::TranslationQuery;
+    let (_dir, store, _conn) = fixture();
+    let local = SourceProofKind::Local;
+    let mine = start_bound(&store, 0, "worker", NEW_BOOT, local, &"1".repeat(64), 1000).await;
+    start_bound(&store, 1, "worker", OLD_BOOT, local, &"2".repeat(64), 1000).await;
+    start_bound(&store, 2, "peer", NEW_BOOT, local, &"3".repeat(64), 1000).await;
+    start_bound(
+        &store,
+        3,
+        "worker",
+        NEW_BOOT,
+        SourceProofKind::Sha256,
+        &"4".repeat(64),
+        1000,
+    )
+    .await;
+    let promoted = start_bound(&store, 4, "worker", NEW_BOOT, local, &"5".repeat(64), 1000).await;
+    assert!(store
+        .promote_translation_source(promotion(
+            &promoted,
+            "worker",
+            NEW_BOOT,
+            &"6".repeat(64),
+            1100
+        ))
+        .await
+        .expect("promotion"));
+    let rows = read_as_service(
+        &store,
+        1200,
+        TranslationQuery::Promotable {
+            node_id: "worker".into(),
+            boot_id: NEW_BOOT.into(),
+        },
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["asset_id"], mine.asset_id.as_str());
+    assert_eq!(rows[0]["operation_id"], mine.operation_id.as_str());
+    assert_eq!(rows[0]["source_sha256"], "1".repeat(64));
+    assert!(rows[0]["demanded"].is_boolean());
+}
+
+#[tokio::test]
 async fn retarget_bind_replaces_dead_provisional_asset_but_cannot_join_promoted_or_content_asset_locally(
 ) {
     let (_dir, store, conn) = fixture();
