@@ -23,7 +23,7 @@ use plurx_core::{
     domain::MediaFile,
     store::{
         background_jobs::{BackgroundJob, JobPayload, JobState},
-        subtitle_translation::{valid_digest, SpeechTask, TranslationProfile},
+        subtitle_translation::{valid_digest, SourceProofKind, SpeechTask, TranslationProfile},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_read::{AcquireTranslationLease, TranslationQuery, TranslationRead},
     },
@@ -307,6 +307,13 @@ struct AssetSummary {
     duration_ms: i64,
     core_count: i64,
     operation_id: String,
+    /// How `content_revision` was proved. Kept off the client wire: readers
+    /// see the same stable revision key whichever proof bound it.
+    #[serde(skip_serializing)]
+    source_proof_kind: SourceProofKind,
+    /// The complete content digest; absent until a provisional key is promoted.
+    #[serde(skip_serializing)]
+    content_sha256: Option<String>,
 }
 fn asset_summary(value: Value) -> Result<AssetSummary, ApiError> {
     let row: AssetSummary = serde_json::from_value(value).map_err(|_| observation_error())?;
@@ -315,6 +322,12 @@ fn asset_summary(value: Value) -> Result<AssetSummary, ApiError> {
         || !valid_digest(&row.profile_id)
         || row.output_language != row.task.output_language(&row.spoken_language)
         || !(0..=255).contains(&row.audio_index)
+        || row
+            .content_sha256
+            .as_deref()
+            .is_some_and(|digest| !valid_digest(digest))
+        || (row.source_proof_kind.is_sha256()
+            && row.content_sha256.as_deref() != Some(row.content_revision.as_str()))
     {
         return Err(observation_error());
     }

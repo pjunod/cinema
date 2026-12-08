@@ -724,6 +724,7 @@ mod qualification {
                         source_mtime: file.mtime,
                     },
                     source_sha256: source_sha.clone(),
+                    source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
                     profile: selected.clone(),
                     audio_index: 2,
                     spoken_language: "de".into(),
