@@ -3076,9 +3076,13 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     } else {
         "local_playback_planning_snapshot"
     };
+    // Reopen's session maintenance asks the committed catalogue for the
+    // adaptive attempt tables only until this store has seen them: they are
+    // permanent once installed, so the probe is cached (32 -> 31, and
+    // `maintain_media_sessions` 2 -> 1 below).
     let expected = [
         ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (32, 1, 8)),
+        ("reopen, new position", (31, 1, 8)),
         (
             "Auto encode, VOD",
             if adaptive_auto {
@@ -3168,7 +3172,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("fragment_index_source", (1, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("maintain_media_sessions", (2, 0, 0)),
+                ("maintain_media_sessions", (1, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
