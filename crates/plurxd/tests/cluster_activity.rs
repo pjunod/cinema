@@ -753,6 +753,26 @@ async fn activity_detail(client: &reqwest::Client, base: &str, token: &str) -> V
     response.json().await.expect("activity detail JSON")
 }
 
+fn peer_activity_temporarily_unavailable(detail: &Value, node_id: &str) -> bool {
+    let remote = detail["activity_nodes"]
+        .as_array()
+        .expect("activity nodes")
+        .iter()
+        .find(|node| node["node_id"] == node_id);
+    let unavailable = remote.is_none_or(|node| {
+        matches!(
+            node["status"].as_str(),
+            Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+        )
+    });
+    unavailable
+        && !detail["deliveries"]
+            .as_array()
+            .expect("deliveries")
+            .iter()
+            .any(|delivery| delivery["node_id"] == node_id)
+}
+
 async fn metric_value(client: &reqwest::Client, base: &str, name: &str) -> u64 {
     let body = client
         .get(format!("{base}/metrics"))
@@ -1177,10 +1197,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .to_owned();
     // Admin and household reads share one peer wave. The roster projection is
     // still made per caller, so sharing peer data cannot leak machine names.
-    // A healthy two-voter cluster can still miss one exact two-second peer
-    // deadline when a shared CI host is saturated. Retry the whole expired
-    // cache wave, never an individual response: every attempt must still make
-    // exactly one physical request and preserve the per-caller privacy gate.
+    // A saturated CI host can miss the peer deadline before the proxy sees
+    // a request. Retry an unavailable wave as a unit and require both
+    // callers to share exactly one physical request on the successful wave.
     let privacy_deadline = Instant::now() + Duration::from_secs(12);
     let (admin_view, household_view) = loop {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
@@ -1189,11 +1208,18 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             activity_detail(&client, &a_base, &token),
             activity_detail(&client, &a_base, &household),
         );
-        assert_eq!(
-            proxy.request_count() - before_privacy_wave,
-            1,
-            "admin and household readers did not share one physical peer wave"
+        let requests = proxy.request_count() - before_privacy_wave;
+        assert!(
+            requests <= 1,
+            "admin and household readers generated duplicate peer requests: {requests}"
         );
+        if requests == 0 {
+            assert!(
+                peer_activity_temporarily_unavailable(&admin_view, &remote_node)
+                    && peer_activity_temporarily_unavailable(&household_view, &remote_node),
+                "zero peer requests produced a non-transient privacy result:\nadmin: {admin_view}\nhousehold: {household_view}"
+            );
+        }
         assert!(
             admin_view.get("node_hostnames").is_some(),
             "a clustered admin read always carries its per-request hostname projection"
@@ -1212,7 +1238,8 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 .iter()
                 .any(|delivery| delivery["node_id"] == remote_node)
         };
-        if has_remote_delivery(&admin_view) && has_remote_delivery(&household_view) {
+        if requests == 1 && has_remote_delivery(&admin_view) && has_remote_delivery(&household_view)
+        {
             break (admin_view, household_view);
         }
         assert!(
@@ -1279,25 +1306,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             node_a.diagnostics(),
             node_b.diagnostics(),
         );
-        let temporarily_unavailable = burst.iter().all(|detail| {
-            let remote = detail["activity_nodes"]
-                .as_array()
-                .expect("activity nodes")
-                .iter()
-                .find(|node| node["node_id"] == remote_node);
-            let unavailable = remote.is_none_or(|node| {
-                matches!(
-                    node["status"].as_str(),
-                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
-                )
-            });
-            unavailable
-                && !detail["deliveries"]
-                    .as_array()
-                    .expect("deliveries")
-                    .iter()
-                    .any(|delivery| delivery["node_id"] == remote_node)
-        });
+        let temporarily_unavailable = burst
+            .iter()
+            .all(|detail| peer_activity_temporarily_unavailable(detail, &remote_node));
         assert!(
             temporarily_unavailable,
             "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
