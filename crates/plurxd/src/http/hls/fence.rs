@@ -172,6 +172,107 @@ pub(crate) async fn hold_for_outage_resolution(state: &AppState) {
     }
 }
 
+/// Run one session-create attempt, and once more when this node's serving
+/// authority was lost while it ran and the attempt was refused for it.
+///
+/// A create is one admission: it takes the serving generation at arrival and
+/// every placement, pin and publication step refuses itself once that
+/// generation has moved, even when authority is back a few hundred
+/// milliseconds later. That refusal is right for the attempt, since nothing
+/// admitted under one generation may commit under the next, and its armed
+/// guards stop the worker it started and fail its claim. What was wrong was
+/// answering the viewer with it: the outage the running sessions sat out
+/// inside [`crate::serving_fence::SERVING_FENCE_SESSION_GRACE`] reached the
+/// one request that was mid-create as a 503.
+///
+/// So the refused attempt is followed, as [`hold_for_outage_resolution`]
+/// does for reads, by a read-only wait for the manager to resolve the
+/// outage, and then by one fresh attempt that admits under the generation
+/// that came back. A create that reaches here inside a loss the router did
+/// not see yet (the pending-loss window, before the generation moves) waits
+/// the same way before its first attempt. A client-keyed claim re-acquires
+/// its failed row under a new incarnation, or joins the first incarnation
+/// until that row's settlement lands, so the claim keeps one owner; an
+/// unkeyed create claims under its new incarnation, exactly as a client's
+/// own re-post would. The wait is bounded by the grace and by the create's
+/// own work deadline, which after the first attempt's claim is that claim's
+/// owner window; an outage that expires, or a second refusal, is the
+/// create's answer as before. One re-admission per request, never a loop.
+///
+/// Only refusals that name the cluster changing under the start qualify (a
+/// codeless 503, `media_owner_transition`, `serving_fenced`), and only when
+/// authority was lost after the attempt was admitted: an ordinary refusal is
+/// answered unchanged.
+pub(crate) async fn readmit_create_once_after_outage<T, F, Fut>(
+    authority: &crate::serving_fence::ServingAuthority,
+    transcode: &crate::transcode::TranscodeManager,
+    mut attempt: F,
+) -> Result<T, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let admitted = match authority.admit_or_outage_baseline() {
+        Ok(generation) => generation,
+        // Inside a loss already: the attempt's own admission would refuse.
+        // Wait for it once; whatever the outage ends in, the attempt decides.
+        Err(_) => {
+            wait_out_create_outage(authority, transcode).await;
+            return attempt().await;
+        }
+    };
+    let refusal = match attempt().await {
+        Err(error) => error,
+        answer => return answer,
+    };
+    let names_cluster_change = matches!(refusal, ApiError::ServiceUnavailable(_))
+        || matches!(
+            refusal.code(),
+            Some("media_owner_transition" | "serving_fenced")
+        );
+    let lost_since_admission =
+        authority.outage_baseline().is_some() || authority.state().authority_lost_since(admitted);
+    if !names_cluster_change || !lost_since_admission {
+        return Err(refusal);
+    }
+    if !wait_out_create_outage(authority, transcode).await {
+        return Err(refusal);
+    }
+    tracing::info!(
+        target: "plurxd::http::hls",
+        admitted_loss_generation = admitted,
+        loss_generation = authority.state().loss_generation,
+        refusal = refusal.code().unwrap_or("untyped"),
+        "serving authority returned within the session grace; re-admitting the create once"
+    );
+    attempt().await
+}
+
+/// Wait, read-only, until this node holds serving authority again, bounded by
+/// the session grace and the create's work deadline. `false` when the outage
+/// expired, the manager is gone or the bound passed first.
+async fn wait_out_create_outage(
+    authority: &crate::serving_fence::ServingAuthority,
+    transcode: &crate::transcode::TranscodeManager,
+) -> bool {
+    let deadline =
+        crate::media_pool::create_stage_deadline(crate::serving_fence::SERVING_FENCE_SESSION_GRACE)
+            .into_std();
+    while let Some(baseline) = authority.outage_baseline() {
+        match transcode
+            .wait_for_outage_resolution(baseline, deadline)
+            .await
+        {
+            // Check again: a recovery already superseded by a new loss is a
+            // newer outage, after a newer baseline.
+            crate::serving_fence::OutageWait::Recovered => {}
+            crate::serving_fence::OutageWait::Expired
+            | crate::serving_fence::OutageWait::TimedOut => return false,
+        }
+    }
+    true
+}
+
 /// Run one `/hls/{session}` request and, when it fails in a way a player
 /// treats as fatal, log the refusal with what is needed to attribute it: the
 /// typed code, the serving loss generation at arrival and at answer, the
