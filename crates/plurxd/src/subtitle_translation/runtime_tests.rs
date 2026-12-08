@@ -35,6 +35,8 @@ struct Fixture {
     prepare_payload: JobPayload,
     active: Option<ActiveBackgroundJob>,
     root: tempfile::TempDir,
+    /// The admin viewer whose live demand keeps the operation wanted.
+    user: i64,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -108,6 +110,14 @@ async fn begin(state: &AppState, job_id: &str, kind: JobKind) -> ActiveBackgroun
     .expect("active claim")
 }
 async fn fixture(media: bool) -> Fixture {
+    fixture_with(media, true).await
+}
+/// A fixture whose operation uses the registered profile unchanged, so the
+/// manager's executor admits its preparation. Ranges need `fixture`.
+async fn registered_fixture() -> Fixture {
+    fixture_with(false, false).await
+}
+async fn fixture_with(media: bool, synthetic_model: bool) -> Fixture {
     let root = crate::test_tempdir().expect("owned runtime fixture");
     let directory = root.path().canonicalize().expect("canonical owned root");
     let state = AppState::new(
@@ -267,7 +277,9 @@ async fn fixture(media: bool) -> Fixture {
     let mut profile = super::super::profile::selected_profile();
     // The runtime accepts a typed recipe; production's registry check remains
     // in the manager. Bind this synthetic recipe to the actual tiny test model.
-    profile.model_sha256 = hex::encode(Sha256::digest(MODEL));
+    if synthetic_model {
+        profile.model_sha256 = hex::encode(Sha256::digest(MODEL));
+    }
     let now = crate::state::clock_ms();
     let receipt = state
         .store
@@ -319,6 +331,7 @@ async fn fixture(media: bool) -> Fixture {
         prepare_payload,
         active: Some(active),
         root,
+        user: user.id,
     }
 }
 async fn verified(f: &Fixture) -> VerifiedSource {
@@ -1123,31 +1136,18 @@ async fn operation_row(f: &Fixture) -> serde_json::Value {
         .expect("operation")
 }
 
-/// Prepare a new operation the way the manager does, then bind its
-/// provisional proof. Returns the held source and its asset.
+/// Run the operation's preparation through the manager's executor: it binds
+/// this boot's provisional proof and queues its promotion. Returns the held
+/// source and its asset.
 async fn provisional(f: &mut Fixture) -> (Arc<VerifiedSource>, String) {
-    let admission = f
+    assert!(prepare(f).await, "the preparation bound its source");
+    let held = f
         .state
-        .transcode
-        .admit_speech()
+        .subtitle_models
+        .translation
+        .cached(&f.file)
         .await
-        .expect("idle speech admission");
-    let (held, proof) = super::super::manager::prepare_source(
-        &f.state,
-        &f.file,
-        &f.revision,
-        &f.operation,
-        &f.fence(),
-        &admission,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("local attestation");
-    drop(admission);
-    assert!(
-        matches!(proof, super::super::manager::PrepareProof::Local),
-        "{proof:?}"
-    );
+        .expect("held source");
     // Nothing was hashed: the binding rests on this boot's attestation.
     assert!(held.content_sha256().is_none());
     assert_eq!(
@@ -1160,19 +1160,6 @@ async fn provisional(f: &mut Fixture) -> (Arc<VerifiedSource>, String) {
         )
         .expect("local key")
     );
-    assert!(f
-        .fence()
-        .bind_translation_source(
-            f.prepare_payload.clone(),
-            held.local_key().into(),
-            SourceProofKind::Local,
-            None,
-            crate::subtitle_models::artifacts::identity_key(held.identity()),
-            None,
-        )
-        .await
-        .expect("provisional binding"));
-    f.finish().await;
     let op = operation_row(f).await;
     assert_eq!(op["source_proof_kind"], "local");
     assert_eq!(op["content_revision"], held.local_key());
@@ -1185,7 +1172,127 @@ async fn provisional(f: &mut Fixture) -> (Arc<VerifiedSource>, String) {
             .is_some_and(|(key, kind)| kind == SourceProofKind::Local && key == held.local_key()),
         "ranges can run before any content is hashed"
     );
+    assert_eq!(
+        super::super::promotion::queued(&f.state),
+        vec![asset.clone()],
+        "the executor queued the asset's background promotion"
+    );
     (held, asset)
+}
+
+/// Execute the fixture's current preparation job on its own state and
+/// settle it. Returns whether it bound the source.
+async fn prepare(f: &mut Fixture) -> bool {
+    let admission = f
+        .state
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle speech admission");
+    let bound = super::super::manager::execute(
+        &f.state,
+        &f.prepare_payload.clone(),
+        &f.fence(),
+        &CancellationToken::new(),
+        &admission,
+    )
+    .await
+    .expect("preparation");
+    drop(admission);
+    f.finish().await;
+    bound
+}
+
+/// Re-prepare the operation in the same epoch, as reconciliation does after
+/// a producer stops: the viewer's live demand retargets it to `state`'s node,
+/// and `state`'s boot claims the replacement preparation.
+async fn retarget(f: &mut Fixture, state: &AppState) {
+    f.finish().await;
+    let op = operation_row(f).await;
+    let counter = |key: &str| super::super::manager::number(&op[key]).expect("counter");
+    let now = crate::state::clock_ms();
+    let receipt = f
+        .state
+        .store
+        .mutate_subtitle_translation(TranslationMutation {
+            user_id: f.user,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "e".repeat(64),
+            intent_expires_at_ms: now + 120_000,
+            now_ms: now,
+            action: TranslationAction::Retarget {
+                operation_id: f.operation.clone(),
+                expected_operation_epoch: counter("operation_epoch"),
+                expected_view_revision: counter("view_revision"),
+                expected_preparation_job_id: op["preparation_job_id"]
+                    .as_str()
+                    .expect("producer")
+                    .into(),
+                expected_target_node_id: op["target_node_id"].as_str().expect("target").into(),
+                target_node_id: state.node_id.clone(),
+            },
+        })
+        .await
+        .expect("retarget");
+    assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+    f.prepare_id = receipt["job_id"]
+        .as_str()
+        .expect("replacement preparation")
+        .into();
+    f.active = Some(begin(state, &f.prepare_id, JobKind::SubtitleTranslationPrepare).await);
+    f.prepare_payload = f
+        .state
+        .store
+        .background_job(&f.prepare_id)
+        .await
+        .expect("prepare")
+        .expect("present")
+        .supported_payload()
+        .expect("typed prepare");
+}
+
+/// The same node after a restart: the same store and directories, a new boot.
+fn restarted(f: &Fixture) -> AppState {
+    let directory = f.root.path().canonicalize().expect("canonical owned root");
+    AppState::new(
+        "test".into(),
+        Arc::clone(&f.state.store),
+        crate::state::Dirs {
+            artwork: directory.join("artwork"),
+            transcode: directory.join("transcode"),
+            cache: directory.join("cache"),
+            subs: directory.join("subs"),
+            runtime_cache: directory.join("runtime"),
+            renditions: directory.join("renditions"),
+        },
+        f.state.node_id.clone(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(32)),
+    )
+}
+
+async fn promoted_to(f: &Fixture, state: &AppState, expected: &str) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        super::super::promotion::pass(state)
+            .await
+            .expect("promotion pass");
+        if operation_row(f).await["content_sha256"] == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn file_sha256(f: &Fixture) -> String {
+    hex::encode(Sha256::digest(
+        std::fs::read(&f.file.path).expect("source bytes"),
+    ))
 }
 
 fn promotion(
@@ -1205,7 +1312,7 @@ fn promotion(
 
 #[tokio::test]
 async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix() {
-    let mut f = fixture(false).await;
+    let mut f = registered_fixture().await;
     let (held, asset) = provisional(&mut f).await;
     let translation = &f.state.subtitle_models.translation;
 
@@ -1263,14 +1370,15 @@ async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix
 }
 
 #[tokio::test]
-async fn promotion_discards_when_final_recheck_sees_replaced_inode() {
-    let mut f = fixture(false).await;
+async fn promotion_retires_when_the_attested_inode_was_renamed_away() {
+    let mut f = registered_fixture().await;
     let (held, asset) = provisional(&mut f).await;
     // The background hash of the held object finished...
     let bytes = std::fs::read(&f.file.path).expect("source bytes");
     held.set_content_sha256(hex::encode(Sha256::digest(&bytes)));
-    // ...but the path now names another inode with the same bytes and the
-    // same catalogue revision.
+    // ...but the attested inode was renamed away (its ctime moved) and the
+    // path now names another inode with the same bytes and the same
+    // catalogue revision. The final recheck refuses the held object.
     let previous = f.file.path.with_extension("old");
     std::fs::rename(&f.file.path, &previous).expect("hold previous inode");
     std::fs::write(&f.file.path, &bytes).expect("same bytes at a different inode");
@@ -1302,4 +1410,253 @@ async fn promotion_discards_when_final_recheck_sees_replaced_inode() {
         .await
         .expect("asset read");
     assert!(retired.is_empty(), "no reader can reach the retired asset");
+}
+
+#[tokio::test]
+async fn retry_after_the_source_changed_identity_discards_this_boots_provisional_asset() {
+    let mut f = registered_fixture().await;
+    let (_held, asset) = provisional(&mut f).await;
+    // The producer stopped; reconciliation re-prepares in the same epoch.
+    // The retried preparation clears its readiness but keeps this boot's
+    // binding of the asset.
+    let state = f.state.clone();
+    retarget(&mut f, &state).await;
+    // The same bytes and catalogue revision, but not the attested object:
+    // chmod moves the inode's ctime.
+    let mode = std::fs::metadata(&f.file.path)
+        .expect("source metadata")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&f.file.path, std::fs::Permissions::from_mode(mode ^ 0o040))
+        .expect("move the source's ctime");
+
+    assert!(
+        !prepare(&mut f).await,
+        "the replaced provisional proof is discarded, not re-bound"
+    );
+    let op = operation_row(&f).await;
+    assert!(op["asset_id"].is_null(), "this boot's asset retired: {op}");
+    assert_eq!(
+        op["operation_epoch"], "2",
+        "the operation re-proves in a new epoch"
+    );
+    let retired = f
+        .state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::state::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Asset {
+                    asset_id: asset,
+                },
+            },
+        )
+        .await
+        .expect("asset read");
+    assert!(retired.is_empty(), "no reader can reach the retired asset");
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    assert!(super::super::promotion::queued(&f.state).is_empty());
+}
+
+#[tokio::test]
+async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    let key = held.local_key().to_owned();
+    let sha256 = file_sha256(&f);
+    let first = f.state.clone();
+    promoted_to(&f, &first, &sha256).await;
+
+    // The node restarted: a new boot re-prepares the operation, proves the
+    // promoted digest with a full hash and joins the asset under its key.
+    let next = restarted(&f);
+    assert_ne!(
+        next.subtitle_models.boot_id,
+        f.state.subtitle_models.boot_id
+    );
+    retarget(&mut f, &next).await;
+    let admission = next
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle speech admission");
+    let bound = super::super::manager::execute(
+        &next,
+        &f.prepare_payload.clone(),
+        &f.fence(),
+        &CancellationToken::new(),
+        &admission,
+    )
+    .await
+    .expect("rejoin the promoted asset");
+    drop(admission);
+    f.finish().await;
+    assert!(bound, "the new boot bound the promoted asset");
+    let op = operation_row(&f).await;
+    assert_eq!(
+        op["asset_id"],
+        asset.as_str(),
+        "the asset kept its identity"
+    );
+    assert_eq!(op["content_revision"], key.as_str());
+    assert_eq!(op["content_sha256"], sha256.as_str());
+
+    let translation = &next.subtitle_models.translation;
+    let rejoined = translation
+        .cached(&f.file)
+        .await
+        .expect("held on the new boot");
+    assert_eq!(rejoined.content_sha256(), Some(sha256.as_str()));
+    assert!(
+        !rejoined.vouches(SourceProofKind::Local, &key),
+        "the new boot's own local key differs"
+    );
+    assert!(
+        translation.vouches(&rejoined, SourceProofKind::Local, &key),
+        "the joined key vouches for this boot's ranges"
+    );
+    assert!(
+        super::super::manager::this_boot_binding(&next, &asset, &f.operation, 1)
+            .await
+            .expect("binding read")
+            .is_some_and(|(bound, kind)| kind == SourceProofKind::Local && bound == key)
+    );
+    // The join is kept per file: a re-held source of the same object still
+    // vouches after the held cache lost it.
+    translation.forget_sources().await;
+    let again = hold_local_source(&next, &f.file, &f.revision, &CancellationToken::new())
+        .await
+        .expect("re-held source");
+    assert!(translation.vouches(&again, SourceProofKind::Local, &key));
+    next.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_attesting_boot_reads_its_unpromoted_asset_and_re_attests_after_eviction() {
+    let mut f = registered_fixture().await;
+    let (_held, asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+    assert!(
+        super::super::authorize_asset_source(&f.state, &asset)
+            .await
+            .is_ok(),
+        "the attesting node and boot vouch for their unpromoted asset"
+    );
+    // The held cache lost the source: the same object re-attests in
+    // milliseconds to the same local key, reading no content.
+    translation.forget_sources().await;
+    assert!(super::super::authorize_asset_source(&f.state, &asset)
+        .await
+        .is_ok());
+    assert_eq!(translation.reads.entry_count(), 0, "nothing was hashed");
+    // Another object at the path is not the attested one.
+    translation.forget_sources().await;
+    let mode = std::fs::metadata(&f.file.path)
+        .expect("source metadata")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&f.file.path, std::fs::Permissions::from_mode(mode ^ 0o040))
+        .expect("move the source's ctime");
+    assert!(super::super::authorize_asset_source(&f.state, &asset)
+        .await
+        .is_err());
+    assert_eq!(translation.reads.entry_count(), 0);
+}
+
+#[tokio::test]
+async fn promotion_survives_a_same_boot_retry_and_a_lost_queue() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    let state = f.state.clone();
+    retarget(&mut f, &state).await;
+    // The retried preparation's binding is not ready, yet the asset is still
+    // this boot's to promote.
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    assert!(
+        super::super::promotion::queued(&f.state).contains(&asset)
+            || operation_row(&f).await["content_sha256"].is_string()
+    );
+    assert!(
+        prepare(&mut f).await,
+        "the same boot re-binds its own proof"
+    );
+    assert_eq!(operation_row(&f).await["asset_id"], asset.as_str());
+    // The in-memory queue lost the entry: the store's promotable set
+    // refills it, and the asset is promoted.
+    super::super::promotion::clear(&f.state);
+    let sha256 = file_sha256(&f);
+    promoted_to(&f, &f.state, &sha256).await;
+    assert_eq!(held.content_sha256(), Some(sha256.as_str()));
+    let op = operation_row(&f).await;
+    assert_eq!(op["asset_id"], asset.as_str());
+    assert_eq!(op["content_revision"], held.local_key());
+}
+
+#[tokio::test]
+async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
+    use super::super::read_attestation::{
+        promotion_resource, try_hash_lane, HashScope, Hashed, Work,
+    };
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+    // The node's one hash lane is busy (another test may hold it briefly).
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    let lane = loop {
+        if let Some(lane) = try_hash_lane() {
+            break lane;
+        }
+        assert!(tokio::time::Instant::now() < until, "hash lane never freed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // A foreground read attestation finds it held and says it waits...
+    assert!(translation
+        .reads
+        .authorize(&f.state, &f.file, &file_sha256(&f))
+        .await
+        .is_err());
+    let waiting = translation.reads.reader_waiting();
+    assert!(waiting.waiting());
+    // ...so no promotion starts while it waits...
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    assert!(!super::super::promotion::running(&f.state));
+    // ...and a promotion hash already running yields the lane at its next
+    // chunk, keeping its prefix for a later pass to resume.
+    let limits = f.state.transcode.read_attestation_limits().await;
+    let permit = f
+        .state
+        .transcode
+        .admit_read_attestation(limits)
+        .expect("read admission");
+    let fence = open_source_playback_fence(&f.file, Some(held.object_version()))
+        .await
+        .expect("independent description");
+    let hash = SourceHash::new(fence.handle.try_clone().expect("held"), held.identity())
+        .expect("source hash");
+    let scope = HashScope {
+        store: Arc::clone(&f.state.store),
+        transcode: Arc::clone(&f.state.transcode),
+        node_id: f.state.node_id.clone(),
+        resource: promotion_resource(&f.state.node_id),
+        file_id: f.file.id,
+        source_size: f.revision.source_size,
+        source_mtime: f.revision.source_mtime,
+        limits,
+        cancel: CancellationToken::new(),
+        shutdown: f.state.shutdown.clone(),
+        yield_to: Some(Arc::clone(&waiting)),
+    };
+    match super::super::read_attestation::custodied_hash(scope, Work { fence, hash }, lane, permit)
+        .await
+    {
+        Hashed::Paused(work) => assert!(work.hash.bytes < f.file.size as u64),
+        _ => panic!("the promotion hash must yield to the waiting reader"),
+    }
 }
