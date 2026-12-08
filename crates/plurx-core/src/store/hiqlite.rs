@@ -5841,7 +5841,7 @@ impl HiqliteAuthStore {
             .client()
             // authority: the committed catalog decides whether the install is owed.
             .query_consistent_map::<CountRow, _>(
-                "later_run_indexes",
+                "later_run_index_count",
                 super::background_jobs_observation::LATER_RUN_INDEXES_SQL,
                 params!(),
             )
