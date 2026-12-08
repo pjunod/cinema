@@ -924,24 +924,19 @@ impl VodServe {
                     && purpose == AttachmentPurpose::Playback
                 {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
-                        preparation =
-                            match crate::state::enqueue_copy_preparation_for_object_with_viewer(
-                                self.shared.store.as_ref(),
-                                node,
+                        // Written on its own task: this refusal waits on
+                        // nothing the write does (`index_request`).
+                        preparation = self.shared.index_preparation.request(
+                            &self.shared.store,
+                            node,
+                            super::index_request::IndexPreparation {
                                 file,
                                 video,
-                                Some(&current),
+                                object_version: Some(&current),
                                 viewer,
-                            )
-                            .await
-                            {
-                                Ok(request) => {
-                                    format!("HEVC exact copy preparation is {}", request.state)
-                                }
-                                Err(error) => {
-                                    format!("HEVC copy preparation could not be queued: {error}")
-                                }
-                            };
+                            },
+                            "HEVC exact copy preparation",
+                        );
                     }
                 }
                 let detail = reason.map(str::to_owned).unwrap_or_else(|| {
@@ -965,31 +960,19 @@ impl VodServe {
         if index.is_none() && prepared.encoding.is_none() {
             let reason = if needs_attestation {
                 match self.shared.cluster_node_id.as_deref() {
-                    Some(node_id) => {
-                        match crate::state::enqueue_copy_preparation_for_object_with_viewer(
-                            self.shared.store.as_ref(),
-                            node_id,
+                    // Written on its own task: this refusal waits on
+                    // nothing the write does (`index_request`).
+                    Some(node_id) => self.shared.index_preparation.request(
+                        &self.shared.store,
+                        node_id,
+                        super::index_request::IndexPreparation {
                             file,
                             video,
-                            None,
+                            object_version: None,
                             viewer,
-                        )
-                        .await
-                        {
-                            Ok(request) => format!(
-                                "exact copy preparation is {}{}",
-                                request.state,
-                                if request.last_error_code.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(": {}", request.last_error_code)
-                                }
-                            ),
-                            Err(error) => {
-                                format!("exact copy preparation could not be queued: {error}")
-                            }
-                        }
-                    }
+                        },
+                        "exact copy preparation",
+                    ),
                     None => "this process has no cluster index identity".to_owned(),
                 }
             } else {
@@ -3519,24 +3502,19 @@ impl VodServe {
                 };
                 if reason.is_none() && cluster_cache_enabled && source_binding.is_none() {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
-                        preparation =
-                            match crate::state::enqueue_copy_preparation_for_object_with_viewer(
-                                self.shared.store.as_ref(),
-                                node,
+                        // Written on its own task: this refusal waits on
+                        // nothing the write does (`index_request`).
+                        preparation = self.shared.index_preparation.request(
+                            &self.shared.store,
+                            node,
+                            super::index_request::IndexPreparation {
                                 file,
                                 video,
-                                Some(&current),
-                                fences.viewer.as_ref(),
-                            )
-                            .await
-                            {
-                                Ok(request) => {
-                                    format!("HEVC exact copy preparation is {}", request.state)
-                                }
-                                Err(error) => {
-                                    format!("HEVC copy preparation could not be queued: {error}")
-                                }
-                            };
+                                object_version: Some(&current),
+                                viewer: fences.viewer.as_ref(),
+                            },
+                            "HEVC exact copy preparation",
+                        );
                     }
                 }
                 let detail = reason.map(str::to_owned).unwrap_or_else(|| {
@@ -3560,31 +3538,19 @@ impl VodServe {
         if index.is_none() && prepared.encoding.is_none() {
             let reason = if needs_attestation && source_binding.is_none() {
                 match self.shared.cluster_node_id.as_deref() {
-                    Some(node_id) => {
-                        match crate::state::enqueue_copy_preparation_for_object_with_viewer(
-                            self.shared.store.as_ref(),
-                            node_id,
+                    // Written on its own task: this refusal waits on
+                    // nothing the write does (`index_request`).
+                    Some(node_id) => self.shared.index_preparation.request(
+                        &self.shared.store,
+                        node_id,
+                        super::index_request::IndexPreparation {
                             file,
                             video,
-                            None,
-                            fences.viewer.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(request) => format!(
-                                "exact copy preparation is {}{}",
-                                request.state,
-                                if request.last_error_code.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(": {}", request.last_error_code)
-                                }
-                            ),
-                            Err(error) => {
-                                format!("exact copy preparation could not be queued: {error}")
-                            }
-                        }
-                    }
+                            object_version: None,
+                            viewer: fences.viewer.as_ref(),
+                        },
+                        "exact copy preparation",
+                    ),
                     None => "this process has no cluster index identity".to_owned(),
                 }
             } else {

@@ -1434,6 +1434,9 @@ struct Shared {
     /// backlog ([`VodServe::local_index_demand`]). Bounded: it is a priority
     /// hint, and a refused start asks again.
     local_index_demand: StdMutex<VecDeque<i64>>,
+    /// The exact copy preparations refused starts asked for, each written
+    /// on its own task so no start waits on the replicated write.
+    index_preparation: index_request::IndexPreparationRequests,
     resume_predictions: vod_startup_prediction::ResumePredictions,
     /// Startup-discovered obsolete encoded generations. The directory remains
     /// present until its exact plan row is deleted, so cancellation or Store
@@ -1825,6 +1828,8 @@ mod output_measurement;
 use output_measurement::PublishedOutputMeasurement;
 #[path = "vod/copy_preparation.rs"]
 mod copy_preparation;
+#[path = "vod/index_request.rs"]
+mod index_request;
 #[path = "vod/preparation_storage.rs"]
 pub(crate) mod preparation_storage;
 #[path = "vod/resume_preparation.rs"]

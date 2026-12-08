@@ -227,7 +227,7 @@ one test executed and 3,137 filtered:
 |---|---|
 | `encoded_vod_ntsc_gets_decode_after_forward_and_backward_restarts` | Encoded VOD attaches without a copy index; fetched init/segment bytes decode after 0, 90.09 and 3-second starts, with stable initialization bytes |
 | `encoded_vod_capacity_read_has_one_deadline_and_no_orphaned_wait` | Existing capacity policy has a bounded read deadline and no orphaned wait |
-| `first_play_queues_missing_source_preparation_with_discovery_off` | Missing HEVC copy preparation refuses; repeated first play queues one existing preparation request and attaches no incomplete VOD session |
+| `first_play_queues_missing_source_preparation_with_discovery_off` | Missing HEVC copy preparation refuses without waiting on the preparation write; repeated first play queues one existing preparation request and attaches no incomplete VOD session |
 
 A new regression,
 `copy_and_encoded_vod_refuse_missing_or_nonpositive_duration_without_attachment`,

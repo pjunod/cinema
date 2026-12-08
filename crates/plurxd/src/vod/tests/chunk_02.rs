@@ -2654,27 +2654,56 @@
         let mut enabled = settings();
         enabled.index_cluster_cache = true;
         enabled.output_preparation = crate::vodserve::OutputPreparation::Copy;
-        for session in ["first", "retry"] {
-            let refused = serve
-                .try_create(
-                    &req,
-                    &file,
-                    &enabled,
-                    VodAttribution {
-                        user_name: "viewer",
-                        item_title: "Cold source",
-                        supersession_user: "viewer",
-                    },
-                    session.to_owned(),
+        // Lab3 (2026-12-08): the preparation write applied in 0.8-1.2 s,
+        // and a create that waited for it outlived its serving authority.
+        // Hold every write: the create still answers, and says only what it
+        // knows, that the preparation was asked for.
+        serve.shared.index_preparation.close_for_test();
+        let start = |session: &'static str| {
+            let (serve, req, file, enabled) = (&serve, &req, &file, &enabled);
+            async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    serve.try_create(
+                        req,
+                        file,
+                        enabled,
+                        VodAttribution {
+                            user_name: "viewer",
+                            item_title: "Cold source",
+                            supersession_user: "viewer",
+                        },
+                        session.to_owned(),
+                    ),
                 )
                 .await
-                .expect_err("HEVC copy waits for verified preparation");
+                .expect("a refused start never waits on its preparation write")
+                .expect_err("HEVC copy waits for verified preparation")
+            }
+        };
+        for (session, said) in [
+            ("first", "HEVC exact copy preparation was requested"),
+            ("retry", "HEVC exact copy preparation is being requested"),
+        ] {
+            let refused = start(session).await;
             assert!(refused.contains("hevc_configuration_unverified"), "{refused}");
-            assert!(
-                refused.contains("exact copy preparation is queued"),
-                "{refused}"
-            );
+            assert!(refused.contains(said), "{refused}");
         }
+        assert!(
+            sqlite
+                .analysis_requests(10)
+                .await
+                .expect("requests")
+                .is_empty(),
+            "both starts answered while the write was held"
+        );
+        serve.shared.index_preparation.open_and_settle_for_test().await;
+        let refused = start("again").await;
+        assert!(
+            refused.contains("HEVC exact copy preparation was queued when last requested"),
+            "{refused}"
+        );
+        serve.shared.index_preparation.open_and_settle_for_test().await;
         let queued = sqlite.analysis_requests(10).await.expect("requests");
         assert_eq!(
             queued.len(),
