@@ -1803,7 +1803,7 @@ async fn alternating_tool_captures_do_not_rehash_each_other() {
     let reporter = base.path().join("reporter");
     std::fs::write(&encoder, b"encoder").expect("encoder bytes");
     std::fs::write(&reporter, b"reporter").expect("reporter bytes");
-    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    let cache = ExecutableCaptureCache::default();
     for _ in 0..3 {
         EncodedExecutable::capture_at_with_cache(reporter.clone(), &cache)
             .await
@@ -1813,7 +1813,7 @@ async fn alternating_tool_captures_do_not_rehash_each_other() {
             .expect("encoder capture");
     }
     assert_eq!(
-        cache.lock().await.hashes,
+        cache.hashes(),
         2,
         "a VOD start's reporter and encoder captures keep both attestations"
     );
@@ -1827,7 +1827,7 @@ async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
     let base = crate::test_tempdir().expect("tool capture cache");
     let encoder = base.path().join("encoder");
     std::fs::write(&encoder, b"encoder").expect("encoder bytes");
-    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    let cache = ExecutableCaptureCache::default();
     EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
         .await
         .expect("encoder capture");
@@ -1842,7 +1842,7 @@ async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
             .expect("encoder capture");
     }
     assert_eq!(
-        cache.lock().await.hashes,
+        cache.hashes(),
         1 + 2 * EXECUTABLE_CAPTURE_SLOTS as u64,
         "the encoder is hashed once; each other tool once"
     );
@@ -1853,14 +1853,72 @@ async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
         .map(|tool| base.path().join(format!("tool-{tool}")))
         .collect();
     kept.push(encoder);
-    let cached: Vec<_> = cache
-        .lock()
+    assert_eq!(
+        cache.paths(),
+        kept,
+        "the least recently used tools were evicted"
+    );
+}
+
+/// A capture hashing one tool does not hold up a cached capture of another.
+/// The encoder capture runs inside a viewer's create budget, so with one lock
+/// across every hash it queued behind whatever unrelated tool was hashing.
+/// Here the slow hash is a FIFO, whose open blocks until a writer arrives.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_capture_does_not_delay_a_cached_capture_of_another_tool() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+    let base = crate::test_tempdir().expect("tool capture cache");
+    let encoder = base.path().join("encoder");
+    std::fs::write(&encoder, b"encoder").expect("encoder bytes");
+    let slow = base.path().join("slow-tool");
+    let name = CString::new(slow.as_os_str().as_bytes()).expect("fifo name");
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let cache = std::sync::Arc::new(ExecutableCaptureCache::default());
+    EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
         .await
-        .executables
-        .iter()
-        .map(|captured| captured.path.clone())
-        .collect();
-    assert_eq!(cached, kept, "the least recently used tools were evicted");
+        .expect("encoder capture");
+
+    let hashing = tokio::spawn({
+        let cache = cache.clone();
+        let slow = slow.clone();
+        async move {
+            // Its result does not matter: only that it is in progress.
+            let _ = EncodedExecutable::capture_at_with_cache(slow, &cache).await;
+        }
+    });
+    // Let the slow capture take its locks and block opening the FIFO.
+    tokio::task::yield_now().await;
+    let cached = tokio::time::timeout(
+        Duration::from_secs(5),
+        EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache),
+    )
+    .await;
+    let hashes = cache.hashes();
+
+    // Release the slow capture before asserting, so a failure does not
+    // leave a blocking-pool thread parked on the FIFO.
+    tokio::task::spawn_blocking(move || {
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&slow)
+                .expect("open fifo writer"),
+        );
+    })
+    .await
+    .expect("fifo writer");
+    tokio::time::timeout(Duration::from_secs(30), hashing)
+        .await
+        .expect("slow capture finishes once released")
+        .expect("slow capture task");
+
+    let cached = cached
+        .expect("the cached encoder capture waited on another tool's hash")
+        .expect("encoder capture");
+    assert_eq!(cached.path, encoder);
+    assert_eq!(hashes, 1, "the encoder was not hashed again");
 }
 
 #[tokio::test]
@@ -1874,7 +1932,7 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
         .expect("encoder metadata")
         .modified()
         .expect("encoder mtime");
-    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    let cache = ExecutableCaptureCache::default();
     let (first, second) = tokio::join!(
         EncodedExecutable::capture_at_with_cache(path.clone(), &cache),
         EncodedExecutable::capture_at_with_cache(path.clone(), &cache),
@@ -1882,7 +1940,7 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
     let first = first.expect("first capture");
     assert_eq!(first.digest, second.expect("concurrent capture").digest);
     assert_eq!(
-        cache.lock().await.hashes,
+        cache.hashes(),
         1,
         "one actual hash for concurrent recipes"
     );
@@ -1902,7 +1960,7 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
         first.digest, changed.digest,
         "same size and mtime do not reuse old bytes"
     );
-    assert_eq!(cache.lock().await.hashes, 2);
+    assert_eq!(cache.hashes(), 2);
     tokio::fs::remove_file(&path).await.expect("remove encoder");
     assert!(
         EncodedExecutable::capture_at_with_cache(path, &cache)

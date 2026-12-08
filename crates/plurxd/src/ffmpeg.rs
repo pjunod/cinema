@@ -506,16 +506,69 @@ pub(crate) struct EncodedExecutable {
     linux_binding: Option<plurx_core::transcode::LinuxDolbyExecutionBinding>,
 }
 
+/// One tool path's retained attestation. Its async lock is held across the
+/// currency check and the hash, so one path hashes at most once at a time
+/// while other paths proceed.
+type ExecutableCaptureCell = std::sync::Arc<tokio::sync::Mutex<Option<EncodedExecutable>>>;
+
 #[derive(Default)]
 struct ExecutableCaptureCache {
-    executables: Vec<EncodedExecutable>,
+    /// Cells in least-recently-used order. This lock is only taken to find,
+    /// add or drop a cell, never across a stat or a hash: capturing one tool
+    /// must not make a viewer's start wait on another tool's hash.
+    slots: std::sync::Mutex<Vec<(std::path::PathBuf, ExecutableCaptureCell)>>,
     #[cfg(test)]
-    hashes: u64,
+    hashes: std::sync::atomic::AtomicU64,
+}
+
+impl ExecutableCaptureCache {
+    fn slots(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<(std::path::PathBuf, ExecutableCaptureCell)>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The path's cell, now the most recently used, made if absent. Making
+    /// one evicts the least recently used cell; a capture already holding an
+    /// evicted cell finishes on it and its result is simply not retained.
+    fn cell(&self, path: &std::path::Path) -> ExecutableCaptureCell {
+        let mut slots = self.slots();
+        let cell = match slots.iter().position(|(slot, _)| slot == path) {
+            Some(index) => slots.remove(index).1,
+            None => {
+                if slots.len() >= EXECUTABLE_CAPTURE_SLOTS {
+                    slots.remove(0);
+                }
+                ExecutableCaptureCell::default()
+            }
+        };
+        slots.push((path.to_owned(), cell.clone()));
+        cell
+    }
+
+    /// Drop a cell whose capture failed, so a missing or unreadable tool does
+    /// not hold a slot. A newer cell for the same path is left alone.
+    fn forget(&self, path: &std::path::Path, cell: &ExecutableCaptureCell) {
+        self.slots()
+            .retain(|(slot, kept)| slot != path || !std::sync::Arc::ptr_eq(kept, cell));
+    }
+
+    #[cfg(test)]
+    fn hashes(&self) -> u64 {
+        self.hashes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn paths(&self) -> Vec<std::path::PathBuf> {
+        self.slots().iter().map(|(path, _)| path.clone()).collect()
+    }
 }
 
 /// Retained attestations, one per media tool path. A VOD start captures the
 /// held-source reporter and then the encoder; with a single slot each capture
-/// evicted the other, so every start re-hashed both binaries under this lock.
+/// evicted the other, so every start re-hashed both binaries.
 /// Eviction is least recently used: evicting by first capture threw out the
 /// encoder, the tool every start uses, as soon as more tools than slots had
 /// been captured, and the next start re-hashed it inside its budget.
@@ -523,8 +576,8 @@ const EXECUTABLE_CAPTURE_SLOTS: usize = 8;
 
 // Concurrent captures of one tool share its hash; every reuse still checks the
 // exact object identity that the production launch and publication fences
-// require.
-static EXECUTABLE_CAPTURE_CACHE: std::sync::OnceLock<tokio::sync::Mutex<ExecutableCaptureCache>> =
+// require. Captures of different tools do not wait on each other.
+static EXECUTABLE_CAPTURE_CACHE: std::sync::OnceLock<ExecutableCaptureCache> =
     std::sync::OnceLock::new();
 
 impl EncodedExecutable {
@@ -666,25 +719,25 @@ impl EncodedExecutable {
 
     async fn capture_at_with_cache(
         path: std::path::PathBuf,
-        cache: &tokio::sync::Mutex<ExecutableCaptureCache>,
+        cache: &ExecutableCaptureCache,
     ) -> Result<Self, String> {
-        let mut cache = cache.lock().await;
-        if let Some(index) = cache
-            .executables
-            .iter()
-            .position(|value| value.path == path)
-        {
-            let objects = vec![cache.executables[index].attestation_object()].into();
+        let cell = cache.cell(&path);
+        let mut retained = cell.lock().await;
+        if let Some(captured) = retained.as_ref() {
+            let objects = vec![captured.attestation_object()].into();
             if engine_objects_are_current_batch(None, objects).await.0 {
-                // Least recently used goes first: a tool every start captures
-                // stays retained however many other tools come and go. The
-                // guard is still held, so `index` still names this entry.
-                let captured = cache.executables.remove(index);
-                cache.executables.push(captured.clone());
-                return Ok(captured);
+                return Ok(captured.clone());
             }
         }
-        let (digest, object_version) = hash_engine_object(&path).await?;
+        let (digest, object_version) = match hash_engine_object(&path).await {
+            Ok(hashed) => hashed,
+            Err(error) => {
+                *retained = None;
+                drop(retained);
+                cache.forget(&path, &cell);
+                return Err(error);
+            }
+        };
         let captured = Self {
             path,
             digest: hex::encode(digest),
@@ -692,16 +745,10 @@ impl EncodedExecutable {
             linux_binding: None,
         };
         #[cfg(test)]
-        {
-            cache.hashes += 1;
-        }
         cache
-            .executables
-            .retain(|value| value.path != captured.path);
-        if cache.executables.len() >= EXECUTABLE_CAPTURE_SLOTS {
-            cache.executables.remove(0);
-        }
-        cache.executables.push(captured.clone());
+            .hashes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *retained = Some(captured.clone());
         Ok(captured)
     }
 
