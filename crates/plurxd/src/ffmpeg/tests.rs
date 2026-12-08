@@ -1864,10 +1864,18 @@ async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
 /// The encoder capture runs inside a viewer's create budget, so with one lock
 /// across every hash it queued behind whatever unrelated tool was hashing.
 /// Here the slow hash is a FIFO, whose open blocks until a writer arrives.
+/// The runtime is current-thread on purpose: `yield_now` then runs the slow
+/// capture up to its first await, holding whatever lock it takes, before the
+/// cached capture starts. On several workers the old global lock could be
+/// taken second and the test would pass against the design it guards.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn a_slow_capture_does_not_delay_a_cached_capture_of_another_tool() {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        time::Duration,
+    };
 
     let base = crate::test_tempdir().expect("tool capture cache");
     let encoder = base.path().join("encoder");
@@ -1898,17 +1906,26 @@ async fn a_slow_capture_does_not_delay_a_cached_capture_of_another_tool() {
     let hashes = cache.hashes();
 
     // Release the slow capture before asserting, so a failure does not
-    // leave a blocking-pool thread parked on the FIFO.
-    tokio::task::spawn_blocking(move || {
-        drop(
-            std::fs::OpenOptions::new()
+    // leave a blocking-pool thread parked on the FIFO. A non-blocking writer
+    // open fails with ENXIO until the reader is waiting, so this retries
+    // under a deadline instead of hanging if the reader never comes.
+    let released = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match std::fs::OpenOptions::new()
                 .write(true)
+                .custom_flags(libc::O_NONBLOCK)
                 .open(&slow)
-                .expect("open fifo writer"),
-        );
+            {
+                Ok(writer) => break drop(writer),
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("open fifo writer: {error}"),
+            }
+        }
     })
-    .await
-    .expect("fifo writer");
+    .await;
+    released.expect("the slow capture reached the FIFO");
     tokio::time::timeout(Duration::from_secs(30), hashing)
         .await
         .expect("slow capture finishes once released")
@@ -1939,11 +1956,7 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
     );
     let first = first.expect("first capture");
     assert_eq!(first.digest, second.expect("concurrent capture").digest);
-    assert_eq!(
-        cache.hashes(),
-        1,
-        "one actual hash for concurrent recipes"
-    );
+    assert_eq!(cache.hashes(), 1, "one actual hash for concurrent recipes");
     let replacement = base.path().join("replacement");
     std::fs::write(&replacement, b"encoder-b").expect("replacement bytes");
     std::fs::File::options()

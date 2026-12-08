@@ -522,37 +522,52 @@ struct ExecutableCaptureCache {
 }
 
 impl ExecutableCaptureCache {
-    fn slots(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Vec<(std::path::PathBuf, ExecutableCaptureCell)>> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Vec<(std::path::PathBuf, ExecutableCaptureCell)>> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The path's cell, now the most recently used, made if absent. Making
-    /// one evicts the least recently used cell; a capture already holding an
-    /// evicted cell finishes on it and its result is simply not retained.
+    /// The path's cell, now the most recently used, made if absent. Nothing
+    /// is evicted here: a capture that fails must not cost another tool its
+    /// attestation, so the list is trimmed only once a capture has finished.
     fn cell(&self, path: &std::path::Path) -> ExecutableCaptureCell {
         let mut slots = self.slots();
         let cell = match slots.iter().position(|(slot, _)| slot == path) {
             Some(index) => slots.remove(index).1,
-            None => {
-                if slots.len() >= EXECUTABLE_CAPTURE_SLOTS {
-                    slots.remove(0);
-                }
-                ExecutableCaptureCell::default()
-            }
+            None => ExecutableCaptureCell::default(),
         };
         slots.push((path.to_owned(), cell.clone()));
         cell
     }
 
-    /// Drop a cell whose capture failed, so a missing or unreadable tool does
-    /// not hold a slot. A newer cell for the same path is left alone.
-    fn forget(&self, path: &std::path::Path, cell: &ExecutableCaptureCell) {
-        self.slots()
-            .retain(|(slot, kept)| slot != path || !std::sync::Arc::ptr_eq(kept, cell));
+    /// Bring the list back to its slots. The oldest cell holding no
+    /// attestation goes first (a failed or abandoned capture), then the
+    /// least recently used idle one, and a cell in use only when nothing else
+    /// is left; a capture holding an evicted cell finishes on it and its
+    /// result is simply not retained. `keep` is the caller's own cell.
+    fn trim(&self, keep: Option<&ExecutableCaptureCell>) {
+        let mut slots = self.slots();
+        while slots.len() > EXECUTABLE_CAPTURE_SLOTS {
+            let other = |cell: &ExecutableCaptureCell| {
+                keep.is_none_or(|keep| !std::sync::Arc::ptr_eq(cell, keep))
+            };
+            let victim = slots
+                .iter()
+                .position(|(_, cell)| {
+                    other(cell) && cell.try_lock().is_ok_and(|retained| retained.is_none())
+                })
+                .or_else(|| {
+                    slots
+                        .iter()
+                        .position(|(_, cell)| other(cell) && cell.try_lock().is_ok())
+                })
+                .or_else(|| slots.iter().position(|(_, cell)| other(cell)));
+            match victim {
+                Some(index) => drop(slots.remove(index)),
+                None => break,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -732,9 +747,12 @@ impl EncodedExecutable {
         let (digest, object_version) = match hash_engine_object(&path).await {
             Ok(hashed) => hashed,
             Err(error) => {
+                // A missing or replaced tool cannot reuse its old attestation.
+                // The empty cell stays, so callers queued on it still share
+                // one hash, and is the first to go when the list is trimmed.
                 *retained = None;
                 drop(retained);
-                cache.forget(&path, &cell);
+                cache.trim(None);
                 return Err(error);
             }
         };
@@ -749,6 +767,7 @@ impl EncodedExecutable {
             .hashes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *retained = Some(captured.clone());
+        cache.trim(Some(&cell));
         Ok(captured)
     }
 
