@@ -14728,6 +14728,7 @@ async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)> {
+    rewind_apply_path_extensions(client).await;
     // Capture the current oracle before removing managed triggers: ordinary
     // reopen must restore those exact definitions along with the old queue.
     let mut trigger_rows = client
@@ -14850,7 +14851,6 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
-    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
@@ -45115,7 +45115,11 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
     for sql in [
         "DROP TRIGGER live_tv_capture_revision_update",
         "DROP TRIGGER live_tv_capture_revision_delete",
+        // Drops both custody triggers. Remove their tables in the same
+        // transaction so the daemon can reinstall the complete extension.
         "DROP TABLE live_tv_resource_records",
+        "DROP TABLE dvr_capture_custody_grants",
+        "DROP TABLE dvr_capture_custody_transports",
         "DROP TABLE live_tv_resource_revision",
     ] {
         rewind.push((sql.to_owned(), hiqlite::params!()));
