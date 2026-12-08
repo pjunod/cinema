@@ -930,12 +930,12 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let file_id = wait_for_file_id(&client, &mut node_a, &a_base, &token, item_id).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
 
-    // Wait for the joined voter to apply the file, then to see the published index.
+    // Activity needs a live HLS copy delivery. Both indexed VOD and rolling
+    // copy publish that method, so wait only for the file on the serving node.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
-    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
-    // The joined voter has proved its replicated file row and index, but its
-    // short-lived serving fence may still be refreshing after quorum startup.
+    // The joined voter has applied the file row, but its short-lived serving
+    // fence may still be refreshing after quorum startup.
     // That explicit refusal is correct product behavior, so wait for the
     // prerequisite instead of making scheduler timing decide this transport
     // test. Any other response still fails immediately.
