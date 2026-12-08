@@ -171,6 +171,7 @@ fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation(
         measured_at_ms: 1,
         windows: Vec::new(),
         derived_from: None,
+        refused: None,
     };
     assert_eq!(
         native_fel_start_preference(&request, Some(VerdictState::Current(declined))),

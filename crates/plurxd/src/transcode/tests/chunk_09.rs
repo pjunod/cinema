@@ -3362,6 +3362,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         p99_tolerance: 0.0,
         measured_at_ms: 3,
         derived_from: None,
+        refused: None,
         windows: vec![
             q::WindowScore {
                 start_ms: 0,
