@@ -1966,24 +1966,16 @@ async function api(baseUrl, route, { token, method = "GET", body, timeout = 30_0
   return value;
 }
 
-function completedFragmentIndexPass(logs) {
-  return (Array.isArray(logs) ? logs : []).find((entry) => {
-    const message = String(entry?.message || "");
-    if (!message.includes("fragment indexing pass finished")) return false;
-    const built = message.match(/\bbuilt=(\d+)\b/);
-    return built && Number(built[1]) > 0;
-  }) || null;
-}
-
-function fragmentIndexPassBuiltFile(entry, fileId) {
-  const message = String(entry?.message || "");
-  if (!message.includes("fragment indexing pass finished")) return false;
-  const builtFiles = message.match(/\bbuilt_files=\[([^\]]*)\]/);
-  if (!builtFiles) return false;
-  return builtFiles[1].split(",").some((value) => value.trim() === String(fileId));
+function hasPublishedFragmentIndex(detail, fileId) {
+  return Array.isArray(detail?.files) && detail.files.some((file) =>
+    String(file.id) === String(fileId) && file.vod_index_status === "indexed",
+  );
 }
 
 function fragmentIndexTargets(files, filenames) {
+  if (!filenames.length) {
+    return [...files.values()].filter((file) => ["h264", "hevc"].includes(file.video_codec));
+  }
   return filenames.map((filename) => {
     const file = files.get(filename);
     if (!file) throw new Error(`scan missed VOD fixture ${filename}`);
@@ -2050,7 +2042,7 @@ async function startServer(options, fixtureDirectory) {
       wall_ms: null,
       bytes_read_status: "unavailable",
       bytes_read: null,
-      reason: options.enable_vod ? "index pass has not completed" : "VOD indexing was not requested",
+      reason: options.enable_vod ? "the fragment index is not ready" : "VOD indexing was not requested",
     },
     shared_hydration: {
       status: "unavailable",
@@ -2095,11 +2087,11 @@ async function startServer(options, fixtureDirectory) {
     });
   }
   if (options.enable_vod) {
-    process.stdout.write("INDEX   enable VOD and wait for the node-local fragment pass\n");
+    process.stdout.write("INDEX   enable VOD and wait for the published fragment index\n");
     const indexStartedAt = performance.now();
     const requested = options.vod_filenames || [];
     const targets = fragmentIndexTargets(files, requested);
-    const needsIndex = !requested.length || targets.length > 0;
+    const needsIndex = targets.length > 0;
     await api(baseUrl, "/settings", {
       token,
       method: "PUT",
@@ -2116,14 +2108,12 @@ async function startServer(options, fixtureDirectory) {
       body: { group: "analysis", paused: false },
     });
     if (needsIndex) await waitFor(async () => {
-      const logs = await api(baseUrl, "/system/logs?level=debug&limit=500", { token });
-      if (targets.length) {
-        return targets.every((file) => logs.some((entry) =>
-          fragmentIndexPassBuiltFile(entry, file.id),
-        ));
-      }
-      return completedFragmentIndexPass(logs);
-    }, 180_000, "VOD fragment indexing pass", 1_000);
+      const readiness = await Promise.all(targets.map(async (file) => {
+        const detail = await api(baseUrl, `/items/${file.item_id}`, { token });
+        return hasPublishedFragmentIndex(detail, file.id);
+      }));
+      return requested.length ? readiness.every(Boolean) : readiness.some(Boolean);
+    }, 180_000, "published VOD fragment index", 1_000);
     preparation.cache_condition.fragment_index_at_playback = needsIndex ? "local" : "not_applicable";
     preparation.source_indexing = {
       wall_status: needsIndex ? "measured" : "not_required",
@@ -2131,7 +2121,7 @@ async function startServer(options, fixtureDirectory) {
       bytes_read_status: "unavailable",
       bytes_read: null,
       reason: needsIndex
-        ? "request-to-completed-pass wall time includes scheduler wake-up; the daemon exposes no per-pass I/O byte counter"
+        ? "request-to-publication wall time includes scheduler wake-up; the daemon exposes no per-index I/O byte counter"
         : "the selected encoded-source fixtures are not eligible for the AVC/HEVC copy fragment index",
       full_source: needsIndex,
       target_count: targets.length,
@@ -6173,7 +6163,6 @@ module.exports = {
   cdpBrowserArgs,
   findOrCreateCdpPageTarget,
   freePorts,
-  completedFragmentIndexPass,
   compactPreparationReport,
   diagnosticPath,
   diagnosticSwitchCommit,
@@ -6186,7 +6175,7 @@ module.exports = {
   enforceCaseResult,
   expandCases,
   findChrome,
-  fragmentIndexPassBuiltFile,
+  hasPublishedFragmentIndex,
   fixturesForBuild,
   isMediaPath,
   loadArtifact,

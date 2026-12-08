@@ -341,13 +341,17 @@ test("steady frame window excludes preload time but preserves later and switch g
     "no new callback after the origin remains an open blackout");
 });
 
-test("VOD readiness requires a pass that stored an index", () => {
-  const empty = { message: "fragment indexing pass finished attempted=1 built=0" };
-  const ready = { message: "fragment indexing pass finished attempted=2 built=1" };
-  assert.equal(lab.completedFragmentIndexPass([empty]), null,
-    "an attempted but empty pass cannot make a VOD player ready");
-  assert.equal(lab.completedFragmentIndexPass([empty, ready]), ready);
-  assert.equal(lab.completedFragmentIndexPass(null), null);
+test("VOD readiness requires a published index for the selected file", () => {
+  const detail = { files: [
+    { id: 1, vod_index_status: "indexed" },
+    { id: 42, vod_index_status: "pending" },
+  ] };
+  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), false);
+  assert.equal(lab.hasPublishedFragmentIndex(null, 42), false);
+  detail.files[1].vod_index_status = "partial";
+  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), false);
+  detail.files[1].vod_index_status = "indexed";
+  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), true);
 });
 
 // ---------------------------------------------------------------- profiles
@@ -2872,16 +2876,11 @@ test("API parsing preserves opaque 64-bit ids for later routes", () => {
   assert.equal(parsed.nested.item_id, "-9007199254740993");
 });
 
-test("VOD readiness waits for the exact file built by an indexing pass", () => {
-  const pass = {
-    message: "fragment indexing pass finished attempted=2 built=2 built_files=[1, 42]",
-  };
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 42), true);
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 4), false);
-  assert.equal(lab.fragmentIndexPassBuiltFile(pass, 420), false);
-  assert.equal(lab.fragmentIndexPassBuiltFile({
-    message: "fragment indexing pass finished attempted=1 built=1",
-  }, 42), false);
+test("VOD readiness matches the exact opaque file id", () => {
+  const detail = { files: [{ id: "8622887431169855001", vod_index_status: "indexed" }] };
+  assert.equal(lab.hasPublishedFragmentIndex(detail, "8622887431169855001"), true);
+  assert.equal(lab.hasPublishedFragmentIndex(detail, "862288743116985500"), false);
+  assert.equal(lab.hasPublishedFragmentIndex(detail, "8622887431169855000"), false);
 });
 
 test("actual Auto pressure uses the profile's own links, never rates derived from the costs", () => {
@@ -2909,6 +2908,7 @@ test("encoded-only qualification does not wait for an impossible copy fragment i
     ["unknown.mp4", {id: 4}],
   ]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4"]), []);
+  assert.deepEqual(lab.fragmentIndexTargets(files, []).map(file => file.id), [2, 3]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4", "avc.mp4", "hevc.mp4"])
     .map(file => file.id), [2, 3]);
   assert.throws(() => lab.fragmentIndexTargets(files, ["unknown.mp4"]), /video codec/);

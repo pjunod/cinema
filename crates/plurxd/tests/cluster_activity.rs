@@ -106,8 +106,7 @@ impl Daemon {
         configure(&mut command);
         let child = command
             .args(["--config", config.to_str().expect("config path"), "run"])
-            // The index-completion wait reads structured fields from this
-            // file. ANSI styling splits `built=1` into control-coded pieces.
+            // Keep process diagnostics readable when a test fails.
             .env("NO_COLOR", "1")
             .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
@@ -563,28 +562,46 @@ async fn wait_for_remote_file(
     }
 }
 
-async fn wait_for_fragment_index(first: &mut Daemon, second: &mut Daemon) {
+async fn wait_for_fragment_index(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    item_id: i64,
+    file_id: i64,
+) {
     let deadline = Instant::now() + Duration::from_secs(60);
+    let url = format!("{base}/api/v1/items/{item_id}");
     loop {
-        first.assert_running("waiting for the fragment index on the first voter");
-        second.assert_running("waiting for the fragment index on the second voter");
-        let first_diagnostics = first.diagnostics();
-        let second_diagnostics = second.diagnostics();
-        let pass_finished = |diagnostics: &str| {
-            diagnostics.lines().any(|line| {
-                let line = strip_ansi_csi(line);
-                line.contains("fragment indexing pass finished") && line.contains("built=1")
-            })
-        };
-        if pass_finished(&first_diagnostics) || pass_finished(&second_diagnostics) {
-            return;
-        }
+        daemon.assert_running("waiting for the published fragment index");
+        let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\nfirst voter:\n{first_diagnostics}\n\
-             second voter:\n{second_diagnostics}"
+            !remaining.is_zero(),
+            "file {file_id} did not publish a fragment index on the serving node:\n{}",
+            daemon.diagnostics()
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(response) = client
+            .get(&url)
+            .bearer_auth(token)
+            .timeout(remaining.min(Duration::from_secs(5)))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            let item = response.json::<Value>().await.unwrap_or_default();
+            if item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(file_id)
+                        && file["vod_index_status"].as_str() == Some("indexed")
+                })
+            }) {
+                return;
+            }
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -631,13 +648,7 @@ async fn wait_for_file_id(
     }
 }
 
-/// Remove terminal control sequences before matching structured log fields.
-///
-/// CI deliberately exports `CARGO_TERM_COLOR=always`, and the daemon's tracing
-/// formatter can therefore put SGR escapes around both `built` and `=1` even
-/// though stdout is redirected to a file. The message itself remains plain,
-/// so only normalize candidate lines instead of copying the whole growing log
-/// on every poll.
+/// Remove terminal control sequences from process diagnostics.
 fn strip_ansi_csi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut plain = Vec::with_capacity(bytes.len());
@@ -658,10 +669,9 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 #[test]
-fn fragment_index_completion_match_ignores_forced_terminal_color() {
-    let line = "fragment indexing pass finished \x1b[3mattempted\x1b[0m\x1b[2m=\x1b[0m1 \
-                \x1b[3mbuilt\x1b[0m\x1b[2m=\x1b[0m1";
-    assert!(strip_ansi_csi(line).contains("built=1"));
+fn stripping_terminal_color_preserves_diagnostic_fields() {
+    let line = "store operation \x1b[3mreads\x1b[0m\x1b[2m=\x1b[0m1";
+    assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
 fn write_av_fixture(path: &Path) {
@@ -920,16 +930,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let file_id = wait_for_file_id(&client, &mut node_a, &a_base, &token, item_id).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
 
-    // Roster membership means the join was accepted; it does not mean the new
-    // voter has already applied the schema and file rows needed by its
-    // node-local VOD indexer. Make that prerequisite observable before waiting
-    // on the indexer's completed-work signal.
+    // Wait for the joined voter to apply the file, then to see the published index.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
-
-    // VOD deliberately refuses to start until this prerequisite is durable.
-    // The indexing lease is cluster-wide, so either voter may complete it;
-    // waiting on node B alone makes scheduler timing decide the test verdict.
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
     // The joined voter has proved its replicated file row and index, but its
     // short-lived serving fence may still be refreshing after quorum startup.
@@ -2869,7 +2872,15 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
     )
     .await;
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    wait_for_fragment_index(
+        &client,
+        &mut node_b,
+        &b_base,
+        &token,
+        indexed_item,
+        indexed_file,
+    )
+    .await;
 
     // The index-miss shape needs a title with no index when it is created.
     // Activity's pause of the analysis group is the one stop: with it stored,
@@ -3522,7 +3533,7 @@ async fn single_voter_create_publishes_its_local_route() {
     let library_id = library.json::<Value>().await.expect("library JSON")["id"]
         .as_i64()
         .expect("library id");
-    let (_, file_id) = wait_for_library_file(
+    let (item_id, file_id) = wait_for_library_file(
         &client,
         &mut node,
         &base,
@@ -3532,20 +3543,7 @@ async fn single_voter_create_publishes_its_local_route() {
         false,
     )
     .await;
-    // VOD refuses to start until the fragment index is durable.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !node.diagnostics().lines().any(|line| {
-        let line = strip_ansi_csi(line);
-        line.contains("fragment indexing pass finished") && line.contains("built=1")
-    }) {
-        node.assert_running("waiting for the fragment index");
-        assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\n{}",
-            node.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_for_fragment_index(&client, &mut node, &base, &token, item_id, file_id).await;
 
     // Verify worker eligibility for the rendition height. Linux needs a
     // software offer for the adaptive path. Other platforms can offer a local
