@@ -3801,7 +3801,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 90)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
                 # The serial Store suite is not a compiler lane; the full unit
