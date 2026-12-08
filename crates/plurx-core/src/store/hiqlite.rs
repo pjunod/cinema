@@ -5097,10 +5097,11 @@ impl HiqliteAuthStore {
         admit_schema_migration(admission)?;
         let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(4) && bridge {
+        if current == Some(5) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
+        let provisional = super::subtitle_translation_schema::provisional_statements;
         let mut statements = if bridge {
             Vec::new()
         } else {
@@ -5112,29 +5113,38 @@ impl HiqliteAuthStore {
                 .chain(super::subtitle_translation_schema::continuity_statements())
                 .chain(super::subtitle_translation_schema::authority_statements())
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
             Some(1) => super::subtitle_translation_schema::continuity_statements()
                 .into_iter()
                 .chain(super::subtitle_translation_schema::authority_statements())
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
             Some(2) => super::subtitle_translation_schema::authority_statements()
                 .into_iter()
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
-            Some(3) => finish().collect(),
-            Some(4) => Vec::new(),
+            Some(3) => finish().chain(provisional()).collect(),
+            // The finish shape already superseded the legacy jobs.
+            Some(4) => provisional().collect(),
+            Some(5) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
         };
         if !migration.is_empty() {
+            let finished = current == Some(4);
             statements.extend(migration);
-            statements.push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
+            if !finished {
+                statements
+                    .push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
+            }
         }
         admit_schema_migration(admission)?;
         let result = self
             .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
             .await;
-        if self.subtitle_translation_schema_version().await? == Some(4)
+        if self.subtitle_translation_schema_version().await? == Some(5)
             && self.ai_subtitle_compat_installed().await?
         {
             return Ok(());

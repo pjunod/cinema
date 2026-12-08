@@ -1291,6 +1291,34 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Step v157 (provisional AI subtitle source proofs) back to v156. Only an
+/// empty or full-digest catalogue can rewind: a local proof has no v156 form.
+fn rewind_empty_provisional_proof_to_v156(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("provisional proof ordinal");
+    if version != 157 {
+        return;
+    }
+    let local: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM subtitle_translation_assets WHERE source_proof_kind!='sha256')
+             +(SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_proof_kind!='sha256')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("provisional proof rows");
+    assert_eq!(local, 0, "provisional source proofs cannot be discarded");
+    // promoted_sha256's CHECK names source_proof_kind, so it goes first.
+    conn.execute_batch(
+        "ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256;
+         ALTER TABLE subtitle_translation_assets DROP COLUMN source_proof_kind;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind;
+         PRAGMA user_version=156;",
+    )
+    .expect("rewind provisional source proof schema");
+}
+
 /// Step v156 (F+ curve retention by key) back to the published version-1
 /// publish and prune triggers and marker. Stored fits stay: only trigger
 /// text and the marker generation change.
@@ -1508,7 +1536,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 4,
+        version <= 5,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1544,6 +1572,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_finish.sql"
             ))
             .expect("published translation finish extension");
+    }
+    if version >= 5 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_provisional.sql"
+            ))
+            .expect("published provisional proof extension");
     }
     translation_shape(&expected)
 }
@@ -1678,11 +1713,11 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 }
 
 /// Remove the empty native identity extension from a historical Store fixture.
-fn rewind_empty_native_identity_to_v156(conn: &rusqlite::Connection) {
+fn rewind_empty_native_identity_to_v157(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
-    if version != 157 {
+    if version != 158 {
         return;
     }
     within_fixture_savepoint(conn, || {
@@ -1693,7 +1728,7 @@ fn rewind_empty_native_identity_to_v156(conn: &rusqlite::Connection) {
             identities, 0,
             "historical fixture must not discard a native identity"
         );
-        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=156;")
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=157;")
             .expect("rewind the unused native identity extension");
     });
 }
@@ -1701,12 +1736,12 @@ fn rewind_empty_native_identity_to_v156(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind native identity, F+ retention, the history sweep, apply-path
-    // indexes, per-job resources, access tokens and title Prepare in reverse
-    // order. The per-job view stays installed until the lease rewind inside
-    // the same savepoint.
+    // Rewind native identity, provisional proofs, F+ retention, the history
+    // sweep, apply indexes, per-job resources, access tokens and title Prepare
+    // in reverse order. Keep the lease rewind inside the same savepoint.
     within_fixture_savepoint(conn, || {
-        rewind_empty_native_identity_to_v156(conn);
+        rewind_empty_native_identity_to_v157(conn);
+        rewind_empty_provisional_proof_to_v156(conn);
         rewind_dv_refit_v2_to_v155(conn);
         rewind_history_sweep_to_v154(conn);
         rewind_apply_indexes_to_v153(conn);

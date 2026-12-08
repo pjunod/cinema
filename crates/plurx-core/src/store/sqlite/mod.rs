@@ -135,6 +135,13 @@ const _: () = assert!(
     ),
     "background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA,
+        super::subtitle_translation_schema::PROVISIONAL_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -162,7 +169,9 @@ pub(crate) const PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION: i64 = APPLY_IN
 const ANALYSIS_HISTORY_SWEEP_VERSION: i64 = 155;
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION: i64 =
     ANALYSIS_HISTORY_SWEEP_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 157;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION: i64 =
+    super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+const NATIVE_AUTHORITY_VERSION: i64 = 158;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1454,7 +1463,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::analysis_history_sweep::SCHEMA,
     // v156: F+ curve retention drives from the expired tables, by key.
     super::dv_refit_jobs::MIGRATION_V2,
-    // v157: database identity and generation bound by the native storage manifest.
+    // v157: AI subtitles bind a node-local provisional source proof that a
+    // later complete content digest promotes.
+    super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
+    // v158: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2025,6 +2037,12 @@ impl SqliteStore {
         }
     }
 
+    /// Both preview native and published SQLite used v157 for different schema additions.
+    pub(super) fn is_native_preview_v157(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::subtitle_translation_schema::sqlite_has_finish_shape(conn)?)
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -2082,6 +2100,9 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+                super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
@@ -2135,8 +2156,12 @@ impl SqliteStore {
                     "incompatible terminal history sweep predecessor".into(),
                 ));
             }
-            let native_already_installed =
-                version == NATIVE_AUTHORITY_VERSION && Self::native_authority_schema_exists(&tx)?;
+            let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
+                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                Self::native_authority_schema_exists(&tx)?
+            } else {
+                false
+            };
             if !native_already_installed {
                 tx.execute_batch(sql)
                     .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
@@ -2239,7 +2264,7 @@ impl SqliteStore {
             && !super::apply_indexes::sqlite_schema_present(conn)?
         {
             // The private v154 carried native identity and per-job resources.
-            // Install the published v154 indexes before preserving that binding at v157.
+            // Install the published v154 indexes before preserving the native binding.
             APPLY_INDEXES_VERSION - 1
         } else if current == ANALYSIS_HISTORY_SWEEP_VERSION {
             if super::analysis_history_sweep::sqlite_installed(conn)? {
@@ -2253,6 +2278,12 @@ impl SqliteStore {
                     "terminal history sweep schema missing".into(),
                 ));
             }
+        } else if current == PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+            && Self::is_native_preview_v157(conn)?
+        {
+            // The private native v157 preview predates the published provisional
+            // proof migration. Replay it with the original identity row intact.
+            current - 1
         } else {
             current
         };

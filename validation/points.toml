@@ -2155,6 +2155,7 @@ paths = [
   "crates/plurx-core/src/store/subtitle_translation_continuity.sql",
   "crates/plurx-core/src/store/subtitle_translation_authority.sql",
   "crates/plurx-core/src/store/subtitle_translation_finish.sql",
+  "crates/plurx-core/src/store/subtitle_translation_provisional.sql",
   "crates/plurx-core/src/store/ai_subtitles.rs",
   "crates/plurx-core/src/store/ai_subtitle_compat.rs",
   "crates/plurxd/src/ai_subtitles/**",

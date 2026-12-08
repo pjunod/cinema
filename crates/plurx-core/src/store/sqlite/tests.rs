@@ -888,9 +888,10 @@ async fn v6_rebuild_preserves_everything() {
     // v154 indexes lookups that replicated applies make on every node.
     // v155 sweeps terminal analysis history behind a replicated cursor.
     // v156 drives F+ curve retention from the expired tables.
-    // v157 records native storage identity and generation.
+    // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 records native storage identity and generation.
     assert_eq!(
-        version, 157,
+        version, 158,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2663,6 +2664,100 @@ fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
                 assert_eq!(cursor, "kept");
             }
         }
+    }
+}
+
+#[test]
+fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v157(&db).expect("classify v157"),
+            native_preview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v157");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::subtitle_translation_schema::verify_sqlite(&db)
+                .expect("published provisional proof catalogue");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v157_refuses_missing_proof_marker_before_advancing() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        db.execute("DELETE FROM subtitle_translation_schema", [])
+            .expect("remove the publication marker");
+        let before = catalogue(&db).expect("original catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains("progressive translation marker missing")
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        );
     }
 }
 

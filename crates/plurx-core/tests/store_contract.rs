@@ -838,6 +838,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "mutate_subtitle_translation",
     "bind_translation_source",
     "publish_translation_segment",
+    // Provisional source proofs: subtitle_translation_contract's
+    // provisional_bind_publishes_cues_but_withholds_stored_track_until_promotion
+    // and discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_read_leases.
+    "promote_translation_source",
+    "discard_provisional_translation_sources",
     // text_caption_dispatch_refuses_unowned_work_and_reads_absent_state checks
     // typed dispatch, absent state and invalid-input refusal on every backend.
     // subtitle_text_contract_preserves_receipts_and_immutable_cues additionally
@@ -23339,7 +23344,12 @@ fn contract_inventory_matches_every_store_method() {
     // read (MEDIA_METHODS, both backends in
     // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 684, "review the Store method count");
+    // 684 -> 686: provisional AI subtitle source proofs add
+    // `promote_translation_source` (record the complete digest beside a
+    // local revision key) and `discard_provisional_translation_sources`
+    // (retire a dead boot's unpromoted local proofs), both on the
+    // background-job store beside `bind_translation_source`.
+    assert_eq!(declared.len(), 686, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

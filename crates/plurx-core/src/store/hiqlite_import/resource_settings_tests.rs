@@ -44,6 +44,7 @@ fn plan(source: &Connection) -> TablePlan {
         .capacity_provenance(&SourceMetadata {
             backup_sha256: String::new(),
             schema_version: SQLITE_SCHEMA_VERSION,
+            projection_schema_version: SQLITE_SCHEMA_VERSION,
             instance_id: String::new(),
             instance_updated_at: 0,
             hardware_provenance,

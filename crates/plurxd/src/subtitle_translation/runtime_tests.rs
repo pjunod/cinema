@@ -357,6 +357,7 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         operation_epoch: 1,
         source: f.revision.clone(),
         source_sha256: source.sha256().into(),
+        source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
         profile: f.profile.clone(),
         audio_index: 0,
         spoken_language: "de".into(),

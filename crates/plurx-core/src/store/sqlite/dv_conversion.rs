@@ -1831,7 +1831,10 @@ mod tests {
             // v156 replaces the F+ publish and prune triggers; the
             // source-tail rewind restores the version-1 triggers and marker.
             "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
-            // v157 adds the empty native identity table.
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 adds the empty native identity table.
             "CREATE TABLE storage_identity",
         ];
 

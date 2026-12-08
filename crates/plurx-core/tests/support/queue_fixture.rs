@@ -578,11 +578,11 @@ pub(crate) fn translation_fixture_shape() -> Vec<(String, String)> {
 
 #[allow(dead_code)]
 pub(crate) fn current_translation_fixture_shape() -> Vec<(String, String)> {
-    translation_fixture_shape_at(4)
+    translation_fixture_shape_at(5)
 }
 
 fn translation_fixture_version(actual: &[(String, String)]) -> u8 {
-    (0..=4)
+    (0..=5)
         .find(|version| actual == translation_fixture_shape_at(*version))
         .expect("only an exact published translation shape may be rewound")
 }
@@ -646,7 +646,7 @@ pub(crate) fn validated_empty_translation_rewind(
     if version >= 2 {
         ordered.insert(0, "subtitle_translation_range_continuities");
     }
-    if version == 4 {
+    if version >= 4 {
         ordered.splice(
             ..0,
             [

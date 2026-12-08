@@ -3488,6 +3488,16 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::subtitle_translation_publication::PublishTranslationSegment,
     ) -> Result<bool, StoreError>;
+    /// Record the complete digest of a provisional asset without re-keying it.
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError>;
+    /// Retire this node's unpromoted provisional assets from earlier boots.
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError>;
 
     /// File-scoped preparation history for the current catalog source only.
     /// This projection excludes payloads, paths and consumer credentials.
@@ -4803,6 +4813,18 @@ impl<T: QueueSql> BackgroundJobStore for T {
         request: super::subtitle_translation_publication::PublishTranslationSegment,
     ) -> Result<bool, StoreError> {
         super::subtitle_translation_publication::publish(self, request).await
+    }
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::promote(self, request).await
+    }
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError> {
+        super::subtitle_translation_publication::discard_provisional(self, request).await
     }
 
     async fn media_preparation_history(
