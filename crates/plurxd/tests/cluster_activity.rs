@@ -796,7 +796,13 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    write_av_fixture(&fixture);
+    // At 2 fps, four frames give rolling copy a two-second GOP.
+    write_av_fixture_sized(
+        &fixture,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 
     // Keep the whole set reserved at once so it contains no duplicates. The
     // proxy takes ownership of its listener; each daemon's three reservations
@@ -968,69 +974,26 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
-    // The test needs direct and HLS copy deliveries at the same time. Prepare
-    // the index on the serving voter so rolling copy cannot consume the CPU
-    // capacity used by the real-daemon fixture for serving the two deliveries.
-    let analysis_start_deadline = Instant::now() + Duration::from_secs(30);
-    let analysis = loop {
-        node_b.assert_running("requesting node B index preparation");
-        let response = client
-            .post(format!("{b_base}/api/v1/files/{file_id}/analysis"))
-            .bearer_auth(&token)
-            .json(&json!({"force": true, "components": ["fragment_index"]}))
-            .send()
-            .await
-            .expect("request node B index preparation");
-        let status = response.status();
-        let body = response.text().await.expect("analysis response body");
-        if status == StatusCode::ACCEPTED {
-            break serde_json::from_str::<Value>(&body).expect("analysis request JSON");
-        }
-        let detail = serde_json::from_str::<Value>(&body).unwrap_or_default();
-        // These serving-gate refusals happen before the analysis request is
-        // recorded. The replica can have a file row before it can write.
-        let waiting_for_voter = status == StatusCode::SERVICE_UNAVAILABLE
-            && matches!(
-                detail["code"].as_str(),
-                Some("learner_route_ineligible" | "node_removal_fenced")
-            );
-        assert!(
-            waiting_for_voter && Instant::now() < analysis_start_deadline,
-            "node B did not accept index preparation: {status}: {body}\n{}",
+    // Complete the short direct read before a rolling HLS start can reserve
+    // the bounded media capacity. Activity keeps the real direct delivery
+    // visible while the following HLS session is active.
+    wait_ready(&client, &mut node_b, b_http_port).await;
+    let direct = client
+        .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
+        .bearer_auth(&token)
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .expect("start node B direct play");
+    let direct_status = direct.status();
+    if direct_status != StatusCode::PARTIAL_CONTENT {
+        let body = direct.text().await.unwrap_or_default();
+        panic!(
+            "node B direct range failed: {direct_status}: {body}\nnode B log:\n{}",
             node_b.diagnostics()
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let request_id = analysis["request_id"]
-        .as_str()
-        .expect("analysis request ID");
-    let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
-    let analysis_deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        node_b.assert_running("waiting for the requested index on node B");
-        let job = client
-            .get(&analysis_url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .expect("read node B index preparation")
-            .error_for_status()
-            .expect("node B index preparation exists")
-            .json::<Value>()
-            .await
-            .expect("analysis job JSON");
-        assert_eq!(job["target_node_id"], remote_node, "analysis target: {job}");
-        if job["preparation"]["local_available"] == true {
-            break;
-        }
-        assert!(
-            Instant::now() < analysis_deadline
-                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
-            "node B did not publish the requested index: {job}\n{}",
-            node_b.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(direct.bytes().await.expect("node B direct bytes").len(), 4);
 
     // The joined voter may still be refreshing its short-lived serving fence
     // after quorum startup.
@@ -1054,8 +1017,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             .await
             .unwrap_or_else(|error| format!("<cannot read response body: {error}>"));
         if hls_status.is_success() {
-            let hls = serde_json::from_str::<Value>(&hls_body).expect("HLS start JSON");
-            assert_eq!(hls["vod"], true, "node B must serve indexed VOD: {hls}");
             break;
         }
         let waiting_for_authority = hls_status == StatusCode::SERVICE_UNAVAILABLE
@@ -1067,22 +1028,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             node_b.diagnostics(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let direct = client
-        .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
-        .bearer_auth(&token)
-        .header("range", "bytes=0-3")
-        .send()
-        .await
-        .expect("start node B direct play");
-    let direct_status = direct.status();
-    if direct_status != StatusCode::PARTIAL_CONTENT {
-        let body = direct.text().await.unwrap_or_default();
-        panic!(
-            "node B direct range failed: {direct_status}: {body}\nnode B log:\n{}",
-            node_b.diagnostics()
-        );
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
