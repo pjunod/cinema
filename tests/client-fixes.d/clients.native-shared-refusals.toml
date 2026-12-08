@@ -12,7 +12,7 @@ id = "apple.shared-start-not-yet-ladder"
 commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/apple/Sources/SharedPlayerController.swift"
-source_anchor = "media = try await SharedStartRetry.run {"
+source_anchor = "media = try await SharedStartRetry.run("
 test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
 test_anchor = "func testSharedStartLadderIsBoundedAndReusesTheSameRequest()"
 
