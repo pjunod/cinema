@@ -295,6 +295,23 @@ JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES = {
 }
 
 
+# The shared index rollout updates two Node test scripts and the Rust
+# ownership ledger. Android still reads the same fixture bytes.
+JVM_PLAYBACK_INDEX_READINESS_TREES = ('c152b66c5402d7c5ee103006806882a093102329',
+                                      '35ab70205af97d91db2e14614f3054178daf20eb')
+JVM_PLAYBACK_INDEX_READINESS_FILES = {
+    'network-shaping.test.js': (
+        '4f0ec7e26b29e80f4ad441adbce9d1395d5cbe279030198ace48c43fac2a6f0f',
+        'b88f8d11e820c1c356a2030fa00f3a3ffead743f1ff063ddd0f33042b3ce8133'),
+    'rolling-producer-owners.toml': (
+        'f6b0c463c5f7c21f510a05e93a8fa90a8258e57df685e910d9086c767a521b7f',
+        'b25b69d1a1c514d7e74ec9be70d20dcfdb3a89041f4a71524264902c254d2e34'),
+    'web-policy.test.js': (
+        '5435efa9e64ccea969141ae231819b8603b75bf94fd3d52344f1bd09ae0d35f1',
+        '7b10b07ce2f3757032a14f738c9fe4ff412b87639120fcecc13adfe5e58f3a51'),
+}
+
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -308,6 +325,7 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
         JVM_PLAYBACK_ADAPTIVE_TREES: JVM_PLAYBACK_ADAPTIVE_FILES,
         JVM_PLAYBACK_DESKTOP_CHILDREN_TREES: JVM_PLAYBACK_DESKTOP_CHILDREN_FILES,
         JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES: JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES,
+        JVM_PLAYBACK_INDEX_READINESS_TREES: JVM_PLAYBACK_INDEX_READINESS_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None

@@ -386,6 +386,28 @@ class NativeJvmSourceOnlyPlaybackCase(unittest.TestCase):
         with patch.object(native, 'tree_id', side_effect=(trees[0], 'unknown-resource-tree')):
             self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_ledger))
 
+    def test_index_readiness_changes_preserve_only_the_reviewed_android_fixture_tree(self):
+        trees = native.JVM_PLAYBACK_INDEX_READINESS_TREES
+        fixture_path = 'tests/playback'
+
+        def read_fixture(revision, path):
+            tree = trees[0] if revision == PRIOR else trees[1]
+            return retention.git_bytes(tree, path.removeprefix(f'{fixture_path}/'))
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertTrue(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_fixture))
+        for filename in native.JVM_PLAYBACK_INDEX_READINESS_FILES:
+            def altered_fixture(revision, path):
+                raw = read_fixture(revision, path)
+                if revision == CANDIDATE and path == f'{fixture_path}/{filename}':
+                    return raw + b'\n'
+                return raw
+
+            with self.subTest(filename=filename), patch.object(native, 'tree_id', side_effect=trees):
+                self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, altered_fixture))
+        with patch.object(native, 'tree_id', side_effect=(trees[0], 'unknown-resource-tree')):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_fixture))
+
     def test_unknown_resource_tree_or_modified_reviewed_file_is_refused(self):
         import subprocess
         prior = '5ca3abcb0259b401b7da3716c41f6026e2b95415'
