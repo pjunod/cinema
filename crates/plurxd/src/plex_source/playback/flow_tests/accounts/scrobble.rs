@@ -1,7 +1,9 @@
 //! T4d: Plex's own watched state under the viewer's own account, end to
 //! end against the fake Plex Media Server and plex.tv (T4 design §4.2 and
-//! §4.3, review amendment 10). Scrobble answers and view fields are
-//! synthetic until T0 capture (a) and (b) replaces them.
+//! §4.3, review amendment 10). The fake keeps each account's view count as
+//! the T6 captures show Plex does (F20-F24): a timeline at 90 % or more
+//! counts once per Plex session, a scrobble counts one more, an unscrobble
+//! clears it. Every test asserts the count Plex ends with (T6 consult A).
 
 use std::time::Instant;
 
@@ -95,6 +97,9 @@ fn position(h: &Harness, prefix: &str, with: &str) -> Option<usize> {
         .position(|uri| uri.starts_with(prefix) && uri.contains(with))
 }
 
+/// Where a session is past Plex's own 90 % of the fake's 361 s title.
+const PAST_PLEX_THRESHOLD: i64 = 350_000;
+
 /// End a playing session through its DELETE and wait for it to settle.
 async fn release(h: &Harness, session: Uuid, held: &PlexSession) {
     assert_eq!(
@@ -115,10 +120,12 @@ async fn an_own_playback_scrobbles_at_end_only_when_its_last_beat_was_watched() 
     let (session, held) = play(&h, "tv-scrobble").await;
     assert_eq!(held.account.source, TokenSource::Viewer);
     beat(&h, session, 1, 30_000, false).await;
+    // Cinema's threshold below Plex's own: Plex does not count it.
     beat(&h, session, 2, 85_000, true).await;
     // Watched on the beat itself sends nothing yet.
     assert!(h.pms.asked(SCROBBLE).is_empty());
     release(&h, session, &held).await;
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1, "counted once");
     let incarnation = held.incarnation.to_string();
     assert_eq!(
         h.pms.asked(SCROBBLE),
@@ -141,6 +148,82 @@ async fn an_own_playback_scrobbles_at_end_only_when_its_last_beat_was_watched() 
     release(&h, session, &held).await;
     assert_eq!(h.pms.asked(SCROBBLE).len(), 1);
     assert!(h.pms.asked(UNSCROBBLE).is_empty());
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1);
+}
+
+/// Regression for the double count (T6 F23): a playback whose timeline
+/// passed Plex's own 90 % was counted by Plex itself, so its End reads the
+/// count risen since the Start and sends nothing: one view, not two.
+#[tokio::test]
+async fn an_end_after_plex_counted_the_view_itself_does_not_count_it_twice() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    let already = marks(MarkTrigger::Playback, Mark::Scrobble, MarkOutcome::Already);
+    let (session, held) = play(&h, "tv-scrobble-auto").await;
+    beat(&h, session, 1, PAST_PLEX_THRESHOLD, true).await;
+    release(&h, session, &held).await;
+    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1, "Plex's own count only");
+    assert!(marks(MarkTrigger::Playback, Mark::Scrobble, MarkOutcome::Already) > already);
+    // The End read the viewer's own count after its stopped timeline.
+    let stopped = position(&h, "/:/timeline", "state=stopped").expect("stopped timeline");
+    let read = h
+        .pms
+        .asked("")
+        .iter()
+        .rposition(|uri| uri.starts_with("/library/metadata/1?"))
+        .expect("read at End");
+    assert!(stopped < read, "{:?}", h.pms.asked(""));
+}
+
+/// Plex counted the view at 97 %, then the viewer sought back and stopped
+/// earlier: the End still sends nothing, and the count stays 1.
+#[tokio::test]
+async fn a_seek_back_after_plexs_own_count_sends_nothing() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    let (session, held) = play(&h, "tv-scrobble-seek-back").await;
+    beat(&h, session, 1, PAST_PLEX_THRESHOLD, true).await;
+    held.report_at(Instant::now()).await.expect("timeline");
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1, "Plex counted it");
+    beat(&h, session, 2, 100_000, true).await;
+    release(&h, session, &held).await;
+    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1);
+}
+
+/// A rewatch below Plex's threshold of an item the viewer already watched
+/// once: the count at End is still the Start's, so End scrobbles, 1 -> 2.
+#[tokio::test]
+async fn a_rewatch_below_plexs_threshold_counts_a_second_view() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    h.pms.change_view(VIEWER_TOKEN, "1", |view| view.count = 1);
+    let (session, held) = play(&h, "tv-scrobble-rewatch").await;
+    beat(&h, session, 1, 85_000, true).await;
+    release(&h, session, &held).await;
+    assert_eq!(h.pms.tokens(SCROBBLE), [VIEWER_TOKEN]);
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 2);
+}
+
+/// The End's read of the viewer's own count fails: nothing is sent, the
+/// failure is counted, and the End settled as it would have.
+#[tokio::test]
+async fn a_failed_view_count_read_at_end_sends_nothing() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    let failed = marks(MarkTrigger::Playback, Mark::Scrobble, MarkOutcome::Failed);
+    let (session, held) = play(&h, "tv-scrobble-read-failed").await;
+    beat(&h, session, 1, 85_000, true).await;
+    h.pms.refused_at.lock().expect("refused at").push((
+        "/library/metadata/1",
+        VIEWER_TOKEN.into(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ));
+    release(&h, session, &held).await;
+    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
+    assert!(marks(MarkTrigger::Playback, Mark::Scrobble, MarkOutcome::Failed) > failed);
 }
 
 /// Under the administrator's account nothing is scrobbled: Plex's own
@@ -232,6 +315,7 @@ async fn a_playback_and_its_successors_scrobble_once() {
     // The successor, with no beat of its own, scrobbles at its End.
     release(&h, successor, &next).await;
     assert_eq!(h.pms.tokens(SCROBBLE), [SERVER_TOKEN], "once per playback");
+    assert_eq!(h.pms.view_count(SERVER_TOKEN), 1);
     let asked = h.pms.asked("");
     let stopped = asked
         .iter()
@@ -239,6 +323,47 @@ async fn a_playback_and_its_successors_scrobble_once() {
         .expect("the successor's stopped timeline");
     let scrobble = position(&h, SCROBBLE, "").expect("scrobbled");
     assert!(stopped < scrobble, "{asked:?}");
+}
+
+/// T6 review 1: the Importer's baseline comes from the Start's part read and
+/// the commit carries it to the successor. A rewatch of a title Plex counted
+/// once, ended on the successor below Plex's own threshold, counts a second
+/// view; a successor without the predecessor's baseline would see count 1
+/// with no baseline and send nothing.
+#[tokio::test]
+async fn an_importer_rewatch_through_a_successor_counts_a_second_view() {
+    use super::super::successors::{ack, ask_until_settled, control, exchange, offered, playing};
+    let h = harness().await;
+    h.pms.change_view(SERVER_TOKEN, "1", |v| v.count = 1);
+    let (answer, predecessor) = playing(&h, "tv-scrobble-rewatch-switch").await;
+    beat(&h, predecessor, 1, 85_000, true).await;
+    let (status, _) = control(&h, predecessor, &exchange(&answer, 2, 480, true, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (offer, sequence) = ask_until_settled(&h, &answer, predecessor, 3, 480).await;
+    let (action_id, successor) = offered(&offer);
+    let next = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(successor)
+        .expect("successor");
+    let commit = exchange(
+        &answer,
+        sequence + 1,
+        480,
+        true,
+        Some(ack(&action_id, "committed")),
+    );
+    let (status, body) = control(&h, predecessor, &commit).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    release(&h, successor, &next).await;
+    assert_eq!(
+        h.pms.tokens(SCROBBLE),
+        [SERVER_TOKEN],
+        "{:?}",
+        h.pms.asked("")
+    );
+    assert_eq!(h.pms.view_count(SERVER_TOKEN), 2);
 }
 
 /// Review S4: the watched route cleared Cinema's watch while the session
@@ -253,6 +378,7 @@ async fn an_end_scrobbles_only_while_cinema_still_says_watched() {
     marks_done(&h).await;
     release(&h, session, &held).await;
     assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
 }
 
 /// An idle expiry is not the viewer's End: nothing is scrobbled.
@@ -265,10 +391,12 @@ async fn an_expired_session_does_not_scrobble() {
     held.request_end("expired");
     ended(&h, &held).await;
     assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
 }
 
-/// The watched route tells Plex under the viewer's own account: scrobble,
-/// then unscrobble, each once, never changing the answer.
+/// The watched route tells Plex under the viewer's own account, after
+/// reading that account's own count: scrobble, then unscrobble, each once,
+/// never changing the answer.
 #[tokio::test]
 async fn the_watched_route_marks_the_viewers_own_account() {
     let mut h = harness().await;
@@ -281,10 +409,52 @@ async fn the_watched_route_marks_the_viewers_own_account() {
         ["/:/scrobble?key=1&identifier=com.plexapp.plugins.library"]
     );
     assert_eq!(h.pms.tokens(SCROBBLE), [VIEWER_TOKEN]);
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 1);
+    let read = position(&h, "/library/metadata/1?", "").expect("read first");
+    assert!(read < position(&h, SCROBBLE, "").expect("scrobbled"));
     mark_watched(&h, false).await;
     marks_done(&h).await;
     assert_eq!(h.pms.tokens(UNSCROBBLE), [VIEWER_TOKEN]);
     assert_eq!(h.pms.asked(SCROBBLE).len(), 1);
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
+}
+
+/// Watched in Cinema, already counted in Plex (the viewer watched it
+/// there): nothing is sent, and the count stays.
+#[tokio::test]
+async fn the_watched_route_sends_nothing_plex_already_says() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    h.pms.change_view(VIEWER_TOKEN, "1", |view| view.count = 2);
+    let already = marks(MarkTrigger::Watched, Mark::Scrobble, MarkOutcome::Already);
+    mark_watched(&h, true).await;
+    marks_done(&h).await;
+    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 2);
+    assert!(marks(MarkTrigger::Watched, Mark::Scrobble, MarkOutcome::Already) > already);
+}
+
+/// Unwatched in Cinema while Plex holds only a resume point (count 0):
+/// nothing is sent, so Plex keeps that account's position (owner decision,
+/// T6 consult A).
+#[tokio::test]
+async fn unwatching_keeps_the_viewers_own_plex_resume_point() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    h.pms
+        .viewed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    mark_watched(&h, false).await;
+    marks_done(&h).await;
+    assert!(h.pms.asked(UNSCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(
+        h.pms.view(VIEWER_TOKEN, "1"),
+        View {
+            count: 0,
+            offset: Some(108_006),
+            last_viewed_at: Some(1_796_733_414),
+        }
+    );
 }
 
 /// Under the administrator's account the watched route sends nothing.
@@ -299,17 +469,21 @@ async fn the_watched_route_sends_nothing_under_the_admin() {
     assert!(h.pms.asked(SCROBBLE).is_empty() && h.pms.asked(UNSCROBBLE).is_empty());
 }
 
-/// Watched then unwatched at once: one task, which sends only where Cinema
-/// ended, once.
+/// Watched then unwatched at once: one task, which reads Cinema where it
+/// ended (unwatched) and Plex's count (0): nothing to send at all.
 #[tokio::test]
-async fn a_quick_toggle_converges_to_one_final_unscrobble() {
+async fn a_quick_toggle_converges_to_cinemas_final_state() {
     let mut h = harness().await;
     let _a = viewers(&mut h).await;
     mark_watched(&h, true).await;
     mark_watched(&h, false).await;
     marks_done(&h).await;
-    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
-    assert_eq!(h.pms.tokens(UNSCROBBLE), [VIEWER_TOKEN]);
+    assert!(
+        h.pms.asked(SCROBBLE).is_empty() && h.pms.asked(UNSCROBBLE).is_empty(),
+        "{:?}",
+        h.pms.asked("")
+    );
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
 }
 
 /// A Plex 500 on the mark is the server's, never the viewer's answer.
@@ -334,6 +508,7 @@ async fn a_failed_watched_mark_does_not_change_the_answer() {
     marks_done(&h).await;
     assert_eq!(h.pms.asked(SCROBBLE).len(), 1);
     assert!(marks(MarkTrigger::Watched, Mark::Scrobble, MarkOutcome::Failed) > failed);
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
 }
 
 /// With no Cinema history, the detail carries where the viewer's own Plex
@@ -351,8 +526,8 @@ async fn resume_falls_back_to_the_viewers_own_plex_position() {
     let (detail_answer, _) = detail(&h).await;
     assert_eq!(
         detail_answer["watch"],
-        json!({"position_ms": 41_000, "duration_ms": 90_015, "watched": false,
-               "sequence": 0, "updated_at_ms": 1_796_400_000_000_i64})
+        json!({"position_ms": 108_006, "duration_ms": 90_015, "watched": false,
+               "sequence": 0, "updated_at_ms": 1_796_733_414_000_i64})
     );
     assert_eq!(
         h.state().sharing.plex.viewer_reads_admitted(&server),
@@ -395,7 +570,7 @@ async fn resume_under_the_importer_reads_the_imports_own_account() {
     let server = client_identifier(&h).await;
     let charged = h.state().sharing.plex.viewer_reads_admitted(&server);
     let (detail_answer, _) = detail(&h).await;
-    assert_eq!(detail_answer["watch"]["position_ms"], json!(41_000));
+    assert_eq!(detail_answer["watch"]["position_ms"], json!(108_006));
     assert_eq!(detail_answer["watch"]["sequence"], json!(0));
     assert_eq!(detail_answer["watch"]["watched"], json!(false));
     assert_eq!(
@@ -419,7 +594,7 @@ async fn on_a_shared_server_resume_and_marks_use_each_accounts_own_token() {
         .viewed
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (detail_answer, _) = detail(&h).await;
-    assert_eq!(detail_answer["watch"]["position_ms"], json!(41_000));
+    assert_eq!(detail_answer["watch"]["position_ms"], json!(108_006));
     mark_watched(&h, true).await;
     marks_done(&h).await;
     assert_eq!(h.pms.tokens(SCROBBLE), [SERVER_TOKEN]);
@@ -432,7 +607,7 @@ async fn on_a_shared_server_resume_and_marks_use_each_accounts_own_token() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let before = h.pms.tokens("/library/metadata/1?").len();
     let (detail_answer, _) = detail(&h).await;
-    assert_eq!(detail_answer["watch"]["position_ms"], json!(41_000));
+    assert_eq!(detail_answer["watch"]["position_ms"], json!(108_006));
     // Every read of the item carried the viewer's own token (the import's
     // answers only the receiver's bare scope proof, as in T4c).
     let read = h.pms.tokens("/library/metadata/1?")[before..].to_vec();
@@ -581,7 +756,7 @@ async fn resume_failures_are_no_watch_and_never_a_refusal() {
     a.tv.set(Mode::Listed);
     h.state().plex_accounts.evict(h.viewer);
     let (detail_answer, _) = detail(&h).await;
-    assert_eq!(detail_answer["watch"]["position_ms"], json!(41_000));
+    assert_eq!(detail_answer["watch"]["position_ms"], json!(108_006));
 
     // Review S6: a plex.tv lookup that times out is no watch, and the
     // fallback does not ask again for a while: the next detail is quick

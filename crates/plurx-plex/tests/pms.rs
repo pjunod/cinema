@@ -22,6 +22,12 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+/// A non-JSON capture (`tests/fixtures/pms/{name}`), whole file name.
+fn text_fixture(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/pms/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
 type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
 
 #[derive(Clone)]
@@ -396,9 +402,11 @@ async fn a_shared_viewers_token_reads_the_same_shapes_and_an_unseen_item_is_abse
 }
 
 /// T4d: the token's own view state on an item, and the scrobble and
-/// unscrobble calls. Synthetic until T0 capture (a) and (b) replaces them:
-/// they follow the shape of `t4c-metadata-movie-1-Bs`, and the fake
-/// answers scrobble as PMS documents it (200, empty body).
+/// unscrobble calls, from shared viewer B's T6 captures (`t4d-*-Bs`): a
+/// partial stop, then a scrobble, another, an unscrobble, a 97 % stop
+/// Plex counted on its own and a scrobble after it. Plex answers a mark
+/// with 200 and an empty body (F21, F22), and one on a key the token
+/// cannot see with an HTML 404 (F24).
 #[tokio::test]
 async fn view_state_and_scrobbles_are_the_tokens_own() {
     type Marks = Arc<Mutex<Vec<(String, String)>>>;
@@ -412,6 +420,14 @@ async fn view_state_and_scrobbles_are_the_tokens_own() {
             .lock()
             .expect("lock")
             .push((uri.to_string(), token.clone()));
+        if uri.query().is_some_and(|q| q.starts_with("key=999999&")) {
+            return (
+                StatusCode::NOT_FOUND,
+                [("content-type", "text/html")],
+                text_fixture("t4d-15-scrobble-missing-Bs.txt"),
+            )
+                .into_response();
+        }
         match token.as_str() {
             "viewer-server-token" => StatusCode::OK.into_response(),
             "forbidden-token" => StatusCode::FORBIDDEN.into_response(),
@@ -419,7 +435,7 @@ async fn view_state_and_scrobbles_are_the_tokens_own() {
             _ => StatusCode::UNAUTHORIZED.into_response(),
         }
     }
-    let viewed = fixture("t4d-metadata-movie-1-viewed-synthetic");
+    let viewed = fixture("t4d-04-partial-Bs");
     let marks: Marks = Arc::default();
     let app = Router::new()
         .without_v07_checks()
@@ -429,7 +445,7 @@ async fn view_state_and_scrobbles_are_the_tokens_own() {
                 let viewed = viewed.clone();
                 async move {
                     match keys.as_str() {
-                        "1" => json(viewed),
+                        "2" => json(viewed),
                         _ => json(fixture("t4c-metadata-movie-1-Bs")),
                     }
                 }
@@ -451,20 +467,49 @@ async fn view_state_and_scrobbles_are_the_tokens_own() {
     .expect("client");
     let viewer = PlexToken::new("viewer-server-token").expect("token");
 
-    // The view fields: milliseconds for the offset, seconds for the time.
+    // The view fields (F20): milliseconds for the offset, seconds for the
+    // time, and no `viewCount` at all after a partial stop.
     let item = client
-        .item(&viewer, "1")
+        .item(&viewer, "2")
         .await
         .expect("item")
         .expect("present");
     let m = &item.items[0];
     assert_eq!(
-        (m.view_offset, m.view_count, m.last_viewed_at),
-        (Some(41_000), Some(1), Some(1_796_400_000))
+        (m.view_offset, m.view_count, m.last_viewed_at, m.duration),
+        (Some(108_006), None, Some(1_796_733_414), Some(360_021))
     );
+    // Each later capture: a scrobble counts and clears the offset, a
+    // repeat counts again (F22), an unscrobble clears all three, Plex's own
+    // count at 97 % is 1, and the explicit scrobble after it made 2 (F23).
+    for (name, expected) in [
+        (
+            "t4d-06-after-scrobble-Bs",
+            (None, Some(1), Some(1_796_733_415)),
+        ),
+        (
+            "t4d-08-after-scrobble-again-Bs",
+            (None, Some(2), Some(1_796_733_415)),
+        ),
+        ("t4d-10-after-unscrobble-Bs", (None, None, None)),
+        ("t4d-12-after-auto-Bs", (None, Some(1), Some(1_796_733_415))),
+        (
+            "t4d-14-after-explicit-Bs",
+            (None, Some(2), Some(1_796_733_415)),
+        ),
+    ] {
+        let body: serde_json::Value = serde_json::from_str(&fixture(name)).expect(name);
+        let m: plurx_plex::pms::Metadata =
+            serde_json::from_value(body["MediaContainer"]["Metadata"][0].clone()).expect(name);
+        assert_eq!(
+            (m.view_offset, m.view_count, m.last_viewed_at),
+            expected,
+            "{name}"
+        );
+    }
     // Never watched: the fields are absent, and still parse.
     let fresh = client
-        .item(&viewer, "2")
+        .item(&viewer, "1")
         .await
         .expect("item")
         .expect("present");
@@ -506,6 +551,11 @@ async fn view_state_and_scrobbles_are_the_tokens_own() {
     assert!(matches!(
         client.scrobble(&broken, "1").await,
         Err(PmsError::Status(500))
+    ));
+    // A key the token cannot see: Plex's HTML 404 (F24).
+    assert!(matches!(
+        client.scrobble(&viewer, "999999").await,
+        Err(PmsError::NotFound)
     ));
     // A key Plex never writes is refused before anything is sent.
     let before = marks.lock().expect("lock").len();

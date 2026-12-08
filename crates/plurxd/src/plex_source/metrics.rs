@@ -20,8 +20,10 @@
 //! - `plurx_plex_source_watch_marks_total{trigger,mark,outcome}`: scrobbles
 //!   and unscrobbles sent to a Plex server under a viewer's own account
 //!   (T4d): at a playback's End (`playback`) or after the watched route
-//!   (`watched`); `ok` (2xx), `refused` (401 or 403), `failed` (anything
-//!   else, the deadline included) or `skipped` (too many marks pending).
+//!   (`watched`); `ok` (2xx), `already` (the account's own view count
+//!   already says it, so nothing was sent), `refused` (401, 403 or 404),
+//!   `failed` (anything else, the deadline and a failed view-count read
+//!   included) or `skipped` (too many marks pending).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,7 +127,11 @@ pub(crate) enum MarkTrigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkOutcome {
     Ok,
-    /// 401 or 403: the account's token, or its access, was refused.
+    /// Not sent: the account's own Plex view count already says it (Plex
+    /// counted the view itself, or nothing is there to clear).
+    Already,
+    /// 401, 403 or 404: the account's token, or its access to the item,
+    /// was refused.
     Refused,
     Failed,
     /// Not sent: too many marks were pending on this node.
@@ -140,14 +146,15 @@ const MARKS: [(super::scrobble::Mark, &str); 2] = [
     (super::scrobble::Mark::Scrobble, "scrobble"),
     (super::scrobble::Mark::Unscrobble, "unscrobble"),
 ];
-const MARK_OUTCOMES: [(MarkOutcome, &str); 4] = [
+const MARK_OUTCOMES: [(MarkOutcome, &str); 5] = [
     (MarkOutcome::Ok, "ok"),
+    (MarkOutcome::Already, "already"),
     (MarkOutcome::Refused, "refused"),
     (MarkOutcome::Failed, "failed"),
     (MarkOutcome::Skipped, "skipped"),
 ];
-static MARK_COUNTS: [[[AtomicU64; 4]; 2]; 2] =
-    [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; 2];
+static MARK_COUNTS: [[[AtomicU64; 5]; 2]; 2] =
+    [const { [const { [const { AtomicU64::new(0) }; 5] }; 2] }; 2];
 
 /// Count one scrobble or unscrobble (T4d).
 pub(crate) fn marked(trigger: MarkTrigger, mark: super::scrobble::Mark, outcome: MarkOutcome) {
@@ -241,7 +248,7 @@ pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
         );
     }
     out.push_str(
-        "# HELP plurx_plex_source_watch_marks_total Scrobbles and unscrobbles this node sent Plex servers under viewers' own Plex accounts, by trigger (playback: a playback's End; watched: the watched route), mark and outcome (refused: 401 or 403; skipped: too many marks pending).\n\
+        "# HELP plurx_plex_source_watch_marks_total Scrobbles and unscrobbles this node sent Plex servers under viewers' own Plex accounts, by trigger (playback: a playback's End; watched: the watched route), mark and outcome (already: the account's own view count already said it, nothing sent; refused: 401, 403 or 404; skipped: too many marks pending).\n\
          # TYPE plurx_plex_source_watch_marks_total counter\n",
     );
     for (t, (_, trigger)) in MARK_TRIGGERS.iter().enumerate() {

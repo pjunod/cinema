@@ -8,12 +8,16 @@
 //! - **Scrobble at End.** A session playing under the viewer's own account
 //!   (Importer or Viewer, never Admin) whose last applied beat was watched,
 //!   and whose Cinema watch still says so, scrobbles at its End, after the
-//!   stop and the stopped timeline. A committed successor takes the
-//!   predecessor's watched state over, so a playback scrobbles once, at
-//!   its last End. Playback never unscrobbles.
+//!   stop and the stopped timeline, unless Plex counted the view itself: a
+//!   timeline past Plex's own 90 % already counts one (T6 F23). The
+//!   account's `viewCount` at the Start is the baseline, and one read at
+//!   End decides ([`decide`]). A committed successor takes the
+//!   predecessor's watched state and baseline over, so a playback
+//!   scrobbles at most once, at its last End. Playback never unscrobbles.
 //! - **The watched route.** After `viewer_watched` commits for a Plex
-//!   import, [`PlexMarks::request`] sends Plex what Cinema now says, in the
-//!   background, under the viewer's own account only.
+//!   import, [`PlexMarks::request`] reads the account's own view count and
+//!   sends Plex only what it does not already say, in the background,
+//!   under the viewer's own account only.
 //! - **Resume fallback.** [`resume`] reads the viewer's own `viewOffset`
 //!   when Cinema holds no history for the item. It writes nothing.
 //!
@@ -36,7 +40,8 @@ use super::metrics::{marked, MarkOutcome, MarkTrigger};
 use super::reader::PlexReader;
 use crate::state::AppState;
 
-/// The longest one scrobble or unscrobble may take.
+/// The longest one mark may take: the view-count read and the scrobble or
+/// unscrobble it decides, together.
 pub(crate) const MARK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the watched route's background task waits before it reads
 /// Cinema's watch, so a quick toggle sends only where it ended.
@@ -82,29 +87,115 @@ pub(crate) fn own(account: &PlayingAccount) -> bool {
     account.source != TokenSource::Admin
 }
 
-/// Send one mark, bounded by [`MARK_TIMEOUT`], and count it.
-pub(crate) async fn send(
+/// What a mark is asked for (T6 consult A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Want {
+    /// A playback's End whose last beat was watched. `baseline` is the
+    /// account's own view count when the playback started (absent = 0),
+    /// `None` when it is not known.
+    Ended { baseline: Option<i64> },
+    /// The watched route: what Cinema now says.
+    Watched(bool),
+}
+
+impl Want {
+    /// The mark this asks for, which also labels it in the metric.
+    fn mark(self) -> Mark {
+        match self {
+            Want::Ended { .. } => Mark::Scrobble,
+            Want::Watched(watched) => Mark::of(watched),
+        }
+    }
+
+    fn trigger(self) -> MarkTrigger {
+        match self {
+            Want::Ended { .. } => MarkTrigger::Playback,
+            Want::Watched(_) => MarkTrigger::Watched,
+        }
+    }
+}
+
+/// What to send Plex, given the account's own view count of the item now
+/// (absent = 0); `None` when Plex already says it (outcome `already`).
+///
+/// - End: a count that rose since the baseline means Plex counted this
+///   playback itself (a timeline past its 90 %): nothing. An unchanged
+///   count scrobbles. With no baseline, or a count that fell below it (the
+///   view was cleared meanwhile), only a count of 0 is certainly not yet
+///   counted: anything else sends nothing, an undercount accepted rather
+///   than a double count.
+/// - Watched: scrobble only a count of 0; unscrobble only a count of 1 or
+///   more. Unwatched with only a resume point (count 0) sends nothing, so
+///   Plex keeps that account's position.
+pub(crate) fn decide(want: Want, count: i64) -> Option<Mark> {
+    let count = count.max(0);
+    match want {
+        Want::Ended {
+            baseline: Some(baseline),
+        } if count >= baseline => (count == baseline).then_some(Mark::Scrobble),
+        Want::Ended { .. } | Want::Watched(true) => (count == 0).then_some(Mark::Scrobble),
+        Want::Watched(false) => (count >= 1).then_some(Mark::Unscrobble),
+    }
+}
+
+/// An item's own view count for the account that read it (absent = 0).
+pub(crate) fn view_count(viewed: &plurx_plex::pms::Metadata) -> i64 {
+    viewed.view_count.unwrap_or(0).max(0)
+}
+
+/// The item `rating_key` as the account behind `token` sees it, with that
+/// account's own view state (`viewOffset`, `viewCount`, `lastViewedAt`).
+/// `None` if the account does not see it. Logs never carry the token.
+pub(crate) async fn viewed(
     client: &PmsClient,
     token: &PlexToken,
     rating_key: &str,
-    mark: Mark,
-    trigger: MarkTrigger,
-) -> Result<(), PmsError> {
-    let sent = async {
+) -> Result<Option<plurx_plex::pms::Metadata>, PmsError> {
+    Ok(client
+        .item(token, rating_key)
+        .await?
+        .and_then(|page| page.items.into_iter().find(|m| m.rating_key == rating_key)))
+}
+
+/// One mark: read the account's own view count of `rating_key`, [`decide`]
+/// and send at most one scrobble or unscrobble, all within
+/// [`MARK_TIMEOUT`], and count it once. A failed read sends nothing
+/// (`failed`); an item the account does not see, and a 401, 403 or 404 on
+/// the mark, are `refused`. Returns the mark Plex accepted, if one was
+/// sent.
+pub(crate) async fn reconcile(
+    client: &PmsClient,
+    token: &PlexToken,
+    rating_key: &str,
+    want: Want,
+) -> Result<Option<Mark>, PmsError> {
+    let marked_once = async {
+        let count = viewed(client, token, rating_key)
+            .await?
+            .as_ref()
+            .map(view_count)
+            .ok_or(PmsError::NotFound)?;
+        let Some(mark) = decide(want, count) else {
+            return Ok::<Option<Mark>, PmsError>(None);
+        };
         match mark {
-            Mark::Scrobble => client.scrobble(token, rating_key).await,
-            Mark::Unscrobble => client.unscrobble(token, rating_key).await,
+            Mark::Scrobble => client.scrobble(token, rating_key).await?,
+            Mark::Unscrobble => client.unscrobble(token, rating_key).await?,
         }
+        Ok(Some(mark))
     };
-    let result = tokio::time::timeout(MARK_TIMEOUT, sent)
+    let result = tokio::time::timeout(MARK_TIMEOUT, marked_once)
         .await
         .unwrap_or_else(|_| Err(PmsError::Transport("the Plex server did not answer".into())));
     let outcome = match &result {
-        Ok(()) => MarkOutcome::Ok,
-        Err(PmsError::Unauthorized | PmsError::Forbidden) => MarkOutcome::Refused,
+        Ok(Some(_)) => MarkOutcome::Ok,
+        Ok(None) => MarkOutcome::Already,
+        Err(PmsError::Unauthorized | PmsError::Forbidden | PmsError::NotFound) => {
+            MarkOutcome::Refused
+        }
         Err(_) => MarkOutcome::Failed,
     };
-    marked(trigger, mark, outcome);
+    marked(want.trigger(), want.mark(), outcome);
     result
 }
 
@@ -162,9 +253,10 @@ impl PlexMarks {
     /// Tell Plex what Cinema now says about `item` for `user` (`watched`
     /// is what this request set), in the background (T4d, amendment 10).
     /// One task per (user, import, item) on this node: a request while it
-    /// runs makes it read Cinema's watch once more when it is done, and it
-    /// sends only what differs from what it last sent, so quick toggles end
-    /// in Cinema's final state with no repeats.
+    /// runs makes it read Cinema's watch once more when it is done, and
+    /// each pass reads Plex's own view count first and sends only what Plex
+    /// does not already say ([`decide`]), so quick toggles end in Cinema's
+    /// final state with no repeats.
     pub(crate) fn request(
         &self,
         state: &AppState,
@@ -200,7 +292,6 @@ impl PlexMarks {
             let state = guard.state.clone();
             let key = guard.key.clone();
             let mut wanted = requested;
-            let mut sent = None;
             loop {
                 tokio::time::sleep(MARK_SETTLE).await;
                 if let Some(Some(again)) =
@@ -208,16 +299,13 @@ impl PlexMarks {
                 {
                     wanted = again;
                 }
-                match tokio::time::timeout(MARK_BOUND, sync(&state, &key, &library, sent, wanted))
+                if tokio::time::timeout(MARK_BOUND, sync(&state, &key, &library, wanted))
                     .await
+                    .is_err()
                 {
-                    Ok(Some(mark)) => sent = Some(mark),
-                    Ok(None) => {}
-                    Err(_) => {
-                        tracing::warn!(target: "plurx::sharing", import = %key.1,
-                            "Plex watched mark timed out");
-                        marked(MarkTrigger::Watched, wanted, MarkOutcome::Failed);
-                    }
+                    tracing::warn!(target: "plurx::sharing", import = %key.1,
+                        "Plex watched mark timed out");
+                    marked(MarkTrigger::Watched, wanted, MarkOutcome::Failed);
                 }
                 let mut pending = state.sharing.plex_marks.pending();
                 match pending.get(&key) {
@@ -264,24 +352,17 @@ impl PlexMarks {
 }
 
 /// Count a watched-route mark that failed before it reached Plex.
-fn failed(mark: Mark) -> Option<Mark> {
+fn failed(mark: Mark) {
     marked(MarkTrigger::Watched, mark, MarkOutcome::Failed);
-    None
 }
 
 /// One watched-route sync: read Cinema's watch now and, under the viewer's
-/// own account, send it unless it is what this task last sent. Returns the
-/// mark Plex accepted, if any. Every failure is counted (`wanted` labels
-/// one before Cinema's watch is read); only an unchanged mark, an import
-/// that is not Plex's (or gone), the administrator's account and a viewer
-/// with no link are not.
-async fn sync(
-    state: &AppState,
-    (user, import, item): &MarkKey,
-    library: &SourceId,
-    last: Option<Mark>,
-    wanted: Mark,
-) -> Option<Mark> {
+/// own account, read Plex's own view count and send what it does not
+/// already say ([`reconcile`]). Every outcome is counted (`wanted` labels a
+/// failure before Cinema's watch is read); only an import that is not
+/// Plex's (or gone), the administrator's account and a viewer with no link
+/// are not.
+async fn sync(state: &AppState, (user, import, item): &MarkKey, library: &SourceId, wanted: Mark) {
     let watch = match state
         .store
         .remote_watch(*import, library.clone(), item.clone(), *user)
@@ -294,13 +375,11 @@ async fn sync(
             return failed(wanted);
         }
     };
-    let mark = Mark::of(watch.is_some_and(|w| w.watched));
-    if last == Some(mark) {
-        return None;
-    }
+    let watched = watch.is_some_and(|w| w.watched);
+    let mark = Mark::of(watched);
     let stored = match state.store.sharing_import(*import).await {
         Ok(Some(stored)) => stored,
-        Ok(None) => return None,
+        Ok(None) => return,
         Err(error) => {
             tracing::warn!(target: "plurx::sharing", %import, %error,
                 "Plex watched mark: the import could not be read");
@@ -308,7 +387,7 @@ async fn sync(
         }
     };
     if stored.summary.kind != ImportKind::Plex {
-        return None;
+        return;
     }
     let reader =
         match PlexReader::open(&state.sharing.plex, &state.sharing.key, state, &stored).await {
@@ -332,11 +411,11 @@ async fn sync(
                 }
                 _ => marked(MarkTrigger::Watched, mark, MarkOutcome::Refused),
             }
-            return None;
+            return;
         }
     };
     if !own(&account) {
-        return None;
+        return;
     }
     let Ok(client) = reader.playback_client(MARK_TIMEOUT) else {
         tracing::warn!(target: "plurx::sharing", %import,
@@ -346,26 +425,21 @@ async fn sync(
     let Ok(_turn) = state.sharing.plex_marks.sending.acquire().await else {
         return failed(mark);
     };
-    match send(
+    if let Err(error) = reconcile(
         &client,
         &account.token,
         item.as_str(),
-        mark,
-        MarkTrigger::Watched,
+        Want::Watched(watched),
     )
     .await
     {
-        Ok(()) => Some(mark),
-        Err(error) => {
-            // A rejected viewer token is forgotten, so the next Start asks
-            // plex.tv again; nothing else changes.
-            if matches!(error, PmsError::Unauthorized) && account.source == TokenSource::Viewer {
-                state.plex_accounts.evict(*user);
-            }
-            tracing::warn!(target: "plurx::sharing", %import, ?mark, %error,
-                "Plex watched mark failed");
-            None
+        // A rejected viewer token is forgotten, so the next Start asks
+        // plex.tv again; nothing else changes.
+        if matches!(error, PmsError::Unauthorized) && account.source == TokenSource::Viewer {
+            state.plex_accounts.evict(*user);
         }
+        tracing::warn!(target: "plurx::sharing", %import, ?mark, %error,
+            "Plex watched mark failed");
     }
 }
 
@@ -498,25 +572,103 @@ mod tests {
         assert_eq!((watch.updated_at_ms, watch.duration_ms), (0, None));
     }
 
+    /// A scrubbed T6 capture of shared viewer B's own view state.
+    fn captured(name: &str) -> plurx_plex::pms::Metadata {
+        let path = format!(
+            "{}/../plurx-plex/tests/fixtures/pms/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture")).expect("json");
+        serde_json::from_value(body["MediaContainer"]["Metadata"][0].clone()).expect("metadata")
+    }
+
+    /// The one decision, as a table (T6 consult A): (what is asked, the
+    /// account's view count now, what is sent).
+    #[test]
+    fn the_mark_decision_follows_plexs_own_view_count() {
+        let ended = |baseline| Want::Ended { baseline };
+        let table = [
+            // End: unchanged since the Start scrobbles, including a
+            // rewatch below Plex's threshold (1 -> 2).
+            (ended(Some(0)), 0, Some(Mark::Scrobble)),
+            (ended(Some(1)), 1, Some(Mark::Scrobble)),
+            // End: Plex counted it itself (a timeline past 90 %).
+            (ended(Some(0)), 1, None),
+            (ended(Some(1)), 2, None),
+            // End: cleared during the playback; only 0 is certainly
+            // uncounted.
+            (ended(Some(2)), 0, Some(Mark::Scrobble)),
+            (ended(Some(2)), 1, None),
+            // End with no baseline: only 0 scrobbles (an undercount is
+            // accepted).
+            (ended(None), 0, Some(Mark::Scrobble)),
+            (ended(None), 1, None),
+            (ended(None), 3, None),
+            // The watched route.
+            (Want::Watched(true), 0, Some(Mark::Scrobble)),
+            (Want::Watched(true), 1, None),
+            (Want::Watched(true), 2, None),
+            (Want::Watched(false), 1, Some(Mark::Unscrobble)),
+            (Want::Watched(false), 2, Some(Mark::Unscrobble)),
+            // Unwatched with only a resume point: nothing, Plex keeps it.
+            (Want::Watched(false), 0, None),
+            // A count Plex never answers is no count.
+            (Want::Watched(false), -1, None),
+            (ended(Some(0)), -1, Some(Mark::Scrobble)),
+        ];
+        for (want, count, sent) in table {
+            assert_eq!(decide(want, count), sent, "{want:?} at {count}");
+        }
+    }
+
+    /// Regression for the double count (T6 F23): B's captured view states.
+    /// A partial stop has no `viewCount` (0); a scrobble counts 1, another
+    /// 2; an unscrobble clears it; a 97 % stopped timeline counts 1 on its
+    /// own, and End must then send nothing (it sent a scrobble that made it
+    /// 2, `t4d-14`).
+    #[test]
+    fn an_end_after_plexs_own_count_sends_nothing() {
+        let counts: Vec<i64> = [
+            "t4d-04-partial-Bs",
+            "t4d-06-after-scrobble-Bs",
+            "t4d-08-after-scrobble-again-Bs",
+            "t4d-10-after-unscrobble-Bs",
+            "t4d-12-after-auto-Bs",
+            "t4d-14-after-explicit-Bs",
+        ]
+        .into_iter()
+        .map(|name| view_count(&captured(name)))
+        .collect();
+        assert_eq!(counts, [0, 1, 2, 0, 1, 2]);
+        // The playback started after the unscrobble (baseline 0) and Plex
+        // counted the 97 % stop itself: nothing more.
+        let baseline = Some(counts[3]);
+        assert_eq!(decide(Want::Ended { baseline }, counts[4]), None);
+        // Had it not (still 0), End scrobbles once, to 1.
+        assert_eq!(
+            decide(Want::Ended { baseline }, counts[3]),
+            Some(Mark::Scrobble)
+        );
+        // The partial stop leaves a resume point and no count: unwatching
+        // it sends nothing, so the position stays.
+        let partial = captured("t4d-04-partial-Bs");
+        assert!(partial.view_offset.is_some_and(|o| o > 0));
+        assert_eq!(decide(Want::Watched(false), view_count(&partial)), None);
+    }
+
     /// `tests/sharing/protocol-cases.json` `item_watch`, which web, Swift
-    /// and Kotlin read too: B's resume point from the synthetic Plex view
-    /// state is exactly the `plex-own-resume` row, and without a time and a
-    /// duration the `plex-own-resume-no-time` row; every row's next beat
-    /// follows its sequence.
+    /// and Kotlin read too: B's resume point from its captured Plex view
+    /// state after a partial stop (`t4d-04-partial-Bs`) is exactly the
+    /// `plex-own-resume` row, and without a time and a duration the
+    /// `plex-own-resume-no-time` row; every row's next beat follows its
+    /// sequence.
     #[test]
     fn sharing_protocol_fixture_item_watch_is_what_b_answers_from_a_plex_resume_point() {
         let fixture = crate::sharing_protocol_fixture::fixture();
         let rows =
             crate::sharing_protocol_fixture::rows(&fixture["item_watch"]["rows"], "item_watch");
-        let path = format!(
-            "{}/../plurx-plex/tests/fixtures/pms/t4d-metadata-movie-1-viewed-synthetic.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture")).expect("json");
-        let viewed: plurx_plex::pms::Metadata =
-            serde_json::from_value(body["MediaContainer"]["Metadata"][0].clone())
-                .expect("metadata");
+        let viewed = captured("t4d-04-partial-Bs");
         let answered = |viewed: &plurx_plex::pms::Metadata| {
             serde_json::to_value(watch_of(viewed).expect("a position")).expect("watch")
         };

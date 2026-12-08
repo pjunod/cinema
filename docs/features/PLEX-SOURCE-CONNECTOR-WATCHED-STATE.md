@@ -1,0 +1,41 @@
+# Plex source connector: Plex's watched state under the viewer's own account (T4d)
+
+**Status:** design as built. T4d was reviewed with the T4 design and by Fable on 2026-12-07; the double-count rule below is Fable's T6 design consult (2026-12-08, section A) on the T6 captures. Implementation is in progress on the effort branch.
+
+This document continues [PLEX-SOURCE-CONNECTOR-PLAYBACK.md](PLEX-SOURCE-CONNECTOR-PLAYBACK.md), whose §9 it replaces. The captures it rests on are F8 and F20 to F24 in [PLEX-SOURCE-CONNECTOR-FINDINGS.md](PLEX-SOURCE-CONNECTOR-FINDINGS.md).
+
+Reviewed with the T4 design (§4.2, §4.3, Q6, Q7; amendment 10 wins over §4.2's beat-time scrobble) and Fable's T4d review. Cinema's `sharing_watch` stays the only history Continue Watching and watched badges read (playback §6, plan §8). **Own** is the viewer's own Plex account: Viewer (their link's token) or Importer (they imported the server). Under Admin nothing below is sent or read: that account hears only the timelines, and Plex auto-scrobbles it near the end (F8).
+
+## The rule: Plex's own view count decides
+
+Plex counts a view on its own near the end of a title (F23 captured it after one stopped timeline at 97 %), and every explicit `/:/scrobble` counts another (F22). The exact threshold (taken as 90 %), whether a `playing` timeline counts too, and whether it counts once per Plex session are not yet measured; the tests' fake PMS assumes them. The rule below does not depend on them: it reads the count Plex actually holds. An End that scrobbled after Plex had counted made the count 2 for one viewing. So Cinema never marks blindly: before any scrobble or unscrobble it reads the playing account's own `viewCount` of the item (absent = 0, F20) and sends only what Plex does not already say. One pure function decides, `scrobble::decide`, tested as a table:
+
+| Asked | Plex's count now | Sent |
+|---|---|---|
+| End, baseline known | above the baseline (Plex counted it) | nothing |
+| End, baseline known | equal to the baseline | scrobble |
+| End, baseline known | below it (cleared during the playback) | scrobble only at 0 |
+| End, baseline unknown | 0 / 1 or more | scrobble / nothing |
+| Watched route, watched | 0 / 1 or more | scrobble / nothing |
+| Watched route, unwatched | 1 or more / 0 | unscrobble / nothing |
+
+Owner decisions (recorded as asks): an unknown baseline with a count of 1 or more sends nothing, so a rewatch can go uncounted (an undercount is accepted, a double count is not); unwatching when Plex holds only a resume point (count 0) sends nothing, so Plex keeps that account's position. `lastViewedAt` cannot tell the cases apart: a partial stopped timeline sets it too (F20).
+
+## Scrobble at End
+
+- **Baseline.** At Start, the account's own count is taken from a read the Start makes anyway, with no new request: a Viewer's from the item proof (`account::prove`, `item_visible`), an Importer's from the part read (`playable_part`, the import's token). It lives beside the session's watched flag. A successor starts with none and takes its predecessor's at the commit, with the watched flag, so the baseline is the playback's first Start.
+- **When.** A session keeps whether its last applied (or replayed) beat said watched; a commit moves that to the successor and stops the predecessor taking more, so a playback marks at most once, at its last End, even if the successor never beat. At End, after `stop`, the stopped timeline and the row's settlement, an Own session goes on only if its last beat was watched, Cinema's watch still says watched (one store read), Plex settled `stopped` or `absent`, and the viewer drove the End (`deleted` or `superseded`): never on idle expiry, a revocation (unlink, deleted user, refused token) or a withdrawn successor. A direct play never marks until the direct gate lifts (consult C).
+- **Then.** One read of the item with the playing token (`scrobble::reconcile`), the decision above, and at most one `GET /:/scrobble?key={ratingKey}&identifier=com.plexapp.plugins.library` (any 2xx, body unread). The read and the mark share one 5 s bound (`MARK_TIMEOUT`). A failed read sends nothing. It covers Cinema thresholds below Plex's own and a rewatch below Plex's threshold (1 → 2), and never counts again what Plex counted, a seek back after 90 % included. Playback never unscrobbles. A failure is logged and counted; the settlement is what it was. A session the sweep ends (its node gone) never marks: the watched flag and baseline lived in that node's memory.
+
+## The watched route
+
+After `viewer_watched` commits for a Plex import, one background task per (user, import, item) on the node waits 0.5 s, reads Cinema's watch then, chooses the account (playback §7) and, under Own, reads Plex's own count and sends what the table says. A request while it runs makes it read both again when done. There is no memory of what it sent: Plex's state is read every pass, so quick toggles end in Cinema's final state with no repeat and no mark Plex already holds. At most 256 pending per node (past that: skipped, counted with the requested mark), at most 4 sending, 15 s per pass; a drop guard frees the key if the task panics or is aborted. Every outcome is counted (store read, server unreachable, plex.tv down, a refusal, a failed count read, the 15 s bound, `already`); a non-Plex import, Admin and a viewer with no link are not. Single-flight is per node: toggles on two nodes can reach Plex out of order, and each pass sends only what Plex does not already say. The answer never waits for it. **Unwatching under Own clears that account's Plex `viewCount`, `viewOffset` and `lastViewedAt` (F22) only when the count is 1 or more**; a resume point alone stays. A 401 under a viewer's token evicts it, as on a Start.
+
+## Resume fallback
+
+`GET /shared/imports/{import}/items/{item}` of a Plex movie or episode with no Cinema history, under Own, reads the item with the playing token and answers `viewOffset > 0` as `watch: {position_ms: viewOffset, duration_ms, watched: false, sequence: 0, updated_at_ms: lastViewedAt × 1000}` (0 when absent). Best effort: 2 s in all, one charge to the server's viewer budget (spent: no fallback); any failure (budget, timeout, 404, plex.tv refusing or down) is no watch and a 200, never a 409. A plex.tv 401 there is kept for quiet asks but never sets the link's `last_error` (`server_access_quietly`); the next Start or browse reads plex.tv again and records it. A plex.tv lookup that times out is skipped for that user for `UNREACHABLE_TTL` (8 s), in the fallback only. Nothing is written. Clients accept `sequence: 0` (web `core/shared-decision.js` `integer`, Apple `SharedLibraryModels.swift`, Android `SharedLibraryModels.kt`; fixture group `item_watch`, built from the captured partial stop `t4d-04-partial-Bs`, with and without a time) and number their first beat 1, which creates Cinema's history, which then wins. The count reads above are not charged to the viewer budget: one per viewer-driven End (bounded by the sessions themselves) and one per watched-route pass (bounded by the 4 sending). End's read is not serialised with the watched route's single-flight: an End and a watched toggle of the same item that both read count 0 inside the 0.5 s settle can both scrobble. The window is narrow and the earlier code always double counted; closing it is a follow-up.
+
+## Metrics and fixtures
+
+- **Metrics.** `plurx_plex_source_watch_marks_total{trigger,mark,outcome}`: `ok`, `already` (Plex's own count already said it; nothing sent), `refused` (401, 403, or 404 on the item or the mark, F24), `failed`, `skipped`; `pms_metadata`, `pms_scrobble` and `pms_unscrobble` in `requests_total`.
+- **Fixtures.** Shared viewer B's scrubbed T6 captures in `crates/plurx-plex/tests/fixtures/pms`: the view state after a partial stop, a scrobble, a second scrobble, an unscrobble, Plex's own count at 97 % and a scrobble after it (`t4d-04/06/08/10/12/14-*-Bs.json`); the timeline answers at 30 %, at 97 % and at 5 s (`t4d-03-*`, `t4d-11-*`); the scrobble 404 (`t4d-15-scrobble-missing-Bs.txt`). The flow tests' fake server keeps each account's count as these show: a timeline at 90 % or more counts once per Plex session, a scrobble counts one more, an unscrobble clears it; every test asserts the count Plex ends with.

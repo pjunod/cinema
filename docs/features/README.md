@@ -29,6 +29,8 @@ a document to this folder.
 | [PLEX-SOURCE-CONNECTOR-API.md](PLEX-SOURCE-CONNECTOR-API.md) | HTTP routes of the Plex source connector: linking a user's own Plex account, listing and importing Plex servers. | open |
 | [PLEX-SOURCE-CONNECTOR-PLAYBACK.md](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) | Plex playback implementation design (T3b): session store, decision, address rule, HLS relay, control, End. | open |
 | [PLEX-SOURCE-CONNECTOR-SHARED-SERVERS.md](PLEX-SOURCE-CONNECTOR-SHARED-SERVERS.md) | Shared Plex servers for linked viewers (T4c): one account rule for browse and play, the link marker, viewer-token budget and caches. | open |
+| [PLEX-SOURCE-CONNECTOR-WATCHED-STATE.md](PLEX-SOURCE-CONNECTOR-WATCHED-STATE.md) | Plex's watched state under the viewer's own account (T4d): scrobble at End and the watched route decided by Plex's own view count, so no view is counted twice, and the resume fallback. | open |
+| [PLEX-SOURCE-CONNECTOR-FINDINGS.md](PLEX-SOURCE-CONNECTOR-FINDINGS.md) | Measured Plex Media Server behaviour the connector rests on: T0 findings F1-F15 and T6's watched-state captures F20-F24. | open |
 | [PLEX-SOURCE-CONNECTOR-OPERATIONS.md](PLEX-SOURCE-CONNECTOR-OPERATIONS.md) | Running the Plex source connector: egress, linking and importing, trusted proxies, budgets and timeouts, metrics, and a troubleshooting table keyed by every code and log reason. | open |
 | [PLEX-SOURCE-CONNECTOR-REVIEW.md](PLEX-SOURCE-CONNECTOR-REVIEW.md) | Fable's reviews of the Plex source connector plan and the disposition of every finding. | open |
 | [SHARED-LIBRARIES-DESIGN.md](SHARED-LIBRARIES-DESIGN.md) | Why Cinema shares selected libraries over private Tailscale; scope and deferred Plex/Watch Together work. | open |

@@ -723,20 +723,30 @@ pub(super) async fn launch(
     }
     // The account it plays as (T4b): chosen here, after the claim, so an
     // exact retry above replayed without asking plex.tv. A successor keeps
-    // its predecessor's account (D3), and never asks.
-    let account = match &kind {
+    // its predecessor's account (D3), and never asks. The account's own
+    // Plex view count now is the baseline End decides by (T6 consult A),
+    // from a read the Start makes anyway: the Viewer's proof, the
+    // Importer's part. A successor takes its predecessor's at the commit.
+    let (account, baseline) = match &kind {
         Kind::Fresh => {
             match super::account::confirm(state, &reader, user_id, viewer_admin, &part.rating_key)
                 .await
             {
-                Ok(account) => account,
+                Ok((account, viewer_count)) => {
+                    let baseline = match account.source {
+                        TokenSource::Viewer => viewer_count,
+                        TokenSource::Importer => Some(part.view_count),
+                        TokenSource::Admin => None,
+                    };
+                    (account, baseline)
+                }
                 Err(error) => {
                     fail_claim().await;
                     return Err(error);
                 }
             }
         }
-        Kind::Successor { predecessor, .. } => predecessor.account.clone(),
+        Kind::Successor { predecessor, .. } => (predecessor.account.clone(), None),
     };
     // Choosing the account may have waited on plex.tv (up to its timeout,
     // longer behind another request's fetch for the same user), whatever
@@ -873,6 +883,7 @@ pub(super) async fn launch(
             open_bodies: 0,
             prepared,
             watched: false,
+            baseline,
             handed_over: false,
             bytes_moved_at: None,
             recorded_end: None,
@@ -996,6 +1007,11 @@ struct Live {
     /// viewer's own account (T4d, amendment 10). A commit moves it to the
     /// successor, so the playback's last End is the one that scrobbles.
     watched: bool,
+    /// The playing account's own Plex view count when the playback started
+    /// (absent = 0; `None` unknown): End scrobbles only if Plex has not
+    /// counted the view itself since (T6 consult A). A commit copies it to
+    /// the successor with the watched state.
+    baseline: Option<i64>,
     /// Set at the commit of a successor: this session's watched state is
     /// the successor's now, and a late beat here no longer sets it.
     handed_over: bool,
@@ -1982,13 +1998,18 @@ impl PlexSession {
     /// The playback's scrobble (T4d, amendment 10): only under the
     /// viewer's own account, only when the last applied beat was watched
     /// (a committed successor holds its predecessor's) and Cinema's watch
-    /// still says so (the watched route may have cleared it since). Plex
-    /// then counts a view even below its own threshold; playback never
-    /// unscrobbles. Bounded and best effort: a failure is logged and
-    /// counted.
+    /// still says so (the watched route may have cleared it since). Then
+    /// one read of the account's own view count decides against the
+    /// Start's baseline (T6 consult A, [`super::scrobble::decide`]): a view
+    /// Plex counted itself, past its own 90 %, is not counted again, and a
+    /// Cinema threshold below Plex's is. Playback never unscrobbles.
+    /// Bounded and best effort: a failure is logged and counted.
     async fn scrobble_if_watched(&self, state: &AppState) {
-        if !super::scrobble::own(&self.account) || !self.live.lock().expect("plex session").watched
-        {
+        let (watched, baseline) = {
+            let live = self.live.lock().expect("plex session");
+            (live.watched, live.baseline)
+        };
+        if !super::scrobble::own(&self.account) || !watched {
             return;
         }
         let reference = &self.intent.recipe.reference;
@@ -2015,12 +2036,11 @@ impl PlexSession {
                 return;
             }
         }
-        if let Err(error) = super::scrobble::send(
+        if let Err(error) = super::scrobble::reconcile(
             &self.client,
             &self.token,
             &self.rating_key,
-            super::scrobble::Mark::Scrobble,
-            super::metrics::MarkTrigger::Playback,
+            super::scrobble::Want::Ended { baseline },
         )
         .await
         {
@@ -2443,6 +2463,7 @@ mod tests {
             video_profile: Some("main 10".into()),
             sdr: true,
             default_audio: Some((1, "eac3".into())),
+            view_count: 0,
         }
     }
 
