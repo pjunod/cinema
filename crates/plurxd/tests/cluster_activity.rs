@@ -951,18 +951,36 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // The test needs direct and HLS copy deliveries at the same time. Prepare
     // the index on the serving voter so rolling copy cannot consume the CPU
     // capacity used by the real-daemon fixture for serving the two deliveries.
-    let analysis = client
-        .post(format!("{b_base}/api/v1/files/{file_id}/analysis"))
-        .bearer_auth(&token)
-        .json(&json!({"force": true, "components": ["fragment_index"]}))
-        .send()
-        .await
-        .expect("request node B index preparation");
-    assert_eq!(analysis.status(), StatusCode::ACCEPTED);
-    let analysis = analysis
-        .json::<Value>()
-        .await
-        .expect("analysis request JSON");
+    let analysis_start_deadline = Instant::now() + Duration::from_secs(30);
+    let analysis = loop {
+        node_b.assert_running("requesting node B index preparation");
+        let response = client
+            .post(format!("{b_base}/api/v1/files/{file_id}/analysis"))
+            .bearer_auth(&token)
+            .json(&json!({"force": true, "components": ["fragment_index"]}))
+            .send()
+            .await
+            .expect("request node B index preparation");
+        let status = response.status();
+        let body = response.text().await.expect("analysis response body");
+        if status == StatusCode::ACCEPTED {
+            break serde_json::from_str::<Value>(&body).expect("analysis request JSON");
+        }
+        let detail = serde_json::from_str::<Value>(&body).unwrap_or_default();
+        // These serving-gate refusals happen before the analysis request is
+        // recorded. The replica can have a file row before it can write.
+        let waiting_for_voter = status == StatusCode::SERVICE_UNAVAILABLE
+            && matches!(
+                detail["code"].as_str(),
+                Some("learner_route_ineligible" | "node_removal_fenced")
+            );
+        assert!(
+            waiting_for_voter && Instant::now() < analysis_start_deadline,
+            "node B did not accept index preparation: {status}: {body}\n{}",
+            node_b.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let request_id = analysis["request_id"]
         .as_str()
         .expect("analysis request ID");
