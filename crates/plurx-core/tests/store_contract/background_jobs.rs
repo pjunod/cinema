@@ -1240,20 +1240,29 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             .is_empty(), "{backend}: a live later request is the retry");
 
         // A drain declines new work and admits a continuation.
-        store.put_setting(&job_drain_key(Some("prep")), "true").await.expect("drain");
-        let declined = store
-            .enqueue_job(preparation_request(&file, &uuid::Uuid::new_v4().to_string(), 3000))
-            .await
-            .expect("new work");
+        let scan = |generation: &str| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::LibraryScan { library_id: 1, generation: generation.into() },
+            dedupe_key: format!("activity-drain:{generation}"),
+            priority: 0,
+            not_before_ms: 3000,
+            now_ms: 3000,
+            request: JobRequest {
+                scope: "activity-contract".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "library:1".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        store.put_setting(&job_drain_key(Some("library")), "true").await.expect("drain");
+        let declined = store.enqueue_job(scan("new")).await.expect("new work");
         assert!(matches!(declined, EnqueueOutcome::GroupDraining), "{backend}: {declined:?}");
-        let continued = store
-            .enqueue_continuation(preparation_request(&file, &uuid::Uuid::new_v4().to_string(), 3000), &job_id)
-            .await
-            .expect("continuation");
-        assert!(
-            matches!(continued, EnqueueOutcome::Accepted { .. } | EnqueueOutcome::Existing { .. }),
-            "{backend}: {continued:?}"
-        );
+        let continued = store.enqueue_continuation(scan("continued"), &job_id).await.expect("continuation");
+        assert!(matches!(continued, EnqueueOutcome::Accepted { .. }), "{backend}: {continued:?}");
     }).await;
 }
 
