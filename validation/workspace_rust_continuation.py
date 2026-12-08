@@ -1,6 +1,7 @@
 """Authenticate a partial Cargo run, leaving the current Rust CI job required."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -426,11 +427,34 @@ EXPLICIT_CLUSTER_DOCTEST_STEP = (
 )
 
 
+def without_full_rust_fixture_storage(raw):
+    # These steps belong to the full-suite fallback. The selected Rust
+    # continuation and its preflight run the same commands as before.
+    start = b'      - name: Prepare durable storage for Rust fixtures\n'
+    if start not in raw:
+        return raw
+    end = b'      - name: Run the non-coverage Rust qualification checks\n'
+    check = job_body(raw, 'check', 'cluster_store_legacy')
+    _, opening, remainder = check.partition(start)
+    steps, closing, _ = remainder.partition(end)
+    added = opening + steps
+    receipts.require(opening and closing and raw.count(start) == 1
+                     and hashlib.sha256(added).hexdigest()
+                     == '5e3c23133454c3eb7f3c4c9b1c9daf8b20f16ae893997c2f753472fa4518873d',
+                     'Unreviewed ordinary source-gate continuation workflow fixture storage')
+    original = (
+        b'      - name: Run format, Clippy, unit, and SQLite contracts\n'
+        b"        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == ''"
+        b" && needs.scope.outputs.measure_coverage != 'true' }}\n"
+        b'        run: make ci-rust-gate\n'
+    )
+    return raw.replace(added, original, 1)
+
+
 def continuation_preflight_recipe(raw):
-    raw = mirror_guard.historical_recipe(raw)
+    raw = without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
-    import hashlib
     from validation import source_gate_repair as continuation
     workflow_digest = hashlib.sha256(raw).hexdigest()
     if workflow_digest not in COVERAGE_WORKFLOW_BASES and raw.count(EXPLICIT_CLUSTER_DOCTEST_STEP) == 1:
@@ -488,7 +512,6 @@ def selected_preflight_projection(raw):
 
 def source_gate_workflow_compatible(before, after):
     try:
-        import hashlib
         from validation import source_gate_repair as continuation
         before = mirror_guard.historical_recipe(before)
         after = mirror_guard.historical_recipe(after)

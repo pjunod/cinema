@@ -252,6 +252,17 @@ test deliberately_skipped ... ignored
                 ):
                     proof.continuation_preflight_recipe(variant)
 
+    def test_full_rust_fixture_storage_preserves_only_the_reviewed_fallback(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        projected = proof.without_full_rust_fixture_storage(current)
+        self.assertNotIn(b'Prepare durable storage for Rust fixtures', projected)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(projected))
+        changed = current.replace(b'TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}',
+                                  b'TMPDIR: /tmp', 1)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_web_budget_projection_preserves_reviewed_preflight(self):
         previous = proof.retention.git_bytes(
             '07ec6898e42ce829c513b05e618b38e9cdff58fd', '.forgejo/workflows/ci.yml',
