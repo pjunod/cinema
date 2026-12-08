@@ -1313,6 +1313,46 @@ async fn two_unidentified_forces_do_not_both_win() {
     );
 }
 
+/// The in-flight half is all of it. A blank force that finished is not a
+/// second click; it is the rebuild the operator already got, and the next
+/// one must be admitted. Holding `ready` here refused every later Force
+/// rebuild of the file with `analysis_generation_conflict`, because the
+/// fresh generation of a force can neither join the finished row nor pass it.
+#[tokio::test]
+async fn a_finished_unidentified_force_leaves_room_for_the_next() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("first-force", true, 10))
+        .await
+        .expect("the first force is admitted");
+    let claimed = store
+        .claim_analysis_request("node-a", 11, 1_011)
+        .await
+        .expect("claim")
+        .expect("the queued force");
+    assert_eq!(claimed.request_id, "first-force");
+    assert!(store
+        .complete_analysis_request(&claimed, "first-result", 12)
+        .await
+        .expect("settle the first force"));
+
+    let second = store
+        .enqueue_analysis_request(&request("second-force", true, 20))
+        .await
+        .expect("a rebuild after the first finished is admitted");
+    assert_eq!(second.request_id, "second-force");
+    assert_eq!(second.state, "queued");
+    let states = store
+        .analysis_requests(10)
+        .await
+        .expect("requests")
+        .into_iter()
+        .map(|request| (request.request_id.clone(), request.state.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(states["first-force"], "ready", "history stays as it was");
+}
+
 #[tokio::test]
 async fn a_terminal_generation_blocks_its_own_reuse_and_only_its_own() {
     // The fleet shape this pins: 1,939 rows sat `attempt_limit` after a

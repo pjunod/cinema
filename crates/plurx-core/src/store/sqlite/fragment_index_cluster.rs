@@ -674,8 +674,13 @@ impl ClusterFragmentIndexStore for SqliteStore {
                          -- ordinary blank request -- but not another blank
                          -- force, or two clicks would each buy a whole-file
                          -- index build and neither would cancel the other.
-                         AND (?7 <> '' OR legacy.force_rebuild = 1)
-                         AND legacy.state IN ('queued','running','submitted','ready')))
+                         -- A blank force that already finished is history:
+                         -- the next click is a rebuild of its own, as the
+                         -- in-flight refusal tells the operator to ask for.
+                         AND ((?7 <> ''
+                               AND legacy.state IN ('queued','running','submitted','ready'))
+                           OR (legacy.force_rebuild = 1
+                               AND legacy.state IN ('queued','running','submitted')))))
                     AND (?11 = 1 OR (
                       NOT EXISTS (SELECT 1 FROM analysis_requests
                         WHERE file_id = ?2 AND source_size = ?3 AND source_mtime = ?4
