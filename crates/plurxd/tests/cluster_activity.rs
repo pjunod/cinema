@@ -555,26 +555,48 @@ async fn wait_for_remote_file(
     }
 }
 
-async fn wait_for_fragment_index(first: &mut Daemon, second: &mut Daemon) {
+fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+    history["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["file_id"] == file_id
+                && row["component"] == "fragment_index"
+                && row["state"] == "ready"
+        })
+    })
+}
+
+async fn wait_for_fragment_index(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    file_id: i64,
+) {
     let deadline = Instant::now() + Duration::from_secs(60);
+    let file_id = file_id.to_string();
     loop {
-        first.assert_running("waiting for the fragment index on the first voter");
-        second.assert_running("waiting for the fragment index on the second voter");
-        let first_diagnostics = first.diagnostics();
-        let second_diagnostics = second.diagnostics();
-        let pass_finished = |diagnostics: &str| {
-            diagnostics.lines().any(|line| {
-                let line = strip_ansi_csi(line);
-                line.contains("fragment indexing pass finished") && line.contains("built=1")
-            })
+        daemon.assert_running("waiting for the durable fragment index");
+        let response = client
+            .get(format!("{base}/api/v1/analysis/jobs"))
+            .bearer_auth(token)
+            .query(&[("q", file_id.as_str()), ("state", "published")])
+            .send()
+            .await;
+        let last = match response {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(history) if analysis_history_has_ready_index(&history, &file_id) => return,
+                    Ok(history) => history["rows"].to_string(),
+                    Err(error) => error.to_string(),
+                }
+            }
+            Ok(response) => response.status().to_string(),
+            Err(error) => error.to_string(),
         };
-        if pass_finished(&first_diagnostics) || pass_finished(&second_diagnostics) {
-            return;
-        }
         assert!(
             Instant::now() < deadline,
-            "fragment index was not built:\nfirst voter:\n{first_diagnostics}\n\
-             second voter:\n{second_diagnostics}"
+            "fragment index for file {file_id} was not published: {last}\n{}",
+            daemon.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -650,10 +672,15 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 #[test]
-fn fragment_index_completion_match_ignores_forced_terminal_color() {
-    let line = "fragment indexing pass finished \x1b[3mattempted\x1b[0m\x1b[2m=\x1b[0m1 \
-                \x1b[3mbuilt\x1b[0m\x1b[2m=\x1b[0m1";
-    assert!(strip_ansi_csi(line).contains("built=1"));
+fn fragment_index_readiness_requires_the_exact_published_file() {
+    let mut history = json!({"rows": [
+        {"file_id":"11", "component":"fragment_index", "state":"ready"},
+        {"file_id":"1", "component":"skip_markers", "state":"ready"},
+        {"file_id":"1", "component":"fragment_index", "state":"running"},
+    ]});
+    assert!(!analysis_history_has_ready_index(&history, "1"));
+    history["rows"][2]["state"] = json!("ready");
+    assert!(analysis_history_has_ready_index(&history, "1"));
 }
 
 fn write_av_fixture(path: &Path) {
@@ -914,14 +941,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     // Roster membership means the join was accepted; it does not mean the new
     // voter has already applied the schema and file rows needed by its
-    // node-local VOD indexer. Make that prerequisite observable before waiting
-    // on the indexer's completed-work signal.
+    // VOD indexer. Observe the replicated file before polling the durable
+    // analysis history.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
     // VOD deliberately refuses to start until this prerequisite is durable.
-    // The indexing lease is cluster-wide, so either voter may complete it;
-    // waiting on node B alone makes scheduler timing decide the test verdict.
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    // The indexing lease is cluster-wide, so the journal can show either
+    // voter's publication to node B.
+    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, file_id).await;
 
     // The joined voter has proved its replicated file row and index, but its
     // short-lived serving fence may still be refreshing after quorum startup.
@@ -2859,7 +2886,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
     )
     .await;
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, indexed_file).await;
 
     // The index-miss shape needs a title with no index when it is created.
     // Activity's pause of the analysis group is the one stop: with it stored,
