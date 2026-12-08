@@ -145,6 +145,34 @@ pub(super) async fn this_boot_binding(
     }))
 }
 
+/// Whether this boot bound the operation's current epoch to its own
+/// node-local proof keyed by `key`, ready or not. A retried preparation
+/// clears readiness but keeps the binding it is about to replace.
+async fn this_boot_bound(
+    state: &AppState,
+    asset_id: &str,
+    operation_id: &str,
+    epoch: i64,
+    key: &str,
+) -> Result<bool, StoreError> {
+    Ok(read(
+        state,
+        TranslationQuery::SourceBinding {
+            asset_id: asset_id.into(),
+            node_id: state.node_id.clone(),
+        },
+    )
+    .await?
+    .iter()
+    .any(|b| {
+        b["operation_id"] == operation_id
+            && number(&b["operation_epoch"]) == Some(epoch)
+            && b["boot_id"] == state.subtitle_models.boot_id.as_str()
+            && b["source_sha256"] == key
+            && b["source_proof_kind"] == "local"
+    }))
+}
+
 async fn bound_this_boot(
     state: &AppState,
     asset_id: &str,
@@ -445,7 +473,12 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
         {
             Some((asset, held)) => this_boot_binding(state, asset, &operation_id, epoch)
                 .await?
-                .filter(|(key, proof)| held.vouches(*proof, key))
+                .filter(|(key, proof)| {
+                    state
+                        .subtitle_models
+                        .translation
+                        .vouches(&held, *proof, key)
+                })
                 .map(|(key, proof)| (asset, key, proof)),
             None => None,
         };
@@ -625,13 +658,11 @@ pub(super) async fn prepare_source(
     // is the store's to replace when this preparation binds.
     let replaced_here = match (kind, key, asset) {
         (Some(SourceProofKind::Local), Some(key), Some(asset))
-            if !promoted && !held.vouches(SourceProofKind::Local, key) =>
+            if !promoted && !translation.vouches(&held, SourceProofKind::Local, key) =>
         {
             let epoch = number(&op["operation_epoch"])
                 .ok_or_else(|| StoreError::Task("translation epoch".into()))?;
-            this_boot_binding(state, asset, operation_id, epoch)
-                .await?
-                .is_some()
+            this_boot_bound(state, asset, operation_id, epoch, key).await?
         }
         _ => false,
     };
@@ -708,7 +739,7 @@ async fn enqueue_promotion(
     Ok(())
 }
 
-async fn execute(
+pub(super) async fn execute(
     state: &AppState,
     source: &JobPayload,
     fence: &JobFence,
@@ -866,7 +897,9 @@ async fn execute(
                 .await?;
             if bound {
                 match proof {
-                    PrepareProof::Promoted { key } => held.adopt(&key),
+                    PrepareProof::Promoted { key } => {
+                        state.subtitle_models.translation.adopt(&held, &key)
+                    }
                     PrepareProof::Local => {
                         enqueue_promotion(state, &file, operation_id, &key, &held).await?
                     }
@@ -876,7 +909,11 @@ async fn execute(
             Ok(bound)
         }
         JobPayload::SubtitleTranslationRange { recipe, .. } => {
-            if !held.vouches(recipe.source_proof, &recipe.source_sha256) {
+            if !state.subtitle_models.translation.vouches(
+                &held,
+                recipe.source_proof,
+                &recipe.source_sha256,
+            ) {
                 return Err(StoreError::Task("source_changed".into()));
             }
             if !bound_this_boot(
@@ -959,9 +996,14 @@ pub(crate) async fn worker_pass(
         .load(std::sync::atomic::Ordering::Relaxed);
     // The first pass of each boot runs this, so provisional assets an
     // earlier boot of this node attested retire before any new binding.
+    // Each step runs on its own: a failed one is retried next pass and
+    // never holds back the others.
     if now.saturating_sub(previous) >= 60000 {
-        state.store.maintain_translation_cache(now).await?;
-        state
+        let maintained = state.store.maintain_translation_cache(now).await;
+        if let Err(error) = &maintained {
+            tracing::warn!(%error, "translation cache maintenance deferred");
+        }
+        let discarded = state
             .store
             .discard_provisional_translation_sources(
                 plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
@@ -971,17 +1013,23 @@ pub(crate) async fn worker_pass(
                     now_ms: now,
                 },
             )
-            .await?;
-        state
-            .subtitle_models
-            .translation
-            .maintenance_at
-            .store(now, std::sync::atomic::Ordering::Relaxed);
+            .await;
+        if let Err(error) = &discarded {
+            tracing::warn!(%error, "earlier-boot provisional translation sources not yet retired");
+        }
+        if maintained.is_ok() && discarded.is_ok() {
+            state
+                .subtitle_models
+                .translation
+                .maintenance_at
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let demanded = schedule(state).await?;
+    let scheduled = schedule(state).await;
     if let Err(error) = super::promotion::pass(state).await {
-        tracing::debug!(%error, "provisional translation source promotion deferred");
+        tracing::warn!(%error, "provisional translation source promotion deferred");
     }
+    let demanded = scheduled?;
     let authority = state.jobs.execution_authority();
     let after = state
         .subtitle_models

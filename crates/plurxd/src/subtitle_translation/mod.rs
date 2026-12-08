@@ -27,10 +27,21 @@ use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, RwLock};
 
+struct Adopted {
+    revision: plurx_core::store::subtitle_translation::SourceRevision,
+    identity: plurx_core::fs_secure::FileIdentity,
+    key: String,
+}
+
 pub(crate) struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
     paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
     promotions: std::sync::Mutex<promotion::Promotions>,
+    /// Promoted provisional assets an earlier boot attested that this boot
+    /// joined with its own complete digest: the held revision and identity,
+    /// and the asset's revision key. Kept per file, so a re-held source of
+    /// the same object still vouches for them.
+    adopted: std::sync::Mutex<VecDeque<Adopted>>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub(crate) wake: Notify,
     operation_cursor: RwLock<Option<String>>,
@@ -48,6 +59,7 @@ impl Runtime {
             sources: RwLock::new(VecDeque::new()),
             paused: std::sync::Mutex::new(VecDeque::new()),
             promotions: std::sync::Mutex::new(promotion::Promotions::default()),
+            adopted: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
@@ -95,6 +107,47 @@ impl Runtime {
             .position(|entry| entry.revision().file_id == revision.file_id)?;
         let entry = entries.remove(index)?;
         (entry.revision() == revision).then_some(entry)
+    }
+    fn adopted(&self) -> std::sync::MutexGuard<'_, VecDeque<Adopted>> {
+        self.adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Record that `source` joined the promoted provisional asset keyed by
+    /// `key`: the store accepted its complete digest as that asset's
+    /// promoted digest.
+    pub(crate) fn adopt(&self, source: &runtime::VerifiedSource, key: &str) {
+        let mut adopted = self.adopted();
+        adopted.retain(|known| known.key != key);
+        adopted.push_back(Adopted {
+            revision: source.revision().clone(),
+            identity: source.identity(),
+            key: key.to_owned(),
+        });
+        while adopted.len() > 64 {
+            adopted.pop_front();
+        }
+    }
+    /// Whether the held `source` proves an asset keyed by `key` under
+    /// `proof`: on its own, or as the same held object that joined that
+    /// promoted provisional asset.
+    pub(crate) fn vouches(
+        &self,
+        source: &runtime::VerifiedSource,
+        proof: SourceProofKind,
+        key: &str,
+    ) -> bool {
+        source.vouches(proof, key)
+            || (proof == SourceProofKind::Local
+                && self.adopted().iter().any(|known| {
+                    known.key == key
+                        && known.revision == *source.revision()
+                        && known.identity == source.identity()
+                }))
+    }
+    #[cfg(test)]
+    pub(crate) async fn forget_sources(&self) {
+        self.sources.write().await.clear();
     }
     pub(crate) async fn remember(&self, source: Arc<runtime::VerifiedSource>) {
         let mut entries = self.sources.write().await;
@@ -539,8 +592,9 @@ pub(crate) async fn authorize_asset_source(
         SourceProofKind::Sha256 => Some(key),
         SourceProofKind::Local => hex_digest(&asset["content_sha256"]),
     };
-    if let Some(source) = state.subtitle_models.translation.cached(&file).await {
-        if source.vouches(proof, key)
+    let translation = &state.subtitle_models.translation;
+    if let Some(source) = translation.cached(&file).await {
+        if translation.vouches(&source, proof, key)
             || content.is_some_and(|content| source.content_sha256() == Some(content))
         {
             return Ok(());
@@ -550,6 +604,9 @@ pub(crate) async fn authorize_asset_source(
     // attested it. Nothing else can vouch for it, and a read attestation has
     // no digest to compare, so it never starts one.
     let Some(content) = content else {
+        if attested_here(state, asset_id, &file, key).await? {
+            return Ok(());
+        }
         return Err(ApiError::typed(
             axum::http::StatusCode::CONFLICT,
             "source_unverified",
@@ -562,6 +619,64 @@ pub(crate) async fn authorize_asset_source(
         .reads
         .authorize(state, &file, content)
         .await
+}
+
+/// Whether this node and boot bound the unpromoted provisional asset keyed
+/// by `key` and still hold that object: the held source fell out of the
+/// cache, so hold the catalogued source again and compare its local key. It
+/// reads no content.
+async fn attested_here(
+    state: &AppState,
+    asset_id: &str,
+    file: &MediaFile,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let boot = state.subtitle_models.boot_id.as_str();
+    let bound_here = state
+        .store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms: crate::state::clock_ms(),
+            query: TranslationQuery::SourceBinding {
+                asset_id: asset_id.into(),
+                node_id: state.node_id.clone(),
+            },
+        })
+        .await?
+        .iter()
+        .any(|binding| {
+            binding["boot_id"] == boot
+                && binding["source_sha256"] == key
+                && binding["source_proof_kind"] == "local"
+        });
+    if !bound_here {
+        return Ok(false);
+    }
+    let revision = plurx_core::store::subtitle_translation::SourceRevision {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+    };
+    let held = match runtime::hold_local_source(
+        state,
+        file,
+        &revision,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(held) => held,
+        Err(_) => return Ok(false),
+    };
+    if held.local_key() != key {
+        return Ok(false);
+    }
+    state
+        .subtitle_models
+        .translation
+        .remember(Arc::new(held))
+        .await;
+    Ok(true)
 }
 
 #[cfg(test)]

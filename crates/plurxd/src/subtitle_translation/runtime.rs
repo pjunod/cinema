@@ -485,9 +485,6 @@ pub(crate) struct VerifiedSource {
     revision: SourceRevision,
     local_key: String,
     content: std::sync::OnceLock<String>,
-    /// Revision keys of promoted provisional assets an earlier boot attested
-    /// that this source joined with its own complete digest.
-    adopted: std::sync::Mutex<Vec<String>>,
 }
 
 impl VerifiedSource {
@@ -507,33 +504,14 @@ impl VerifiedSource {
         let _ = self.content.set(sha256);
     }
 
-    /// Record that this source joined the promoted asset keyed by `key`: the
-    /// store accepted its complete digest as that asset's promoted digest.
-    pub(crate) fn adopt(&self, key: &str) {
-        let mut adopted = self
-            .adopted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !adopted.iter().any(|known| known == key) {
-            adopted.push(key.to_owned());
-        }
-    }
-
-    /// Whether this held source proves an asset keyed by `key` under `proof`.
-    /// A full-digest key needs the complete digest; a local key needs this
-    /// boot's own attestation, or a promoted key this source joined.
+    /// Whether this held source alone proves an asset keyed by `key` under
+    /// `proof`: a full-digest key needs the complete digest, a local key this
+    /// boot's own attestation. A promoted key this boot joined is the
+    /// runtime's record (`Runtime::vouches`), kept per file across re-holds.
     pub(crate) fn vouches(&self, proof: SourceProofKind, key: &str) -> bool {
         match proof {
             SourceProofKind::Sha256 => self.content_sha256() == Some(key),
-            SourceProofKind::Local => {
-                self.local_key == key
-                    || self
-                        .adopted
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .any(|known| known == key)
-            }
+            SourceProofKind::Local => self.local_key == key,
         }
     }
 
@@ -554,7 +532,6 @@ impl VerifiedSource {
             identity,
             revision,
             content: std::sync::OnceLock::new(),
-            adopted: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -581,6 +558,9 @@ impl VerifiedSource {
     }
 
     /// Whether the held object is still the catalogued revision at its path.
+    /// The path is reopened without expecting the held object's version, so
+    /// another object now at the path reads as `source_changed`, not as an
+    /// unavailable source that a later pass would retry forever.
     pub(crate) async fn recheck(
         &self,
         state: &AppState,
@@ -595,12 +575,14 @@ impl VerifiedSource {
         let current = tokio::select! {
             () = cancel.cancelled() => return Err(failure("worker_interrupted")),
             opened = tokio::time::timeout(Duration::from_secs(2),
-                open_source_playback_fence(file, Some(self.fence.object_version()))) => {
+                open_source_playback_fence(file, None)) => {
                 opened.map_err(|_| failure("worker_source_unavailable"))?
                     .map_err(|_| failure("worker_source_unavailable"))?
             }
         };
-        if plurx_core::media_io::identity(&current.handle).await.ok() != Some(self.identity) {
+        if current.object_version() != self.fence.object_version()
+            || plurx_core::media_io::identity(&current.handle).await.ok() != Some(self.identity)
+        {
             return Err(failure("source_changed"));
         }
         interrupted(cancel)
@@ -938,6 +920,21 @@ pub(crate) async fn attest_local_source(
     interrupted(cancel)?;
     check_revision(state, file, expected, cancel).await?;
     phase(fence, SubtitlePhase::CheckingSource, cancel).await?;
+    hold_local_source(state, file, expected, cancel).await
+}
+
+/// Hold the catalogued source and attest it for this node and boot, outside
+/// any job: the same held object, identity and revision checks as
+/// [`attest_local_source`], so the same object yields the same local key.
+pub(crate) async fn hold_local_source(
+    state: &AppState,
+    file: &MediaFile,
+    expected: &SourceRevision,
+    cancel: &CancellationToken,
+) -> Result<VerifiedSource, StoreError> {
+    expected.validate()?;
+    interrupted(cancel)?;
+    check_revision(state, file, expected, cancel).await?;
     let source = tokio::select! {
         () = cancel.cancelled() => return Err(failure("worker_interrupted")),
         opened = tokio::time::timeout(Duration::from_secs(2), open_source_playback_fence(file, None)) => {
@@ -1789,7 +1786,11 @@ pub(crate) async fn translate_range(
         recipe.validate()?;
         interrupted(&cancel)?;
         if recipe.source != source.revision
-            || !source.vouches(recipe.source_proof, &recipe.source_sha256)
+            || !state.subtitle_models.translation.vouches(
+                source,
+                recipe.source_proof,
+                &recipe.source_sha256,
+            )
             || !file
                 .audio_streams
                 .iter()

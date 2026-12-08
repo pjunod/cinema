@@ -6,36 +6,49 @@
 //! digest beside the asset's revision key. The asset keeps its identity, and
 //! a finished track becomes a durable stored track.
 //!
+//! The store is the authority on what still needs promotion: every pass reads
+//! this node and boot's unpromoted provisional bindings in one query
+//! ([`TranslationQuery::Promotable`]). The in-memory queue only carries the
+//! held source of each, so an entry dropped by cancellation, a same-boot
+//! retry or a cleared queue is refilled from the store by re-holding the
+//! catalogued source; a re-held object that is not the attested one retires
+//! its asset. Demanded assets are hashed first.
+//!
 //! The hash runs inside the existing source arbiter, exactly like a read
-//! attestation ([`super::read_attestation::custodied_hash`]). Playback
-//! pressure parks its prefix through the runtime's paused verifications and a
-//! later pass resumes it. It stops when its operation fails, stops, moves to
-//! a new epoch or loses this boot's binding, and on shutdown.
+//! attestation ([`super::read_attestation::custodied_hash`]), on its own
+//! reserved lease slot. Playback pressure, a foreground read attestation
+//! waiting for the node's hash lane, and cancellation park its prefix through
+//! the runtime's paused verifications, and a later pass resumes it. A paused
+//! or failed source moves to the back of the queue and backs off on its own,
+//! so it never holds the others off.
 use super::{
     manager,
     read_attestation::{self, HashScope, Hashed, Work},
-    runtime::{PausedVerification, SourceHash, VerifiedSource},
+    runtime::{self, PausedVerification, SourceHash, VerifiedSource},
     AppState, StoreError, TranslationQuery,
 };
 use plurx_core::{
     domain::MediaFile,
     store::{
-        subtitle_translation::SourceProofKind,
+        subtitle_translation::SourceRevision,
         subtitle_translation_publication::PromoteTranslationSource,
     },
 };
+use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
-/// The store admits at most 128 working assets; each has one promotion.
-const MAX_PROMOTIONS: usize = 128;
-/// A paused or failed hash waits this long before the next attempt, so a
-/// playing root does not churn source leases every worker pass.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Re-held sources per pass: each opens and stats the catalogued source.
+const REFILLS_PER_PASS: usize = 8;
+/// A hash yielded to playback or a reader resumes after this long.
+const PAUSE_RETRY: Duration = Duration::from_secs(2);
+/// The first retry after a failure; each further failure doubles it.
+const FAILURE_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETRY: Duration = Duration::from_secs(300);
 
 /// One provisional asset waiting for its source's complete digest.
 #[derive(Clone)]
@@ -49,16 +62,80 @@ pub(crate) struct Promotion {
     pub(crate) source: Arc<VerifiedSource>,
 }
 
+impl Promotion {
+    fn local_identity(&self) -> String {
+        super::artifacts::identity_key(self.source.identity())
+    }
+}
+
+struct Entry {
+    promotion: Promotion,
+    demanded: bool,
+}
+
 struct Running {
     source: Arc<VerifiedSource>,
     cancel: CancellationToken,
 }
 
+#[derive(Clone, Copy)]
+struct Backoff {
+    retry_at: Instant,
+    failures: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Promotions {
-    queue: VecDeque<Promotion>,
+    queue: VecDeque<Entry>,
     running: Option<Running>,
-    retry_at: Option<Instant>,
+    /// Per asset: when its next hash or re-hold may start.
+    backoff: HashMap<String, Backoff>,
+}
+
+impl Promotions {
+    fn ready(&self, asset_id: &str, now: Instant) -> bool {
+        self.backoff
+            .get(asset_id)
+            .is_none_or(|backoff| backoff.retry_at <= now)
+    }
+
+    /// Hold back every asset attested on `source` and move them to the back
+    /// of the queue. A failure doubles its wait; a pause waits briefly.
+    fn hold_back(&mut self, source: &Arc<VerifiedSource>, failed: bool) {
+        let now = Instant::now();
+        let mut back = VecDeque::new();
+        let mut rest = VecDeque::with_capacity(self.queue.len());
+        for entry in self.queue.drain(..) {
+            if Arc::ptr_eq(&entry.promotion.source, source) {
+                back.push_back(entry);
+            } else {
+                rest.push_back(entry);
+            }
+        }
+        for entry in &back {
+            let asset = entry.promotion.asset_id.clone();
+            let failures = self.backoff.get(&asset).map_or(0, |b| b.failures);
+            self.backoff.insert(asset, backoff(now, failures, failed));
+        }
+        rest.extend(back);
+        self.queue = rest;
+    }
+}
+
+fn backoff(now: Instant, failures: u32, failed: bool) -> Backoff {
+    if !failed {
+        return Backoff {
+            retry_at: now + PAUSE_RETRY,
+            failures,
+        };
+    }
+    let wait = FAILURE_RETRY
+        .saturating_mul(1_u32 << failures.min(6))
+        .min(MAX_RETRY);
+    Backoff {
+        retry_at: now + wait,
+        failures: failures.saturating_add(1),
+    }
 }
 
 impl super::Runtime {
@@ -69,105 +146,217 @@ impl super::Runtime {
     }
 }
 
-/// Queue the provisional asset a preparation just bound.
+/// Queue the provisional asset a preparation just bound. The next pass
+/// bounds the queue to the store's promotable set, which the store caps at
+/// its working assets, so nothing live is dropped here.
 pub(super) fn enqueue(state: &AppState, promotion: Promotion) {
     let translation = &state.subtitle_models.translation;
     {
         let mut promotions = translation.promotions();
         promotions
             .queue
-            .retain(|queued| queued.asset_id != promotion.asset_id);
-        promotions.queue.push_back(promotion);
-        while promotions.queue.len() > MAX_PROMOTIONS {
-            promotions.queue.pop_front();
-        }
+            .retain(|queued| queued.promotion.asset_id != promotion.asset_id);
+        promotions.queue.push_back(Entry {
+            promotion,
+            demanded: true,
+        });
     }
     translation.wake.notify_one();
 }
 
 fn forget(state: &AppState, asset_id: &str) {
-    state
-        .subtitle_models
-        .translation
-        .promotions()
+    let mut promotions = state.subtitle_models.translation.promotions();
+    promotions
         .queue
-        .retain(|queued| queued.asset_id != asset_id);
+        .retain(|queued| queued.promotion.asset_id != asset_id);
+    promotions.backoff.remove(asset_id);
 }
 
-/// Whether the asset still needs this promotion: its operation still names
-/// it in the same epoch, has not failed or stopped, and this boot still
-/// holds its local binding.
-async fn wanted(state: &AppState, promotion: &Promotion) -> Result<bool, StoreError> {
-    let Some(op) = super::manager::read(
+/// One row of [`TranslationQuery::Promotable`].
+struct Promotable {
+    asset_id: String,
+    operation_id: String,
+    operation_epoch: i64,
+    revision: SourceRevision,
+    revision_key: String,
+    local_identity: String,
+    demanded: bool,
+}
+
+impl Promotable {
+    fn parse(row: &Value) -> Option<Self> {
+        Some(Self {
+            asset_id: row["asset_id"].as_str()?.to_owned(),
+            operation_id: row["operation_id"].as_str()?.to_owned(),
+            operation_epoch: manager::number(&row["operation_epoch"])?,
+            revision: serde_json::from_value(row["source"].clone()).ok()?,
+            revision_key: row["source_sha256"].as_str()?.to_owned(),
+            local_identity: row["local_identity"].as_str()?.to_owned(),
+            demanded: row["demanded"].as_bool()?,
+        })
+    }
+
+    /// Whether `promotion` is exactly this binding: the same asset, epoch,
+    /// revision key and attested object.
+    fn names(&self, promotion: &Promotion) -> bool {
+        promotion.asset_id == self.asset_id
+            && promotion.operation_id == self.operation_id
+            && promotion.operation_epoch == self.operation_epoch
+            && promotion.revision_key == self.revision_key
+            && *promotion.source.revision() == self.revision
+            && promotion.local_identity() == self.local_identity
+    }
+}
+
+/// One promotion pass from the translation worker: align the queue with the
+/// store's promotable set (cancelling a hash nobody needs and refilling what
+/// the queue lost), promote assets whose source is hashed, and start the
+/// next hash when the node's hash lane is free.
+pub(super) async fn pass(state: &AppState) -> Result<(), StoreError> {
+    let rows: Vec<Promotable> = manager::read(
         state,
-        TranslationQuery::Operation {
-            operation_id: promotion.operation_id.clone(),
+        TranslationQuery::Promotable {
+            node_id: state.node_id.clone(),
+            boot_id: state.subtitle_models.boot_id.clone(),
         },
     )
     .await?
-    .pop() else {
-        return Ok(false);
+    .iter()
+    .filter_map(Promotable::parse)
+    .collect();
+    let now = Instant::now();
+    let missing: Vec<Promotable> = {
+        let mut promotions = state.subtitle_models.translation.promotions();
+        promotions
+            .queue
+            .retain(|entry| rows.iter().any(|row| row.names(&entry.promotion)));
+        for entry in promotions.queue.iter_mut() {
+            entry.demanded = rows
+                .iter()
+                .any(|row| row.demanded && row.names(&entry.promotion));
+        }
+        promotions
+            .backoff
+            .retain(|asset, _| rows.iter().any(|row| row.asset_id == *asset));
+        if let Some(running) = &promotions.running {
+            if !promotions
+                .queue
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.promotion.source, &running.source))
+            {
+                // Nobody needs this hash any more; it parks its prefix.
+                running.cancel.cancel();
+            }
+        }
+        let missing = rows
+            .into_iter()
+            .filter(|row| {
+                promotions.ready(&row.asset_id, now)
+                    && !promotions
+                        .queue
+                        .iter()
+                        .any(|entry| row.names(&entry.promotion))
+            })
+            .take(REFILLS_PER_PASS)
+            .collect();
+        missing
     };
-    if op["asset_id"] != promotion.asset_id.as_str()
-        || manager::number(&op["operation_epoch"]) != Some(promotion.operation_epoch)
-        || matches!(op["state"].as_str(), Some("failed" | "stopped"))
-        || !op["content_sha256"].is_null()
-    {
-        return Ok(false);
+    for row in missing {
+        refill(state, row).await;
     }
-    Ok(manager::this_boot_binding(
-        state,
-        &promotion.asset_id,
-        &promotion.operation_id,
-        promotion.operation_epoch,
-    )
-    .await?
-    .is_some_and(|(key, proof)| proof == SourceProofKind::Local && key == promotion.revision_key))
-}
-
-/// One promotion pass from the translation worker: drop promotions nobody
-/// needs (cancelling their hash), promote assets whose source is hashed, and
-/// start the next hash when the node's hash lane is free.
-pub(super) async fn pass(state: &AppState) -> Result<(), StoreError> {
-    let queued: Vec<Promotion> = state
+    let hashed: Vec<Promotion> = state
         .subtitle_models
         .translation
         .promotions()
         .queue
         .iter()
-        .cloned()
+        .filter(|entry| entry.promotion.source.content_sha256().is_some())
+        .map(|entry| entry.promotion.clone())
         .collect();
-    let mut live = Vec::with_capacity(queued.len());
-    for promotion in queued {
-        if wanted(state, &promotion).await? {
-            live.push(promotion);
-        } else {
-            forget(state, &promotion.asset_id);
-        }
-    }
-    {
-        let promotions = state.subtitle_models.translation.promotions();
-        if let Some(running) = &promotions.running {
-            if !live
-                .iter()
-                .any(|promotion| Arc::ptr_eq(&promotion.source, &running.source))
-            {
-                running.cancel.cancel();
+    for promotion in hashed {
+        if let Some(sha256) = promotion.source.content_sha256() {
+            if let Err(error) = settle(state, &promotion, sha256.to_owned()).await {
+                tracing::warn!(%error, "provisional translation source promotion deferred");
             }
         }
     }
-    for promotion in &live {
-        if let Some(sha256) = promotion.source.content_sha256() {
-            settle(state, promotion, sha256.to_owned()).await?;
+    start_next(state).await;
+    Ok(())
+}
+
+/// Hold the catalogued source of a promotable binding the queue lost. The
+/// same object yields the same local key; another object at the path, or a
+/// new catalogue revision, means the attested object is gone.
+async fn refill(state: &AppState, row: Promotable) {
+    match hold(state, &row).await {
+        Ok(Some((file, source))) => {
+            let mut promotions = state.subtitle_models.translation.promotions();
+            promotions
+                .queue
+                .retain(|queued| queued.promotion.asset_id != row.asset_id);
+            promotions.queue.push_back(Entry {
+                promotion: Promotion {
+                    asset_id: row.asset_id,
+                    operation_id: row.operation_id,
+                    operation_epoch: row.operation_epoch,
+                    revision_key: row.revision_key,
+                    file,
+                    source,
+                },
+                demanded: row.demanded,
+            });
+        }
+        Ok(None) => retire(state, &row.asset_id).await,
+        Err(StoreError::Task(reason)) if reason == "source_changed" => {
+            retire(state, &row.asset_id).await
+        }
+        Err(error) => {
+            tracing::debug!(%error, "provisional translation source not held yet");
+            let mut promotions = state.subtitle_models.translation.promotions();
+            let failures = promotions
+                .backoff
+                .get(&row.asset_id)
+                .map_or(0, |b| b.failures);
+            promotions
+                .backoff
+                .insert(row.asset_id, backoff(Instant::now(), failures, true));
         }
     }
-    if let Some(next) = live
-        .iter()
-        .find(|promotion| promotion.source.content_sha256().is_none())
-    {
-        start(state, next).await;
+}
+
+async fn hold(
+    state: &AppState,
+    row: &Promotable,
+) -> Result<Option<(MediaFile, Arc<VerifiedSource>)>, StoreError> {
+    let file = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.store.get_file(row.revision.file_id),
+    )
+    .await
+    .map_err(|_| StoreError::Task("worker_source_unavailable".into()))??
+    .ok_or_else(|| StoreError::Task("source_changed".into()))?;
+    let translation = &state.subtitle_models.translation;
+    if let Some(held) = translation.cached(&file).await {
+        if held.local_key() == row.revision_key && *held.revision() == row.revision {
+            return Ok(Some((file, held)));
+        }
     }
-    Ok(())
+    let held =
+        runtime::hold_local_source(state, &file, &row.revision, &CancellationToken::new()).await?;
+    if held.local_key() != row.revision_key {
+        return Ok(None);
+    }
+    let held = Arc::new(held);
+    translation.remember(Arc::clone(&held)).await;
+    Ok(Some((file, held)))
+}
+
+/// Retire one provisional asset whose attested object is gone.
+async fn retire(state: &AppState, asset_id: &str) {
+    forget(state, asset_id);
+    if let Err(error) = manager::discard_provisional(state, asset_id).await {
+        tracing::warn!(%error, "retiring a changed provisional translation source");
+    }
 }
 
 /// Recheck that the path still names the attested object, then promote. A
@@ -186,7 +375,7 @@ async fn settle(state: &AppState, promotion: &Promotion, sha256: String) -> Resu
                     operation_id: promotion.operation_id.clone(),
                     node_id: state.node_id.clone(),
                     boot_id: state.subtitle_models.boot_id.clone(),
-                    local_identity: super::artifacts::identity_key(promotion.source.identity()),
+                    local_identity: promotion.local_identity(),
                     revision_key: promotion.revision_key.clone(),
                     sha256,
                     now_ms: crate::state::clock_ms(),
@@ -199,33 +388,53 @@ async fn settle(state: &AppState, promotion: &Promotion, sha256: String) -> Resu
             Ok(())
         }
         Err(StoreError::Task(reason)) if reason == "source_changed" => {
-            discard(state, &promotion.source).await
+            discard(state, &promotion.source).await;
+            Ok(())
         }
-        // The recheck could not observe the source; the next pass retries.
-        Err(_) => Ok(()),
+        // The recheck could not observe the source; retry it later.
+        Err(_) => {
+            state
+                .subtitle_models
+                .translation
+                .promotions()
+                .hold_back(&promotion.source, true);
+            Ok(())
+        }
     }
 }
 
 /// Retire every queued provisional asset attested on `source`: the object it
 /// held is no longer the catalogued source, so no promotion may name it.
-async fn discard(state: &AppState, source: &Arc<VerifiedSource>) -> Result<(), StoreError> {
-    let assets: Vec<String> = {
-        let mut promotions = state.subtitle_models.translation.promotions();
-        let assets = promotions
-            .queue
-            .iter()
-            .filter(|queued| Arc::ptr_eq(&queued.source, source))
-            .map(|queued| queued.asset_id.clone())
-            .collect();
-        promotions
-            .queue
-            .retain(|queued| !Arc::ptr_eq(&queued.source, source));
-        assets
-    };
+async fn discard(state: &AppState, source: &Arc<VerifiedSource>) {
+    let assets: Vec<String> = state
+        .subtitle_models
+        .translation
+        .promotions()
+        .queue
+        .iter()
+        .filter(|queued| Arc::ptr_eq(&queued.promotion.source, source))
+        .map(|queued| queued.promotion.asset_id.clone())
+        .collect();
     for asset in assets {
-        manager::discard_provisional(state, &asset).await?;
+        retire(state, &asset).await;
     }
-    Ok(())
+}
+
+/// The next source to hash: demanded assets first, then the rest, each in
+/// queue order (paused and failed sources were moved to the back).
+fn next(promotions: &Promotions) -> Option<Promotion> {
+    let now = Instant::now();
+    let ready = |entry: &&Entry| {
+        entry.promotion.source.content_sha256().is_none()
+            && promotions.ready(&entry.promotion.asset_id, now)
+    };
+    promotions
+        .queue
+        .iter()
+        .filter(|entry| entry.demanded)
+        .find(ready)
+        .or_else(|| promotions.queue.iter().find(ready))
+        .map(|entry| entry.promotion.clone())
 }
 
 enum Outcome {
@@ -235,25 +444,26 @@ enum Outcome {
     Failed,
 }
 
-/// Start the one background hash for `promotion`'s source when the hash lane,
-/// a read-preparation slot and read-attestation admission are all free now.
-async fn start(state: &AppState, promotion: &Promotion) {
+/// Start the one background hash when no foreground reader waits for the
+/// hash lane and the lane and read-attestation admission are free now.
+async fn start_next(state: &AppState) {
     let translation = &state.subtitle_models.translation;
-    {
+    let yield_to = translation.reads.reader_waiting();
+    if yield_to.waiting() {
+        return;
+    }
+    let promotion = {
         let promotions = translation.promotions();
-        if promotions.running.is_some()
-            || promotions
-                .retry_at
-                .is_some_and(|retry_at| retry_at > Instant::now())
-        {
+        if promotions.running.is_some() {
             return;
         }
-    }
+        match next(&promotions) {
+            Some(promotion) => promotion,
+            None => return,
+        }
+    };
     let limits = state.transcode.read_attestation_limits().await;
     let Some(lane) = read_attestation::try_hash_lane() else {
-        return;
-    };
-    let Some(slot) = translation.try_borrow_read_preparation_slot() else {
         return;
     };
     let Some(permit) = state.transcode.admit_read_attestation(limits) else {
@@ -271,36 +481,34 @@ async fn start(state: &AppState, promotion: &Promotion) {
         });
     }
     let state = state.clone();
-    let promotion = promotion.clone();
     tokio::spawn(async move {
         let scope = HashScope {
             store: Arc::clone(&state.store),
             transcode: Arc::clone(&state.transcode),
             node_id: state.node_id.clone(),
-            resource: slot.resource(&state.node_id),
+            resource: read_attestation::promotion_resource(&state.node_id),
             file_id: promotion.file.id,
             source_size: promotion.source.revision().source_size,
             source_mtime: promotion.source.revision().source_mtime,
             limits,
             cancel,
             shutdown: state.shutdown.clone(),
+            yield_to: Some(yield_to),
         };
         let outcome = hash(&state, &promotion, scope, lane, permit).await;
-        drop(slot);
         let translation = &state.subtitle_models.translation;
         {
             let mut promotions = translation.promotions();
             promotions.running = None;
-            promotions.retry_at = matches!(outcome, Outcome::Paused | Outcome::Failed)
-                .then(|| Instant::now() + RETRY_AFTER);
+            match &outcome {
+                Outcome::Paused => promotions.hold_back(&promotion.source, false),
+                Outcome::Failed => promotions.hold_back(&promotion.source, true),
+                Outcome::Hashed(_) | Outcome::Changed => {}
+            }
         }
         match outcome {
             Outcome::Hashed(sha256) => promotion.source.set_content_sha256(sha256),
-            Outcome::Changed => {
-                if let Err(error) = discard(&state, &promotion.source).await {
-                    tracing::debug!(%error, "discarding a changed provisional source");
-                }
-            }
+            Outcome::Changed => discard(&state, &promotion.source).await,
             Outcome::Paused | Outcome::Failed => {}
         }
         translation.wake.notify_one();
@@ -372,6 +580,9 @@ async fn open(promotion: &Promotion) -> Option<Work> {
     Some(Work { fence, hash })
 }
 
+/// Why the attested object could not be held again: the recheck reopens the
+/// path without expecting its version, so a replaced path is a change, not a
+/// source a later pass would retry forever.
 async fn changed_or_failed(state: &AppState, promotion: &Promotion) -> Outcome {
     match promotion
         .source
@@ -391,6 +602,24 @@ pub(super) fn queued(state: &AppState) -> Vec<String> {
         .promotions()
         .queue
         .iter()
-        .map(|queued| queued.asset_id.clone())
+        .map(|queued| queued.promotion.asset_id.clone())
         .collect()
+}
+
+/// Drop the in-memory queue, as a lost entry would be.
+#[cfg(test)]
+pub(super) fn clear(state: &AppState) {
+    let mut promotions = state.subtitle_models.translation.promotions();
+    promotions.queue.clear();
+    promotions.backoff.clear();
+}
+
+#[cfg(test)]
+pub(super) fn running(state: &AppState) -> bool {
+    state
+        .subtitle_models
+        .translation
+        .promotions()
+        .running
+        .is_some()
 }

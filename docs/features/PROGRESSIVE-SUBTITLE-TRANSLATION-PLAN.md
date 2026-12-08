@@ -247,21 +247,41 @@ large file under playback. Live translation now uses a two-tier proof
    content. The asset is keyed by `K` with `source_proof_kind = local`, so it
    can never name the same asset as a content digest, and cues publish at once.
    `K` proves nothing beyond the attesting node and boot: segments and leased
-   reads of an unpromoted local asset are served only while this process holds
-   the same-key attestation, and any other reader gets `409 source_unverified`
-   without starting a read attestation. Shared captions and stored tracks skip
-   it.
+   reads of an unpromoted local asset are served only by the attesting node
+   and boot: from its held attestation, or after re-holding the catalogued
+   source and finding the same key (a stat, no content read). Any other
+   reader gets `409 source_unverified` without starting a read attestation.
+   Shared captions and stored tracks skip it.
 2. **Promotion.** The worker then hashes the same held object completely in
    the background: one hash per node, on the read-attestation source arbiter
-   (exact slot lease, source custody, the shared hash I/O lane). Playback
-   pressure parks its prefix and a later pass resumes it. Before recording the
-   digest it rechecks that the path still names the attested object; a
-   replaced object retires the asset instead. Promotion records the complete
-   digest beside `K`: the asset keeps its identity, so clients' stable
-   `content_revision` and every accepted segment's provenance stay valid, and
-   a complete promoted asset becomes an ordinary stored track. The hash stops
-   when its operation fails, stops, moves to a new epoch or loses this boot's
-   binding, and on shutdown.
+   (source custody, the shared hash I/O lane, and a lease slot reserved for
+   promotion so it never takes a read-preparation slot from playback). The
+   store is the authority on what needs promotion: each worker pass lists, in
+   one query, the unpromoted local assets this node and boot still bind in
+   the current epoch, whether or not their preparation is ready, so a
+   same-boot retry keeps its promotion and an entry the in-memory queue lost
+   is refilled by re-holding the source. Assets with a live viewer demand are
+   hashed first. Playback pressure, a foreground read attestation waiting for
+   the hash lane, and cancellation park the prefix and a later pass resumes
+   it; a paused or failed source moves to the back of the queue and backs off
+   on its own (failures up to five minutes), so it never starves the others.
+   Before recording the digest it rechecks that the path still names the
+   attested object, reopening the path without expecting the held version; a
+   replaced object retires the asset instead of retrying. Promotion records
+   the complete digest beside `K`: the asset keeps its identity, so clients'
+   stable `content_revision` and every accepted segment's provenance stay
+   valid, and a complete promoted asset becomes an ordinary stored track. The
+   hash stops when its operation fails, stops, moves to a new epoch or loses
+   this boot's binding, and on shutdown.
+
+   `K` includes the held object's ctime on purpose: it is what proves the
+   attested inode was not rewritten in place under the same size and mtime.
+   The cost is that metadata-only changes (chmod, chown, a rename into
+   place, extended attributes) retire an unpromoted asset and its operation
+   re-proves in a new epoch, even though the bytes did not change. Promoting
+   demanded assets first narrows that window for the assets viewers use; a
+   promoted asset keeps the content digest as its proof and survives such
+   changes.
 
 Each boot's first worker pass, and its periodic maintenance, retires this
 node's unpromoted local assets that an earlier boot attested and suspends
