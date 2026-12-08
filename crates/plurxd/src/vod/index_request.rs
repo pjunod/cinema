@@ -22,6 +22,48 @@ use super::*;
 /// informative refusal detail on its next start.
 const REMEMBERED_KEYS: usize = 256;
 
+/// A write not applied by then is recorded as failed, so a key is never left
+/// "being requested" by a write that hangs; the next start asks again.
+const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Removes a key's `Writing` entry if its task ends without recording an
+/// outcome (a panic, or a runtime shutting down), so the next start writes.
+struct Unrecorded {
+    entries: Arc<StdMutex<HashMap<Key, Entry>>>,
+    key: Option<Key>,
+}
+
+impl Unrecorded {
+    fn record(mut self, outcome: Result<(String, String), String>) {
+        if let Some(key) = self.key.take() {
+            self.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    key,
+                    Entry::Written {
+                        outcome,
+                        at: std::time::Instant::now(),
+                    },
+                );
+        }
+    }
+}
+
+impl Drop for Unrecorded {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(entries.get(&key), Some(Entry::Writing)) {
+                entries.remove(&key);
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     file_id: i64,
@@ -66,8 +108,8 @@ pub(super) struct IndexPreparationRequests {
 impl IndexPreparationRequests {
     /// Ask for the exact preparation of `file` without waiting for the
     /// write, and say what is known of it: the words name the preparation
-    /// (`subject`), then whether it was just asked for, is being written,
-    /// or what its last write found.
+    /// (`subject`), then that it is being written, or what its last write
+    /// found and when.
     pub(super) fn request(
         &self,
         store: &Arc<dyn Store>,
@@ -96,7 +138,7 @@ impl IndexPreparationRequests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous = match entries.get(&key) {
                 Some(Entry::Writing) => return format!("{subject} is being requested"),
-                Some(Entry::Written { outcome, .. }) => Some(outcome.clone()),
+                Some(Entry::Written { outcome, at }) => Some((outcome.clone(), *at)),
                 None => None,
             };
             if previous.is_none() && entries.len() >= REMEMBERED_KEYS {
@@ -116,7 +158,10 @@ impl IndexPreparationRequests {
             previous
         };
         let store = Arc::clone(store);
-        let entries = Arc::clone(&self.entries);
+        let unrecorded = Unrecorded {
+            entries: Arc::clone(&self.entries),
+            key: Some(key.clone()),
+        };
         let node_id = node_id.to_owned();
         let file = file.clone();
         let viewer = viewer.cloned();
@@ -132,33 +177,34 @@ impl IndexPreparationRequests {
                 Some(gate) => Some(gate.acquire_owned().await),
                 None => None,
             };
-            let outcome = crate::state::enqueue_copy_preparation_for_object_with_viewer(
-                store.as_ref(),
-                &node_id,
-                &file,
-                video,
-                key.object_version.as_deref(),
-                viewer.as_ref(),
+            let outcome = match tokio::time::timeout(
+                WRITE_DEADLINE,
+                crate::state::enqueue_copy_preparation_for_object_with_viewer(
+                    store.as_ref(),
+                    &node_id,
+                    &file,
+                    video,
+                    key.object_version.as_deref(),
+                    viewer.as_ref(),
+                ),
             )
             .await
-            .map(|request| (request.state, request.last_error_code))
-            .map_err(|error| error.to_string());
+            {
+                Ok(written) => written
+                    .map(|request| (request.state, request.last_error_code))
+                    .map_err(|error| error.to_string()),
+                Err(_) => Err(format!(
+                    "the write did not finish within {} s",
+                    WRITE_DEADLINE.as_secs()
+                )),
+            };
             match &outcome {
                 Ok((state, code)) => tracing::debug!(target: "plurxd::vodserve",
                     file_id = file.id, state, code, "exact copy preparation requested"),
                 Err(error) => tracing::warn!(target: "plurxd::vodserve",
                     file_id = file.id, %error, "exact copy preparation could not be queued"),
             }
-            entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    key,
-                    Entry::Written {
-                        outcome,
-                        at: std::time::Instant::now(),
-                    },
-                );
+            unrecorded.record(outcome);
         });
         #[cfg(test)]
         self.tasks
@@ -167,17 +213,23 @@ impl IndexPreparationRequests {
             .push(task);
         #[cfg(not(test))]
         drop(task);
-        match previous {
-            None => format!("{subject} was requested"),
-            Some(Ok((state, code))) if code.is_empty() => {
-                format!("{subject} was {state} when last requested")
+        // The write has not applied yet, so the first answer says only that
+        // it is under way; a later one says what the last write found, and
+        // how long ago.
+        let Some((outcome, at)) = previous else {
+            return format!("{subject} is being requested");
+        };
+        let ago = at.elapsed().as_secs();
+        match outcome {
+            Ok((state, code)) if code.is_empty() => {
+                format!("{subject} was {state} when last requested {ago} s ago")
             }
-            Some(Ok((state, code))) => {
-                format!("{subject} was {state} when last requested: {code}")
+            Ok((state, code)) => {
+                format!("{subject} was {state} when last requested {ago} s ago: {code}")
             }
-            Some(Err(error)) => {
-                format!("{subject} could not be queued when last requested: {error}; asked again")
-            }
+            Err(error) => format!(
+                "{subject} could not be queued when last requested {ago} s ago: {error}; asked again"
+            ),
         }
     }
 
@@ -211,5 +263,48 @@ impl IndexPreparationRequests {
         for task in tasks {
             task.await.expect("the preparation write");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> Key {
+        Key {
+            file_id: 7,
+            source_size: 1,
+            source_mtime: 2,
+            video_identity: "identity".to_owned(),
+            object_version: None,
+            playback_id: Some("play".to_owned()),
+        }
+    }
+
+    /// A write whose task ends without an outcome (it panicked, or the
+    /// runtime stopped) leaves no key "being requested" for ever: the next
+    /// start writes again.
+    #[test]
+    fn a_write_that_ends_unrecorded_leaves_no_key_being_requested() {
+        let entries = Arc::new(StdMutex::new(HashMap::from([(key(), Entry::Writing)])));
+        drop(Unrecorded {
+            entries: Arc::clone(&entries),
+            key: Some(key()),
+        });
+        assert!(entries.lock().expect("entries").is_empty());
+
+        entries
+            .lock()
+            .expect("entries")
+            .insert(key(), Entry::Writing);
+        Unrecorded {
+            entries: Arc::clone(&entries),
+            key: Some(key()),
+        }
+        .record(Ok(("queued".to_owned(), String::new())));
+        assert!(matches!(
+            entries.lock().expect("entries").get(&key()),
+            Some(Entry::Written { outcome: Ok(_), .. })
+        ));
     }
 }

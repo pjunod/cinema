@@ -2657,7 +2657,7 @@
         // Lab3 (2026-12-08): the preparation write applied in 0.8-1.2 s,
         // and a create that waited for it outlived its serving authority.
         // Hold every write: the create still answers, and says only what it
-        // knows, that the preparation was asked for.
+        // knows, that the preparation is being requested.
         serve.shared.index_preparation.close_for_test();
         let start = |session: &'static str| {
             let (serve, req, file, enabled) = (&serve, &req, &file, &enabled);
@@ -2682,7 +2682,7 @@
             }
         };
         for (session, said) in [
-            ("first", "HEVC exact copy preparation was requested"),
+            ("first", "HEVC exact copy preparation is being requested"),
             ("retry", "HEVC exact copy preparation is being requested"),
         ] {
             let refused = start(session).await;
