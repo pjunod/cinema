@@ -7,6 +7,8 @@ use plurx_core::adaptive_resources::runtime::finite_vod::{
     FiniteApplicationLease, FiniteClientStateLease, FiniteFile, FiniteMetadataLease, FiniteOutput,
     FiniteWriterOutcome, SoftwareVodControl, SoftwareVodEvent, SoftwareVodEvents, SoftwareVodOwner,
 };
+use plurx_core::resource_policy::TrialRefusal;
+use plurx_core::store::adaptive_resource_attempts::AttemptClaim;
 use plurx_core::transcode::{DecodeBackend, Encoder};
 use std::sync::atomic::AtomicU8;
 
@@ -39,11 +41,68 @@ fn speculative_capacity_refusal(refusal: plurx_core::adaptive_resources::Admissi
     )
 }
 
+async fn hold_durable_trial_domain(
+    store: &dyn Store,
+    claim: &AttemptClaim,
+    original: &plurx_core::cluster::clock::ContinuousDeadline,
+    cutoff: Instant,
+    stop: &crate::admission::PlaybackTrialStop,
+) -> Result<(), (String, TrialRefusal)> {
+    let deadline = || {
+        (
+            "durable trial startup deadline elapsed".to_owned(),
+            TrialRefusal::DeadlineBudget,
+        )
+    };
+    let cancelled = || {
+        (
+            "durable trial lost capture exclusion".to_owned(),
+            TrialRefusal::UnprotectedIncumbent,
+        )
+    };
+    let check_entry = || {
+        if stop.is_cancelled() {
+            return Err(cancelled());
+        }
+        if Instant::now() >= cutoff || original.entry_remaining().is_err() {
+            return Err(deadline());
+        }
+        Ok(())
+    };
+    check_entry()?;
+    let held = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(cancelled()),
+        () = tokio::time::sleep_until(cutoff.into()) => return Err(deadline()),
+        result = async {
+            let now_ms = crate::media_sessions::unix_ms();
+            if stop.is_distributed() {
+                store.hold_adaptive_dvr_trial(claim, now_ms).await
+            } else {
+                store.hold_adaptive_trial_domain(claim, now_ms).await
+            }
+        } => {
+            result.map_err(|error| (
+                format!("proving durable trial ownership: {error}"),
+                TrialRefusal::InvalidEvidence,
+            ))?
+        }
+    };
+    if !held {
+        return Err((
+            "durable trial domain unavailable".to_owned(),
+            TrialRefusal::UnprotectedIncumbent,
+        ));
+    }
+    check_entry()
+}
+
 pub(crate) struct FiniteTrialRun {
     allocation: plurx_core::resource_policy::TrialAllocation,
     startup_by: Instant,
     stop: crate::admission::PlaybackTrialStop,
     requested: AtomicBool,
+    first_verified: AtomicBool,
     outcome: AtomicU8,
     changed: Notify,
 }
@@ -54,6 +113,15 @@ impl FiniteTrialRun {
     const REFUSED: u8 = 2;
     const ADOPTING: u8 = 3;
     const PROMOTED: u8 = 4;
+
+    fn trace_startup(&self, phase: &'static str) {
+        tracing::debug!(
+            target: "plurxd::vodserve::finite_startup",
+            phase,
+            remaining_ms = self.startup_by.saturating_duration_since(Instant::now()).as_millis(),
+            "original finite trial startup"
+        );
+    }
 
     fn complete(&self, outcome: u8) {
         self.outcome.store(outcome, Release);
@@ -270,18 +338,21 @@ impl FiniteSoftwareProducer {
     pub(crate) async fn prepare_adaptive_inputs(
         &self,
         deadline: Instant,
-    ) -> Result<[u8; 32], String> {
-        let deadline = self
-            .trial
-            .as_ref()
-            .map_or(deadline, |trial| deadline.min(trial.startup_by));
+    ) -> Result<([u8; 32], [u8; 32]), String> {
+        let deadline = self.trial.as_ref().map_or(deadline, |trial| {
+            trial.trace_startup("prepare_adaptive_inputs");
+            deadline.min(trial.startup_by)
+        });
         let mut owner = self.owner.lock().await;
         owner
             .prepare_inputs(deadline)
             .await
             .map_err(|error| format!("opening finite attempt inputs: {error}"))?;
+        if let Some(trial) = self.trial.as_ref() {
+            trial.trace_startup("adaptive_inputs_prepared");
+        }
         owner
-            .prepared_handle_digest(deadline)
+            .prepared_worker_binding_digests(deadline)
             .await
             .map_err(|error| format!("binding finite attempt owner: {error}"))
     }
@@ -309,7 +380,8 @@ impl FiniteSoftwareProducer {
 
     pub(super) fn activate_driver(&self) -> Result<(), String> {
         if let Some(trial) = self.trial.as_ref() {
-            if Instant::now() >= trial.allocation.adopt_by
+            if (trial.stop.is_distributed() && trial.stop.is_cancelled())
+                || Instant::now() >= trial.allocation.adopt_by
                 || trial
                     .outcome
                     .compare_exchange(
@@ -336,12 +408,17 @@ impl FiniteSoftwareProducer {
         let Some(trial) = self.trial.as_ref() else {
             return false;
         };
+        trial.trace_startup("request_driver_start");
         trial.requested.store(true, Release);
         true
     }
 
     pub(super) fn trial_cleanup_cutoff(&self) -> Option<Instant> {
         self.trial.as_ref().map(|trial| trial.allocation.cleanup_by)
+    }
+
+    pub(super) fn trial_stop_cutoff(&self) -> Option<Instant> {
+        self.trial.as_ref().map(|trial| trial.allocation.stop_by)
     }
 
     pub(super) fn begin_trial_adoption(&self) -> Result<(), String> {
@@ -375,9 +452,45 @@ impl FiniteSoftwareProducer {
                         .is_ok()
             })
         });
+        if permitted {
+            tracing::debug!(
+                target: "plurxd::vodserve",
+                adopt_remaining_ms = trial.allocation.adopt_by.saturating_duration_since(Instant::now()).as_millis(),
+                "original finite trial began adoption"
+            );
+        }
         permitted
             .then_some(())
             .ok_or_else(|| "the original finite trial cannot be adopted".into())
+    }
+
+    pub(super) async fn wait_for_first_trial_segment(&self) -> Result<(), String> {
+        let Some(trial) = self.trial.as_ref() else {
+            return Ok(());
+        };
+        loop {
+            let changed = trial.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if trial.stop.is_cancelled()
+                || trial.outcome.load(Acquire) == FiniteTrialRun::REFUSED
+                || Instant::now() >= trial.allocation.stop_by
+            {
+                return Err("the original finite trial was refused before Prepared".into());
+            }
+            if trial.first_verified.load(Acquire) {
+                return Ok(());
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = trial.stop.cancelled() => {
+                    return Err("protected playback arrived before trial Prepared".into());
+                }
+                () = tokio::time::sleep_until(trial.allocation.stop_by.into()) => {
+                    return Err("the original finite trial reached its stop cutoff".into());
+                }
+            }
+        }
     }
 
     pub(super) async fn wait_prepared_trial(&self) -> Result<(), String> {
@@ -791,6 +904,7 @@ fn projected_driver_future_bytes_for(collected_ordinary: bool) -> usize {
         &'static crate::vodencode::FiniteAdmissionRequest,
         Option<usize>,
         Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        Option<&'static AttemptClaim>,
         &'static mut Option<super::shared::PreparedAttemptCleanup>,
         &'static mut Option<plurx_core::resource_policy::TrialRefusal>,
     ) -> F;
@@ -863,6 +977,7 @@ pub(super) async fn build(
         admission,
         None,
         None,
+        None,
         &mut ignored,
         &mut ignored_trial_refusal,
     )
@@ -886,6 +1001,7 @@ pub(super) async fn build_attempt(
     admission: &crate::vodencode::FiniteAdmissionRequest,
     application_owner_bytes: usize,
     continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    trial_claim: Option<&AttemptClaim>,
 ) -> Result<(Arc<Rendition>, FiniteApplicationLease), super::shared::AdaptiveBuildFailure> {
     let mut cleanup = None;
     let mut trial_refusal = None;
@@ -899,6 +1015,7 @@ pub(super) async fn build_attempt(
         admission,
         Some(application_owner_bytes),
         continuous_entry_deadline,
+        trial_claim,
         &mut cleanup,
         &mut trial_refusal,
     )
@@ -1042,6 +1159,7 @@ async fn build_inner(
     admission: &crate::vodencode::FiniteAdmissionRequest,
     application_owner_bytes: Option<usize>,
     continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    trial_claim: Option<&AttemptClaim>,
     failed_attempt_cleanup: &mut Option<super::shared::PreparedAttemptCleanup>,
     failed_attempt_trial_refusal: &mut Option<plurx_core::resource_policy::TrialRefusal>,
 ) -> Result<(Arc<Rendition>, Option<FiniteApplicationLease>), String> {
@@ -1346,7 +1464,10 @@ async fn build_inner(
             .map_err(|refusal| format!("core refused: {refusal:?}"))?
             .ok_or("fresh service observation already covers the recipe")?;
         let capture = authority
-            .capture_exclusion_before(permit.startup_by())
+            .capture_exclusion_before(
+                permit.startup_by(),
+                trial_claim.map(|claim| claim.serving_generation),
+            )
             .await
             .ok_or("capture exclusion unavailable before startup cutoff")?;
         let stop = compatibility
@@ -1366,6 +1487,55 @@ async fn build_inner(
         );
     })
     .ok();
+    if let Some((permit, stop)) = &trial {
+        if let Some(claim) = trial_claim.filter(|claim| {
+            stop.is_distributed()
+                || claim
+                    .binding
+                    .source_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.has_shared_trial_domain())
+        }) {
+            let original = request
+                .continuous_entry_deadline
+                .as_ref()
+                .expect("trial requires the original continuous deadline");
+            let cutoff = permit.startup_by().min(admission_deadline);
+            // A timed-out or cancelled Store call may still commit. Leave the
+            // claim with the original coordinator, whose exact close settles it.
+            if let Err((message, reason)) =
+                hold_durable_trial_domain(shared.store.as_ref(), claim, original, cutoff, stop)
+                    .await
+            {
+                *failed_attempt_trial_refusal = Some(reason);
+                return Err(message);
+            }
+            // Replicated exclusion can outlive the earlier local sample.
+            // Recheck the same compiled epoch under the original trial clock
+            // before asking the resource ledger to reserve physical work.
+            let refreshed = tokio::select! {
+                biased;
+                () = stop.cancelled() => Err(TrialRefusal::UnprotectedIncumbent),
+                () = tokio::time::sleep_until(cutoff.into()) => Err(TrialRefusal::DeadlineBudget),
+                result = refresh_compiled_epoch() => {
+                    result.map_err(|_| TrialRefusal::InsufficientEvidence)
+                }
+            };
+            if let Err(reason) = refreshed {
+                *failed_attempt_trial_refusal = Some(reason);
+                return Err(format!("refreshing held finite trial capacity: {reason:?}"));
+            }
+            if stop.is_cancelled() {
+                *failed_attempt_trial_refusal = Some(TrialRefusal::UnprotectedIncumbent);
+                return Err("durable trial lost capture exclusion during capacity refresh".into());
+            }
+            tracing::debug!(
+                target: "plurxd::vodserve::finite_startup",
+                distributed = stop.is_distributed(),
+                "durable trial ownership and current capacity verified before reservation"
+            );
+        }
+    }
     if trial.is_none() && !successor_generation {
         refresh_compiled_epoch().await.map_err(|refusal| {
             crate::transcode::vod_refusal_error(
@@ -1394,6 +1564,7 @@ async fn build_inner(
         startup_by: permit.startup_by(),
         stop: stop.clone(),
         requested: AtomicBool::new(false),
+        first_verified: AtomicBool::new(false),
         outcome: AtomicU8::new(FiniteTrialRun::UNTRIED),
         changed: Notify::new(),
     });
@@ -1794,6 +1965,7 @@ async fn run_body(
         |trial| trial.startup_by,
     );
     let start_result = if let Some(trial) = producer.trial.as_ref() {
+        trial.trace_startup("driver_start");
         tokio::select! {
             biased;
             () = trial.stop.cancelled() => Err("protected playback arrived before local trial entry".into()),
@@ -1932,6 +2104,29 @@ async fn run_body(
     }
 }
 
+/// Follow the writer's measured clock while keeping a wall deadline for
+/// leaving the full useful window before stop.
+async fn wait_trial_startup_expiry(owner: &SoftwareVodOwner, first_output_by: Instant) {
+    loop {
+        let Some(changed) = owner.trial_startup_work_changed() else {
+            return;
+        };
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let Ok(work_by) = owner.trial_startup_work_deadline() else {
+            return;
+        };
+        if Instant::now() >= first_output_by {
+            return;
+        }
+        let deadline = work_by.map_or(first_output_by, |by| by.min(first_output_by));
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+    }
+}
+
 /// This is the existing driver, before its original Adopt publication. No
 /// new worker/readers may enter while the owned idle lane is held.
 async fn observe_prepared_trial(
@@ -1951,7 +2146,9 @@ async fn observe_prepared_trial(
     };
     let stopped_at = tokio::time::Instant::from_std(trial.allocation.stop_by);
     let adopt_at = tokio::time::Instant::from_std(trial.allocation.adopt_by);
-    let startup_at = tokio::time::Instant::from_std(trial.startup_by);
+    let Some(first_output_by) = trial.allocation.first_verified_output_by() else {
+        return false;
+    };
     let mut started = false;
     let mut next_pressure_at = tokio::time::Instant::now();
     // Fail closed until the first actual sample; every later candidate
@@ -1962,14 +2159,15 @@ async fn observe_prepared_trial(
             biased;
             () = trial.stop.cancelled() => return false,
             () = tokio::time::sleep_until(stopped_at) => return false,
-            () = tokio::time::sleep_until(startup_at), if !started => return false,
+            () = wait_trial_startup_expiry(owner, first_output_by), if !started => return false,
             () = tokio::time::sleep_until(next_pressure_at) => {
-                let cutoff = if started { stopped_at } else { startup_at.min(stopped_at) };
+                let cutoff = if started { stopped_at.into_std() } else { first_output_by };
                 pressured = tokio::select! {
                     biased;
                     () = trial.stop.cancelled() => return false,
-                    () = tokio::time::sleep_until(cutoff) => return false,
-                    result = owner.trial_hard_pressure(cutoff.into_std()) => result,
+                    () = tokio::time::sleep_until(stopped_at) => return false,
+                    () = wait_trial_startup_expiry(owner, first_output_by), if !started => return false,
+                    result = owner.trial_hard_pressure(cutoff) => result,
                 };
                 next_pressure_at = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
                 monitor.poll(Instant::now(), pressured)
@@ -1985,13 +2183,24 @@ async fn observe_prepared_trial(
                     return false;
                 }
                 if !materialized { continue; }
-                if !started && Instant::now() >= trial.startup_by {
+                if !started
+                    && (!owner.trial_startup_work_verified() || Instant::now() >= first_output_by)
+                {
                     return false;
                 }
-                started = true;
                 let now = Instant::now();
                 if let TrialProgress::Abort(_) = monitor.poll(now, pressured) {
                     return false;
+                }
+                if !started {
+                    started = true;
+                    tracing::debug!(
+                        target: "plurxd::vodserve",
+                        rendition = %rendition.key,
+                        "original finite trial verified its first segment"
+                    );
+                    trial.first_verified.store(true, Release);
+                    trial.changed.notify_waiters();
                 }
                 rendition.recipe.encoding.as_ref()
                     .and_then(|encoding| encoding.resource_service_sample(now))
@@ -2014,21 +2223,36 @@ async fn observe_prepared_trial(
     if producer.control.suspend().is_err() {
         return false;
     }
+    let accepted_at = Instant::now();
     tracing::debug!(
         target: "plurxd::vodserve",
         rendition = %rendition.key,
+        stop_remaining_ms = trial.allocation.stop_by.saturating_duration_since(accepted_at).as_millis(),
+        adopt_remaining_ms = trial.allocation.adopt_by.saturating_duration_since(accepted_at).as_millis(),
         "original finite trial verified a sustained output window before Winner"
     );
     trial.complete(FiniteTrialRun::ACCEPTED);
+    let refused = |reason: &'static str| {
+        tracing::debug!(
+            target: "plurxd::vodserve",
+            rendition = %rendition.key,
+            reason,
+            "original finite trial could not finish promotion"
+        );
+        false
+    };
     loop {
         let changed = rendition.wake.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
         if trial.outcome.load(Acquire) == FiniteTrialRun::PROMOTED {
-            return producer.control.resume().is_ok();
+            return match producer.control.resume() {
+                Ok(()) => true,
+                Err(_) => refused("producer_resume_failed"),
+            };
         }
         if rendition.closed.load(Acquire) {
-            return false;
+            return refused("rendition_closed");
         }
         tokio::select! {
             () = &mut changed => {},
@@ -2036,7 +2260,7 @@ async fn observe_prepared_trial(
                 if trial.outcome.compare_exchange(
                     FiniteTrialRun::ACCEPTED, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                 ).is_ok() {
-                    return false;
+                    return refused("protected_playback");
                 }
             }
             // An adoption that began before stop_by may finish within the
@@ -2047,7 +2271,7 @@ async fn observe_prepared_trial(
                 if trial.outcome.compare_exchange(
                     FiniteTrialRun::ACCEPTED, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                 ).is_ok() {
-                    return false;
+                    return refused("adoption_not_started_before_stop_cutoff");
                 }
             },
             () = tokio::time::sleep_until(adopt_at) => {
@@ -2057,7 +2281,7 @@ async fn observe_prepared_trial(
                         outcome, FiniteTrialRun::REFUSED, AcqRel, Acquire,
                     ).is_ok()
                 {
-                    return false;
+                    return refused("adoption_not_finished_before_cutoff");
                 }
             },
         }

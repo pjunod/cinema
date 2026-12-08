@@ -224,7 +224,9 @@ async fn authenticate_cause(
     let Some(reason) = request.reopen_reason else {
         return Ok(None);
     };
-    if reason == ReopenReason::Stall {
+    // A stall carries no typed cause, and a route change is not a failure:
+    // neither is candidate-recovery evidence.
+    if matches!(reason, ReopenReason::Stall | ReopenReason::Route) {
         return Ok(None);
     }
     let context = request
@@ -298,7 +300,7 @@ async fn authenticate_cause(
             }
             Cause::Authority
         }
-        ReopenReason::Stall => unreachable!(),
+        ReopenReason::Stall | ReopenReason::Route => unreachable!(),
     };
     if cause != Cause::Decode {
         // Link and producer evidence have their own live proof owners. Hold and

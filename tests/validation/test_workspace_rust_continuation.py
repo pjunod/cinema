@@ -229,6 +229,34 @@ test deliberately_skipped ... ignored
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
             )
 
+    def test_web_budget_projection_preserves_reviewed_preflight(self):
+        previous = proof.retention.git_bytes(
+            '07ec6898e42ce829c513b05e618b38e9cdff58fd', '.forgejo/workflows/ci.yml',
+        )
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        web = proof.job_body(current, 'web_layout', 'vod_web')
+        deadline = b'    timeout-minutes: 75\n'
+        self.assertIn(deadline, web)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(web, web.replace(deadline, b'    timeout-minutes: 76\n'), 1),
+            )
+
+    def test_official_daemon_fixture_preserves_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            '9acc2cbbb3e9f7168353691a84a9ab7cb61266f9', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        check = proof.job_body(current, 'check', 'cluster_store_legacy')
+        self.assertIn(b'PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe', check)
+        changed = check.replace(b'/usr/local/lib/plurx/ffprobe', b'/usr/bin/ffprobe')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(current.replace(check, changed, 1))
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)

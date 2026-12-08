@@ -27,6 +27,43 @@ fn pass_over(source: &Path, file: &MediaFile, plan: Option<RideAlongPlan>) -> In
     .expect("a describable pass")
 }
 
+/// Run `build` under `admission` the way a queued index read is held to
+/// foreground demand: cancelled, joined and cleaned up, never dropped, when a
+/// viewer needs the lane. `None` is that preemption.
+async fn until_foreground<T>(
+    transcode: &crate::transcode::TranscodeManager,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
+    build: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let original = crate::state::OriginalDisposableSourceRead::register(Arc::clone(admission))?;
+    let cancel = original.cancellation();
+    let build = original.run(build);
+    #[cfg(target_os = "linux")]
+    let build = plurx_core::process::bounded::pausable(
+        plurx_core::process::bounded::SourcePauseController::new(Duration::ZERO),
+        build,
+    );
+    let build = plurx_core::process::bounded::cancellable(cancel.clone(), build);
+    tokio::pin!(build);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = build.await;
+            None
+        },
+        () = async {
+            while !transcode.fragment_must_yield(admission) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => {
+            cancel.cancel();
+            let _ = build.await;
+            None
+        },
+        result = &mut build => Some(result),
+    }
+}
+
 /// (f) A regression for the tee's own truncation: a file already sitting
 /// where a slave will write — a stale `.sup` and a stale `.crc` whose
 /// packet count would pass for a verdict — is truncated by the slave that
@@ -269,7 +306,7 @@ pub(crate) async fn paced_index_until_reclaimed(
             .await
             .expect("original index admission"),
     );
-    let mut build = Box::pin(crate::state::local_index_until_foreground(
+    let mut build = Box::pin(until_foreground(
         manager,
         &admission,
         build_with_args(
@@ -340,7 +377,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
             .await
             .expect("the pass's heavy-lane admission"),
     );
-    let mut build = Box::pin(crate::state::local_index_until_foreground(
+    let mut build = Box::pin(until_foreground(
         &transcode,
         &admission,
         build_with_args(
@@ -377,7 +414,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
     assert!(outcome.is_none(), "preemption is not an index refusal");
     assert!(!stage.exists(), "the interrupted stage must be removed");
     drop(waiting);
-    let retry = crate::state::local_index_until_foreground(
+    let retry = until_foreground(
         &transcode,
         &admission,
         build_with_args(

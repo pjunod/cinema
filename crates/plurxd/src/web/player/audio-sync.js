@@ -342,18 +342,33 @@ async function switchAudio(idx){
   const alternate=splitAudioTrackFor(me,idx);
   if(alternate>=0){ requestSplitAudio(me,idx,alternate); return; }
   if(typeof selectNativeAudio==='function'&&selectNativeAudio(v,me,idx)) return;
-  endWait(false); // cancel a timer armed for the stream this switch replaces
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback();
   if(typeof translationRetire==="function")translationRetire("audio changed");
   me.curAudio=idx;
   renderPlayerInfo();
-  const pos=positionForPlaybackIntent(v,me);
   const track=me.audio[idx]; const aidx=track?track.index:idx;
   rememberPlaybackSelection("audio", aidx);
-  beginPlaybackControlSeek(me,pos);
-  if(restartPendingPlaybackOpen(me,"audio")) return;
-  const attached=await requestPlaybackMediaChange(me,{method:me.method==='transcode'?'transcode':'remux',
-    copyHls:!!me.copyHls,reason:"audio"});
-  if(attached) toast("Audio: "+(langName(track&&track.language)||("Track "+(idx+1))));
+  const announce=()=>toast("Audio: "+(langName(track&&track.language)||("Track "+(idx+1))));
+  // The reopen, sampled when it runs: a prepared ask that falls back has let
+  // the incumbent play on, and reopening at the tap would jump backwards.
+  const reopen=async()=>{
+    if(PLAYER!==me) return false;
+    endWait(false); // cancel a timer armed for the stream this switch replaces
+    beginPlaybackControlSeek(me,positionForPlaybackIntent(v,me));
+    if(restartPendingPlaybackOpen(me,"audio")) return false;
+    const attached=await requestPlaybackMediaChange(me,{method:me.method==='transcode'?'transcode':'remux',
+      copyHls:!!me.copyHls,reason:"audio"});
+    if(attached) announce();
+    return attached;
+  };
+  // A soundtrack this attachment cannot switch in place is a new recipe. Ask
+  // for it as a directed change, so the incumbent keeps playing while the
+  // server prepares the successor; a decline or timeout takes the reopen.
+  if(preparedHandoffOffered(me)&&directedChangeIncumbentReady(me,v)){
+    const outcome=await requestQualityChange(me,"audio",reopen);
+    if(outcome==="prepared") announce();
+    return;
+  }
+  await reopen();
 }
 

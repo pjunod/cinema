@@ -378,7 +378,7 @@ function preparedFirstFrame(p,state,element,onFrame,onTimeout){
   element.addEventListener("timeupdate",state.frameListener);
 }
 
-function failPreparedReplacement(p,state,detail){
+function failPreparedReplacement(p,state,detail,reasonCode,driftMs){
   if(preparedState(p)!==state) return;
   // A commit that began and never exposed the successor is the seam's
   // `refused`: nothing the viewer sees or hears has changed.
@@ -386,12 +386,12 @@ function failPreparedReplacement(p,state,detail){
   state.state="failed";
   queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
   clientLog(Object.assign({level:"warn",event:"prepared_replacement",detail:"failed",
-    message:`preparation of ${state.sessionId} failed: ${detail}`},playbackContext()));
+    message:`preparation of ${state.sessionId} failed: ${detail} (reason_code=${reasonCode})`},playbackContext()));
   // §3.3 row 18, the same reason as the abandonment above: the successor never
   // took the picture, so nothing the viewer can see has changed.
   raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
   if(typeof declinePreparedEnhancement==="function")
-    declinePreparedEnhancement(p,state,"The enhanced stream could not complete the switch. Playback continued on the original picture.");
+    declinePreparedEnhancement(p,state,reasonCode,driftMs);
   freePreparedReplacement(p,state);
   // Until now this only acknowledged, logged and freed -- which was right
   // while a preparation was something the server started on its own. A
@@ -430,6 +430,8 @@ function freePreparedReplacement(p,state){
   p.prepared=null;
   markPreparedSettlement(p,state.actionId);
   const spare=preparedVideoElement();
+  state.restorePreparedFrameRate?.();
+  state.restorePreparedFrameRate=null;
   restorePreparedOverlap(state);
   if(state.frameTimer!=null){ clearTimeout(state.frameTimer); state.frameTimer=null; }
   state.frameBudgetUpdate=null;

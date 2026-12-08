@@ -275,6 +275,11 @@ pub struct DeviceCaps {
     /// route. Empty preserves the legacy codec-only behavior.
     #[serde(default)]
     pub audio_sinks: Vec<AudioSink>,
+    /// Version of the `audio_sinks` claim. Absent is the legacy claim and
+    /// keeps the legacy contract exactly. `2` states that every sink carries
+    /// separate decode, offload, passthrough and object evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sink_version: Option<u8>,
     /// Qualified muxed HLS audio sample entries and object type identifiers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hls_audio_sample_entries: Vec<String>,
@@ -427,6 +432,7 @@ impl DeviceCaps {
             })
             .collect();
         Self {
+            audio_sink_version: None,
             decoder_compaction: None,
             // A legacy query has no slot for an overlay claim, so this is
             // empty — but a reader must not take that as a refusal. The
@@ -445,6 +451,7 @@ impl DeviceCaps {
                 .into_iter()
                 .flat_map(|max_channels| {
                     legacy.audio_codecs.iter().map(move |codec| AudioSink {
+                        evidence: None,
                         codec: codec.clone(),
                         max_channels,
                         passthrough: false,
@@ -563,6 +570,7 @@ impl DeviceCaps {
             !matches!(sink.codec.as_str(), "truehd" | "dts" | "dts-hd-ma")
                 || !sink.passthrough
                 || sink.sample_rates_hz.is_empty()
+                || sink.evidence.is_some()
         }) {
             return Err(
                 "hls_audio_sinks requires a supported passthrough codec and source sample rates",
@@ -581,7 +589,46 @@ impl DeviceCaps {
         {
             return Err("hls_truehd_sample_entry must be mlpa when present");
         }
-        Self::validate_audio_sink_list(&self.audio_sinks, false)
+        Self::validate_audio_sink_list(&self.audio_sinks, false)?;
+        self.validate_audio_sink_evidence()
+    }
+
+    /// The only `audio_sink_version` this server reads.
+    pub const AUDIO_SINK_EVIDENCE_VERSION: u8 = 2;
+
+    /// A versioned claim is all-or-nothing: every sink states its evidence,
+    /// the evidence names a way to reproduce the codec, objects need a codec
+    /// that carries them, and the legacy `passthrough` flag agrees with it so
+    /// readers that predate the evidence reach the same answer. Evidence
+    /// without the version is refused rather than half-read.
+    fn validate_audio_sink_evidence(&self) -> Result<(), &'static str> {
+        let versioned = match self.audio_sink_version {
+            None => false,
+            Some(Self::AUDIO_SINK_EVIDENCE_VERSION) => true,
+            Some(_) => return Err("audio_sink_version is not supported"),
+        };
+        for sink in &self.audio_sinks {
+            let Some(evidence) = sink.evidence else {
+                if versioned {
+                    return Err("audio_sinks entries require evidence under audio_sink_version");
+                }
+                continue;
+            };
+            if !versioned {
+                return Err("audio_sinks evidence requires audio_sink_version");
+            }
+            if !evidence.any() {
+                return Err("audio_sinks evidence must name decode, offload or passthrough");
+            }
+            if evidence.passthrough != sink.passthrough {
+                return Err("audio_sinks passthrough must match its evidence");
+            }
+            let codec = sink.codec.trim().to_ascii_lowercase();
+            if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
+                return Err("audio_sinks objects require a codec that carries object audio");
+            }
+        }
+        Ok(())
     }
 
     fn validate_audio_sink_list(sinks: &[AudioSink], muxed_hls: bool) -> Result<(), &'static str> {

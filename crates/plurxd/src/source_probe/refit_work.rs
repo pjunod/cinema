@@ -296,12 +296,6 @@ impl RefitTask {
             {
                 continue;
             }
-            // The local index pass and the title scan read this title next:
-            // do not read it under them.
-            #[cfg(target_os = "linux")]
-            if state.jobs.title_scan_awaits_index_pass(file.id) {
-                continue;
-            }
             if admission.is_none() {
                 admission = state.transcode.admit_dv_refit(RESERVED_THREADS).await;
             }

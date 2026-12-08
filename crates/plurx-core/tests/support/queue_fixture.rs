@@ -1884,7 +1884,8 @@ fn current_fixture_rewind_refuses_drift_and_retained_tail_without_mutation() {
 
 /// Remove the empty unversioned extensions installed after the ordinal
 /// migrations before a rewind rewrites the tables they guard: the adaptive
-/// resource authority, the adaptive source scope that depends on it, and the
+/// resource authority, the adaptive source scope that depends on it, the DVR
+/// capture custody whose triggers ride on the Live TV ledger, and the
 /// encoded-output publication record. Each is all objects or none, and the
 /// next `SqliteStore::open` reinstalls it after replaying the migrations.
 /// Refuses to discard any request, attempt, history or publication row.
@@ -1895,6 +1896,7 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
             "SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL
              AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*'
                   OR name GLOB 'adaptive_source_scope_*'
+                  OR name GLOB 'dvr_capture_custody_*'
                   OR name GLOB 'encoded_output_publications*')
              ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END, name",
         )

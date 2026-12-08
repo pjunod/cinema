@@ -854,7 +854,7 @@ async fn actual_nonowner_forwarding(
             "the ingress connection is still live"
         );
         let deadline = Instant::now() + Duration::from_secs(30);
-        let ack = forwarding::test_ack_after_driver_join(&ingress, incarnation, deadline);
+        let ack = forwarding::test_monitored_ack(&ingress, incarnation);
         let can_settle = direct || cfg!(any(target_os = "linux", windows));
         if natural_ack {
             // Closing the actual viewer socket delivers a signed ACK. This
@@ -936,13 +936,36 @@ async fn actual_nonowner_forwarding(
                 .await
                 .expect("Ops peer closes the fenced but live ingress");
         }
-        assert!(matches!(
+        let (receipt, acked) =
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ack)
                 .await
-                .expect("driver joins before forwarding its ACK")
-                .expect("authenticated ACK at the replacement owner"),
-            forwarding::CustodyReply::Acknowledged
-        ));
+                .expect("driver joins and its production ACK is accepted");
+        let acknowledged = restarted
+            .store
+            .source_ingress_custody(&owned.assignment)
+            .await
+            .expect("exact acknowledged ledger")
+            .expect("registered ingress");
+        let registration = super::ingress::registration(&acked).expect("registered driver");
+        if acknowledged.state.contains_driver(&registration) {
+            assert_eq!(
+                acknowledged
+                    .state
+                    .clone()
+                    .acknowledge(&registration, receipt.confirmation()),
+                plurx_core::sharing_ingress_custody::CustodyMutation::Replay,
+                "the replacement owner recorded the driver's own closure receipt"
+            );
+        } else {
+            // A later registration compacts closed slots; the highwater
+            // still fences the closed driver.
+            assert!(
+                acknowledged
+                    .state
+                    .registration_fenced_after_closure(&registration),
+                "the replacement owner fences the closed driver"
+            );
+        }
         if natural_ack {
             assert_eq!(
                 worker.held_source_bindings().await,

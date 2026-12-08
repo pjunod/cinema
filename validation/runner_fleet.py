@@ -24,15 +24,23 @@ IMPLICIT = "self-hosted"
 # These repository-scoped Forgejo workers advertise exact role labels, without
 # GitHub's implicit generic labels. Only these reviewed local selector shapes
 # are accepted; an unknown or mixed alias cannot disappear from fleet checks.
+# Label sets only a scaler-launched VM carries (the roster's `scaler_pools`). No runner row may
+# carry them: FORGEJO_ROLE_LABELS leaves them out, so `rostered_runners` refuses such a row.
+SCALER_LABEL_SETS = frozenset({("ci-nonvoter-archive-amd64",)})
+# `ci-nonvoter-heavy-amd64` is the multi-host heavy test pool;
+# `ci-nonvoter-release-amd64` is the same bounds contract pinned to the one
+# fixed publishing host.
 FORGEJO_ROLE_LABEL_SETS = frozenset({
+    ("ci-nonvoter-release-amd64",),
     ("ci-nonvoter-heavy-amd64",),
     ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64"),
     ("ci-nonvoter-compile-amd64",),
     ("ci-nonvoter-store",),
     ("incus", "ci-nonvoter-heavy-amd64"),
-})
+}) | SCALER_LABEL_SETS
 FORGEJO_ROLE_LABELS = frozenset({
     "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store",
+    "ci-nonvoter-release-amd64",
 })
 RUST_PARTITION_RUNS_ON = re.compile(
     r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
@@ -45,6 +53,13 @@ RUST_PARTITION_RUNS_ON = re.compile(
 REQUESTED_WEB_RUNS_ON = re.compile(
     r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.lane_requested"
     r" == 'true' && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
+
+
+# The Rust unit archive job: the AWS archive pool or the compile pool, as a repository variable says.
+ARCHIVE_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(vars\.RUST_UNITS_ARCHIVE == 'aws'"
+    r" && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
 
 
@@ -88,13 +103,32 @@ def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
         tuple(json.loads(literal))
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
-    conditional = [
-        tuple(json.loads(literal))
-        for selector in (RUST_PARTITION_RUNS_ON, REQUESTED_WEB_RUNS_ON)
-        for branches in selector.findall(block)
-        for literal in branches
-    ]
-    return direct + matrix + conditional
+    routed = [tuple(json.loads(literal))
+              for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON, REQUESTED_WEB_RUNS_ON)
+              for branches in pattern.findall(block) for literal in branches]
+    return direct + matrix + routed
+
+
+def scaler_pools(roster: dict) -> tuple[dict, ...]:
+    """The roster's `scaler_pools`: label sets no machine carries until a job asks for them.
+
+    ci-fleet's AWS overflow scaler launches a VM for each waiting job that asks for exactly these
+    labels. A pool names the one job that may ask, so nothing else can be routed to a label that
+    has no runner to fall back to.
+    """
+    pools = []
+    for pool in roster.get("scaler_pools", []):
+        labels = pool.get("labels")
+        if (set(pool) != {"name", "labels", "workflow", "job"}
+                or not all(isinstance(pool[key], str) and pool[key] for key in ("name", "workflow", "job"))
+                or not isinstance(labels, list) or not labels or len(labels) != len(set(labels))
+                or not all(isinstance(label, str) for label in labels)
+                or tuple(labels) not in SCALER_LABEL_SETS):
+            raise ValueError("a scaler pool is {name, labels, workflow, job} with a reviewed scaler label set")
+        pools.append(dict(pool))
+    if len({pool["name"] for pool in pools}) != len(pools):
+        raise ValueError("scaler pool names must be unique")
+    return tuple(pools)
 
 
 def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:

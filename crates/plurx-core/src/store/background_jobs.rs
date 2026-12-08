@@ -1618,7 +1618,7 @@ async fn clear_front<T: QueueSql + ?Sized>(store: &T, job_id: &str) {
     }
 }
 
-const RENEW_SQL: &str = r#"
+pub(super) const RENEW_SQL: &str = r#"
 WITH inputs AS (
   SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms
   FROM json_each($1, '$.tokens') token
@@ -3488,6 +3488,16 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::subtitle_translation_publication::PublishTranslationSegment,
     ) -> Result<bool, StoreError>;
+    /// Record the complete digest of a provisional asset without re-keying it.
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError>;
+    /// Retire this node's unpromoted provisional assets from earlier boots.
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError>;
 
     /// File-scoped preparation history for the current catalog source only.
     /// This projection excludes payloads, paths and consumer credentials.
@@ -3736,20 +3746,11 @@ pub trait BackgroundJobStore: Send + Sync {
         scanner: &str,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError>;
-    /// Pre-v4 verdicts on current sources measured under exactly the v3
-    /// `legacy_identity`, with their file ids: what a node whose own v3
-    /// identity that is may carry over to its v4 identity. Bounded.
-    async fn dv_fel_legacy_verdicts(
-        &self,
-        legacy_identity: &str,
-        limit: u32,
-    ) -> Result<
-        Vec<(
-            i64,
-            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-        )>,
-        StoreError,
-    >;
+    /// Retire the FEL state no lookup reads on up to `limit` titles: every
+    /// FEL key on a title whose complete-title scan rules out a full layer
+    /// (MEL), else pre-v4 verdicts, requests and the v1 verdict. The number
+    /// rewritten (zero once none remain).
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError>;
     /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
     /// missing, or `unsupported` under another M7 `identity` or fitted table
     /// (under `fit_version`), marking each reopen `pending` for both.
@@ -4812,6 +4813,18 @@ impl<T: QueueSql> BackgroundJobStore for T {
     ) -> Result<bool, StoreError> {
         super::subtitle_translation_publication::publish(self, request).await
     }
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::promote(self, request).await
+    }
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError> {
+        super::subtitle_translation_publication::discard_provisional(self, request).await
+    }
 
     async fn media_preparation_history(
         &self,
@@ -5281,18 +5294,8 @@ LIMIT 1
     ) -> Result<Vec<i64>, StoreError> {
         super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
     }
-    async fn dv_fel_legacy_verdicts(
-        &self,
-        legacy_identity: &str,
-        limit: u32,
-    ) -> Result<
-        Vec<(
-            i64,
-            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-        )>,
-        StoreError,
-    > {
-        super::dv_title_jobs::legacy_fel_verdicts(self, legacy_identity, limit).await
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
+        super::dv_title_jobs::retire_obsolete_fel(self, limit).await
     }
     async fn reopen_stale_dv_m7_titles(
         &self,

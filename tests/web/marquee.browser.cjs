@@ -1,0 +1,281 @@
+"use strict";
+// Marquee in a real browser against the shipping assets and an intercepted
+// synthetic API (the Meridian harness's shape). Rendered evidence for
+// docs/clients/MARQUEE-IMPLEMENTATION.md §5: set MARQUEE_SCREENSHOTS=<dir> to
+// keep the captures and a manifest. Native acceptance is separate.
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright"),{test}=require("node:test");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),cp=require("node:child_process");
+const root=path.resolve(__dirname,"../../crates/plurxd/src/web"),output=process.env.MARQUEE_SCREENSHOTS;
+const names=["Salt Road","The Quiet Orbit","Glasshouse","Ember Season","Low Winter Sun","Kite Weather","Old Harbour"];
+const colours=["#40382a","#2b3a55","#24403b","#4a2f2c","#3d2d46","#2f3f2e","#2d3948"];
+const libs=[{id:1,name:"Movies",kind:"movies",item_count:80},{id:2,name:"Shows",kind:"shows",item_count:12},{id:3,name:"Documentaries",kind:"movies",item_count:9},{id:4,name:"Kids — a deliberately long library name",kind:"shows",item_count:6}];
+const homeRows={layout:["continue_watching","next_up","watchlist","favorites","recently_added","coming_soon","libraries"].map(key=>({key,kind:"builtin",row_id:null})),rows:{}};
+const items=Array.from({length:80},(_,i)=>({id:i+1,library_id:1,kind:"movie",title:names[i%7]+(i>=7?" "+(i+1):""),year:2026-(i%6),resolution:2160,runtime_ms:6480000,overview:"A cartographer returns to a forgotten coast, following a signal that should have faded years ago. The tide keeps the rest.",poster:"/fixture-art/"+(i%7)+".svg",backdrop:"/fixture-art/hero.svg",watch:{position_ms:i<4?1800000:0,duration_ms:6480000,watched:i%4===3}}));
+const files=id=>[{id:100+Number(id),filename:"Salt Road (2026).mkv",available:true,duration_ms:6480000,video_codec:"hevc",width:3840,height:2160,bit_depth:10,color_transfer:"smpte2084",size:1024,
+ audio_streams:[{index:1,language:"eng",codec:"eac3",channels:6,title:"English"},{index:2,language:"fra",codec:"aac",channels:2}],subtitle_streams:[{index:3,language:"eng",codec:"subrip",text:true}],
+ playback_defaults:{audio:{selected_index:1},subtitle:{selected_index:null}},subtitle_generation_enabled:true,vod_index_status:"indexed"}];
+const art=i=>`<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600"><rect width="400" height="600" fill="${colours[i%7]}"/><circle cx="60" cy="560" r="150" fill="#fff" fill-opacity=".07"/><text x="28" y="70" fill="#eeeff2" font-family="sans-serif" font-size="38" font-weight="700">${names[i%7]}</text></svg>`;
+const hero=`<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="1600" height="900" fill="#2b3a55"/><circle cx="1300" cy="200" r="160" fill="#e8b04a" fill-opacity=".35"/><path d="M0 900L500 420 900 700 1300 380 1600 900Z" fill="#16181d"/></svg>`;
+const now=Date.now();
+const node=(n,leader,role="voter")=>({node_id:"node-"+n,hostname:"node-"+n,raft_id:n,advertised_host:"10.42.0."+n,is_voter:role==="voter",role,is_leader:leader,reachable:n!==3,last_seen_at:now-(n===3?90000:2000),apply_lag_entries:n===3?412:0,active_media_sessions:n===2?2:0,bounded_read_ready:true});
+const cluster={local_node_id:"node-1",nodes:[node(1,true),node(2,false),node(3,false)]};
+const clusterOps=()=>({schema_version:1,observed_at_unix_ms:Date.now(),membership:{local_node_id:"node-1",availability:"high_availability",nodes:cluster.nodes.map(n=>({node_id:n.node_id,hostname:n.hostname,is_voter:true,role:"voter"})),replication:{health:"healthy"},capacity:{voting_nodes:3,voting_failure_tolerance:1},protocol:{},recovery:{required:false}},
+ nodes:cluster.nodes.map(n=>({membership:{node_id:n.node_id,hostname:n.hostname,is_voter:true,role:"voter"},observation:"answered",sample_age_ms:400,status:{build:"2026.12.06",process:{live:true},serving:{ready:true},raft:{is_leader:n.is_leader,current_term:41,apply_lag_entries:n.apply_lag_entries,sample_valid:true,watermark_valid:true,applied_index:9120,commit_index:9120},media:{local_active_sessions:n.active_media_sessions,drained:n.active_media_sessions===0}}})),
+ verdict:{safe_to_restart_one:true,candidate_node_id:"node-3",blockers:[],warnings:[]},maintenance:[]});
+async function fixture(browser,options={}){
+ const page=await browser.newPage({viewport:options.viewport||{width:1440,height:1000},hasTouch:!!options.tv||!!options.touch,isMobile:!!options.touch,reducedMotion:"reduce"});
+ const errors=[],requests=[];page.on("pageerror",e=>errors.push(e.message));
+ await page.addInitScript(options=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout",options.layout||"marquee");localStorage.setItem("plurx_theme",options.theme||"marquee");localStorage.setItem("plurx_appearance",options.mode||"dark");localStorage.setItem("plurx_library_view","grid");localStorage.setItem("plurx_perpage","50");},options);
+ if(options.tv)await page.addInitScript(()=>{const real=window.matchMedia.bind(window);window.matchMedia=q=>q==="(pointer: none)"?{matches:true,media:q,addEventListener(){},removeEventListener(){},addListener(){},removeListener(){}}:real(q);});
+ await page.route("**/*",async route=>{
+  const u=new URL(route.request().url()),p=u.pathname,key=p.replace("/api/v1","");
+  if(u.hostname!=="marquee.test")return route.abort();
+  if(p==="/"||p.startsWith("/assets/")){
+   const file=path.join(root,p==="/"?"index.html":p.slice(8));if(!fs.existsSync(file))return route.fulfill({status:404,body:""});
+   const type=p==="/"?"text/html":p.endsWith(".css")?"text/css":p.endsWith(".png")?"image/png":"text/javascript";
+   return route.fulfill({contentType:type,body:fs.readFileSync(file)});
+  }
+  if(p.startsWith("/fixture-art/"))return route.fulfill({contentType:"image/svg+xml",body:p.includes("hero")?hero:art(Number(p.split("/").pop().split(".")[0])||0)});
+  requests.push({key,method:route.request().method(),at:Date.now()});
+  let data={};
+  if(key==="/server")data={name:"Cinema",version:"Marquee synthetic preview",setup_required:false,cluster_enabled:true};
+  else if(key==="/me")data={id:1,username:options.admin?"Administrator":"Viewer",is_admin:!!options.admin};
+  else if(key==="/features")data={live_tv:true,recordings:true,library_channels:true,shared_libraries:true};
+  else if(key==="/libraries")data=options.libs||libs;
+  else if(key==="/hubs")data={continue_watching:items.slice(0,4),next_up:items.slice(6,12),recently_added:items.slice(12,24)};
+  else if(key==="/home/rows")data=homeRows;
+  else if(key==="/home/previews")data={libraries:(options.libs||libs).map(l=>({library:l,items:items.slice(0,12).map(i=>({...i,library_id:l.id})),total:80}))};
+  else if(key==="/coming-soon")data={configured:false,entries:[]};
+  else if(/^\/libraries\/\d+\/items$/.test(key))data={items,total:items.length};
+  else if(/^\/items\/\d+$/.test(key)){const item=items.find(i=>i.id===Number(key.split("/")[2]));data={item,files:files(item.id),ancestors:[],children:[]};}
+  else if(key==="/search")data={items,total:items.length};
+  else if(key==="/dvr/reminders/due")data=[];
+  else if(key==="/dvr/overview")data={counts:{},active:[],availability:"complete"};
+  else if(key==="/activity")data={streams:2,scanning:0};
+  else if(key==="/cluster/nodes")data=cluster;
+  else if(key==="/cluster/status")data=clusterOps();
+  else if(key==="/system/logs")data=[];
+  else if(key==="/cluster/features")return route.fulfill({status:404,contentType:"application/json",body:JSON.stringify({error:"not found"})});
+  return route.fulfill({contentType:"application/json",body:JSON.stringify(data)});
+ });
+ return {page,errors,requests};
+}
+function assertClean(errors){assert.deepEqual(errors,[],"shipping app has no script errors");}
+const fits=page=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth);
+async function capture(page,id,metadata){
+ if(!output)return;
+ fs.mkdirSync(output,{recursive:true});await page.screenshot({path:path.join(output,id+".png"),fullPage:!!metadata.fullPage});
+ const manifestPath=path.join(output,"manifest.json"),manifest=fs.existsSync(manifestPath)?JSON.parse(fs.readFileSync(manifestPath)):[];
+ manifest.push({id,sourceCommit:cp.execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),sourceDirty:!!cp.execFileSync("git",["status","--porcelain"],{encoding:"utf8"}).trim(),platform:"web shipping assets / synthetic API fixture",viewport:page.viewportSize(),runtime:"Chromium "+page.context().browser().version(),route:new URL(page.url()).hash,...metadata,screenshot:id+".png",reproduction:"MARQUEE_SCREENSHOTS=<output> node --test tests/web/marquee.browser.cjs"});
+ fs.writeFileSync(manifestPath,JSON.stringify(manifest,null,2)+"\n");
+}
+test("Marquee shell switches sidebar, icon rail and bottom bar at 1200 and 840 px",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const [width,shape] of [[1440,"sidebar"],[1200,"sidebar"],[1199,"rail"],[1024,"rail"],[840,"rail"],[839,"bar"],[390,"bar"],[320,"bar"]]){
+   const {page,errors}=await fixture(browser,{viewport:{width,height:900},admin:true});
+   await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+   const state=await page.evaluate(()=>{const side=document.querySelector(".mq-side"),bottom=document.querySelector(".mq-bottom");const r=side.getBoundingClientRect();return {side:getComputedStyle(side).display!=="none"?r.width:0,bottom:getComputedStyle(bottom).display!=="none",label:getComputedStyle(side.querySelector(".mq-link .mq-label")).display!=="none"};});
+   if(shape==="sidebar"){assert.ok(state.side>=220&&state.side<=240,width+" sidebar width "+state.side);assert.equal(state.bottom,false);}
+   if(shape==="rail"){assert.ok(state.side>=72&&state.side<=96,width+" rail width "+state.side);assert.equal(state.bottom,false);}
+   if(shape==="bar"){assert.equal(state.side,0,width+" sidebar hidden");assert.equal(state.bottom,true,width+" bottom bar");}
+   assert.equal(await fits(page),true,"Home fits "+width);
+   assert.equal(await page.evaluate(()=>document.querySelector(".mq-home .section")?.textContent.trim().toLowerCase().startsWith("continue watching")),true,"Continue watching leads Home");
+   const order=await page.evaluate(()=>Array.from(document.querySelectorAll("#marquee-nav [data-marquee-destination],#marquee-nav [data-marquee-search]")).map(e=>e.textContent.trim()));
+   assert.deepEqual(order,["Home","Movies","Shows","Shared libraries","Live TV","Recordings","Library channels","Search"]);
+   if([1440,1024,390].includes(width))await capture(page,`home-dark-${width}`,{layout:"marquee",theme:"marquee",appearance:"dark",rendering:"Main (TV home composition on web) / web-library shell"});
+   assertClean(errors);await page.close();
+  }
+ }finally{await browser.close();}
+});
+test("library, item and Cluster settings render in dark and light at desktop and phone widths",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const mode of ["dark","light"])for(const width of [1440,390]){
+   const {page,errors}=await fixture(browser,{viewport:{width,height:width>800?1000:844},mode,admin:true,touch:width<800});
+   await page.goto("http://marquee.test/#/library/1");await page.waitForSelector("#libbody [data-remote-item]");
+   assert.equal(await fits(page),true,`library fits ${mode} ${width}`);
+   assert.equal(await page.evaluate(()=>document.querySelector('#marquee-nav a[href="#/library/1"]')?.getAttribute("aria-current")),"page","library is the current destination");
+   await capture(page,`library-${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"web-library"});
+   await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-detail .btnplay");
+   assert.equal(await fits(page),true,`item fits ${mode} ${width}`);
+   const order=await page.evaluate(()=>Array.from(document.querySelector(".mq-detail .dhead").children).map(e=>e.matches("h1")?"title":e.matches(".chips")?"meta":e.matches(".mq-pills")?"pills":e.matches(".actions")?"actions":e.matches(".mq-selection")?"selection":e.matches(".overview")?"synopsis":e.matches(".mq-tech")?"technical":null).filter(Boolean));
+   assert.deepEqual(order.filter((v,i,a)=>a.indexOf(v)===i),["title","meta","pills","actions","selection","synopsis","technical"],"contract §5 hierarchy");
+   assert.equal(await page.evaluate(()=>document.querySelector(".mq-tech").open),false,"technical detail is not inline");
+   await capture(page,`item-${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-detail / phone-detail hierarchy"});
+   await page.goto("http://marquee.test/#/settings/cluster");await page.waitForSelector("#cluster-nodes .clnodetable");
+   assert.equal(await fits(page),true,`cluster fits ${mode} ${width}`);
+   assert.equal(await page.evaluate(()=>Array.from(document.querySelectorAll(".settab .setn")).some(n=>getComputedStyle(n).display!=="none")),width>=1200,`settings tab notes shown only on the desktop sidebar (${width})`);
+   await page.locator('.clnodebtn[data-node="node-2"]').click();
+   assert.equal(await page.evaluate(()=>!document.getElementById("cldrawer-node-2").hidden),true,"a node expands in place");
+   await capture(page,`cluster-${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"web-cluster",fullPage:true});
+   assertClean(errors);await page.close();
+  }
+ }finally{await browser.close();}
+});
+test("the selection line opens the existing picker and follows its value",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors,requests}=await fixture(browser);await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-selection");
+  assert.match(await page.locator(".mq-selection").innerText(),/Audio\s+Default · .*Subtitles\s+Default · Off/s);
+  const before=requests.length;
+  await page.locator(".mq-selection").click();
+  assert.equal(await page.evaluate(()=>document.querySelector(".mq-tech").open&&document.activeElement.matches('.mq-tech .preplay select')),true,"picker opened and focused");
+  await page.selectOption('select[id^="pp-s-"]',"-1");
+  assert.match(await page.locator(".mq-selection").innerText(),/Subtitles\s+Off/);
+  assert.equal(await page.evaluate(()=>!!PREPLAY&&Object.values(PREPLAY).some(s=>s&&s.subtitle===-1)),true,"the shared picker owns the choice");
+  assert.equal(requests.filter(r=>r.at>=0).length-before<=1,true,"no fetch from the selection line itself");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("switching into and out of Marquee keeps owners and leaves no residue",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors,requests}=await fixture(browser,{layout:"classic",theme:"classic"});await page.goto("http://marquee.test/#/library/1");await page.waitForSelector("#libbody [data-remote-item]");
+  await page.evaluate(()=>{LIB_FIND="Salt";LIB_PER=5;LIB_PAGE_AT=1;LIB_VIEW.draw(true);window.retained={main:document.getElementById("main"),body:document.getElementById("libbody"),view:LIB_VIEW,generation:PAGE_RENDER_GENERATION,hash:location.hash,history:history.length,card:document.querySelector("#libbody [data-remote-item]")};});
+  await page.locator("#libbody [data-remote-item]").first().focus();
+  const items=requests.filter(r=>r.key.includes("/items")).length,activity=requests.filter(r=>r.key==="/activity").length;
+  for(const layout of ["marquee","meridian","marquee","classic","marquee","catalog"]){
+   const state=await page.evaluate(layout=>{setLayout(layout);return {same:retained.main===document.getElementById("main")&&retained.body===document.getElementById("libbody")&&retained.view===LIB_VIEW,generation:PAGE_RENDER_GENERATION===retained.generation,hash:location.hash===retained.hash,history:history.length===retained.history,find:LIB_FIND,page:LIB_PAGE_AT,focused:document.activeElement===retained.card,shells:document.querySelectorAll("[data-layout-shell]").length};},layout);
+   assert.ok(state.same&&state.generation&&state.hash&&state.history,layout+" keeps the route owners");
+   assert.equal(state.find,"Salt");assert.equal(state.page,1);assert.equal(state.focused,true,layout+" keeps focus");assert.equal(state.shells,1);
+  }
+  assert.equal(requests.filter(r=>r.key.includes("/items")).length,items,"no refetch on layout change");
+  assert.equal(requests.filter(r=>r.key==="/activity").length,activity,"no extra activity poll on layout change");
+  await page.evaluate(()=>setLayout("classic"));
+  assert.equal(await page.evaluate(()=>document.querySelectorAll(".mq-shell,.mq-side,.mq-bottom,.mq-top").length),0,"no Marquee chrome left");
+  assert.equal(await page.evaluate(()=>!!document.querySelector("header.top")),true,"Classic header restored");
+  await page.evaluate(()=>{setTheme("marquee");setTheme("classic");});
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--info").trim()),"","palette residue removed");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("item switches keep PREPLAY and the exact subtitle panel through Marquee",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors,requests}=await fixture(browser,{layout:"classic"});await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".btnplay");
+  await page.evaluate(()=>{setPrePlay(101,"subtitle","-1");window.preplay=PREPLAY;window.itemPage=WATCH_ITEM_PAGE;const version=document.querySelector(".version");const panel=document.createElement("div");panel.id="subtitle-generate-101";panel._subtitleGeneration={running:true};version.append(panel);window.subtitlePanel=panel;});
+  const before=requests.filter(r=>/^\/items\/\d+$/.test(r.key)).length;
+  for(const layout of ["marquee","meridian","marquee","classic"]){await page.evaluate(layout=>setLayout(layout),layout);assert.equal(await page.evaluate(()=>PREPLAY===window.preplay&&WATCH_ITEM_PAGE===window.itemPage&&document.getElementById("subtitle-generate-101")===window.subtitlePanel&&window.subtitlePanel._subtitleGeneration.running),true,layout);}
+  assert.equal(requests.filter(r=>/^\/items\/\d+$/.test(r.key)).length,before);assertClean(errors);
+ }finally{await browser.close();}
+});
+test("TV surface uses a centred top tab pill with Settings trailing",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{tv:true,admin:true,viewport:{width:1920,height:1080}});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  const state=await page.evaluate(()=>{const tabs=document.querySelector(".mq-tabs").getBoundingClientRect(),settings=document.querySelector(".mq-tv-settings").getBoundingClientRect();return {surface:document.querySelector("[data-layout-shell]").dataset.marqueeSurface,side:getComputedStyle(document.querySelector(".mq-side")).display,centre:Math.abs((tabs.left+tabs.right)/2-innerWidth/2),trailing:settings.left>tabs.right,labels:Array.from(document.querySelectorAll(".mq-tabs .mq-tab")).map(e=>e.textContent.trim())};});
+  assert.equal(state.surface,"tv");assert.equal(state.side,"none");assert.ok(state.centre<24,"pill centred ("+state.centre+")");assert.equal(state.trailing,true);
+  assert.deepEqual(state.labels.slice(0,3),["Home","Movies","Shows"]);
+  await page.keyboard.press("Tab");
+  await capture(page,"tv-home-dark",{layout:"marquee",theme:"marquee",appearance:"dark",rendering:"Main (web TV surface)",focus:"browser focus; not native focus"});
+  await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-detail .btnplay");
+  await capture(page,"tv-item-dark",{layout:"marquee",theme:"marquee",appearance:"dark",rendering:"tv-detail (web TV surface)"});
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("phone Libraries sheet opens from the bottom bar and Escape closes it",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844},touch:true,admin:true});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  await page.locator(".mq-bottom [data-marquee-sheet]").click();
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector(".mq-side")).display!=="none"&&document.querySelector(".mq-side").contains(document.activeElement)),true);
+  await capture(page,"phone-sheet-dark",{layout:"marquee",theme:"marquee",appearance:"dark"});
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector(".mq-side")).display),"none");
+  assert.equal(await page.evaluate(()=>document.body.style.overflow),"");
+  await page.locator(".mq-bottom [data-marquee-search]").click();
+  assert.equal(await page.evaluate(()=>document.activeElement.id==="q"&&document.getElementById("q").getClientRects().length>0),true,"search visible and focused");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("player title bar carries quality pills and the playback-method badge (synthetic PLAYER)",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const mode of ["dark","light"]){
+   const {page,errors}=await fixture(browser,{mode});await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-detail .btnplay");
+   // No media is started: the player's own state object is stood in for, the
+   // modal shown and the chrome revealed, which is all the row reads.
+   await page.evaluate(()=>{PLAYER={method:"transcode",reasons:["client can't decode Dolby Vision Profile 7"],source:{width:3840,height:2160,video_codec:"hevc"},audio:[{codec:"eac3",channels:6}],curAudio:0};document.getElementById("playTitle").textContent="Salt Road";document.getElementById("modal").classList.add("open");const p=document.getElementById("player");p.classList.add("idle");p.classList.remove("idle");});
+   await page.waitForSelector("#mq-pfacts .mq-method");
+   const facts=await page.evaluate(()=>({text:document.getElementById("mq-pfacts").innerText,beside:document.getElementById("playTitle").nextElementSibling.id}));
+   assert.match(facts.text,/Transcode/);assert.match(facts.text,/Dolby Vision Profile 7/);assert.match(facts.text,/4K|2160/);assert.equal(facts.beside,"mq-pfacts");
+   await capture(page,`player-${mode}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-player chrome (title bar only)",note:"synthetic PLAYER object, no media"});
+   await page.evaluate(()=>document.getElementById("player").classList.add("idle"));
+   await page.waitForTimeout(400);
+   assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("pbar")).visibility),"hidden","hides with the controls");
+   await page.evaluate(()=>setLayout("classic"));
+   assert.equal(await page.evaluate(()=>document.getElementById("mq-pfacts")),null,"the row leaves with Marquee");
+   await page.evaluate(()=>{const p=document.getElementById("player");p.classList.add("idle");p.classList.remove("idle");document.getElementById("playTitle").textContent="Salt Road (again)";});
+   await page.waitForTimeout(100);
+   assert.equal(await page.evaluate(()=>document.getElementById("mq-pfacts")),null,"no observer outlives Marquee");
+   await page.evaluate(()=>setLayout("marquee"));
+   await page.evaluate(()=>{const p=document.getElementById("player");p.classList.add("idle");p.classList.remove("idle");});
+   await page.waitForSelector("#mq-pfacts .mq-method");
+   assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("pseekfill")).backgroundColor),await page.evaluate(()=>{const probe=document.createElement("i");probe.style.background="var(--action-bg)";document.body.append(probe);const c=getComputedStyle(probe).backgroundColor;probe.remove();return c;}),"seek fill is the amber fill role");
+   assertClean(errors);await page.close();
+  }
+ }finally{await browser.close();}
+});
+test("the phone sheet's scroll lock ends with the sheet: wider viewport, other layout",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844},admin:true});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  const scrolls=async label=>{
+   await page.evaluate(()=>window.scrollTo(0,0));await page.mouse.move(200,400);await page.mouse.wheel(0,600);
+   await page.waitForFunction(()=>window.scrollY>0,null,{timeout:3000}).catch(()=>{});
+   assert.ok(await page.evaluate(()=>window.scrollY>0),label+": the page scrolls");
+  };
+  await page.locator(".mq-bottom [data-marquee-sheet]").click();
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.body).overflow),"hidden","the open sheet locks the page");
+  await page.setViewportSize({width:844,height:900});
+  await scrolls("sheet open, then 844 px");
+  await page.evaluate(()=>setLayout("classic"));
+  await scrolls("after switching to Classic");
+  const residue=await page.evaluate(()=>({inline:document.body.style.overflow,rootClass:document.documentElement.classList.contains("mq-sheet-open"),surface:document.documentElement.dataset.marqueeSurface||null,placeholder:document.getElementById("q").placeholder,pfacts:!!document.getElementById("mq-pfacts")}));
+  assert.deepEqual(residue,{inline:"",rootClass:false,surface:null,placeholder:"Search…",pfacts:false},"nothing of Marquee stays on the page");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("the header search placeholder returns to the previous layout's after a navigation in Marquee",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{layout:"classic",theme:"classic"});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector("header.top #q");
+  const original=await page.evaluate(()=>document.getElementById("q").placeholder);
+  await page.evaluate(()=>setLayout("marquee"));
+  assert.equal(await page.evaluate(()=>document.getElementById("q").placeholder),"Search your libraries");
+  await page.goto("http://marquee.test/#/library/1");await page.waitForSelector("#libbody [data-remote-item]");
+  await page.evaluate(()=>setLayout("classic"));
+  assert.equal(await page.evaluate(()=>document.getElementById("q").placeholder),original);
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("TV focus is white in the player and Live TV hosts; the tab pill never runs under the controls",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const many=Array.from({length:16},(_,i)=>({id:i+1,name:i===0?"Movies":i===1?"Shows":"Library number "+(i+1),kind:i%2?"shows":"movies",item_count:4}));
+  const {page,errors}=await fixture(browser,{tv:true,admin:true,viewport:{width:1920,height:1080},libs:many});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  const geometry=await page.evaluate(()=>{const tabs=document.querySelector(".mq-tabs"),r=tabs.getBoundingClientRect(),ctl=document.querySelector(".mq-ctl").getBoundingClientRect(),brand=document.querySelector(".mq-top-brand").getBoundingClientRect();return {overflowing:tabs.scrollWidth>tabs.clientWidth,clearRight:r.right<=ctl.left,clearLeft:r.left>=brand.right,fits:document.documentElement.scrollWidth<=innerWidth};});
+  assert.deepEqual(geometry,{overflowing:true,clearRight:true,clearLeft:true,fits:true},"the pill scrolls inside its own space");
+  const searching=await page.evaluate(()=>{marqueeSearch();const form=document.getElementById("header-search").getBoundingClientRect(),tabs=document.querySelector(".mq-tabs").getBoundingClientRect(),top=document.querySelector(".mq-top").getBoundingClientRect();return {focused:document.activeElement.id,below:form.top>=tabs.bottom,inside:form.bottom<=top.bottom,centre:Math.abs((form.left+form.right)/2-innerWidth/2)<2};});
+  assert.deepEqual(searching,{focused:"q",below:true,inside:true,centre:true},"TV search opens on its own row inside the bar");
+  await page.keyboard.press("Tab");
+  await page.evaluate(()=>{const last=Array.from(document.querySelectorAll(".mq-tabs .mq-tab")).pop();last.focus();});
+  assert.equal(await page.evaluate(()=>{const tabs=document.querySelector(".mq-tabs").getBoundingClientRect(),tab=document.activeElement.getBoundingClientRect();return tab.left>=tabs.left-1&&tab.right<=tabs.right+1;}),true,"the focused tab is kept in view");
+  const white=await page.evaluate(()=>{const probe=document.createElement("i");probe.style.color="var(--text)";document.body.append(probe);const c=getComputedStyle(probe).color;probe.remove();return c;});
+  await page.evaluate(()=>{document.getElementById("modal").classList.add("open");const host=document.getElementById("live-tv-host");const card=document.createElement("button");card.className="lth-card prev";card.id="mq-test-card";host.append(card);});
+  await page.keyboard.press("Tab");
+  const modal=await page.evaluate(()=>{const b=document.querySelector("#modal button");b.focus();const s=getComputedStyle(b);return {visible:b.matches(":focus-visible"),width:s.outlineWidth,color:s.outlineColor};});
+  assert.equal(modal.visible,true);assert.equal(modal.width,"4px");assert.equal(modal.color,white,"player focus is white, not amber");
+  const card=await page.evaluate(()=>{const s=getComputedStyle(document.getElementById("mq-test-card"));return {width:s.outlineWidth,color:s.outlineColor};});
+  assert.deepEqual(card,{width:"4px",color:white},"Live TV preview cursor is white, not amber");
+  await page.evaluate(()=>{document.getElementById("mq-test-card").remove();document.getElementById("modal").classList.remove("open");setLayout("classic");});
+  assert.equal(await page.evaluate(()=>document.documentElement.dataset.marqueeSurface),undefined,"the root surface leaves with Marquee");
+  assertClean(errors);
+ }finally{await browser.close();}
+});

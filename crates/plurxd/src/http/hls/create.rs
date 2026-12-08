@@ -177,8 +177,180 @@ pub(super) struct AdaptiveOriginPrepared {
     pub(super) selected_recipe_json: String,
     pub(super) preview_json: String,
     pub(super) preview: RemoteStartResponse,
+    // The admitted singleton trial has no unclosed sibling. Adopt can use
+    // that exact Winner receipt and compare both sequences in the Store.
+    winner_sequences: Option<(i64, i64)>,
     // Last: local response fields transfer to charged control DTOs or die first.
     _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
+}
+
+#[cfg(target_os = "linux")]
+fn original_adopt_unproven(message: impl Into<String>) -> ApiError {
+    ApiError::typed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "adaptive_adopt_unproven",
+        message,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn original_remote_adopt_attached(
+    answer: Result<
+        (crate::http::peer_transport::PeerResponse, bool),
+        crate::http::peer_transport::PeerTransportError,
+    >,
+    replay: bool,
+    session_id: &str,
+    duration_ms: Option<i64>,
+) -> Result<bool, ApiError> {
+    use crate::http::peer_transport::PeerTransportError;
+
+    match answer {
+        Ok((answer, true))
+            if answer.status == StatusCode::SERVICE_UNAVAILABLE
+                && answer.body == crate::serving_fence::SERVING_FENCED_JSON.as_bytes() =>
+        {
+            Err(create_owner_transition(
+                "the original adaptive worker lost serving authority during Adopt",
+            ))
+        }
+        Ok((answer, _)) if answer.status == StatusCode::OK => {
+            #[derive(serde::Deserialize)]
+            struct Receipt {
+                version: u64,
+                session_id: String,
+                duration_ms: Option<i64>,
+            }
+            let receipt = serde_json::from_slice::<Receipt>(&answer.body).map_err(|_| {
+                original_adopt_unproven("adaptive peer Adopt returned an invalid receipt")
+            })?;
+            if receipt.version != u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION)
+                || receipt.session_id != session_id
+                || receipt.duration_ms != duration_ms
+            {
+                return Err(original_adopt_unproven(
+                    "adaptive peer Adopt returned a different session or duration",
+                ));
+            }
+            Ok(true)
+        }
+        Ok((answer, _)) if answer.status == StatusCode::ACCEPTED => Ok(false),
+        Ok((answer, _)) if replay && answer.status == StatusCode::CONFLICT => {
+            // Keep polling the occupied control slot for the same attempt.
+            Ok(false)
+        }
+        Err(PeerTransportError::TimedOut | PeerTransportError::Unreachable) => Ok(false),
+        // The worker answers a busy reservation, a failed Adopt and a dropped
+        // receiver with the same unsigned 503, so on a replay it proves
+        // nothing: keep reading durable status until the original deadline,
+        // as the reconcile loop's status poll does.
+        Ok((answer, false)) if replay && answer.status.is_server_error() => Ok(false),
+        Err(
+            PeerTransportError::LocalUnavailable | PeerTransportError::UnauthenticatedStatus(_),
+        ) if replay => Ok(false),
+        _ => Err(original_adopt_unproven(
+            "the original adaptive worker did not confirm Adopt",
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn original_adopt_only_retries_an_authenticated_authority_loss() {
+    use crate::http::peer_transport::{PeerResponse, PeerTransportError};
+    use crate::serving_fence::SERVING_FENCED_JSON;
+
+    let response = |status, body: &str, verified| {
+        Ok((
+            PeerResponse {
+                dv_processing_header: None,
+                hdr10plus_header: None,
+                processing_skip_header: None,
+                enhancement_status_header: None,
+                status,
+                body: body.as_bytes().to_vec(),
+                clock_timing: None,
+            },
+            verified,
+        ))
+    };
+    let attached = |answer, replay| {
+        original_remote_adopt_attached(answer, replay, "original", Some(1200))
+            .map_err(coded_create_unavailable)
+    };
+    for replay in [false, true] {
+        let error = attached(
+            response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, true),
+            replay,
+        )
+        .expect_err("verified authority loss must return the client retry");
+        assert_eq!(error.code(), Some("media_owner_transition"));
+        let wire = error.into_response();
+        assert_eq!(wire.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(wire.headers()[axum::http::header::RETRY_AFTER], "1");
+        for answer in [
+            response(StatusCode::SERVICE_UNAVAILABLE, "", true),
+            response(StatusCode::FORBIDDEN, SERVING_FENCED_JSON, true),
+            Err(PeerTransportError::InvalidResponse),
+        ] {
+            let error = attached(answer, replay).expect_err("unproven Adopt must remain held");
+            assert_eq!(error.code(), Some("adaptive_adopt_unproven"));
+            let wire = error.into_response();
+            assert_eq!(wire.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!wire.headers().contains_key(axum::http::header::RETRY_AFTER));
+        }
+        for answer in [
+            response(StatusCode::ACCEPTED, "", false),
+            Err(PeerTransportError::TimedOut),
+            Err(PeerTransportError::Unreachable),
+        ] {
+            assert!(!attached(answer, replay).expect("original Adopt still pending"));
+        }
+    }
+    // An unsigned refusal on the first Adopt is unproven; on a replay it is
+    // indistinguishable from a busy worker, so the durable poll continues.
+    for answer in [
+        response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
+        Err(PeerTransportError::UnauthenticatedStatus(503)),
+        Err(PeerTransportError::LocalUnavailable),
+    ] {
+        let error = attached(answer, false).expect_err("first unsigned Adopt is unproven");
+        assert_eq!(error.code(), Some("adaptive_adopt_unproven"));
+    }
+    for answer in [
+        response(StatusCode::SERVICE_UNAVAILABLE, SERVING_FENCED_JSON, false),
+        response(StatusCode::SERVICE_UNAVAILABLE, "", false),
+        Err(PeerTransportError::UnauthenticatedStatus(503)),
+        Err(PeerTransportError::LocalUnavailable),
+    ] {
+        assert!(!attached(answer, true).expect("a replay keeps polling durable status"));
+    }
+    assert!(!attached(response(StatusCode::CONFLICT, "", false), true)
+        .expect("a replay conflict keeps polling"));
+    assert!(attached(response(StatusCode::CONFLICT, "", false), false).is_err());
+
+    let good = format!(
+        r#"{{"version":{},"session_id":"original","duration_ms":1200}}"#,
+        crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+    );
+    assert!(attached(response(StatusCode::OK, &good, false), false)
+        .expect("a verified receipt attaches"));
+    // A validated late success must end the original mutation loop.
+    assert!(attached(response(StatusCode::OK, &good, false), true)
+        .expect("a verified late receipt attaches"));
+    for invalid in [
+        "{}".to_owned(),
+        good.replace("original", "another"),
+        good.replace("1200", "1201"),
+    ] {
+        let error = attached(response(StatusCode::OK, &invalid, false), true)
+            .expect_err("a replay must prove the original receipt");
+        assert_eq!(error.code(), Some("adaptive_adopt_unproven"));
+        assert!(!error
+            .into_response()
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
+    }
 }
 
 /// Store Winner only selects the dormant original worker. The exact Adopt
@@ -194,36 +366,42 @@ async fn adopt_adaptive_origin(
     use plurx_core::store::adaptive_resource_attempts::{
         AdaptiveAdoption, AttemptPhase, MutationContext,
     };
-    let status = state
-        .store
-        .adaptive_request_status(
-            &selected.claim.binding.key,
-            &selected.claim.binding.principal,
-        )
-        .await
-        .map_err(|error| session_store_error("reading adaptive Winner", error))?
-        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Winner disappeared".into()))?;
-    let attempt = status
-        .attempts
-        .iter()
-        .find(|row| row.key == selected.claim.key)
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive Winner attempt disappeared".into())
-        })?;
-    if status.binding != selected.claim.binding
-        || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
-        || attempt.phase != AttemptPhase::Winner
-        || attempt.worker.as_ref() != Some(&selected.worker)
-    {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive Winner changed before Adopt".into(),
-        ));
-    }
+    let (request_sequence, attempt_sequence) = match selected.winner_sequences {
+        Some(sequences) => sequences,
+        None => {
+            let status = state
+                .store
+                .adaptive_request_status(
+                    &selected.claim.binding.key,
+                    &selected.claim.binding.principal,
+                )
+                .await
+                .map_err(|error| {
+                    original_adopt_unproven(format!("reading adaptive Winner: {error}"))
+                })?
+                .ok_or_else(|| original_adopt_unproven("adaptive Winner disappeared"))?;
+            let attempt = status
+                .attempts
+                .iter()
+                .find(|row| row.key == selected.claim.key)
+                .ok_or_else(|| original_adopt_unproven("adaptive Winner attempt disappeared"))?;
+            if status.binding != selected.claim.binding
+                || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
+                || attempt.phase != AttemptPhase::Winner
+                || attempt.worker.as_ref() != Some(&selected.worker)
+            {
+                return Err(original_adopt_unproven(
+                    "adaptive Winner changed before Adopt",
+                ));
+            }
+            (status.sequence, attempt.sequence)
+        }
+    };
     let adoption = AdaptiveAdoption {
         context: MutationContext {
             operation_id: uuid::Uuid::new_v4(),
-            expected_request_sequence: status.sequence,
-            expected_attempt_sequence: attempt.sequence,
+            expected_request_sequence: request_sequence,
+            expected_attempt_sequence: attempt_sequence,
             now_ms: activation.now_ms,
         },
         binding: selected.claim.binding.clone(),
@@ -240,9 +418,7 @@ async fn adopt_adaptive_origin(
         .ok()
         .filter(|remaining| *remaining > 0)
         .map(|remaining| tokio::time::Instant::now() + Duration::from_millis(remaining))
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive Adopt original deadline expired".into())
-        })?;
+        .ok_or_else(|| original_adopt_unproven("adaptive Adopt original deadline expired"))?;
     let deadline = deadline.min(worker_deadline);
     let first_reply_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
     let mut attached = false;
@@ -256,7 +432,7 @@ async fn adopt_adaptive_origin(
                 state.cluster.authority(),
                 deadline.into_std(),
             )
-            .map_err(ApiError::ServiceUnavailable)?;
+            .map_err(original_adopt_unproven)?;
         match tokio::time::timeout_at(first_reply_deadline, receiver).await {
             Ok(Ok(Ok(start)))
                 if start.session_id.to_string() == activation.session_id
@@ -265,11 +441,16 @@ async fn adopt_adaptive_origin(
                 attached = true
             }
             Ok(Ok(Ok(_))) => {
-                return Err(ApiError::ServiceUnavailable(
-                    "adaptive worker attached a different session".into(),
+                return Err(original_adopt_unproven(
+                    "adaptive worker attached a different session",
                 ))
             }
-            Ok(Ok(Err(error))) => return Err(ApiError::ServiceUnavailable(error.into_string())),
+            Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
+                return Err(create_owner_transition(
+                    "the original adaptive worker lost serving authority during Adopt",
+                ));
+            }
+            Ok(Ok(Err(error))) => return Err(original_adopt_unproven(error.into_string())),
             Ok(Err(_)) | Err(_) => {} // The registered original task may still complete.
         }
     } else {
@@ -280,38 +461,21 @@ async fn adopt_adaptive_origin(
         };
         let answer = state
             .media_sessions
-            .adaptive_attempt_peer_request(
+            .adaptive_original_adopt_peer_request(
                 &selected.claim.key.worker_node_id,
-                crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
                 &request,
                 first_reply_deadline,
             )
             .await;
-        remote_adopt = Some(request);
-        if let Ok(answer) = answer {
-            if answer.status != reqwest::StatusCode::OK
-                && answer.status != reqwest::StatusCode::ACCEPTED
-            {
-                return Err(ApiError::ServiceUnavailable(
-                    "adaptive peer refused original Adopt".into(),
-                ));
-            }
-            if answer.status == reqwest::StatusCode::OK {
-                let body: serde_json::Value = serde_json::from_slice(&answer.body)?;
-                if body.get("version").and_then(serde_json::Value::as_u64)
-                    != Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
-                    || body.get("session_id").and_then(serde_json::Value::as_str)
-                        != Some(activation.session_id.as_str())
-                    || body.get("duration_ms").and_then(serde_json::Value::as_i64)
-                        != selected.preview.duration_ms
-                {
-                    return Err(ApiError::ServiceUnavailable(
-                        "adaptive peer Adopt returned a different session".into(),
-                    ));
-                }
-                attached = true;
-            }
-        } // Unknown transport outcome is reconciled by original Store/worker status.
+        attached = original_remote_adopt_attached(
+            answer,
+            false,
+            &activation.session_id,
+            selected.preview.duration_ms,
+        )?;
+        if !attached {
+            remote_adopt = Some(request);
+        }
     }
     // A timed-out HTTP waiter never cancels the registered worker task. Read
     // its original status and the same durable Winner/Adopt row until the
@@ -324,10 +488,10 @@ async fn adopt_adaptive_origin(
                 &selected.claim.binding.principal,
             )
             .await
-            .map_err(|error| session_store_error("reconciling original adaptive Adopt", error))?
-            .ok_or_else(|| {
-                ApiError::ServiceUnavailable("adaptive Adopt request disappeared".into())
-            })?;
+            .map_err(|error| {
+                original_adopt_unproven(format!("reconciling original adaptive Adopt: {error}"))
+            })?
+            .ok_or_else(|| original_adopt_unproven("adaptive Adopt request disappeared"))?;
         let original = status
             .attempts
             .iter()
@@ -336,8 +500,8 @@ async fn adopt_adaptive_origin(
             || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
             || original.is_none_or(|row| row.worker.as_ref() != Some(&selected.worker))
         {
-            return Err(ApiError::ServiceUnavailable(
-                "adaptive original Adopt lost its binding".into(),
+            return Err(original_adopt_unproven(
+                "adaptive original Adopt lost its binding",
             ));
         }
         let local = if selected.claim.key.worker_node_id == state.node_id {
@@ -363,7 +527,12 @@ async fn adopt_adaptive_origin(
                 .await
             {
                 Ok(reply) if reply.status == reqwest::StatusCode::OK => {
-                    let reply: serde_json::Value = serde_json::from_slice(&reply.body)?;
+                    let reply: serde_json::Value =
+                        serde_json::from_slice(&reply.body).map_err(|_| {
+                            original_adopt_unproven(
+                                "adaptive peer returned an invalid original Adopt status",
+                            )
+                        })?;
                     reply.get("version").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
                         && reply.get("local").and_then(serde_json::Value::as_str) == Some("adopted")
@@ -378,7 +547,21 @@ async fn adopt_adaptive_origin(
                             })
                             .is_some_and(|row| row == status)
                 }
-                _ => false,
+                Ok(reply) if reply.status.is_client_error() => {
+                    return Err(original_adopt_unproven(
+                        "adaptive peer refused original Adopt status",
+                    ));
+                }
+                Ok(_)
+                | Err(
+                    crate::http::peer_transport::PeerTransportError::TimedOut
+                    | crate::http::peer_transport::PeerTransportError::Unreachable,
+                ) => false,
+                Err(_) => {
+                    return Err(original_adopt_unproven(
+                        "adaptive original Adopt status could not be verified",
+                    ));
+                }
             }
         };
         if local
@@ -393,15 +576,23 @@ async fn adopt_adaptive_origin(
             // transport outcome. Worker and Store replay its UUID and bytes;
             // this never creates a replacement attempt or new native owner.
             let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
-            let _ = state
+            let reply = state
                 .media_sessions
-                .adaptive_attempt_peer_request(
+                .adaptive_original_adopt_peer_request(
                     &selected.claim.key.worker_node_id,
-                    crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
                     original,
                     next,
                 )
                 .await;
+            attached = original_remote_adopt_attached(
+                reply,
+                true,
+                &activation.session_id,
+                selected.preview.duration_ms,
+            )?;
+            if attached {
+                break;
+            }
         }
         tokio::time::sleep_until(
             (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline),
@@ -409,8 +600,8 @@ async fn adopt_adaptive_origin(
         .await;
     }
     if !attached {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive original Adopt remains durably owned and unpublished".into(),
+        return Err(original_adopt_unproven(
+            "adaptive original Adopt remains durably owned and unpublished",
         ));
     }
     // An ownership proof before the route is served: an authority read,
@@ -421,15 +612,15 @@ async fn adopt_adaptive_origin(
         &activation.session_id,
     )
     .await
-    .map_err(|error| session_store_error("reading adaptive adopted route", error))?
-    .ok_or_else(|| ApiError::ServiceUnavailable("adaptive adopted route is absent".into()))?;
+    .map_err(|error| original_adopt_unproven(format!("reading adaptive adopted route: {error}")))?
+    .ok_or_else(|| original_adopt_unproven("adaptive adopted route is absent"))?;
     // The original worker publishes its own Adopt after attaching, before
     // it reports `adopted`; the route carries the attempt's ordinal epoch.
     if !route_matches_adoption(&route, &activation, &selected.claim.key)
         || route.publication_ready_at_ms != 0
     {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive adopted route differs from original activation".into(),
+        return Err(original_adopt_unproven(
+            "adaptive adopted route differs from original activation",
         ));
     }
     state.media_sessions.cache_route(route).await;
@@ -525,6 +716,7 @@ pub(super) async fn prepare_adaptive_origin(
     funded.recipe.incarnation_id = route_id.to_string();
     funded.recipe.request.request_id = Some(funded.recipe.incarnation_id.clone());
     if !funded.recipe.is_valid()
+        || !purpose.accepts_recipe(&funded.recipe)
         || funded.recipe.source_size != source.size
         || funded.recipe.source_mtime != source.mtime
     {
@@ -554,10 +746,7 @@ pub(super) async fn prepare_adaptive_origin(
     }
     if context.is_none() {
         let source_scope = if supports_source_scope
-            && matches!(
-                purpose,
-                crate::media_sessions::AdaptivePreparePurpose::Create
-            )
+            && purpose.is_create()
             && funded.recipe.finite_service_request(snapshot).is_some()
         {
             Some(
@@ -754,6 +943,7 @@ async fn prepare_claimed_adaptive_origin(
         recipe: funded.recipe,
     };
     let mut prepared = None;
+    let mut local_prepared_sequences = None;
     // Frozen only after the authenticated original registration receipt. A
     // retry reuses this exact grant; it never computes a later now+allowance.
     let mut remote_grant = None;
@@ -777,21 +967,23 @@ async fn prepare_claimed_adaptive_origin(
                 .map_err(adaptive_retry::local_prepare_refusal)?
             {
                 crate::transcode::adaptive_attempts::AdaptivePrepareStart::Prepared(reply) => {
-                    let (reply, permit) = reply.into_origin_parts();
+                    let (reply, permit, sequences) = reply.into_origin_parts();
                     // The origin already paid before its first recipe clone.
                     // Transfer this actual reply under that existing custody.
                     drop(permit);
                     prepared = Some(reply);
+                    local_prepared_sequences = sequences;
                     break;
                 }
                 crate::transcode::adaptive_attempts::AdaptivePrepareStart::Started(receiver) => {
                     match tokio::time::timeout_at(deadline, receiver).await {
                         Ok(Ok(Ok(reply))) => {
-                            let (reply, permit) = reply.into_origin_parts();
+                            let (reply, permit, sequences) = reply.into_origin_parts();
                             // The origin already paid before its first recipe clone.
                             // Transfer this actual reply under that existing custody.
                             drop(permit);
                             prepared = Some(reply);
+                            local_prepared_sequences = sequences;
                             break;
                         }
                         // The original owner keeps the attempt; the reason it
@@ -1041,37 +1233,50 @@ async fn prepare_claimed_adaptive_origin(
             "adaptive preview differs from the original attempt".into(),
         )));
     }
-    let status = state
-        .store
-        .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
-        .await
-        .map_err(|error| session_store_error("reading adaptive Prepared", error))?
-        .ok_or_else(|| ApiError::ServiceUnavailable("adaptive Prepared row disappeared".into()))?;
-    let attempt = status
-        .attempts
-        .iter()
-        .find(|row| row.key == claim.key)
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive original attempt disappeared".into())
-        })?;
-    if status.binding != claim.binding
-        || attempt.phase != AttemptPhase::Prepared
-        || attempt.worker.as_ref() != Some(&prepared.worker)
-    {
-        return Err(ApiError::ServiceUnavailable("adaptive Prepared row changed".into()).into());
-    }
-    if !deferred {
+    let (request_sequence, attempt_sequence) = match local_prepared_sequences {
+        Some(sequences) => sequences,
+        None => {
+            let status = state
+                .store
+                .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                .await
+                .map_err(|error| session_store_error("reading adaptive Prepared", error))?
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive Prepared row disappeared".into())
+                })?;
+            let attempt = status
+                .attempts
+                .iter()
+                .find(|row| row.key == claim.key)
+                .ok_or_else(|| {
+                    ApiError::ServiceUnavailable("adaptive original attempt disappeared".into())
+                })?;
+            if status.binding != claim.binding
+                || attempt.phase != AttemptPhase::Prepared
+                || attempt.worker.as_ref() != Some(&prepared.worker)
+            {
+                return Err(
+                    ApiError::ServiceUnavailable("adaptive Prepared row changed".into()).into(),
+                );
+            }
+            (status.sequence, attempt.sequence)
+        }
+    };
+    let winner_sequences = if deferred {
+        None
+    } else {
         let selection = WinnerSelection {
             context: MutationContext {
                 operation_id: uuid::Uuid::new_v4(),
-                expected_request_sequence: status.sequence,
-                expected_attempt_sequence: attempt.sequence,
+                expected_request_sequence: request_sequence,
+                expected_attempt_sequence: attempt_sequence,
                 now_ms: unix_ms(),
             },
             binding: claim.binding.clone(),
             key: claim.key.clone(),
             worker: prepared.worker.clone(),
         };
+        let selection_started = std::time::Instant::now();
         match state
             .store
             .select_adaptive_winner(&selection)
@@ -1080,7 +1285,30 @@ async fn prepare_claimed_adaptive_origin(
         {
             AttemptMutation::Applied(known) | AttemptMutation::Replay(known)
                 if known.binding == claim.binding
-                    && known.winner_attempt_id == Some(claim.key.attempt_id) => {}
+                    && known.winner_attempt_id == Some(claim.key.attempt_id) =>
+            {
+                tracing::debug!(
+                    target: "plurxd::http::hls",
+                    attempt_id = %claim.key.attempt_id,
+                    elapsed_ms = selection_started.elapsed().as_millis(),
+                    "selected the original adaptive Winner"
+                );
+                if local_prepared_sequences.is_some()
+                    && known
+                        .attempts
+                        .iter()
+                        .all(|row| row.key == claim.key || row.phase == AttemptPhase::Closed)
+                {
+                    known.attempts.iter().find_map(|row| {
+                        (row.key == claim.key
+                            && row.phase == AttemptPhase::Winner
+                            && row.worker.as_ref() == Some(&prepared.worker))
+                        .then_some((known.sequence, row.sequence))
+                    })
+                } else {
+                    None
+                }
+            }
             _ => {
                 return Err(ApiError::ServiceUnavailable(
                     "adaptive Winner selection is uncertain".into(),
@@ -1088,7 +1316,7 @@ async fn prepare_claimed_adaptive_origin(
                 .into())
             }
         }
-    }
+    };
     Ok(AdaptiveOriginPrepared {
         prepared_window_ms: prepared.prepared_window_ms,
         claim,
@@ -1096,6 +1324,7 @@ async fn prepare_claimed_adaptive_origin(
         selected_recipe_json: prepared.selected_recipe_json,
         preview_json: prepared.preview_json,
         preview,
+        winner_sequences,
         _reply_permit: Some(funded.funding),
     })
 }
@@ -1891,7 +2120,7 @@ impl ContinuousQualityBootstrap {
 }
 
 #[derive(Clone)]
-struct ContinuousFamilyStart {
+pub(super) struct ContinuousFamilyStart {
     version: u8,
     controlled: bool,
     family_generation: String,
@@ -2359,7 +2588,13 @@ fn selected_audio_delivery(
     route: plurx_core::playback::audio::AudioRoute,
 ) -> plurx_core::playback::audio::AudioDelivery {
     let selected = selected_copy_audio(file, audio_index);
-    plurx_core::playback::audio::resolve_audio(selected, &claim.profile(), route, audio_offset_ms)
+    plurx_core::playback::audio::resolve_program_audio(
+        &file.audio_streams,
+        selected,
+        &claim.profile(),
+        route,
+        audio_offset_ms,
+    )
 }
 
 /// Run after intent fingerprinting and candidate normalization. Copy has its
@@ -3492,7 +3727,7 @@ pub(super) fn preparation_catalog_workers(
 }
 
 #[derive(Default)]
-struct PlanScope<'a> {
+pub(super) struct PlanScope<'a> {
     continuous: Option<&'a ContinuousFamilyStart>,
     auto_bootstrap_ceiling: Option<i64>,
     /// Whether a processed Dolby Vision candidate may be selected. Only a
@@ -3501,6 +3736,13 @@ struct PlanScope<'a> {
     /// processing to the upgrade after its first frame (plan ruling 3).
     processed_selectable: bool,
     exact_fel_create: bool,
+    /// The source position the service resolved for this create, applied
+    /// after the intent fingerprint is taken. A Library channel recomputes
+    /// where its programme is now on every post; folding that into the
+    /// fingerprint would make a retry of the same `request_id` a different
+    /// intent seconds later, and the retry would be refused instead of
+    /// joining the start already under way.
+    authoritative_start_seconds: Option<f64>,
     // The passive compatibility facade offers its own fixed media contract
     // and applies the client's finite bitrate ceiling to that native recipe.
     passive_compatibility: bool,
@@ -3540,7 +3782,7 @@ pub(super) async fn resolve_plan_for_preparation(
     .await
 }
 
-async fn resolve_plan_with_scope(
+pub(super) async fn resolve_plan_with_scope(
     inputs: PlanInputs<'_>,
     review: Option<PlanReview>,
     body: CreateSession,
@@ -3618,6 +3860,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         auto_bootstrap_ceiling,
         processed_selectable,
         exact_fel_create,
+        authoritative_start_seconds,
         passive_compatibility,
         stored_catalogue_only,
     } = scope;
@@ -3810,7 +4053,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
             #[cfg(target_os = "linux")]
             let exact_fel = exact_fel_create
                 && state.resource_runtime.is_some()
-                && body.start.unwrap_or(0.0) == 0.0
+                && authoritative_start_seconds.or(body.start).unwrap_or(0.0) == 0.0
                 && snapshot.is_some_and(|snapshot| {
                     crate::transcode::TranscodeManager::processed_catalog_destination(
                         snapshot,
@@ -4238,6 +4481,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         ),
         None => request.durable_intent_fingerprint(principal),
     };
+    if let Some(start_seconds) = authoritative_start_seconds {
+        request.start_seconds = start_seconds.max(0.0);
+    }
     request.audio_claim = audio_claim;
     let mut plan_notes = match review {
         Some(review) => apply_plan_review(&mut request, review),
@@ -4571,8 +4817,12 @@ pub(crate) async fn create_for_library_channel(
     headers: HeaderMap,
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
-    purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+    channel: LibraryChannelCreate,
 ) -> Result<StartResponse, ApiError> {
+    let LibraryChannelCreate {
+        purpose,
+        start_seconds,
+    } = channel;
     create_with_purpose(
         user,
         state,
@@ -4580,17 +4830,34 @@ pub(crate) async fn create_for_library_channel(
         headers,
         remote,
         req,
-        ServiceCreatePurpose::LibraryChannel(purpose),
+        ServiceCreatePurpose::LibraryChannel {
+            purpose,
+            start_seconds,
+        },
     )
     .await
     .and_then(FundedStartReply::into_ordinary)
 }
 
+/// What a Library channel resolved for one tune, handed to the create service
+/// beside the client's body: the occurrence identity the claim covers, and
+/// the server-chosen source position, which it does not.
+pub(crate) struct LibraryChannelCreate {
+    pub(crate) purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+    pub(crate) start_seconds: f64,
+}
+
 // The service caller chooses policy; the public create body cannot request it.
 #[derive(Clone)]
-enum ServiceCreatePurpose {
+pub(super) enum ServiceCreatePurpose {
     Native,
-    LibraryChannel(crate::http::library_channels::LibraryChannelPlaybackPurpose),
+    /// `start_seconds` is the occurrence's source position the channel
+    /// resolved for this post. It is not part of the client's intent: the
+    /// claim fingerprints the body as sent plus the occurrence identity.
+    LibraryChannel {
+        purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+        start_seconds: f64,
+    },
     /// The dedicated continuous-family route; its family semantics reach the
     /// plan through `continuous_media`, which the intent fingerprint covers.
     Continuous(ContinuousFamilyStart),
@@ -4600,14 +4867,37 @@ enum ServiceCreatePurpose {
     },
 }
 impl ServiceCreatePurpose {
-    fn bind_policy(
+    /// The plan scope an ordinary create resolves under for this purpose.
+    pub(super) fn plan_scope(&self) -> PlanScope<'_> {
+        let continuous = match self {
+            Self::Continuous(family) => Some(family),
+            _ => None,
+        };
+        let passive_compatibility = matches!(self, Self::PassiveCompatibility { .. });
+        PlanScope {
+            continuous,
+            exact_fel_create: cfg!(target_os = "linux")
+                && continuous.is_none()
+                && !passive_compatibility,
+            authoritative_start_seconds: match self {
+                Self::LibraryChannel { start_seconds, .. } => Some(*start_seconds),
+                _ => None,
+            },
+            passive_compatibility,
+            ..PlanScope::default()
+        }
+    }
+
+    pub(super) fn bind_policy(
         &self,
         request: &mut crate::transcode::SessionRequest,
         fingerprint: String,
     ) -> Result<String, ApiError> {
         match self {
             Self::Native | Self::Continuous(_) => Ok(fingerprint),
-            Self::LibraryChannel(channel) => Ok(channel.bind_session_fingerprint(&fingerprint)),
+            Self::LibraryChannel { purpose, .. } => {
+                Ok(purpose.bind_session_fingerprint(&fingerprint))
+            }
             Self::PassiveCompatibility {
                 bitrate_limit_bps,
                 expected_fingerprint,
@@ -5227,6 +5517,60 @@ async fn initial_hardware_peer_discovery_waits_for_busy_and_current_ingress() {
     assert_eq!(calls.get(), 2);
 }
 
+/// Which of a Library-channel start's two recipe bindings is being written,
+/// so a refusal says which one: the purpose before placement, or the recipe
+/// the worker sealed, before activation.
+#[derive(Clone, Copy)]
+enum RecipeStage {
+    Purpose,
+    Sealed,
+}
+
+/// Bind a Library-channel start's recipe to the claim it holds. `false`
+/// means the claim no longer names this attempt (it expired, or a newer
+/// attempt reacquired it), which is the cluster moving under this start.
+async fn record_channel_session_recipe(
+    state: &AppState,
+    user_id: i64,
+    request_claim_id: &str,
+    incarnation_id: &str,
+    recipe_json: &str,
+    stage: RecipeStage,
+) -> Result<(), ApiError> {
+    let recorded = state
+        .store
+        .record_library_channel_session_recipe(
+            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id },
+            request_claim_id,
+            incarnation_id,
+            recipe_json,
+            unix_ms(),
+        )
+        .await
+        .map_err(|error| match stage {
+            RecipeStage::Purpose => {
+                session_store_error("recording the channel session purpose", error)
+            }
+            RecipeStage::Sealed => {
+                session_store_error("binding the sealed channel session recipe", error)
+            }
+        })?;
+    if recorded {
+        return Ok(());
+    }
+    Err(ApiError::ServiceUnavailable(
+        match stage {
+            RecipeStage::Purpose => {
+                "the channel session purpose could not be recorded; retry shortly"
+            }
+            RecipeStage::Sealed => {
+                "the sealed channel session recipe could not be bound; retry shortly"
+            }
+        }
+        .to_owned(),
+    ))
+}
+
 /// A create's 503 always names its code: a bare one is a refusal no client
 /// retries, which for a start the next attempt would get is the one answer
 /// that cannot be right. The sites that know their cause say it; a refusal
@@ -5312,7 +5656,7 @@ async fn create_with_purpose_attempt(
     > = None;
 
     let library_channel = match &purpose {
-        ServiceCreatePurpose::LibraryChannel(channel) => Some(channel),
+        ServiceCreatePurpose::LibraryChannel { purpose, .. } => Some(purpose),
         _ => None,
     };
     let continuous = match &purpose {
@@ -5388,6 +5732,33 @@ async fn create_with_purpose_attempt(
     // (D3b): the file row, its probe and every planning setting in one
     // statement, from this node's applied view behind its floors, else from
     // Authority. Every chain below takes it instead of reading again.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let bounded_ingress = state.resource_runtime.is_some()
+        && library_channel.is_none()
+        && continuous.is_none()
+        && req.start.unwrap_or(0.0) <= 0.0
+        && req.subtitle_burn.is_none()
+        && !req.native_subtitles.unwrap_or(false)
+        && !(req.copy == Some(true) && planning_caps.is_none() && req.intent.is_none());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let start_plan = if bounded_ingress {
+        match state.transcode.reserve_adaptive_origin_plan() {
+            Ok(funding) => {
+                super::start_plan::bounded_ingress_plan(&state.applied, id, Some(Arc::new(funding)))
+                    .await
+            }
+            Err(reason) => {
+                tracing::debug!(target: "plurxd::http::hls", file_id = id, %reason,
+                    "using ordinary playback planning because adaptive origin funding is unavailable");
+                super::start_plan::ordinary_after_bounded_refusal(&state.applied, id).await
+            }
+        }
+    } else {
+        super::start_plan::ingress_plan(&state.applied, id).await
+    }
+    .map_err(|error| session_store_error("reading playback planning inputs", error))?
+    .map(Arc::new);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
     let start_plan = super::start_plan::ingress_plan(&state.applied, id)
         .await
         .map_err(|error| session_store_error("reading playback planning inputs", error))?
@@ -5526,6 +5897,13 @@ async fn create_with_purpose_attempt(
                 ApiError::ServiceUnavailable(format!("reading the network prior: {error:?}"))
             })?;
     crate::media_pool::mark_create_phase("settings");
+    let exact_fel_create =
+        cfg!(target_os = "linux") && continuous.is_none() && !passive_compatibility;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let exact_fel_create = exact_fel_create
+        && start_plan
+            .as_deref()
+            .is_none_or(super::start_plan::StartPlan::allows_exact_fel);
     let resolved = resolve_plan_with_scope(
         PlanInputs {
             snapshot: planning_snapshot,
@@ -5539,13 +5917,10 @@ async fn create_with_purpose_attempt(
         },
         review,
         req,
+        // The purpose's scope, with exact FEL narrowed by this create's plan.
         PlanScope {
-            continuous,
-            exact_fel_create: cfg!(target_os = "linux")
-                && continuous.is_none()
-                && !passive_compatibility,
-            passive_compatibility,
-            ..PlanScope::default()
+            exact_fel_create,
+            ..purpose.plan_scope()
         },
     )
     .await?;
@@ -5812,10 +6187,10 @@ async fn create_with_purpose_attempt(
                 if continuous.is_some() {
                     return Err(continuous_handoff_pending(&route.session_id));
                 }
-                return Err(ApiError::typed(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "media_session_handoff_pending",
-                    "the predecessor owner has not completed session handoff yet; retry shortly",
+                // The original request owns a durable session whose
+                // publication is pending. Replay the same Create to join it.
+                return Err(create_still_starting(
+                    "this session is still being published",
                 ));
             }
             MediaSessionRequestClaim::Resolved(_) => {
@@ -6267,27 +6642,30 @@ async fn create_with_purpose_attempt(
         request: worker_request,
     };
     let mut recipe_json = serde_json::to_string(&remote_request)?;
-    if library_channel.is_some()
-        && !state
-            .store
-            .record_library_channel_session_recipe(
-                &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id },
-                &request_claim_id,
-                &incarnation_id,
-                &recipe_json,
-                unix_ms(),
-            )
-            .await
-            .map_err(|error| session_store_error("recording the channel session purpose", error))?
-    {
-        return Err(ApiError::ServiceUnavailable(
-            "the channel session purpose could not be recorded; retry shortly".to_owned(),
-        ));
+    if library_channel.is_some() {
+        record_channel_session_recipe(
+            &state,
+            user.id,
+            &request_claim_id,
+            &incarnation_id,
+            &recipe_json,
+            RecipeStage::Purpose,
+        )
+        .await?;
     }
     let placement_deadline = crate::media_pool::create_stage_deadline(START_DEADLINE);
 
     #[cfg(target_os = "linux")]
     let adaptive_software_source = source.as_ref().filter(|file| {
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if !start_plan
+            .as_deref()
+            .is_some_and(super::start_plan::StartPlan::bounded_origin)
+            || !crate::media_sessions::AdaptivePreparePurpose::WholePlannerCreate
+                .accepts_recipe(&remote_request)
+        {
+            return false;
+        }
         planning_snapshot.is_some()
             && matches!(
                 request.kind,
@@ -6312,6 +6690,8 @@ async fn create_with_purpose_attempt(
         offer.eligible
             && offer.encoder == "software"
             && !(offer.node_id == state.node_id && offer.cache_hit)
+            && (!cfg!(all(target_arch = "x86_64", target_env = "gnu"))
+                || offer.whole_planner_quote.is_some())
     };
     #[cfg(target_os = "linux")]
     let mut ranked_software_offers = None;
@@ -6343,6 +6723,7 @@ async fn create_with_purpose_attempt(
                 let offer_request = {
                     let mut offer_request = offer_request;
                     if adaptive_software_source.is_some() {
+                        offer_request.bounded_planning = true;
                         offer_request.finite_service = planning_snapshot
                             .as_ref()
                             .and_then(|snapshot| remote_request.finite_service_request(snapshot));
@@ -6356,7 +6737,7 @@ async fn create_with_purpose_attempt(
                         offers
                             .iter()
                             .filter(|offer| needs_adaptive_software_prepare(offer))
-                            .map(|offer| offer.node_id.clone())
+                            .map(|offer| (offer.node_id.clone(), offer.whole_planner_quote.clone()))
                             .collect(),
                     );
                 }
@@ -6405,9 +6786,10 @@ async fn create_with_purpose_attempt(
             plan.setting(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED) == Some("1")
         });
     #[cfg(target_os = "linux")]
-    let adaptive_software_offers: std::collections::HashSet<String> = if let Some(offers) =
-        ranked_software_offers
-    {
+    let adaptive_software_offers: std::collections::HashMap<
+        String,
+        Option<crate::media_pool::AdaptiveWorkerQuote>,
+    > = if let Some(offers) = ranked_software_offers {
         offers
     } else if let Some(file) = adaptive_software_source {
         match MediaOfferRequest::new(
@@ -6419,7 +6801,8 @@ async fn create_with_purpose_attempt(
             request.hdr10,
             crate::transcode::split_copy_eligible(&request, file),
         ) {
-            Ok(offer) => {
+            Ok(mut offer) => {
+                offer.bounded_planning = true;
                 let offers = if exact_local_hardware {
                     // This classification concerns just the selected local
                     // worker. Peer discovery belongs to its Busy result.
@@ -6440,19 +6823,19 @@ async fn create_with_purpose_attempt(
                 offers
                     .into_iter()
                     .filter(|offer| needs_adaptive_software_prepare(offer))
-                    .map(|row| row.node_id)
+                    .map(|offer| (offer.node_id, offer.whole_planner_quote))
                     .collect()
             }
-            Err(_) => std::collections::HashSet::new(),
+            Err(_) => std::collections::HashMap::new(),
         }
     } else {
-        std::collections::HashSet::new()
+        std::collections::HashMap::new()
     };
     // The ordinary catalog names the preferred owner. Only the initial
     // local owner may try one second, positively compatible hardware peer,
     // and only after its own actual pre-native capacity refusal.
     #[cfg(target_os = "linux")]
-    let software_owns_start = adaptive_software_offers.contains(&state.node_id);
+    let software_owns_start = adaptive_software_offers.contains_key(&state.node_id);
     #[cfg(not(target_os = "linux"))]
     let software_owns_start = false;
     let compatible_hardware_peers: std::collections::HashSet<_> =
@@ -6526,25 +6909,34 @@ async fn create_with_purpose_attempt(
         }
         let initial_hardware_cutoff = initial_hardware.as_ref().map(|(cutoff, _)| *cutoff);
         #[cfg(target_os = "linux")]
-        let adaptive_quote = if initial_hardware_cutoff.is_none()
-            && (exact_fel || adaptive_software_offers.contains(&candidate))
-        {
-            tokio::time::timeout_at(
-                placement_deadline,
-                state.media_pool.adaptive_worker_quote(&state, &candidate),
-            )
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable(
-                    "adaptive worker quote exceeded the original placement deadline".into(),
-                )
-            })?
-        } else {
-            None
-        };
+        let software_offer = adaptive_software_offers.get(&candidate);
+        #[cfg(target_os = "linux")]
+        let whole_planner_offer = software_offer
+            .filter(|_| !exact_fel && cfg!(all(target_arch = "x86_64", target_env = "gnu")))
+            .and_then(Option::as_ref);
+        #[cfg(target_os = "linux")]
+        let adaptive_quote =
+            if initial_hardware_cutoff.is_none() && (exact_fel || software_offer.is_some()) {
+                if let Some(quote) = whole_planner_offer {
+                    Some(quote.clone())
+                } else {
+                    tokio::time::timeout_at(
+                        placement_deadline,
+                        state.media_pool.adaptive_worker_quote(&state, &candidate),
+                    )
+                    .await
+                    .map_err(|_| {
+                        ApiError::ServiceUnavailable(
+                            "adaptive worker quote exceeded the original placement deadline".into(),
+                        )
+                    })?
+                }
+            } else {
+                None
+            };
         #[cfg(target_os = "linux")]
         if initial_hardware_cutoff.is_none()
-            && (exact_fel || adaptive_software_offers.contains(&candidate))
+            && (exact_fel || software_offer.is_some())
             && adaptive_quote.is_none()
         {
             // A peer whose own admission cannot admit is passed over here;
@@ -6575,6 +6967,12 @@ async fn create_with_purpose_attempt(
         }
         #[cfg(target_os = "linux")]
         if let Some(quote) = adaptive_quote {
+            use crate::media_sessions::AdaptivePreparePurpose;
+            let purpose = if whole_planner_offer.is_some() {
+                AdaptivePreparePurpose::WholePlannerCreate
+            } else {
+                AdaptivePreparePurpose::Create
+            };
             // A peer this create could never grant is passed over BEFORE
             // Claim or Register, so no remote P/M is charged and the next
             // candidate -- local included -- places exactly as it would
@@ -6615,7 +7013,7 @@ async fn create_with_purpose_attempt(
                     recorded_ask_revision,
                     original_claim_deadline_ms,
                     placement_deadline,
-                    crate::media_sessions::AdaptivePreparePurpose::Create,
+                    purpose,
                 ),
             );
             let selection = crate::media_pool::REMOTE_PLACEMENT_NOTES
@@ -7053,7 +7451,12 @@ async fn create_with_purpose_attempt(
         return Err(last_error
             .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
     };
-    placement_log.placed(&info.session_id, &owner_node_id, &state.node_id);
+    placement_log.placed(
+        &info.session_id,
+        &owner_node_id,
+        &state.node_id,
+        crate::delivery::client_label(&headers),
+    );
     #[cfg(target_os = "linux")]
     let adaptive_selected = adaptive_selection.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -7405,6 +7808,20 @@ async fn create_with_purpose_attempt(
         } else {
             serde_json::to_string(&response)?
         };
+    // The worker sealed its layout and retained output into the recipe after
+    // the purpose was first recorded, and activation admits a channel session
+    // only against the exact recipe bound to its claim, so bind the sealed one.
+    if library_channel.is_some() {
+        record_channel_session_recipe(
+            &state,
+            user.id,
+            &request_claim_id,
+            &incarnation_id,
+            &recipe_json,
+            RecipeStage::Sealed,
+        )
+        .await?;
+    }
     let activation_now_ms = unix_ms();
     let activation = MediaSessionActivation {
         // The one mint for this start, from the local bound above placement.

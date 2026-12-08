@@ -534,7 +534,6 @@ impl VodServe {
                 ordinary_collector_required: AtomicBool::new(false),
                 #[cfg(target_os = "linux")]
                 ordinary_collector_draining: AtomicBool::new(false),
-                local_index_demand: StdMutex::new(VecDeque::new()),
                 resume_predictions: Default::default(),
                 obsolete_encoded_generations: Mutex::new(VecDeque::from(
                     obsolete_encoded_generations,

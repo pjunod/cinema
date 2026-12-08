@@ -584,7 +584,7 @@ pub(super) async fn prepare_forward_start(
     }
     Ok(authority(state, &entry, &value, &hash))
 }
-fn registration(ingress: &ForwardIngress) -> Result<IngressRegistration, ApiError> {
+pub(super) fn registration(ingress: &ForwardIngress) -> Result<IngressRegistration, ApiError> {
     Ok(IngressRegistration {
         node_id: ingress.node_id.clone(),
         boot_id: ingress.driver.boot_id,

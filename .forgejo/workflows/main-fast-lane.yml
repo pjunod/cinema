@@ -311,7 +311,11 @@ jobs:
     name: fast policy and contract preflight
     needs: scope
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.lane_requested == 'true' && needs.scope.outputs.preflight == 'true')
-    # History and bounded TLC share this job; use high-cpu general workers.
+    # Bounded TLC runs in this job; use high-cpu general workers. The
+    # corrective-history audit is not here: paperwork runs it on every push,
+    # on the merge with the base branch, in about fifteen seconds
+    # (docs/ci/PAPERWORK.md), and scripts/land runs it again on the exact
+    # landing commit.
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -323,8 +327,8 @@ jobs:
       run:
         shell: bash
     # A cold continuation can run the full unit set when older receipts cannot
-    # authenticate. History alone took seven minutes in run 6234; allow the
-    # remaining contracts and receipt publication to finish on a busy runner.
+    # authenticate; allow the contracts and receipt publication to finish on a
+    # busy runner.
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -353,13 +357,6 @@ jobs:
           path: .main-preflight-receipts/receipt.json
           if-no-files-found: error
           retention-days: 90
-      # Fails only on gaps this pull request introduces; gaps already on the
-      # base branch are printed as a labelled report and need a follow-up
-      # there (docs/ci/CI-THROUGHPUT.md). ci.yml keeps the full audit.
-      - name: Audit corrective-history evidence
-        env:
-          PLURX_HISTORY_MERGE_TARGET: origin/${{ github.event.pull_request.base.ref }}
-        run: make history-check
       # docs/ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md §3.1: the pull
       # request's `Regression-Test:` lines, judged in the tree the merge will
       # produce. The body and title are payload data on the `pull_request`

@@ -263,24 +263,125 @@ pub(crate) struct Measurement {
     pub(crate) windows: Vec<WindowScore>,
     pub(crate) served: Vec<f64>,
     pub(crate) dropped: Vec<f64>,
+    /// The renderer refused the title's Dolby Vision content on a window
+    /// ([`RENDERER_CONTENT_REFUSALS`]): the route could not serve it either,
+    /// so measuring stops and the title stores a refusal with this reason.
+    pub(crate) refused: Option<&'static str>,
+}
+
+/// Why a sample window has no score.
+#[derive(Debug)]
+pub(crate) enum WindowError {
+    /// The renderer refused this title's content: a fact about the source,
+    /// the reconstruction and its recipe, not about this attempt.
+    Refused(&'static str),
+    Failed(String),
+}
+
+impl From<String> for WindowError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for WindowError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.to_owned())
+    }
+}
+
+/// The renderer's refusals of a picture's Dolby Vision content
+/// (`require_content` in `tools/dv_processing/fel_renderer.h`), as its last
+/// `Probe failed: ` line names them. Any other exit-1 line (allocation,
+/// output, GPU) is a failure of the attempt, which is retried; so is a CCM
+/// 001 composition refusal, whose text comes from the composer and is not
+/// listed here. Every literal `require_content` message must be listed (see
+/// the test `every_renderer_content_refusal_is_listed`).
+pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
+    "bounded fresh decoder-attached RPU bytes",
+    "parsed RPU header",
+    "fresh P7 FEL profile",
+    "synthetic P7 FEL profile",
+    "bounded fresh P7 header subset",
+    "bounded fresh P7 control header subset",
+    "unsupported normalization/explicit filter header",
+    "unsupported full-range base metadata",
+    "unsupported spatial resampling flags",
+    "unsupported mapping partitions",
+    "unsupported reconstructed signal representation",
+    "LINEAR_DZ mapping and DM metadata",
+    "PQ full-range reconstructed control representation",
+    "invalid active area metadata",
+    "unsupported EOTF parameters",
+    "single identity polynomial segment",
+    "identity polynomial coefficient control",
+    "bounded fractional NLQ parameters",
+    "unsupported vdr_in_max range",
+    "unsupported bounded vdr_in_max residual clipping",
+    "bounded decoder-derived FEL metadata mapping",
+    "raw and decoded FEL NLQ metadata agree",
+    "raw and decoded FEL color offsets agree",
+    "raw and decoded FEL color matrices agree",
+    "unsupported source color matrix/offset subset",
+];
+const RPU_PARSER_REFUSAL: &str = "RPU parser rejected input";
+
+/// The content refusal the renderer reported, if it exited 1 and its last
+/// refusal line names one exactly.
+fn renderer_content_refusal(
+    status: Option<&std::io::Result<std::process::ExitStatus>>,
+    helper_log: &str,
+) -> Option<&'static str> {
+    if !status.is_some_and(|status| status.as_ref().is_ok_and(|status| status.code() == Some(1))) {
+        return None;
+    }
+    let line = helper_log
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("Probe failed: ") || line.starts_with(RPU_PARSER_REFUSAL))?;
+    if line.starts_with(RPU_PARSER_REFUSAL) {
+        return Some(RPU_PARSER_REFUSAL);
+    }
+    let reason = line["Probe failed: ".len()..].trim();
+    RENDERER_CONTENT_REFUSALS
+        .iter()
+        .copied()
+        .find(|known| *known == reason)
 }
 
 /// Measure up to `count` lit windows: each slot's primary position, or its
 /// alternate when the primary's reference is dark (a fade, a title card).
-/// Fewer than `count` windows come back when both are dark.
+/// Fewer than `count` windows come back when both are dark. A window whose
+/// content the renderer refuses ends the measurement with that refusal.
 pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measurement, String> {
     let mut measurement = Measurement {
         windows: Vec::with_capacity(count),
         served: Vec::new(),
         dropped: Vec::new(),
+        refused: None,
     };
     for positions in q::sample_positions(sample.duration_ms, count) {
         for at_ms in positions {
-            if let Some((score, served, dropped)) = measure_window(sample, at_ms).await? {
-                measurement.served.extend_from_slice(&served);
-                measurement.dropped.extend_from_slice(&dropped);
-                measurement.windows.push(score);
-                break;
+            match measure_window(sample, at_ms).await {
+                Ok(Some((score, served, dropped))) => {
+                    measurement.served.extend_from_slice(&served);
+                    measurement.dropped.extend_from_slice(&dropped);
+                    measurement.windows.push(score);
+                    break;
+                }
+                Ok(None) => {}
+                Err(WindowError::Refused(reason)) => {
+                    tracing::info!(target: "plurxd::dv", at_ms, reason,
+                        "the FEL renderer refused this title's content");
+                    measurement.refused = Some(reason);
+                    return Ok(measurement);
+                }
+                Err(WindowError::Failed(error)) => {
+                    return Err(format!(
+                        "window at {at_ms} ms of {}: {error}",
+                        sample.duration_ms
+                    ))
+                }
             }
         }
     }
@@ -292,7 +393,7 @@ pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measure
 async fn measure_window(
     sample: &Sample<'_>,
     at_ms: i64,
-) -> Result<Option<(WindowScore, Vec<f64>, Vec<f64>)>, String> {
+) -> Result<Option<(WindowScore, Vec<f64>, Vec<f64>)>, WindowError> {
     let window = sample.clock.window_at(at_ms)?;
     let scratch = tempfile::Builder::new()
         .prefix("dv-fel-qualify-")
@@ -543,7 +644,7 @@ async fn render(
     export: &str,
     scratch: &Path,
     encode_to: Option<&Path>,
-) -> Result<Vec<Lattice>, String> {
+) -> Result<Vec<Lattice>, WindowError> {
     let input = crate::source_input::SourceInput::open_current_held(
         sample.source,
         "FEL qualification renderer",
@@ -564,7 +665,7 @@ async fn render_owned(
     scratch: &Path,
     encode_to: Option<&Path>,
     stage: &mut QualificationStage,
-) -> Result<Vec<Lattice>, String> {
+) -> Result<Vec<Lattice>, WindowError> {
     let evidence = scratch.join(format!("render-{mode}-{export}"));
     std::fs::create_dir(&evidence).map_err(|error| error.to_string())?;
     let directory = plurx_core::fs_secure::open_directory_nofollow_blocking(&evidence)
@@ -730,8 +831,14 @@ async fn render_owned(
         };
         let (lattices, trace, diagnostic) =
             tokio::join!(consume, read_trace(trace), read_diagnostic(stderr));
-        let lattices = lattices?;
         let diagnostic = diagnostic?;
+        // A short read is reported with the children's exits and logs once
+        // the group is closed, not on its own: alone it hides why the
+        // picture stopped.
+        let lattices = match lattices {
+            Ok(lattices) => lattices,
+            Err(short) => return Ok((Err(short), diagnostic)),
+        };
         child_group::wait_dead(id).await;
         if let Some(output) = encode_to {
             let bytes = std::fs::read(output).map_err(|e| e.to_string())?;
@@ -745,29 +852,62 @@ async fn render_owned(
                     .into(),
             );
         }
-        Ok((lattices, diagnostic))
+        Ok((Ok(lattices), diagnostic))
     })
     .await;
     let statuses = stage.close_group_and_wait().await;
     let (lattices, diagnostic) = outcome?;
-    if statuses
+    let failed = statuses
         .iter()
-        .any(|status| !status.as_ref().is_ok_and(|status| status.success()))
-    {
+        .any(|status| !status.as_ref().is_ok_and(|status| status.success()));
+    if failed || lattices.is_err() {
         let helper_log = std::fs::read_to_string(scratch.join(format!("{mode}-{export}.log")))
             .unwrap_or_default();
-        let tail = helper_log
-            .char_indices()
-            .rev()
-            .nth(400)
-            .map_or(helper_log.as_str(), |(at, _)| &helper_log[at..]);
-        return Err(format!(
-            "FEL qualification render or consumer failed: {}; {}",
-            tail.trim(),
-            diagnostic
-        ));
+        // The helper is the group's first child (`ChildGroup::start` holds
+        // it, the consumer is added after it, and `close` reaps in order).
+        if let Some(reason) = renderer_content_refusal(statuses.first(), &helper_log) {
+            return Err(WindowError::Refused(reason));
+        }
+        return Err(WindowError::Failed(stage_failure(
+            &format!("FEL qualification render {mode} {export}"),
+            lattices.as_ref().err().map(String::as_str),
+            &statuses,
+            &helper_log,
+            &diagnostic,
+        )));
     }
-    Ok(lattices)
+    Ok(lattices?)
+}
+
+/// One error for a qualification stage that stopped short or exited badly:
+/// the short read, every child's exit, the helper log's tail and the
+/// consumer's stderr, so the cause is in the log line that reports it.
+fn stage_failure(
+    stage: &str,
+    short: Option<&str>,
+    statuses: &[std::io::Result<std::process::ExitStatus>],
+    helper_log: &str,
+    diagnostic: &str,
+) -> String {
+    let tail = helper_log
+        .char_indices()
+        .rev()
+        .nth(400)
+        .map_or(helper_log, |(at, _)| &helper_log[at..]);
+    let exits = statuses
+        .iter()
+        .map(|status| match status {
+            Ok(status) => status.to_string(),
+            Err(error) => error.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{stage} failed: {}; exits [{exits}]; helper: {}; consumer: {}",
+        short.unwrap_or("a child exited unsuccessfully"),
+        tail.trim(),
+        diagnostic
+    )
 }
 
 async fn read_diagnostic(stderr: Option<tokio::process::ChildStderr>) -> Result<String, String> {
@@ -893,22 +1033,29 @@ async fn decode(sample: &Sample<'_>, encoded: &Path) -> Result<Vec<Lattice>, Str
             lattices(stdout, sample.clock.raster),
             read_diagnostic(child.stderr.take())
         );
-        diagnostic?;
-        let lattices = lattices?;
-        child_group::wait_dead(id).await;
-        Ok(lattices)
+        let diagnostic = diagnostic?;
+        if lattices.is_ok() {
+            child_group::wait_dead(id).await;
+        }
+        Ok((lattices, diagnostic))
     })
     .await;
     let statuses = stage.close_group_and_wait().await;
     stage.close_and_wait().await;
-    let lattices = outcome?;
-    if statuses
+    let (lattices, diagnostic) = outcome?;
+    let failed = statuses
         .iter()
-        .any(|status| !status.as_ref().is_ok_and(|status| status.success()))
-    {
-        return Err("the served window decoder failed".into());
+        .any(|status| !status.as_ref().is_ok_and(|status| status.success()));
+    if failed || lattices.is_err() {
+        return Err(stage_failure(
+            "FEL served window decode",
+            lattices.as_ref().err().map(String::as_str),
+            &statuses,
+            "",
+            &diagnostic,
+        ));
     }
-    Ok(lattices)
+    lattices
 }
 
 /// Raw 16-bit R'G'B' pictures of the input. The helper's own R'G'B' export is
@@ -951,17 +1098,19 @@ fn rgb48_args(input: &str, nut: bool) -> Vec<String> {
 }
 
 async fn lattices(
-    mut stdout: tokio::process::ChildStdout,
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
     raster: (u32, u32),
 ) -> Result<Vec<Lattice>, String> {
     let (width, height) = (raster.0 as usize, raster.1 as usize);
     let mut frame = vec![0_u8; width * height * 6];
     let mut out = Vec::with_capacity(q::WINDOW_FRAMES as usize);
-    for _ in 0..q::WINDOW_FRAMES {
-        stdout
-            .read_exact(&mut frame)
-            .await
-            .map_err(|_| "the window ended early")?;
+    for received in 0..q::WINDOW_FRAMES {
+        stdout.read_exact(&mut frame).await.map_err(|error| {
+            format!(
+                "the window ended early after {received} of {} {width}x{height} pictures ({error})",
+                q::WINDOW_FRAMES
+            )
+        })?;
         out.push(Lattice::from_rgb48(&frame, width, height).ok_or("invalid window picture")?);
     }
     Ok(out)
@@ -1279,6 +1428,11 @@ async fn qualify_with_mode(
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| document.to_owned());
+    // A minimal (or undeclared) layer has nothing to reconstruct: the
+    // renderer refuses its RPUs, so measuring it can only fail, every time.
+    if plurx_core::scan::dv_title::title_scan_rules_out_fel(&current_document) {
+        return Ok(Qualification::NotDue);
+    }
     let pending = q::pending_recipes(&current_document, file.size, file.mtime);
     let document: serde_json::Value = serde_json::from_str(document).map_err(|e| e.to_string())?;
     let mut clock = Clock::from_document(&document)?;
@@ -1413,7 +1567,9 @@ async fn qualify_with_mode(
         return Err("the renderer, encoder or source changed during FEL qualification".into());
     }
     let now = super::now_ms();
-    let verdict = if measured.windows.is_empty() {
+    let verdict = if let Some(reason) = measured.refused {
+        q::FelVerdict::renderer_refused(identity, file.size, file.mtime, now, reason)
+    } else if measured.windows.is_empty() {
         q::FelVerdict::unmeasurable(identity, file.size, file.mtime, now)
     } else {
         q::FelVerdict::from_windows(
@@ -1457,6 +1613,7 @@ async fn qualify_with_mode(
         file_id = file.id,
         admitted = verdict.admitted,
         windows = verdict.windows.len(),
+        refused = verdict.refused.as_deref(),
         served_mean = verdict.served_mean,
         dropped_mean = verdict.dropped_mean,
         served_p99 = verdict.served_p99,
@@ -1470,6 +1627,129 @@ async fn qualify_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exited(code: i32) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::ExitStatus::from_raw(code << 8))
+    }
+
+    #[test]
+    fn only_a_listed_content_refusal_on_exit_1_settles_the_title() {
+        let log = "Rendering window\nProbe failed: fresh P7 FEL profile\n";
+        assert_eq!(
+            renderer_content_refusal(Some(&exited(1)), log),
+            Some("fresh P7 FEL profile")
+        );
+        assert_eq!(
+            renderer_content_refusal(Some(&exited(1)), "RPU parser rejected input: bad crc\n"),
+            Some(RPU_PARSER_REFUSAL)
+        );
+        // The last refusal line decides.
+        let later = "Probe failed: parsed RPU header\nProbe failed: out of memory\n";
+        assert_eq!(renderer_content_refusal(Some(&exited(1)), later), None);
+        for (status, log) in [
+            (
+                Some(exited(1)),
+                "Probe failed: could not allocate the output frame\n",
+            ),
+            (
+                Some(exited(1)),
+                "Probe failed: fresh P7 FEL profile with more\n",
+            ),
+            (Some(exited(2)), "Probe failed: fresh P7 FEL profile\n"),
+            (Some(exited(0)), "Probe failed: fresh P7 FEL profile\n"),
+            (
+                Some(Err(std::io::Error::other("wait failed"))),
+                "Probe failed: fresh P7 FEL profile\n",
+            ),
+            (None, "Probe failed: fresh P7 FEL profile\n"),
+            (Some(exited(1)), ""),
+        ] {
+            assert_eq!(
+                renderer_content_refusal(status.as_ref(), log),
+                None,
+                "{log:?}"
+            );
+        }
+    }
+
+    /// The renderer's literal `require_content` messages, each call's last
+    /// argument: every one must be a listed refusal, and every listed refusal
+    /// one of them.
+    #[test]
+    fn every_renderer_content_refusal_is_listed() {
+        let header = include_str!("../../../../tools/dv_processing/fel_renderer.h");
+        let mut found = std::collections::BTreeSet::new();
+        let mut dynamic = 0;
+        for (at, _) in header.match_indices("require_content(").skip(1) {
+            let body = &header[at + "require_content(".len()..];
+            let (mut depth, mut quoted, mut last_comma, mut end) = (0, false, 0, 0);
+            for (i, c) in body.char_indices() {
+                match c {
+                    '"' => quoted = !quoted,
+                    _ if quoted => {}
+                    '(' => depth += 1,
+                    ')' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => last_comma = i + 1,
+                    _ => {}
+                }
+            }
+            let message = &body[last_comma..end];
+            let literals: Vec<&str> = message.split('"').skip(1).step_by(2).collect();
+            if literals.iter().all(|literal| literal.is_empty()) {
+                dynamic += 1;
+                continue;
+            }
+            found.extend(literals.into_iter().filter(|literal| !literal.is_empty()));
+        }
+        assert_eq!(
+            dynamic, 1,
+            "only the CCM 001 composer's own reason is dynamic"
+        );
+        let listed: std::collections::BTreeSet<&str> =
+            RENDERER_CONTENT_REFUSALS.iter().copied().collect();
+        assert_eq!(found, listed);
+        assert!(header.contains(&format!("\"{RPU_PARSER_REFUSAL}: %s\\n\"")));
+    }
+
+    /// A window that stops short names how far it got, and the stage's
+    /// error carries every child's exit, the helper log and the consumer's
+    /// stderr instead of the bare short read (titles looped for days on
+    /// "the window ended early" with the cause discarded).
+    #[tokio::test]
+    async fn a_short_window_reports_its_count_and_the_childrens_evidence() {
+        use std::os::unix::process::ExitStatusExt;
+        let pictures = vec![0_u8; 64 * 64 * 6 * 3 + 7];
+        let short = lattices(pictures.as_slice(), (64, 64))
+            .await
+            .expect_err("three pictures are not a window");
+        assert!(
+            short.starts_with(&format!(
+                "the window ended early after 3 of {} 64x64 pictures",
+                q::WINDOW_FRAMES
+            )),
+            "{short}"
+        );
+        let error = stage_failure(
+            "FEL qualification render fel rgb48",
+            Some(&short),
+            &[
+                Ok(std::process::ExitStatus::from_raw(256)),
+                Ok(std::process::ExitStatus::from_raw(0)),
+            ],
+            &format!("{}enhancement layer lost", "x".repeat(2_000)),
+            "pipe:0: Invalid data found",
+        );
+        assert!(error.contains("render fel rgb48 failed: the window ended early after 3"));
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(error.contains("enhancement layer lost"));
+        assert!(error.len() < 1_200, "the helper log is bounded to its tail");
+        assert!(error.ends_with("consumer: pipe:0: Invalid data found"));
+    }
 
     /// The real child can use the evidence directory and NUT writer, while
     /// the parent's original source descriptor remains close-on-exec.
@@ -2015,6 +2295,7 @@ mod tests {
                 windows: vec![window; q::WINDOWS],
                 served: vec![3.0; 16],
                 dropped: vec![2.9; 16],
+                refused: None,
             })
         })
     }
@@ -2297,6 +2578,7 @@ mod tests {
                     windows: Vec::new(),
                     served: Vec::new(),
                     dropped: Vec::new(),
+                    refused: None,
                 })
             })
         }
@@ -2473,6 +2755,82 @@ mod tests {
                 .held_by_qualification
         );
         // With a verdict current, the next attempt does not measure again.
+        let again = qualify_with(
+            &state,
+            &file,
+            &stored,
+            &renderer,
+            &admission,
+            &token,
+            slow_measurement,
+        )
+        .await
+        .expect("not due");
+        assert!(matches!(again, Qualification::NotDue), "{again:?}");
+    }
+
+    fn refused_measurement<'a>(
+        _sample: &'a Sample<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(Measurement {
+                windows: Vec::new(),
+                served: Vec::new(),
+                dropped: Vec::new(),
+                refused: Some("fresh P7 FEL profile"),
+            })
+        })
+    }
+
+    /// 7049: the renderer refuses the title's metadata on a window. The
+    /// title stores a refusal naming the reason and is not measured again.
+    #[tokio::test]
+    async fn a_renderer_content_refusal_is_stored_and_not_measured_again() {
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = state
+            .transcode
+            .admit_dv_title(false)
+            .await
+            .expect("title admission");
+        let renderer_path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &renderer_path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let outcome = qualify_with(
+            &state,
+            &file,
+            &document,
+            &renderer,
+            &admission,
+            &token,
+            refused_measurement,
+        )
+        .await
+        .expect("qualified");
+        let Qualification::Stored(verdict) = outcome else {
+            panic!("no verdict: {outcome:?}");
+        };
+        assert!(!verdict.admitted);
+        assert!(verdict.windows.is_empty());
+        assert_eq!(verdict.refused.as_deref(), Some("fresh P7 FEL profile"));
+        assert!(
+            verdict.refusal().contains("(fresh P7 FEL profile)"),
+            "{}",
+            verdict.refusal()
+        );
+        let stored = state
+            .store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
         let again = qualify_with(
             &state,
             &file,
@@ -2715,6 +3073,7 @@ mod tests {
                     windows: Vec::new(),
                     served: Vec::new(),
                     dropped: Vec::new(),
+                    refused: None,
                 })
             })
         }
@@ -2958,6 +3317,7 @@ mod tests {
                     windows: Vec::new(),
                     served: Vec::new(),
                     dropped: Vec::new(),
+                    refused: None,
                 })
             })
         }
@@ -3067,7 +3427,8 @@ mod tests {
             None,
             stage,
         )
-        .await?;
+        .await
+        .map_err(|error| format!("{error:?}"))?;
         if pictures.len() != q::WINDOW_FRAMES as usize {
             return Err("fixture output picture lost".into());
         }
@@ -3075,6 +3436,7 @@ mod tests {
             windows: Vec::new(),
             served: Vec::new(),
             dropped: Vec::new(),
+            refused: None,
         })
     }
 

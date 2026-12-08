@@ -6312,6 +6312,8 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                     token: job.token.expect("token"),
                     source: prep.supported_payload().expect("payload"),
                     source_sha256: "b".repeat(64),
+                    proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+                    content_sha256: None,
                     resolved_language: None,
                     local_identity: "held-current-boot".into(),
                     now_ms: 1300
@@ -6339,6 +6341,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             operation_epoch: 1,
             source,
             source_sha256: "b".repeat(64),
+            source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
             profile: profile.clone(),
             audio_index: 0,
             spoken_language: "de".into(),
@@ -7118,6 +7121,7 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
                 sinks: vec![],
             },
             audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                source_index: None,
                 action: plurx_core::playback::audio::AudioAction::None,
                 downmix: None,
                 reason: "no_audio".into(),

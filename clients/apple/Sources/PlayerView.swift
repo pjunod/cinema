@@ -749,6 +749,10 @@ struct PlayerView: View {
     @StateObject private var pictureInPicture = PictureInPictureController()
     @StateObject private var lifecycle = PlayerLifecycleCoordinator()
     @State private var showStats = false
+    #if os(tvOS)
+    /// Bottom of the Marquee player header, for its scrim. Unused otherwise.
+    @State private var marqueeHeaderBottom: CGFloat = 0
+    #endif
     #if os(iOS)
     /// The pending-enhancement chip's stage popover. Closed with the session
     /// it described.
@@ -859,6 +863,8 @@ struct PlayerView: View {
                             HStack(alignment: .top) {
                                 #if os(iOS)
                                 closeButton
+                                #else
+                                if marqueeChrome { marqueePlaybackHeader }
                                 #endif
                                 Spacer()
                             }
@@ -874,6 +880,13 @@ struct PlayerView: View {
                         }
                         .padding(20)
                         #if os(tvOS)
+                        // Marquee puts the title, pills and playback method
+                        // top-leading, on their own dark scrim.
+                        .background(alignment: .top) {
+                            if marqueeChrome {
+                                MarqueePlayerHeaderScrim(headerBottom: marqueeHeaderBottom)
+                            }
+                        }
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
@@ -1904,7 +1917,7 @@ struct PlayerView: View {
 
     private var playbackControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            playbackInfoHeader
+            if !marqueeChrome { playbackInfoHeader }
 
             // `offeredMarker`, not `activeMarker`: a marker the Skip preference
             // is about to take gets no button, so nothing flashes before the
@@ -1989,7 +2002,42 @@ struct PlayerView: View {
             #endif
     }
 
+    /// Marquee places the header top-leading (tv-player.html). Placement only:
+    /// the same title, pills and the method label the controller already holds.
+    private var marqueeChrome: Bool {
+        #if os(tvOS)
+        model.layout == .marquee
+        #else
+        false
+        #endif
+    }
+
     #if os(tvOS)
+    private var marqueePlaybackHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                playbackFacts
+                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
+            }
+            .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        // The scrim's solid band ends just below this edge.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+
     /// Ten-foot header: the title, the show / episode line, and the quality
     /// pills. The synopsis and date line live in the Info panel, not over the
     /// picture.
@@ -2281,6 +2329,14 @@ struct PlayerView: View {
             ? "None active"
             : shown.active.map(\.rawValue).joined(separator: " · ")
         return (value, shown.detailLines)
+    }
+
+    /// The "Delivered audio" row: the server's `delivered_audio` for the
+    /// installed session, with its reason as the note; "Unavailable" when the
+    /// server sent none (or none this client can spell).
+    static func deliveredAudioRow(_ audio: DeliveredAudio?) -> (value: String, note: String?, available: Bool) {
+        guard let audio, let value = audio.displayValue else { return ("Unavailable", nil, false) }
+        return (value, dvRowText(audio.reason), true)
     }
 
     /// A server-written row text is shown only when it is a non-blank string of
@@ -3686,6 +3742,7 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("aspect_comparison", "Aspect comparison", "NOW DECODING", [.details, .debug]),
     .init("stream_format", "Stream format", "NOW DECODING", [.standard, .details, .debug], always: true),
     .init("device_audio", "Device audio output", "NOW DECODING", [.standard, .details, .debug], always: true),
+    .init("delivered_audio", "Delivered audio", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dynamic_range", "Dynamic range", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("enhancement", "Enhancement", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("dv_metadata", "Dolby Vision metadata", "NOW DECODING", [.details, .debug], placement: .notes,
@@ -3880,8 +3937,13 @@ struct PlaybackStatsView: View {
         case "stream_frame":
             return ContractFieldValue(value: "Unavailable", tone: .muted,
                 note: "No verified encoded output dimensions")
-        case "stream_format", "device_audio":
+        case "stream_format":
             return ContractFieldValue(value: "Not reported", tone: .muted)
+        case "device_audio":
+            return ContractFieldValue(value: AudioRouteFacts.current().displayText)
+        case "delivered_audio":
+            let row = PlayerView.deliveredAudioRow(controller.deliveredAudio)
+            return ContractFieldValue(value: row.value, tone: row.available ? .neutral : .muted, note: row.note)
         case "dynamic_range":
             guard let range = PlayerView.dynamicRangeSummary(
                 source: source,

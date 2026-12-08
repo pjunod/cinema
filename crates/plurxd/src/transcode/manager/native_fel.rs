@@ -681,7 +681,7 @@ impl TranscodeManager {
     pub(super) fn native_fel_start_verdict(
         &self,
         source: &plurx_core::store::PlaybackPlanningSnapshot,
-    ) -> Option<bool> {
+    ) -> Option<plurx_core::transcode::dv_fel_qualification::VerdictState> {
         // The title worker already validated the backend. This observation
         // selects a layout only; each renderer still validates its own recipe.
         let probe = source.probe_json.as_deref()?;
@@ -691,7 +691,10 @@ impl TranscodeManager {
             .expect("FEL backend observation")
             .clone()?;
         let request = native_fel_request_from_probe(&source.file, probe, identity).ok()?;
-        native_fel_verdict(probe, &request)
+        Some(plurx_core::transcode::dv_fel_qualification::verdict_for(
+            Some(probe),
+            &request,
+        ))
     }
 
     pub(super) async fn warm_native_fel_head(
@@ -1021,6 +1024,9 @@ impl TranscodeManager {
         let Some(probe) = planning.probe_json.as_deref() else {
             return Ok(false);
         };
+        if plurx_core::scan::dv_title::title_scan_rules_out_fel(probe) {
+            return Ok(false);
+        }
         if self
             .warm_native_fel_head(file, planning.generation, Some(probe))
             .await

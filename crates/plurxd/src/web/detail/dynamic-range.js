@@ -5,12 +5,15 @@
 // differ constantly — a DV disc remux tone-mapped to an SDR H.264 transcode
 // still showed a full-colour "DV P7".
 //
-// Asked live for the badge's capability note; negotiation keeps its existing
-// boot-time answer. CSS dynamic-range describes capability, not whether HDR
-// mode is active or the actual HDMI/display output. A missing query means the
-// browser did not report HDR capability, not an observed SDR rendering path.
+// Use the browser's video presentation capability and retain the general
+// display query for browsers that expose only that answer. The badge and the
+// player share these signals. Neither query observes presented pixels.
 function displayIsHdr(){
-  try{ return !!(window.matchMedia && window.matchMedia("(dynamic-range: high)").matches); }
+  try{
+    return !!(window.matchMedia && (
+      window.matchMedia("(video-dynamic-range: high)").matches ||
+      window.matchMedia("(dynamic-range: high)").matches));
+  }
   catch(e){ return false; }
 }
 // The coarse grade of a source, in the server's own vocabulary, so source and
@@ -181,6 +184,9 @@ function nextEnhancementStatus(previous,status,processing,expectsFel,acceptedRep
   // A successful reply can retire a wait that never reached preparation.
   // Preparing can span publication and the later presentation receipt.
   if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying")) return null;
+  // A server preparation update can arrive after this browser refused the
+  // same handoff. A newly accepted offer sets its own status directly.
+  if(previous?.stage==="declined"&&previous.client_decline&&status?.stage!=="declined") return previous;
   return status||previous||null;
 }
 function preparedEnhancementPending(enhancement){
@@ -191,9 +197,41 @@ function setPlayerEnhancementStatus(p,status){
   p.enhancementStatusIntent=status?(p.controlIntentGeneration||0):null;
   if(typeof PLAYER!=="undefined"&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
 }
-function declinePreparedEnhancement(p,state,reason){
-  if(state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0))
-    setPlayerEnhancementStatus(p,{stage:"declined",reason});
+const PREPARED_ENHANCEMENT_FAILURES={
+  attach_failed:"The browser could not attach the enhanced stream.",
+  playlist_parse_error:"The browser could not read the enhanced stream’s playlist.",
+  manifest_error:"The browser could not load the enhanced stream’s playlist.",
+  network_error:"The browser could not load part of the enhanced stream.",
+  decode_error:"The browser could not decode the enhanced stream.",
+  media_error:"The browser could not process the enhanced media.",
+  unsupported_source:"The browser could not play the enhanced stream’s format.",
+  stream_error:"The browser reported a playback error in the enhanced stream.",
+  incumbent_pressure:"The original stream was running low on buffered video during the switch.",
+  route_changed:"The prepared stream’s tracks or playback route changed during the switch.",
+  successor_lag:"The enhanced picture could not catch up to the original picture.",
+  intent_changed:"Playback changed before the enhanced picture could switch in.",
+  alignment_buffer:"The enhanced stream did not have enough video buffered at the switch position.",
+  alignment_seek:"The enhanced stream could not seek to the switch position in time.",
+  alignment_drift:"The enhanced picture did not line up with the original picture in time.",
+  alignment_hold:"The enhanced stream could not stay ready at the switch position.",
+  resume_failed:"The browser could not resume the enhanced stream during the switch.",
+  playback_rate_failed:"The browser could not play the enhanced stream at your current playback speed.",
+  proof_unavailable:"The browser could not verify a decoded frame from the enhanced stream.",
+  frame_misaligned:"The browser could not verify that the original and enhanced frames lined up.",
+  quality_proof_expired:"The playback quality check expired before the switch.",
+  frame_timeout:"The browser could not verify an aligned enhanced frame before the switch deadline.",
+  first_frame_timeout:"The enhanced stream did not display a frame after the switch.",
+};
+function declinePreparedEnhancement(p,state,code,driftMs){
+  if(!state.enhancementStatus||state.enhancementIntent!==(p.controlIntentGeneration||0)) return;
+  let reason=Object.hasOwn(PREPARED_ENHANCEMENT_FAILURES,code)
+    ?PREPARED_ENHANCEMENT_FAILURES[code]:"The browser could not verify the enhanced stream during the switch.";
+  if(code==="alignment_drift"&&Number.isSafeInteger(driftMs)&&driftMs!==0){
+    const direction=driftMs<0?"behind":"ahead of";
+    reason=`At the switch, the enhanced picture was ${Math.abs(driftMs)} ms ${direction} the original picture.`;
+  }
+  setPlayerEnhancementStatus(p,{stage:"declined",reason_code:code||null,client_decline:true,
+    reason:`${reason} Playback continued on the original picture.`});
 }
 const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing"};
 // One step per stage of the timeline, in the order the server moves through
