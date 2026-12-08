@@ -1564,6 +1564,11 @@ async fn the_attesting_boot_reads_its_unpromoted_asset_and_re_attests_after_evic
         .await
         .is_err());
     assert_eq!(translation.reads.entry_count(), 0);
+    // The attesting boot retired the asset: later reads find it gone rather
+    // than re-holding the source each time.
+    let op = operation_row(&f).await;
+    assert!(op["asset_id"].is_null(), "{op}");
+    assert_eq!(op["operation_epoch"], "2");
 }
 
 #[tokio::test]
@@ -1599,21 +1604,13 @@ async fn promotion_survives_a_same_boot_retry_and_a_lost_queue() {
 
 #[tokio::test]
 async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
-    use super::super::read_attestation::{
-        promotion_resource, try_hash_lane, HashScope, Hashed, Work,
-    };
+    use super::super::read_attestation::{hash_lane, promotion_resource, HashScope, Hashed, Work};
     let mut f = registered_fixture().await;
     let (held, _asset) = provisional(&mut f).await;
     let translation = &f.state.subtitle_models.translation;
-    // The node's one hash lane is busy (another test may hold it briefly).
-    let until = tokio::time::Instant::now() + Duration::from_secs(20);
-    let lane = loop {
-        if let Some(lane) = try_hash_lane() {
-            break lane;
-        }
-        assert!(tokio::time::Instant::now() < until, "hash lane never freed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    // The node's one hash lane is busy. Another test's hash may hold the
+    // process-wide lane first: queue behind it rather than poll.
+    let lane = hash_lane().await;
     // A foreground read attestation finds it held and says it waits...
     assert!(translation
         .reads
@@ -1652,11 +1649,115 @@ async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
         cancel: CancellationToken::new(),
         shutdown: f.state.shutdown.clone(),
         yield_to: Some(Arc::clone(&waiting)),
+        yield_demand: None,
     };
     match super::super::read_attestation::custodied_hash(scope, Work { fence, hash }, lane, permit)
         .await
     {
         Hashed::Paused(work) => assert!(work.hash.bytes < f.file.size as u64),
         _ => panic!("the promotion hash must yield to the waiting reader"),
+    }
+}
+
+#[tokio::test]
+async fn promotion_parks_beyond_eight_sources_without_losing_the_long_prefix() {
+    let f = registered_fixture().await;
+    let held_prefix = |revision: SourceRevision, chunks: usize| {
+        let file = f.file.clone();
+        async move {
+            let fence = open_source_playback_fence(&file, None)
+                .await
+                .expect("held source");
+            let identity = plurx_core::media_io::identity(&fence.handle)
+                .await
+                .expect("held identity");
+            let mut hash = SourceHash::new(fence.handle.try_clone().expect("held"), identity)
+                .expect("source hash");
+            for _ in 0..chunks {
+                assert!(hash
+                    .step(&CancellationToken::new())
+                    .expect("chunk")
+                    .is_none());
+            }
+            PausedVerification::new(revision, fence, identity, hash)
+        }
+    };
+    let revision = |file_id| SourceRevision {
+        file_id,
+        ..f.revision.clone()
+    };
+    // A long-running promotion parked two chunks of a large source...
+    let long = held_prefix(revision(f.file.id), 2).await;
+    let long_bytes = long.hashed_bytes();
+    super::super::promotion::park(&f.state, long);
+    // ...then nine other sources each paused after a single chunk, as under
+    // sustained playback pressure. None of them evicts the long prefix.
+    let mut parked = Vec::new();
+    for other in 1..=9 {
+        parked = super::super::promotion::park(
+            &f.state,
+            held_prefix(revision(f.file.id + 1000 + other), 1).await,
+        );
+    }
+    assert_eq!(parked.len(), 8, "{parked:?}");
+    assert!(
+        parked.contains(&(f.file.id, long_bytes)),
+        "the long prefix survives: {parked:?}"
+    );
+    // A preparation parking its own prefixes never touches promotion's.
+    let translation = &f.state.subtitle_models.translation;
+    for other in 1..=9 {
+        translation.park_verification(held_prefix(revision(f.file.id + 2000 + other), 1).await);
+    }
+    let parked = super::super::promotion::park(&f.state, held_prefix(revision(f.file.id), 1).await);
+    assert!(
+        parked.contains(&(f.file.id, long_bytes)),
+        "a shorter prefix of the same object never replaces it: {parked:?}"
+    );
+}
+
+#[tokio::test]
+async fn settlement_respects_the_promotion_backoff() {
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    let sha256 = file_sha256(&f);
+    held.set_content_sha256(sha256.clone());
+    super::super::promotion::back_off(&f.state, true);
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    assert!(
+        operation_row(&f).await["content_sha256"].is_null(),
+        "a backed-off asset is not settled"
+    );
+    super::super::promotion::back_off(&f.state, false);
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    assert_eq!(operation_row(&f).await["content_sha256"], sha256.as_str());
+}
+
+#[tokio::test]
+async fn a_promotion_the_store_would_refuse_is_not_hashed_again() {
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    held.set_content_sha256(file_sha256(&f));
+    // The worker was removed from the cluster: the store refuses its
+    // promotions, and its promotable set says so up front.
+    f.state
+        .store
+        .put_setting(
+            &format!("internal.cluster_job_owner_removed.{}", f.state.node_id),
+            "1",
+        )
+        .await
+        .expect("removed owner");
+    for _ in 0..3 {
+        super::super::promotion::pass(&f.state)
+            .await
+            .expect("promotion pass");
+        assert!(super::super::promotion::queued(&f.state).is_empty());
+        assert!(!super::super::promotion::running(&f.state));
+        assert!(operation_row(&f).await["content_sha256"].is_null());
     }
 }

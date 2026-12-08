@@ -2204,23 +2204,46 @@ async fn after_restart_local_asset_reads_return_source_unverified_without_starti
     // after a restart: only the attesting node and boot could vouch for it.
     let key = "c".repeat(64);
     let recipe = bound_with(&f, "de", SourceProofKind::Local, &key).await;
+    // The same node after a restart: the same store, a new boot.
+    let directory = f
+        ._root
+        .path()
+        .canonicalize()
+        .expect("canonical fixture root");
+    let restarted = AppState::new(
+        "test".into(),
+        Arc::clone(&f.state.store),
+        crate::state::Dirs {
+            artwork: directory.join("artwork"),
+            transcode: directory.join("transcode"),
+            cache: directory.join("cache"),
+            subs: directory.join("subs"),
+            runtime_cache: directory.join("runtime"),
+            renditions: directory.join("renditions"),
+        },
+        f.state.node_id.clone(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+    );
     refused(
-        super::super::authorize_asset_source(&f.state, &recipe.asset_id).await,
+        super::super::authorize_asset_source(&restarted, &recipe.asset_id).await,
         StatusCode::CONFLICT,
         "source_unverified",
     )
     .await;
     refused(
-        asset_row(&f.state, f.viewer.id, &recipe.asset_id).await,
+        asset_row(&restarted, f.viewer.id, &recipe.asset_id).await,
         StatusCode::CONFLICT,
         "source_unverified",
     )
     .await;
     assert_eq!(
-        f.state.subtitle_models.translation.reads.entry_count(),
+        restarted.subtitle_models.translation.reads.entry_count(),
         0,
         "an unpromoted key has no digest to attest"
     );
+    restarted.shutdown.cancel();
     // Once promoted, its complete digest is attested like any stored asset.
     assert!(f
         .state
