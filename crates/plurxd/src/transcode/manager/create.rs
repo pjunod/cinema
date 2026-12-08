@@ -6180,9 +6180,8 @@ impl TranscodeManager {
                 plurx_core::store::keys::CACHE_MAX_GB,
                 plurx_core::store::keys::VOD_BLOCKED_GET_CAP,
                 // Read on every VOD create too, and once one statement at a
-                // time (D4): the cluster index gate, the HEVC copy proof
-                // switch, and the live-recovery fallback switch.
-                plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE,
+                // time (D4): the HEVC copy proof switch and the live-recovery
+                // fallback switch.
                 plurx_core::store::keys::HEVC_UNVERIFIED_COPY,
                 plurx_core::store::keys::VOD_LIVE_RECOVERY,
                 plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
@@ -6293,7 +6292,6 @@ impl TranscodeManager {
             block_budget: Duration::from_secs_f64(block_secs),
             materialize_budget: Duration::from_secs_f64(materialize_secs),
             blocked_get_cap,
-            index_cluster_cache: switch(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, false),
             hevc_unverified_copy: switch(plurx_core::store::keys::HEVC_UNVERIFIED_COPY, false),
             live_recovery: switch(plurx_core::store::keys::VOD_LIVE_RECOVERY, true),
             output_preparation: crate::vodserve::OutputPreparation::parse(

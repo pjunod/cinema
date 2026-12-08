@@ -1061,7 +1061,8 @@ test("analysis controls are first-class settings separate from playback mode con
   assert.match(liveRecovery, /togRow\("dvlr"/);
   assert.doesNotMatch(panel, /"pvi"/);
   assert.match(analysisPanel, /id="an-every"/);
-  assert.match(analysisPanel, /togRow\("an-enabled"/);
+  assert.doesNotMatch(analysisPanel, /an-enabled/, "Activity's pause is the only analysis control");
+  assert.doesNotMatch(analysisPanel, /\["0","Paused"\]/, "the cadence has no pause of its own");
   assert.match(panel, /id="pvws"/);
   assert.match(panel, /id="pvmb"/);
   assert.match(save, /vod_presentation:/);
@@ -1069,7 +1070,7 @@ test("analysis controls are first-class settings separate from playback mode con
   assert.match(saveLiveRecovery, /vod_live_recovery:/);
   assert.doesNotMatch(save, /vod_index_mins:/);
   assert.match(saveAnalysis, /vod_index_mins:/);
-  assert.match(saveAnalysis, /vod_index_cluster_cache:/);
+  assert.doesNotMatch(saveAnalysis, /vod_index_cluster_cache/);
   assert.match(save, /vod_materialize_budget_secs:/);
   assert.match(save, /vod_block_budget_secs:"8"/);
   assert.match(panel, /VOD HLS/);
@@ -1095,14 +1096,13 @@ test("analysis settings render the numeric retry policy returned by the API", ()
 
   const html = render(
     {
-      vod_index_cluster_cache: true,
       vod_index_mins: 15,
       analysis_max_attempts: 3,
       analysis_lease_secs: 90,
       analysis_backoff_base_secs: 7,
       analysis_backoff_max_secs: 77,
     },
-    { enabled: true },
+    { paused: false },
   );
 
   assert.match(html, /id="an-attempts"[^>]*value="3"/);

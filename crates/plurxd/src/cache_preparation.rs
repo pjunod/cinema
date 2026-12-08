@@ -136,9 +136,8 @@ impl JobManager {
             nodes.push(self.coordinator.node_id().into());
             nodes.sort(); nodes.dedup();
             let target = nodes.first().expect("local node exists");
-            let indexes = self.cluster_fragment_index_enabled().await;
             let subtitles = self.subtitle_source_queue_enabled().await;
-            let index_pipeline = if indexes { crate::ffmpeg::fragment_index_engine_digest().await } else { String::new() };
+            let index_pipeline = crate::ffmpeg::fragment_index_engine_digest().await;
             let subtitle_pipeline = if subtitles { super::subtitle_source_pipeline_version().await } else { String::new() };
             let now = clock_ms();
             let mut requests = Vec::new();
@@ -152,7 +151,7 @@ impl JobManager {
                 let Some(file) = file else { continue; };
                 desired_files.push(file.id);
                 for (component, pipeline, node, needed) in [
-                    ("fragment_index", &index_pipeline, target.as_str(), indexes && file.video_codec.is_some()),
+                    ("fragment_index", &index_pipeline, target.as_str(), file.video_codec.is_some()),
                     ("subtitle_source", &subtitle_pipeline, "", subtitles && !file.subtitle_streams.is_empty()),
                 ] {
                     if !needed || requests.len() >= 64 { continue; }

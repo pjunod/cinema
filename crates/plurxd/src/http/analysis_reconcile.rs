@@ -90,11 +90,6 @@ pub async fn reconcile(
             "node_id":state.node_id,"node_hostnames":super::system::node_hostnames(&state,true).await}),
         ));
     }
-    if !state.jobs.analysis_queue_enabled().await {
-        return Err(ApiError::Conflict(
-            "Enable content analysis before applying reconciliation.".into(),
-        ));
-    }
     let mut results = Vec::new();
     for selection in params.candidates {
         let mut status = "changed";

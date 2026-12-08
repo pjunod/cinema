@@ -4018,9 +4018,8 @@ full sweep walk measured it, is in `plurx_subtitle_source_store_bytes` and
 product, not only from metrics:
 
 - **Content analysis → live progress.** Every fragment-index pass has a
-  progress row: the queue worker's (`playback.vod_index_cluster_cache` on) and,
-  since #463's review, the local background loop's as well — the default on a
-  single-node install — keyed `local-index:<file>:<pipeline>` on this node. A
+  progress row: the analysis queue's worker builds every index, on one node
+  as on a cluster (the node-local pass was retired 2026-12-06). A
   row whose pass is also keeping PGS tracks says *Also keeping N PGS tracks · X
   written*, with a link that lands on the switch in Settings → Maintenance. The byte count is
   the stage's size, re-measured at most once a second (the muxer writes a track
@@ -6176,10 +6175,12 @@ types. A typed cycle survives the six-hour unstarted-queue cleanup; playback
 priority cannot pull it forward. `index_retry_window_expired` is terminal until
 an explicit administrator generation.
 
-**Settings → Analysis → Index analysis** (*Durable analysis queue and shared
-index cache*) is the authoritative enable switch.
-Its media-tool, durable-store, held-source, and compatibility-inventory rows are
-advisory evidence only. An unmet or unavailable row never disables the switch.
+The shared index cache is always on; analysis has one control, **Activity →
+Work → Analysis** Run, Drain or Pause (`jobs.paused.analysis` or
+`jobs.paused.all`). Paused claims nothing in the background; a waiting viewer
+is still served. The first start of this build maps the retired
+`playback.vod_index_cluster_cache` switch, or a cadence of `0`, being off to
+the analysis pause.
 
 ## Hardware transcode & recent Intel GPUs
 

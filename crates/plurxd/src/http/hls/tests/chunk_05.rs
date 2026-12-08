@@ -3594,7 +3594,6 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
             block_budget: Duration::from_secs(8),
             materialize_budget: Duration::from_secs(30),
             blocked_get_cap: 64,
-            index_cluster_cache: false,
             hevc_unverified_copy: false,
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::Off,

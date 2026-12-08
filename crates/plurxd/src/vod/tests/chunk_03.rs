@@ -7997,10 +7997,10 @@ async fn an_unplaced_start_entry_does_not_refuse_a_seek_elsewhere() {
 /// Lab N4 (2026-10-11): a title whose start was refused for want of a
 /// local fragment index waited for the round-robin indexing cursor to
 /// reach it — about 56 hours behind 900 other files — and played only
-/// through live recovery meanwhile. The refusal is now demand that the
-/// next local pass examines first.
+/// through live recovery meanwhile. A start with no recorded outcome is
+/// refused as pending.
 #[tokio::test]
-async fn a_start_refused_for_a_missing_local_index_is_index_demand() {
+async fn a_start_refused_for_a_missing_local_index_is_pending() {
     let base = crate::test_tempdir().expect("base");
     let serve = bare_serve(base.path());
     let mut file = media_file_at(testfixtures::source("h264"), 12_000);
@@ -8026,16 +8026,13 @@ async fn a_start_refused_for_a_missing_local_index_is_index_demand() {
             .0,
         "vod_index_pending"
     );
-    assert_eq!(serve.local_index_demand(), vec![file.id]);
-    serve.settle_local_index_demand(file.id);
-    assert!(serve.local_index_demand().is_empty());
 }
 
 /// Lab5 (2026-10-26): 83 titles whose index attempts had run out
 /// answered `vod_index_pending` for good -- a refusal promising work the
 /// indexer would never do -- and the start log said only "pending". An
 /// outcome the indexer will not retry now refuses as unavailable, with
-/// what the attempt found, and asks for no examination.
+/// what the attempt found.
 #[tokio::test]
 async fn a_start_whose_index_attempts_are_exhausted_is_refused_as_unavailable() {
     let base = crate::test_tempdir().expect("base");
@@ -8074,10 +8071,6 @@ async fn a_start_whose_index_attempts_are_exhausted_is_refused_as_unavailable() 
     let (code, reason) = crate::transcode::vod_refusal(&error).expect("a typed refusal");
     assert_eq!(code, "vod_index_unavailable");
     assert!(reason.contains("no keyframes"), "{reason}");
-    assert!(
-        serve.local_index_demand().is_empty(),
-        "a terminal outcome is not demand for another examination"
-    );
     assert!(matches!(
         crate::transcode::vod_refusal_class(code),
         Some(crate::transcode::VodRefusalClass::LiveRecovery(
@@ -8121,7 +8114,6 @@ async fn a_start_whose_index_attempts_are_exhausted_is_refused_as_unavailable() 
             .0,
         "vod_index_unavailable"
     );
-    assert!(serve.local_index_demand().is_empty());
 }
 
 /// Review of N2: a probe that could not answer once (its 5 s bound under
