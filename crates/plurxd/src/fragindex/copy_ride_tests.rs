@@ -280,3 +280,85 @@ async fn a_copy_ride_that_falls_behind_does_not_hold_the_pass() {
     assert_eq!(behind.outcome, baseline.outcome);
     assert!(behind.copy_ride.is_none());
 }
+
+/// The lead the cluster pass actually runs (options from the stored probe)
+/// over a title whose audio leads its video, so its format starts before
+/// zero, as AAC priming leaves most Matroska. Without `-copyts`, FFmpeg 8
+/// moves the ride's clock by that start and FFmpeg 9 does not; the ride
+/// witnesses which from the probe and keeps the index's rows, the whole
+/// title from its first tick, on either. Every such ride was once abandoned
+/// at its first packet on the lab's FFmpeg 8.
+#[tokio::test]
+async fn a_title_whose_format_starts_before_its_video_rides_the_whole_title() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("fixture dir");
+    let base = fixture_file("h264", 73_006);
+    let mut file = base.clone();
+    file.path = dir.path().join("audio-lead.mkv");
+    let out = std::process::Command::new(plurx_core::testfixtures::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&base.path)
+        .args(["-itsoffset", "-0.021", "-i"])
+        .arg(&base.path)
+        .args(["-map", "0:v", "-map", "1:a", "-c", "copy"])
+        .args(["-avoid_negative_ts", "disabled", "-f", "matroska"])
+        .arg(&file.path)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let metadata = std::fs::metadata(&file.path).expect("fixture metadata");
+    file.size = metadata.len() as i64;
+    let (_, clock) = probed(&file).await;
+    let probe = std::process::Command::new(plurx_core::testfixtures::ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ])
+        .arg(&file.path)
+        .output()
+        .expect("ffprobe");
+    let probe = String::from_utf8(probe.stdout).expect("UTF-8 probe");
+    let start = serde_json::from_str::<serde_json::Value>(&probe).expect("probe JSON")["format"]
+        ["start_time"]
+        .as_str()
+        .and_then(|start| start.parse::<f64>().ok())
+        .expect("format start");
+    assert!(start < 0.0, "the format starts before the video: {start}");
+    assert_eq!(ProbedCopyClock::from_probe(&probe), Some(clock));
+    let lead = transcode::CopyVideoOptions::from_probe(&file, Some(&probe), false, false);
+
+    let cache = crate::test_tempdir().expect("cache");
+    let held = std::fs::File::open(&file.path).expect("held fixture");
+    let riding = first_build(
+        build_attested_pass(
+            &file,
+            &held,
+            "fixture-object-v1",
+            &[lead],
+            cache.path(),
+            BUDGET,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await,
+    );
+    let IndexOutcome::Built(index) = &riding.outcome else {
+        panic!("the pass must index: {:?}", riding.outcome);
+    };
+    let ride = riding
+        .copy_ride
+        .expect("the ride places its clock on the source's");
+    assert_eq!(ride.rows.rows, index.rows, "one stream, one table");
+    assert!(ride.rows.boundaries.begins_title && ride.rows.boundaries.eof);
+}

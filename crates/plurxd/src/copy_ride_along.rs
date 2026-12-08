@@ -16,11 +16,13 @@
 //!   `copy_index_pipe_args*`, so no cluster cache key changes, and the pass
 //!   takes no global option: `-copyts` would move every other output of the
 //!   pass, the stored subtitle tracks among them.
-//! - **One clock correction.** Without `-copyts` FFmpeg's input clock sits
-//!   the format start time before the source's. The pass's own probe of the
-//!   held descriptor gives that start and the video stream's first
-//!   presentation time; the source origin is recovered from the first and
-//!   checked against the second. Anything inexact abandons the ride.
+//! - **One witnessed clock correction.** Without `-copyts`, FFmpeg 8 moves
+//!   its input clock by the format start time (`-start_time`) and FFmpeg 9
+//!   does not. The pass's own probe of the held descriptor gives that start
+//!   and the video stream's first presentation time; the first clock packet
+//!   must present at exactly that time, either as it is or once the start is
+//!   undone, which recovers the source origin. Anything else abandons the
+//!   ride.
 //! - **No second read, parse or conversion.** The lead reader hands over
 //!   each fragment it has parsed, measured and (for a converting identity)
 //!   converted, by move. The ride pairs it with its packets through the
@@ -42,7 +44,8 @@
 //! counted, logged, shown on the pass's Analysis row and remembered, so the
 //! file's next pass does not ride.
 use crate::copy_analysis::{
-    record_ride, AnalysisCopyRows, CopyRecipe, CopyRowInspection, PendingCopyRide, RideOutcome,
+    record_ride, record_ride_declined, AnalysisCopyRows, CopyRecipe, CopyRowInspection,
+    PendingCopyRide, RideDeclined, RideOutcome,
 };
 use crate::copy_normalization::{CanonicalNormalizer, CopyNormalizationContract};
 use crate::copyrange::{copy_cut_policy, head_origin, inspect_canonical_row, MAX_PACKETS};
@@ -123,18 +126,32 @@ impl ProbedCopyClock {
     }
 
     /// The source origin of a title whose first clock packet, on FFmpeg's
-    /// input clock, is `first`.
+    /// input clock, is `first`, and whether FFmpeg had moved that clock.
     ///
-    /// FFmpeg without `-copyts` adds `-start_time`, rescaled from
-    /// microseconds, to every packet timestamp. Only a start that is a whole
-    /// number of stream ticks is undone here, so no rounding rule is assumed;
-    /// and the corrected first presentation time must be the one the probe
-    /// reported for the stream, which FFmpeg never shifted. Either failing
-    /// means this clock cannot be placed on the source's.
-    fn source_origin(&self, first: &SourcePacketObservation) -> Result<SourceTimestamp, String> {
+    /// Without `-copyts`, FFmpeg 8 adds `-start_time` (rescaled from
+    /// microseconds) to every packet timestamp and FFmpeg 9 adds nothing.
+    /// Neither is assumed: the probe's first presentation time of the
+    /// stream, which no FFmpeg moves, witnesses which one this child did.
+    /// The packet presenting at it unmoved is on the source's clock; one
+    /// presenting a whole-tick start earlier had it added, and the start is
+    /// undone. A start that is not a whole number of ticks is never rounded.
+    /// For a zero start the two are one; otherwise at most one can match.
+    /// Anything else means this clock cannot be placed on the source's.
+    fn source_origin(
+        &self,
+        first: &SourcePacketObservation,
+    ) -> Result<(SourceTimestamp, StartShift), String> {
         let unknown = || "copy_clock_unknown".to_owned();
         if (first.time_base_num, first.time_base_den) != self.time_base {
             return Err(unknown());
+        }
+        let origin = |dts: i64| SourceTimestamp {
+            dts,
+            time_base_num: first.time_base_num,
+            time_base_den: first.time_base_den,
+        };
+        if first.pts == self.video_start_pts {
+            return Ok((origin(first.dts), StartShift::None));
         }
         let numerator = i128::from(self.format_start_micros) * i128::from(self.time_base.1);
         let denominator = 1_000_000_i128 * i128::from(self.time_base.0);
@@ -147,17 +164,33 @@ impl ProbedCopyClock {
         if pts != self.video_start_pts {
             return Err(unknown());
         }
-        Ok(SourceTimestamp {
-            dts,
-            time_base_num: first.time_base_num,
-            time_base_den: first.time_base_den,
-        })
+        Ok((origin(dts), StartShift::FormatStart))
+    }
+}
+
+/// How FFmpeg's input clock stood to the source's on a ride, as its first
+/// packet witnessed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartShift {
+    /// The packet clock is the source's (FFmpeg 9, or a zero start).
+    None,
+    /// FFmpeg had moved the clock by the format start (FFmpeg 8).
+    FormatStart,
+}
+
+impl StartShift {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::FormatStart => "format_start",
+        }
     }
 }
 
 /// The containers a ride is taken on: Matroska and ISO base media. Their
 /// demuxers apply no discontinuity correction, so FFmpeg's input clock
-/// without `-copyts` differs from the source's by the format start alone.
+/// without `-copyts` differs from the source's at most by the format start,
+/// which [`ProbedCopyClock::source_origin`] witnesses.
 /// The scanner records the lowercased extension. Every other container, and
 /// a file with none, is left to the standalone form.
 fn rides_container(file: &MediaFile) -> bool {
@@ -214,17 +247,18 @@ impl CopyRidePlan {
         stamp: SourceStamp,
     ) -> Option<Self> {
         if !rides_container(file) {
+            record_ride_declined(file.id, RideDeclined::Container);
             return None;
         }
-        let clock = clock?;
+        let Some(clock) = clock else {
+            record_ride_declined(file.id, RideDeclined::NoClock);
+            return None;
+        };
         {
             let mut failed = failed_rides();
             match failed.get(&file.id) {
                 Some(last) if *last == stamp => {
-                    tracing::debug!(
-                        file_id = file.id,
-                        "the last riding pass on this source failed; no copy ride"
-                    );
+                    record_ride_declined(file.id, RideDeclined::LastRideFailed);
                     return None;
                 }
                 // Another source identity is another question.
@@ -691,7 +725,13 @@ impl CanonicalObserver {
             };
             if self.origin.is_none() {
                 self.origin = Some(head_origin(&packet)?);
-                self.source_origin = Some(self.probed.source_origin(&packet)?);
+                let (source_origin, shift) = self.probed.source_origin(&packet)?;
+                tracing::info!(
+                    file_id = self.file.id,
+                    start_shift = shift.label(),
+                    "copy index ride placed its clock on the source's"
+                );
+                self.source_origin = Some(source_origin);
             }
             if self.packets.len() == MAX_PACKETS {
                 return Err("copy_observation_limit".into());

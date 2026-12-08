@@ -3338,9 +3338,13 @@ async fn build_attested_pass(
         let mut pass = shared_index_pass(file, outputs, Some(&input), probed.expectation, plan);
         pass.refit_origin = probed.dv_refit_origin;
         #[cfg(unix)]
-        if copy_ride && slots.first() == Some(&0) {
-            if let (Some(lead), Ok(metadata)) = (pass.outputs.first(), source.metadata()) {
-                if lead.refit.is_none() {
+        if copy_ride {
+            match (
+                slots.first() == Some(&0),
+                pass.outputs.first(),
+                source.metadata(),
+            ) {
+                (true, Some(lead), Ok(metadata)) if lead.refit.is_none() => {
                     pass.copy_ride = crate::copy_ride_along::CopyRidePlan::for_pass(
                         file,
                         lead.video,
@@ -3348,6 +3352,14 @@ async fn build_attested_pass(
                         crate::fragment_index_cluster::source_stamp(&metadata),
                     );
                 }
+                (_, _, Err(_)) => crate::copy_analysis::record_ride_declined(
+                    file.id,
+                    crate::copy_analysis::RideDeclined::SourceMismatch,
+                ),
+                _ => crate::copy_analysis::record_ride_declined(
+                    file.id,
+                    crate::copy_analysis::RideDeclined::NotLead,
+                ),
             }
         }
         #[cfg(unix)]
@@ -3507,6 +3519,10 @@ async fn build_with_args_owned(
             }
             Err(error) => {
                 tracing::debug!(file_id = file.id, %error, "copy clock pipe unavailable");
+                crate::copy_analysis::record_ride_declined(
+                    file.id,
+                    crate::copy_analysis::RideDeclined::ClockPipe,
+                );
                 None
             }
         });

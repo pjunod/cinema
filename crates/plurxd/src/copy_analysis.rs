@@ -191,6 +191,72 @@ pub(crate) fn rides(outcome: RideOutcome) -> u64 {
     RIDES[outcome as usize].load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Why a content-analysis pass did not ride its copy index. Each reason is a
+/// gate a pass must clear before it observes; a pass that does not ride
+/// leaves the index to a demand or a later pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RideDeclined {
+    /// This node may not run the Analysis publisher the rows go to.
+    JobAuthority,
+    /// The attested observation is not of this file, node, size and mtime,
+    /// or the copy source could not be named.
+    SourceMismatch,
+    /// The pass's claim holds no source custody of its own for this file.
+    Custody,
+    /// The title's head already has a readable, current index.
+    HeadCurrent,
+    /// Reading the title's head failed.
+    HeadUnreadable,
+    /// The pass's lead output is not the lead identity, or it refits.
+    NotLead,
+    /// The container is outside the allow-list.
+    Container,
+    /// The metadata probe gave no clock (format start, video time base and
+    /// start).
+    NoClock,
+    /// The last riding pass on this same source failed.
+    LastRideFailed,
+    /// The clock pipe could not be opened.
+    ClockPipe,
+}
+const RIDE_DECLINES: [(RideDeclined, &str); 10] = [
+    (RideDeclined::JobAuthority, "job_authority"),
+    (RideDeclined::SourceMismatch, "source_mismatch"),
+    (RideDeclined::Custody, "custody"),
+    (RideDeclined::HeadCurrent, "head_current"),
+    (RideDeclined::HeadUnreadable, "head_unreadable"),
+    (RideDeclined::NotLead, "not_lead"),
+    (RideDeclined::Container, "container"),
+    (RideDeclined::NoClock, "no_clock"),
+    (RideDeclined::LastRideFailed, "last_ride_failed"),
+    (RideDeclined::ClockPipe, "clock_pipe"),
+];
+static DECLINES: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+impl RideDeclined {
+    fn label(self) -> &'static str {
+        RIDE_DECLINES[self as usize].1
+    }
+}
+
+/// Count and log one pass that did not ride its copy index. A current head is
+/// the expected reason on every later pass and is logged only at debug; every
+/// other reason means a title's index waits for a demand, so it is said.
+pub(crate) fn record_ride_declined(file_id: i64, reason: RideDeclined) {
+    DECLINES[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if reason == RideDeclined::HeadCurrent {
+        tracing::debug!(file_id, reason = reason.label(), "copy index ride declined");
+    } else {
+        tracing::info!(file_id, reason = reason.label(), "copy index ride declined");
+    }
+}
+
+/// Passes that did not ride for this reason since this process started.
+pub(crate) fn ride_declines(reason: RideDeclined) -> u64 {
+    DECLINES[reason as usize].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Prometheus exposition for the content-analysis pass's copy ride.
 pub(crate) fn ride_prometheus() -> String {
     use std::fmt::Write as _;
@@ -203,6 +269,17 @@ pub(crate) fn ride_prometheus() -> String {
             out,
             "plurx_copy_index_ride_total{{outcome=\"{label}\"}} {}",
             rides(outcome)
+        );
+    }
+    out.push_str(
+        "# HELP plurx_copy_index_ride_declined_total Content-analysis passes that did not ride their copy index, by the gate that declined.\n\
+         # TYPE plurx_copy_index_ride_declined_total counter\n",
+    );
+    for (reason, label) in RIDE_DECLINES {
+        let _ = writeln!(
+            out,
+            "plurx_copy_index_ride_declined_total{{reason=\"{label}\"}} {}",
+            ride_declines(reason)
         );
     }
     out
@@ -261,13 +338,17 @@ impl IndexPassCustody {
             .then_some(value)
     }
     /// The custody is this exact claim's: the same job, node, claim and
-    /// fence. A renewed lease or revision does not change the owner.
+    /// fence, under the lease the store keys by that owner. A renewed lease or
+    /// revision does not change the owner.
     fn valid(&self) -> bool {
-        use plurx_core::store::background_jobs_resources::BackgroundSourceOwner;
+        use plurx_core::store::background_jobs_resources::{
+            background_owner_key, BackgroundSourceOwner,
+        };
         self.token.validate().is_ok()
             && self.file_id > 0
             && !self.object_version.is_empty()
-            && uuid::Uuid::parse_str(&self.custody.custody_id).is_ok()
+            && background_owner_key(&self.custody.owner)
+                .is_ok_and(|key| key == self.custody.custody_id)
             && matches!(
                 &self.custody.owner,
                 BackgroundSourceOwner::Job { token }
@@ -289,7 +370,7 @@ impl IndexPassCustody {
         &self.token.job_id
     }
     /// A well-formed custody of `node_id`, for this file and object, that no
-    /// store issued.
+    /// store issued. Its lease id is the one a store keys that owner by.
     #[cfg(test)]
     pub(crate) fn for_test(node_id: &str, file_id: i64, object_version: &str) -> Self {
         let token = plurx_core::store::background_jobs::JobToken {
@@ -301,12 +382,16 @@ impl IndexPassCustody {
             revision: 1,
             lease_expires_ms: i64::MAX,
         };
+        let owner = plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job {
+            token: token.clone(),
+        };
         Self {
             custody: plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken {
-                custody_id: uuid::Uuid::new_v4().to_string(),
-                owner: plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job {
-                    token: token.clone(),
-                },
+                custody_id: plurx_core::store::background_jobs_resources::background_owner_key(
+                    &owner,
+                )
+                .expect("job owner key"),
+                owner,
             },
             token,
             file_id,

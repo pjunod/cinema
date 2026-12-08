@@ -9367,16 +9367,21 @@ impl JobManager {
         fence: &crate::background_jobs::JobFence,
         node_id: &str,
     ) -> bool {
-        if !cfg!(unix)
-            || !self
-                .job_authority
-                .may_execute_job(plurx_core::store::background_jobs::JobKind::FragmentIndexPublish)
-                .await
+        use crate::copy_analysis::{record_ride_declined, RideDeclined};
+        if !cfg!(unix) {
+            return false;
+        }
+        if !self
+            .job_authority
+            .may_execute_job(plurx_core::store::background_jobs::JobKind::FragmentIndexPublish)
+            .await
         {
+            record_ride_declined(file.id, RideDeclined::JobAuthority);
             return false;
         }
         let Some((namespace, source)) = self.pass_copy_source(file, video, attested, node_id).await
         else {
+            record_ride_declined(file.id, RideDeclined::SourceMismatch);
             return false;
         };
         if crate::copy_analysis::IndexPassCustody::held_by(
@@ -9387,16 +9392,22 @@ impl JobManager {
         .await
         .is_none()
         {
+            record_ride_declined(file.id, RideDeclined::Custody);
             return false;
         }
         let Ok(key) = plurx_core::store::copy_index_v3_source_key(&namespace, &source) else {
+            record_ride_declined(file.id, RideDeclined::SourceMismatch);
             return false;
         };
         match self.store.copy_index_v3_variant(&key, node_id).await {
-            Ok(Some(variant)) => variant.readable().is_none(),
-            Ok(None) => true,
+            Ok(Some(variant)) if variant.readable().is_some() => {
+                record_ride_declined(file.id, RideDeclined::HeadCurrent);
+                false
+            }
+            Ok(_) => true,
             Err(error) => {
                 tracing::debug!(file_id = file.id, %error, "reading the copy index head before a pass; no ride");
+                record_ride_declined(file.id, RideDeclined::HeadUnreadable);
                 false
             }
         }

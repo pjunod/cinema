@@ -27,41 +27,57 @@ fn packet(dts: i64, pts: i64) -> SourcePacketObservation {
     }
 }
 
-/// FFmpeg without `-copyts` moves every packet by the format start. On a
-/// file whose audio leads by 21 ms the first video packet is written at
-/// -62/21 where the source, and the engine's `-copyts` clock, has -83/0. The
-/// origin is recovered only when the start is a whole number of ticks and
-/// the corrected first presentation time is the one the probe reported.
+/// Without `-copyts`, FFmpeg 8 moves every packet by the format start and
+/// FFmpeg 9 does not. On a file whose audio leads by 21 ms the first video
+/// packet is -62/21 on FFmpeg 8 and -83/0 on FFmpeg 9, where the source has
+/// -83/0. The probe's first presentation time witnesses which: either clock
+/// gives the same origin, and nothing else is placed.
 #[test]
 fn the_source_origin_is_recovered_only_from_an_exact_and_witnessed_clock() {
     let clock = ProbedCopyClock::from_probe(PROBE).expect("a probed clock");
+    let source = SourceTimestamp {
+        dts: -83,
+        time_base_num: 1,
+        time_base_den: 1000,
+    };
     assert_eq!(
         clock.source_origin(&packet(-62, 21)),
-        Ok(SourceTimestamp {
-            dts: -83,
-            time_base_num: 1,
-            time_base_den: 1000,
-        })
+        Ok((source, StartShift::FormatStart)),
+        "FFmpeg 8"
     );
-    // The witness: a first packet that is not the stream's first picture.
     assert_eq!(
-        clock.source_origin(&packet(-62, 62)),
-        Err("copy_clock_unknown".to_owned())
+        clock.source_origin(&packet(-83, 0)),
+        Ok((source, StartShift::None)),
+        "FFmpeg 9"
     );
+    // The witness: a first packet that is neither the stream's first picture
+    // nor that picture moved by exactly the format start.
+    for (dts, pts) in [(-62, 62), (-82, 1), (-104, -21)] {
+        assert_eq!(
+            clock.source_origin(&packet(dts, pts)),
+            Err("copy_clock_unknown".to_owned()),
+            "{dts}/{pts}"
+        );
+    }
     // Another time base than the probed stream's.
     let mut other = packet(-62, 21);
     other.time_base_den = 90_000;
     assert!(clock.source_origin(&other).is_err());
-    // A start that is not a whole number of stream ticks is never rounded.
+    // A start that is not a whole number of stream ticks is never rounded,
+    // and an unmoved clock never needed it.
     let inexact = ProbedCopyClock::from_probe(&PROBE.replace("-0.021000", "-0.021500"))
         .expect("a probed clock");
     assert!(inexact.source_origin(&packet(-62, 21)).is_err());
+    assert_eq!(
+        inexact.source_origin(&packet(-83, 0)),
+        Ok((source, StartShift::None))
+    );
     // A zero start is the source's own clock.
     let zero =
         ProbedCopyClock::from_probe(&PROBE.replace("-0.021000", "0.000000")).expect("a clock");
     assert_eq!(
-        zero.source_origin(&packet(-83, 0)).map(|origin| origin.dts),
-        Ok(-83)
+        zero.source_origin(&packet(-83, 0)),
+        Ok((source, StartShift::None))
     );
 
     // No format start, no video stream, or no first presentation time: the
@@ -210,4 +226,60 @@ async fn a_pass_that_did_not_build_stops_its_ride_without_waiting() {
     assert!(ride.finish(false).await.is_none());
     assert!(crate::copy_analysis::rides(RideOutcome::NotBuilt) > not_built_before);
     assert!(CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).is_none());
+}
+
+/// A pass that does not ride says which gate declined it and counts it, so a
+/// title whose index never publishes from its pass is visible as such
+/// instead of waiting silently for a demand.
+#[tokio::test]
+async fn each_declined_ride_is_counted_by_its_gate() {
+    use crate::copy_analysis::{ride_declines, ride_prometheus, RideDeclined};
+    let dir = crate::test_tempdir().expect("directory");
+
+    let (avi, stamp) = media_file(dir.path(), 74_600, "avi");
+    let before = ride_declines(RideDeclined::Container);
+    assert!(CopyRidePlan::for_pass(&avi, VIDEO, probed(), stamp).is_none());
+    assert!(
+        ride_declines(RideDeclined::Container) > before,
+        "the container"
+    );
+
+    let (file, stamp) = media_file(dir.path(), 74_700, "mkv");
+    let before = ride_declines(RideDeclined::NoClock);
+    assert!(CopyRidePlan::for_pass(&file, VIDEO, None, stamp).is_none());
+    assert!(ride_declines(RideDeclined::NoClock) > before, "no clock");
+
+    let plan = CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).expect("a ride");
+    let (_open, clock) = tokio::io::duplex(64);
+    assert!(CopyRide::start(plan, &file, clock)
+        .finish(false)
+        .await
+        .is_none());
+    let before = ride_declines(RideDeclined::LastRideFailed);
+    assert!(CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).is_none());
+    assert!(
+        ride_declines(RideDeclined::LastRideFailed) > before,
+        "the same source after a failed ride"
+    );
+
+    let exposition = ride_prometheus();
+    for reason in [
+        "job_authority",
+        "source_mismatch",
+        "custody",
+        "head_current",
+        "head_unreadable",
+        "not_lead",
+        "container",
+        "no_clock",
+        "last_ride_failed",
+        "clock_pipe",
+    ] {
+        assert!(
+            exposition.contains(&format!(
+                "plurx_copy_index_ride_declined_total{{reason=\"{reason}\"}} "
+            )),
+            "{reason} is exposed"
+        );
+    }
 }

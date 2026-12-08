@@ -1463,6 +1463,33 @@ fn pass_rows(
     }))
 }
 
+/// A running fragment-index claim names its own pass custody. The store keys
+/// a job's source lease by its owner (`job:<id>:<fence>`), not by a UUID; a
+/// check that wanted a UUID refused every real pass, so none ever rode.
+#[tokio::test]
+async fn a_live_fragment_index_claim_holds_its_pass_custody() {
+    let (_store, job_id, active) = crate::background_jobs::tests::active().await;
+    let fence = active.fence();
+    assert!(
+        fence.holds_source_custody(),
+        "a fragment-index build registers source custody"
+    );
+    let custody = IndexPassCustody::held_by(&fence, 100, "dev:1:ino:2")
+        .await
+        .expect("the running pass names its own custody");
+    assert_eq!(custody.job_id(), job_id);
+    let mut foreign = custody.clone();
+    foreign.custody.custody_id = uuid::Uuid::new_v4().to_string();
+    assert!(!foreign.valid(), "a lease keyed for another owner");
+    active.finish().await;
+    assert!(
+        IndexPassCustody::held_by(&fence, 100, "dev:1:ino:2")
+            .await
+            .is_none(),
+        "a settled claim names no custody"
+    );
+}
+
 /// The custody of a pass this node ran over the fixture's file and object.
 fn pass_custody() -> IndexPassCustody {
     IndexPassCustody::for_test(NODE, 100, "dev:1:ino:2")
