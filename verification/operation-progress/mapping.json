@@ -403,7 +403,7 @@
         "anchor": "/// Exact shapes: original=0, producer-retarget=1, claim-continuity=2,",
         "scope": "item",
         "item": "fn version",
-        "item_sha256": "162b79d16b1b4b77e5f44b3d8e6bffffa1fc3f2ea89903d8825bbf8954bcbf98"
+        "item_sha256": "cf32063560fe6baab423a32ecd554feabc8de8a7afbbe9dca5779d4aff0d0d62"
       },
       {
         "table": "caption retarget queue effects remain kind-scoped outside selected library model",

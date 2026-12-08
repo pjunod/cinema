@@ -1725,6 +1725,7 @@ impl JobFence {
                 token,
                 source,
                 source_sha256,
+                proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
                 local_identity,
                 resolved_language,
                 now_ms: unix_ms()?,
