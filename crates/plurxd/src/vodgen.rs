@@ -1069,8 +1069,20 @@ impl<S: Sink> GenerationRun<'_, S> {
         };
         let segmenter =
             match following(init, self.generation.policy, u64::from(start_entry), starts) {
-                Ok(segmenter) => segmenter
-                    .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets),
+                Ok(segmenter) => {
+                    let segmenter = segmenter
+                        .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
+                    // The indexed writer keeps the source clock, so at the
+                    // title head its audio can lead the plan's video zero.
+                    // Up to one second of that is a muxer or priming offset
+                    // the head may drop without moving anything; more is
+                    // left to the refusal and the ordinary writer.
+                    if self.verified_landing {
+                        segmenter.trimming_head_audio(u64::from(self.generation.plan.timescale))
+                    } else {
+                        segmenter
+                    }
+                }
                 Err(error) => {
                     return Err(Outcome::Failed(Failure::Stream(format!(
                         "placing the generation against its plan: {error}"
@@ -1139,6 +1151,11 @@ impl<S: Sink> GenerationRun<'_, S> {
                 ))))
             }
         };
+        if let Some(trim) = segmenter.take_head_audio_trim() {
+            tracing::info!(target: "plurxd::vodserve", session = %crate::transcode::session_log_id(self.session_log),
+                samples = trim.samples, video_ticks = trim.video_ticks,
+                "title head dropped the audio that leads its first video frame");
+        }
         if let Some(published) = published {
             self.deliver(published).await?;
         }
