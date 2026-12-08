@@ -30794,6 +30794,68 @@ async fn active_legacy_identity_blocks_exact_forced_successor() {
     .await;
 }
 
+/// A blank force that finished does not hold the next one: the two-click
+/// dedupe is for forces still in flight. Holding `ready` refused every later
+/// Force rebuild of the file with a generation conflict.
+#[tokio::test]
+async fn a_finished_blank_force_admits_the_next_force() {
+    use plurx_core::store::NewAnalysisRequest;
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "finished-force").await;
+        let first = NewAnalysisRequest {
+            request_id: "first-force".to_owned(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".to_owned(),
+            pipeline_version: "engine-v1".to_owned(),
+            video_identity: String::new(),
+            requested_generation: "first-force-generation".to_owned(),
+            priority: "forced".to_owned(),
+            trigger: "admin".to_owned(),
+            force_rebuild: true,
+            target_node_id: "analysis-node".to_owned(),
+            not_before_ms: 10,
+            created_at_ms: 10,
+        };
+        store
+            .enqueue_analysis_request(&first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue first force: {error}"));
+        let claimed = store
+            .claim_analysis_request("analysis-node", 11, 1_011)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim first force: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the first force is claimable"));
+        assert!(
+            store
+                .complete_analysis_request(&claimed, "first-result", 12)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: settle first force: {error}")),
+            "{backend}: the first force publishes"
+        );
+        let second = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "second-force".to_owned(),
+                requested_generation: "second-force-generation".to_owned(),
+                not_before_ms: 20,
+                created_at_ms: 20,
+                ..first
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: a rebuild after a finished force: {error}"));
+        assert_eq!(second.request_id, "second-force", "{backend}");
+        assert_eq!(second.state, "queued", "{backend}");
+        let history = store
+            .analysis_request("first-force")
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read first force: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the finished force stays as history"));
+        assert_eq!(history.state, "ready", "{backend}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn analysis_admission_rejected_force_keeps_the_other_generation() {
     use plurx_core::error::{
