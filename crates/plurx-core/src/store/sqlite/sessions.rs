@@ -1930,8 +1930,7 @@ impl MediaSessionStore for SqliteStore {
                  ON CONFLICT({conflict}) DO UPDATE SET
                     incarnation_id = excluded.incarnation_id,
                     recipe_json = excluded.recipe_json,
-                    created_at_ms = excluded.created_at_ms
-                 WHERE library_channel_session_recipes.incarnation_id = excluded.incarnation_id"),
+                    created_at_ms = excluded.created_at_ms"),
                 params![user_id, request_id, incarnation_id, recipe_json, now_ms],
             )? == 1)
         })
