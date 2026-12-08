@@ -2954,15 +2954,50 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
     )
     .await;
-    wait_for_fragment_index(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        indexed_item,
-        indexed_file,
-    )
-    .await;
+    // The item badge can see an attested cluster artifact before it is
+    // available on the follower. Request analysis there and wait for its
+    // local result before measuring the first playback create.
+    let analysis = client
+        .post(format!("{b_base}/api/v1/files/{indexed_file}/analysis"))
+        .bearer_auth(&token)
+        .json(&json!({"components": ["fragment_index"]}))
+        .send()
+        .await
+        .expect("request the indexed fixture on the follower");
+    assert_eq!(analysis.status(), StatusCode::ACCEPTED);
+    let analysis = analysis
+        .json::<Value>()
+        .await
+        .expect("analysis request JSON");
+    let request_id = analysis["request_id"]
+        .as_str()
+        .expect("analysis request ID");
+    let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        node_b.assert_running("waiting for the follower's local fragment index");
+        let job = client
+            .get(&analysis_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("read the indexed fixture's analysis job")
+            .error_for_status()
+            .expect("the indexed fixture's analysis job exists")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if job["preparation"]["local_available"] == true {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline
+                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            "the follower did not receive the indexed fixture: {job}\n{}",
+            node_b.diagnostics(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // The index-miss shape needs a title with no index when it is created.
     // Activity's pause of the analysis group is the one stop: with it stored,
