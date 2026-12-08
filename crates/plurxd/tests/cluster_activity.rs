@@ -970,14 +970,20 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     }
 
     let direct = client
-        .get(format!(
-            "{b_base}/api/v1/files/{file_id}/direct?token={token}"
-        ))
+        .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
+        .bearer_auth(&token)
         .header("range", "bytes=0-3")
         .send()
         .await
         .expect("start node B direct play");
-    assert_eq!(direct.status(), StatusCode::PARTIAL_CONTENT);
+    let direct_status = direct.status();
+    if direct_status != StatusCode::PARTIAL_CONTENT {
+        let body = direct.text().await.unwrap_or_default();
+        panic!(
+            "node B direct range failed: {direct_status}: {body}\nnode B log:\n{}",
+            node_b.diagnostics()
+        );
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let healthy = loop {
