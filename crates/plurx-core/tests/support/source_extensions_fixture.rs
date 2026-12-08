@@ -1291,6 +1291,34 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Step v157 (provisional AI subtitle source proofs) back to v156. Only an
+/// empty or full-digest catalogue can rewind: a local proof has no v156 form.
+fn rewind_empty_provisional_proof_to_v156(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("provisional proof ordinal");
+    if version != 157 {
+        return;
+    }
+    let local: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM subtitle_translation_assets WHERE source_proof_kind!='sha256')
+             +(SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_proof_kind!='sha256')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("provisional proof rows");
+    assert_eq!(local, 0, "provisional source proofs cannot be discarded");
+    // promoted_sha256's CHECK names source_proof_kind, so it goes first.
+    conn.execute_batch(
+        "ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256;
+         ALTER TABLE subtitle_translation_assets DROP COLUMN source_proof_kind;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind;
+         PRAGMA user_version=156;",
+    )
+    .expect("rewind provisional source proof schema");
+}
+
 /// Step v156 (F+ curve retention by key) back to the published version-1
 /// publish and prune triggers and marker. Stored fits stay: only trigger
 /// text and the marker generation change.
@@ -1680,14 +1708,16 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: F+ retention by key
-    // (v156) is the newest, then the terminal history sweep (v155), then the
+    // Rewind appended extensions in reverse order: provisional subtitle
+    // source proofs (v157) are the newest, then F+ retention by key (v156),
+    // then the terminal history sweep (v155), then the
     // apply-path indexes (v154), then per-job required resources (v153), then
     // access tokens (v152), then the title Prepare request (v151), then the
     // AI authority overlay and older ones.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_provisional_proof_to_v156(conn);
         rewind_dv_refit_v2_to_v155(conn);
         rewind_history_sweep_to_v154(conn);
         rewind_apply_indexes_to_v153(conn);
