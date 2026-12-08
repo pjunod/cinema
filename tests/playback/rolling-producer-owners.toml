@@ -3096,6 +3096,8 @@ pattern = "purge_if_dormant"
 
 [[module_structures]]
 id = "namespaced-task-spawn"
+# AI subtitle promotion (#2348): one worker task, spawned under the daemon shutdown
+# child token and joined through its slot lease; it owns no process.
 # One node-owned VOD pressure sweep drains the pending request inbox under
 # its single-flight guard. No individual waiter owns a donor cleanup.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +3 owned spawns. The existing
@@ -3375,6 +3377,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/subtitle_text_translation/engine.rs" = 1
 "crates/plurxd/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd/src/subtitle_transcription.rs" = 4
+"crates/plurxd/src/subtitle_translation/promotion.rs" = 1
 "crates/plurxd/src/subtitle_translation/read_attestation.rs" = 3
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 3
 "crates/plurxd/src/subtitle_work.rs" = 4
@@ -4986,6 +4989,8 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# AI subtitle promotion (#2348): bounded store lookups and retry deadlines for the
+# background SHA-256 promotion; test fixtures bound waits. No unowned production timer.
 # The VOD pressure sweep retries temporarily busy donors once. Five fixture
 # timeouts bound settlement and wake checks without supplying a production timer.
 # Run 9493: +1 test-only timeout in local_direct/tests.rs bounds the settled
@@ -5344,9 +5349,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/subtitle_translation/installer.rs" = 6
 "crates/plurxd/src/subtitle_translation/manager.rs" = 7
 "crates/plurxd/src/subtitle_translation/mod.rs" = 3
+"crates/plurxd/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd/src/subtitle_translation/read_attestation.rs" = 6
-"crates/plurxd/src/subtitle_translation/runtime.rs" = 12
-"crates/plurxd/src/subtitle_translation/runtime_tests.rs" = 3
+"crates/plurxd/src/subtitle_translation/runtime.rs" = 13
+"crates/plurxd/src/subtitle_translation/runtime_tests.rs" = 5
 "crates/plurxd/src/subtitle_translation/schedule.rs" = 1
 "crates/plurxd/src/subtitle_work.rs" = 7
 "crates/plurxd/src/subtitles.rs" = 8
@@ -8897,6 +8903,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*syscall\\s*\\(\\s*(?:[A-Za-z_]\\w*::)*SYS_(?:clon
 
 [[module_structures]]
 id = "process-lifecycle-method"
+# AI subtitle read attestation (#2348): the hash lane awaits its own cancellable
+# spawn_blocking chunk; no OS process is started.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +1 net lifecycle shape.
 # Two direct render/finish waits are replaced by Group's positive wait loop,
 # failed-wait start_kill retry and per-child start_kill fallback. Group owns
@@ -9000,6 +9008,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/startup_tests.rs" = 2
 "crates/plurxd/src/state.rs" = 3
 "crates/plurxd/src/subtitle_translation/installer.rs" = 2
+"crates/plurxd/src/subtitle_translation/read_attestation.rs" = 1
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 5
 "crates/plurxd/src/telemetry/tests.rs" = 3
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
@@ -9326,6 +9335,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 
 [[module_structures]]
 id = "free-or-ufcs-process-lifecycle"
+# AI subtitle read attestation (#2348): YieldSignal wait/clear calls on the hash lane
+# match this shape; they are in-process signals, not process lifecycle.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +4 lexical matches: the
 # close/drop calls to owned-group kill, kill's declaration, and libc::kill.
 # Only the unreaped owned leader pins the PGID generation for SIGKILL; no
@@ -9442,6 +9453,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd/src/startup_tests.rs" = 2
 "crates/plurxd/src/subtitle_ride_along.rs" = 1
 "crates/plurxd/src/subtitle_transcription.rs" = 1
+"crates/plurxd/src/subtitle_translation/read_attestation.rs" = 2
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 3
 "crates/plurxd/src/subtitle_translation/runtime_tests.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child.rs" = 2
