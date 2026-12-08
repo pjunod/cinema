@@ -932,8 +932,10 @@ class SelfHost:
         # Developer shows whether a live FEL reconstruction fits its configured
         # software pool. An auto-sized pool makes the same page depend on the
         # runner's core count. Seed the real setting on the throwaway server.
+        api(self.base_url, "/cluster/jobs/pause", self.token, "POST",
+            {"group": "analysis", "paused": True})
         api(self.base_url, "/settings", self.token, "PUT",
-            {"vod_index_mins": 0, "cinema_remote_control": True,
+            {"cinema_remote_control": True,
              "transcode_software_pool_threads": 4})
         # Auto selects VideoToolbox on some Macs and Software on Linux. Pin a
         # real node-scoped choice, then apply it at the existing recovery boot;

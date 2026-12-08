@@ -63,6 +63,11 @@ file is byte-identical in composed effort `9ff0fb7b6` and candidate `78a3a4e3e2f
 The consumers are in the already Linux-gated `source_probe::title_work` module
 and its test child; the helper bodies themselves do not change.
 
+> Later change: the node-local index pass is deleted, so `TITLE_SCAN_INDEX_WAIT`,
+> `title_scan_awaits_index_pass` and `set_local_index_pass` named here no longer
+> exist. Analysis comes only from the durable cluster queue. This section is a
+> dated record of the 2026-10-28 comparison.
+
 The selected library scheduler/worker, authority, claim, bind, renewal,
 settlement, fenced publication and token/publication lock ordering are
 unchanged. Existing anchors remain unique. Only the affected whole-file pins

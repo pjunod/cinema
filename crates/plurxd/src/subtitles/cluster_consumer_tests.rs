@@ -184,7 +184,6 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
 
 async fn access(store: Arc<SqliteStore>, base: &Path) -> crate::subtitle_source::StoreAccess {
     for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
         keys::SUBTITLE_CLUSTER_SOURCES,
         keys::SUBTITLE_STORED_SOURCES,
     ] {

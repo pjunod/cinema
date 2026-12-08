@@ -538,7 +538,7 @@ class OperationsContractCase(unittest.TestCase):
     def test_ui_baseline_pins_vod_index_status_before_seeding_libraries(self):
         script = read("scripts/ui-baseline")
         seed = script.index("    def seed(self):")
-        pinned = script.index('"vod_index_mins": 0', seed)
+        pinned = script.index('"/cluster/jobs/pause"', seed)
         libraries = script.index("for name, kind, share in LIBRARIES:", seed)
 
         self.assertLess(pinned, libraries)

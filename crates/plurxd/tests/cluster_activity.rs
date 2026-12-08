@@ -2871,14 +2871,14 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     .await;
     wait_for_fragment_index(&mut node_a, &mut node_b).await;
 
-    // The index-miss shape needs a title with no index that stays that way.
-    // `vod_index_mins = 0` is the operator's "Paused": with it stored, no
-    // node starts another background indexing pass, and with the cluster
-    // index cache at its default (off) an index miss enqueues nothing either.
+    // The index-miss shape needs a title with no index when it is created.
+    // Activity's pause of the analysis group is the one stop: with it stored,
+    // no node looks for new files to index, so the next fixture stays
+    // unindexed until a viewer asks for it.
     let paused = client
-        .put(format!("{a_base}/api/v1/settings"))
+        .post(format!("{a_base}/api/v1/cluster/jobs/pause"))
         .bearer_auth(&token)
-        .json(&json!({"vod_index_mins": 0}))
+        .json(&json!({"group": "analysis", "paused": true}))
         .send()
         .await
         .expect("pause background indexing");
