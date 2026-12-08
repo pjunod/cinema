@@ -377,8 +377,11 @@ async fn start_audio(
         Some(id) => Some(audio_operation(state, user, id).await?),
         None => None,
     };
+    // A viewer may retry any failed operation of this recipe: a hard failure
+    // only after a short cooldown, which the store enforces. Without this the
+    // recipe resolves to the dead operation forever and every request fails.
     let retry = existing.as_ref().filter(|row| {
-        row["state"] == "stopped" || (row["state"] == "failed" && row["retryable"] == true)
+        row["state"] == "stopped" || (row["state"] == "failed" && row["reason"] != "source_changed")
     });
     super::may_start_new(state, user, if retry.is_some() { None } else { joining }).await?;
     let playback_id = intent.playback_id.clone().unwrap_or_default();
@@ -461,6 +464,13 @@ fn operation_id(receipt: &Value) -> Result<String, ApiError> {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| ApiError::Internal("Missing audio subtitle operation".into()));
+    }
+    if receipt["outcome"] == "retry_cooldown" {
+        return Err(ApiError::typed(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "ai_subtitles_retry_later",
+            "AI subtitles failed on this title a moment ago; try again in a minute",
+        ));
     }
     if receipt["outcome"] == "demand_quota" {
         return Err(ApiError::typed(

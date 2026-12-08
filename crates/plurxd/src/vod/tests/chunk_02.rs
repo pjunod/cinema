@@ -2924,9 +2924,12 @@ async fn first_play_queues_missing_source_preparation_with_discovery_off() {
         .expect("file");
     let file = sqlite.get_file(file_id).await.expect("read").expect("file");
     sqlite
-        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
         .await
-        .expect("disable discovery");
+        .expect("pause analysis discovery");
     let store: Arc<dyn Store> = sqlite.clone();
     let serve = VodServe::new_cluster(
         base.path().join("vod"),
@@ -2938,36 +2941,7 @@ async fn first_play_queues_missing_source_preparation_with_discovery_off() {
     );
     let mut req = request("first-play", 0.0);
     req.file_id = file.id;
-    let disabled = serve
-        .try_create(
-            &req,
-            &file,
-            &settings(),
-            VodAttribution {
-                user_name: "viewer",
-                item_title: "Cold source",
-                supersession_user: "viewer",
-            },
-            "disabled".to_owned(),
-        )
-        .await
-        .expect_err("missing index");
-    assert!(
-        disabled.contains("shared preparation is disabled"),
-        "{disabled}"
-    );
-    assert!(sqlite
-        .analysis_requests(10)
-        .await
-        .expect("requests")
-        .is_empty());
-
-    sqlite
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable shared preparation");
     let mut enabled = settings();
-    enabled.index_cluster_cache = true;
     enabled.output_preparation = crate::vodserve::OutputPreparation::Copy;
     for session in ["first", "retry"] {
         let refused = serve

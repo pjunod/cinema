@@ -92,7 +92,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
     ];
   }
   function analysis(now,tick){
-    return {available:true,enabled:true,now_ms:now,
+    return {available:true,paused:false,now_ms:now,
       // The queue's own health sample: what can start, what waits to retry.
       health:{verdict:"healthy",ready_24h:570,claimed_24h:600,eligible:198-tick*5,waiting:12,incompatible:2,oldest_queued_at_ms:now-29*MIN},
       source_io_holders:[
@@ -355,7 +355,7 @@ function standaloneIdle(){
       dvr:{version:1,availability:"complete",observation_age_ms:500,active:[],counts:{},
         next:{title:"Evening News",capture_start:nowS+40*60,airing_start:nowS+41*60,channel_name:"7.1 KXTV"}},
       source_processed:[],receiver_processed:[],
-      analysis:{available:true,enabled:true,now_ms:now,discovery:{every_mins:15,last_ms:now-3*MIN,next_ms:now+12*MIN},source_io_holders:[],source_capacity:{roots:[{root_id:1,library_name:"Movies",root_path:"/srv/media/movies",readers:2}]},progress:[]},
+      analysis:{available:true,paused:false,now_ms:now,discovery:{every_mins:15,last_ms:now-3*MIN,next_ms:now+12*MIN},source_io_holders:[],source_capacity:{roots:[{root_id:1,library_name:"Movies",root_path:"/srv/media/movies",readers:2}]},progress:[]},
       processes:[],
       workers:{"solo-node":{observed_at_ms:now-1000,heavy_limit:2,heavy_in_use:0,heavy_available:2,accepting_work:true,hardware_used:0,hardware_limit:1,software_used:0,software_limit:8,children:[],child_count:0}},
       worker_observed_nodes:["solo-node"]};

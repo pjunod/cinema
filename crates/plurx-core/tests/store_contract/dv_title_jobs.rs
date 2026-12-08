@@ -1102,6 +1102,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
             measured_at_ms: 2_000,
             windows: Vec::new(),
             derived_from: None,
+            refused: None,
         };
         let value = serde_json::to_value(&verdict).expect("verdict");
         // Another source generation never receives this verdict.
@@ -2304,19 +2305,19 @@ async fn pre_v4_fel_verdicts_are_retired_in_bounded_pages() {
             )
             .await
             .expect("store v1"));
-        assert!(store.retire_pre_v4_dv_fel(0).await.is_err(), "{backend}");
+        assert!(store.retire_obsolete_dv_fel(0).await.is_err(), "{backend}");
         assert_eq!(
-            store.retire_pre_v4_dv_fel(1).await.expect("page"),
+            store.retire_obsolete_dv_fel(1).await.expect("page"),
             1,
             "{backend}"
         );
         assert_eq!(
-            store.retire_pre_v4_dv_fel(8).await.expect("page"),
+            store.retire_obsolete_dv_fel(8).await.expect("page"),
             1,
             "{backend}"
         );
         assert_eq!(
-            store.retire_pre_v4_dv_fel(8).await.expect("drained"),
+            store.retire_obsolete_dv_fel(8).await.expect("drained"),
             0,
             "{backend}"
         );

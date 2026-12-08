@@ -329,20 +329,16 @@ function activityAnalysisHeaderHtml(o){
     :cov&&cov.error?`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px" class="bad">Coverage measurement failed</b><span class="muted" style="font-size:13px">${esc(cov.error)}${cov.node_id&&activityClustered()?` · on ${esc(activityNodeName(cov.node_id))}`:""} · ${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">try again</a>`}</span></div>${activityQueueSplitHtml()}`
     :`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">Coverage not measured yet</b><span class="muted" style="font-size:13px">${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">measure now</a> · walks the whole catalogue in the background`}</span></div>${activityQueueSplitHtml()}`;
   const opt=(id,value,list,save)=>`<select id="${id}" onchange="${esc(save)}">${list.map(([v,l])=>`<option value="${esc(v)}"${String(value)===String(v)?" selected":""}>${esc(l)}</option>`).join("")}</select>`;
-  const mins=s.vod_index_mins??15,readers=s.source_readers_per_root??2,tries=s.analysis_max_attempts??5;
+  const mins=Math.max(15,Number(s.vod_index_mins)||15),readers=s.source_readers_per_root??2,tries=s.analysis_max_attempts??5;
   // The group's own switch is the only analysis on/off: Run, Drain or Pause.
   const state=activityGroupState(g),drain=!!(g&&g.drainable);
   const ctl=`<div class="act-ctl">${activityStateSeg("analysis","Analysis work",state,drain)}${state&&state!=="running"?`<span class="muted">${esc(activityStateText(state))}</span>`:""}${activityAllNote(o)?`<span class="muted">${esc(activityAllNote(o))}</span>`:""}
-    <label>Look for new files ${opt("act-an-every",mins,[["15","Every 15 min"],["60","Hourly"],["360","Every 6 h"],["1440","Daily"],["0","Never"],...(["0","15","60","360","1440"].includes(String(mins))?[]:[[String(mins),`Every ${mins} min`]])],"activitySaveSetting({vod_index_mins:Number(this.value)},'Saved')")}</label>
+    <label>Look for new files ${opt("act-an-every",mins,[["15","Every 15 min"],["60","Hourly"],["360","Every 6 h"],["1440","Daily"],...(["15","60","360","1440"].includes(String(mins))?[]:[[String(mins),`Every ${mins} min`]])],"activitySaveSetting({vod_index_mins:Number(this.value)},'Saved')")}</label>
     <label>Readers per library folder ${opt("act-an-readers",readers,[1,2,3,4,6,8].map(n=>[String(n),String(n)]),"activitySaveSetting({source_readers_per_root:Number(this.value)},'Saved')")}</label>
     <label>Give up after ${opt("act-an-tries",tries,[3,5,10,20].map(n=>[String(n),`${n} tries`]),"activitySaveSetting({analysis_max_attempts:Number(this.value)},'Saved')")}</label>
     <span style="flex:1"></span><a href="#/settings/analysis">All analysis settings →</a></div>`;
   const repairs=activityAnalysisRepairsHtml(a.repairs);
-  // The Settings switch (the shared index cache) is a separate input from the
-  // group's Run/Drain/Pause; while it is off no new indexes are built.
-  const an=ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis;
-  const off=an&&an.enabled===false?`<div class="act-pad warn" data-key="an-off">The shared index cache is off in Settings, so each node indexes for itself and this queue builds nothing. <a href="#/settings/analysis">Index settings →</a></div>`:"";
-  return actLane("lane:analysis","Analysis",ACTIVITY_GROUP_BLURB.analysis,`<div class="act-pad">${head}</div>${off}${ctl}`)
+  return actLane("lane:analysis","Analysis",ACTIVITY_GROUP_BLURB.analysis,`<div class="act-pad">${head}</div>${ctl}`)
     +activityCausesHtml("analysis",o)
     +(repairs?actLane("lane:analysis-repairs","Repairs","Shown only when there is something to repair. Each says what it will change before it runs.",repairs):"");
 }

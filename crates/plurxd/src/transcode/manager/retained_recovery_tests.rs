@@ -171,6 +171,7 @@ fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation(
         measured_at_ms: 1,
         windows: Vec::new(),
         derived_from: None,
+        refused: None,
     };
     assert_eq!(
         native_fel_start_preference(&request, Some(VerdictState::Current(declined))),
@@ -203,6 +204,83 @@ fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     assert!(!native_fel_can_try_vod(&error, Some(now)));
     let authority_lost = vod_refusal_error("serving_fence", "serving authority changed");
     assert!(!native_fel_can_try_vod(&authority_lost, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn browser_hdr10_split_prefers_only_confirmed_fel_with_compatible_hls() {
+    use plurx_core::{
+        domain::DolbyVisionFacts,
+        scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind, PROBE_FIELD, SCHEMA},
+        store::{PlanningCapacity, PlaybackPlanningSnapshot},
+    };
+
+    let mut req = ready_native_fel_request();
+    req.transport = Some("hlsjs".into());
+    req.split_audio = true;
+    req.start_seconds = 3812.580;
+    req.kind = SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    req.candidate_context
+        .as_mut()
+        .expect("remux context")
+        .canonical_caps = Some(
+        serde_json::from_value(serde_json::json!({
+            "v": 2, "video": [{"codec": "hevc", "profiles": ["main10"], "present": ["pq"]}],
+            "containers": ["mp4"], "transports": ["hls", "hls-split-av-v1"], "audio": ["aac"],
+            "display": {"hdr": true}, "hls_hevc_sample_entries": ["hvc1"]
+        }))
+        .expect("browser HLS caps"),
+    );
+
+    let mut file = plurx_core::testfixtures::hevc_media_file("source.mkv".into());
+    file.id = req.file_id;
+    file.dolby_vision = DolbyVisionFacts {
+        profile: Some(7),
+        el_present: Some(true),
+        ..Default::default()
+    };
+    let settings = [
+        (keys::DV_HDR_PROCESSING.to_owned(), "1".into()),
+        (keys::DV_FEL_REENCODE.to_owned(), "0".into()),
+        (keys::DV_CONVERT.to_owned(), "0".into()),
+    ]
+    .into_iter()
+    .collect();
+    let mut snapshot = PlaybackPlanningSnapshot {
+        file,
+        probe_json: None,
+        capacity: PlanningCapacity::unverified(&settings),
+        settings,
+        generation: 1,
+        item_title: None,
+    };
+    let title_probe = |el_kind| {
+        serde_json::json!({PROBE_FIELD: DvTitleStats {
+            schema: SCHEMA,
+            complete: true,
+            decoded_frames: 1,
+            valid_l1_frames: 1,
+            missing_l1_frames: 0,
+            invalid_l1_frames: 0,
+            max_l1_pq: Some(2048),
+            mastering_luminance: TitleConstant::Unknown,
+            mastering_primaries: TitleConstant::Unknown,
+            el_kind: TitleConstant::Consistent(el_kind),
+        }})
+        .to_string()
+    };
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Mel));
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Fel));
+    assert!(may_prefer_browser_hdr10_split(&req, &snapshot));
+    req.split_audio = false;
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
 }
 
 #[cfg(target_os = "linux")]
@@ -670,7 +748,6 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             block_budget: Duration::from_secs(30),
             materialize_budget: Duration::from_secs(30),
             blocked_get_cap: 100,
-            index_cluster_cache: false,
             hevc_unverified_copy: false,
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::CopyAndEncoded,

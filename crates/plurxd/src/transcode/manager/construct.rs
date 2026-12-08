@@ -600,17 +600,6 @@ impl TranscodeManager {
         self.vod.blocked_get_metrics_handle()
     }
 
-    /// Narrow process-metrics handle with no session map or Store access.
-    /// See [`crate::vodserve::VodServe::local_index_demand`].
-    pub(crate) fn local_index_demand(&self) -> Vec<i64> {
-        self.vod.local_index_demand()
-    }
-
-    /// See [`crate::vodserve::VodServe::settle_local_index_demand`].
-    pub(crate) fn settle_local_index_demand(&self, file_id: i64) {
-        self.vod.settle_local_index_demand(file_id);
-    }
-
     pub(crate) fn metrics_handle(&self) -> TranscodeMetrics {
         TranscodeMetrics {
             active_sessions: Arc::clone(&self.active_session_count),
@@ -1777,13 +1766,11 @@ impl TranscodeManager {
             })
     }
 
-    /// The node-local fragment index pass's queued turn on the heavy lane.
-    /// It waits in the lane's FIFO queue behind the holder (a Dolby Vision
-    /// title scan) and any earlier waiter (a speech pass), and is still
-    /// refused when foreground work holds the pool once its turn comes.
-    /// Workers that only try-acquire never get ahead of a waiter, so the
-    /// pass takes this once per pass and uses [`Self::admit_fragment`] for
-    /// the rest of it. Dropping the future leaves the queue.
+    /// A queued maintenance turn on the heavy lane, for tests of the lane's
+    /// FIFO order. It waits behind the holder and any earlier waiter, and is
+    /// still refused when foreground work holds the pool once its turn
+    /// comes. Dropping the future leaves the queue.
+    #[cfg(test)]
     pub(crate) async fn admit_fragment_queued(&self) -> Option<FragmentAdmission> {
         let heavy = self.queued_maintenance_turn().await?;
         self.admit_source_work_with_heavy(self.software_budget().await.max(1), heavy)

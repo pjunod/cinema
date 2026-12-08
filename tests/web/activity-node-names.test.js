@@ -759,7 +759,7 @@ test("an idle server says when it next checks libraries and looks for new files"
   h.run(`LIBS_CACHE = [{id: 1, scan_interval_mins: 60, last_scan_at: ${NOW} - 22 * 60 + 30}]`);
   assert.match(idleText(h), /Nothing running or queued\. Next library check in 38 min · next look for new files to analyze in 12 min\./);
 
-  const paused = load(idleDetail({analysis: {discovery: {every_mins: 0, last_ms: null, next_ms: null}}}), {overview});
+  const paused = load(idleDetail({analysis: {paused: true, discovery: {every_mins: 15, last_ms: null, next_ms: null}}}), {overview});
   paused.run("LIBS_CACHE = []");
   assert.match(idleText(paused), /Nothing running or queued\.\s*$/, "nothing scheduled: no promise of a next time");
   assert.doesNotMatch(idleText(paused), /next look|library check/);

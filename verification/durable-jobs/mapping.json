@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "ad7543c8a16a1f14124d1955ebaef7ad88645a784d71833dca52734c0ca05707"
+        "item_sha256": "6128208db6a092087c408d356319603e20a71ff04159767a2b2d1dfcf228f094"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "94da432b218678f037b63bf1273a48d2f1c60c8706fcb22aa7a3c9f415982d9d"
+        "item_sha256": "b0fc5843cd9cdd871ac2ecd55e5626612684c00b14b069579b178cb12189af21"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",

@@ -3672,8 +3672,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                  ON CONFLICT({owner_column}, request_id) DO UPDATE SET
                     incarnation_id = excluded.incarnation_id,
                     recipe_json = excluded.recipe_json,
-                    created_at_ms = excluded.created_at_ms
-                 WHERE library_channel_session_recipes.incarnation_id = excluded.incarnation_id"),
+                    created_at_ms = excluded.created_at_ms"),
                 params!(user_id, request_id, incarnation_id, recipe_json, now_ms),
             )
             .await?
@@ -6778,17 +6777,26 @@ impl MediaSessionStore for HiqliteAuthStore {
 
     async fn maintain_media_sessions(&self, now_ms: i64) -> Result<(), StoreError> {
         let owner_column = LocalSessionSql::load(self).await?.column();
-        let adaptive = !self
-            .client()
-            // authority: choose maintenance predicates from the committed attempt schema.
-            .query_consistent_map::<OwnedHintRow, _>(
-                "maintain_media_sessions",
-                "SELECT 1 FROM sqlite_master
-                  WHERE type='table' AND name='media_resource_requests'",
-                params!(),
-            )
-            .await?
-            .is_empty();
+        // The adaptive attempt tables are permanent once installed, so only a
+        // process that has not yet seen them asks the committed catalogue.
+        // Every reopen runs this maintenance; without the cache each one paid
+        // a leader round trip for a fact that cannot change back.
+        let seen = &self.adaptive_attempt_tables_seen;
+        let adaptive = seen.load(std::sync::atomic::Ordering::Acquire)
+            || !self
+                .client()
+                // authority: choose maintenance predicates from the committed attempt schema.
+                .query_consistent_map::<OwnedHintRow, _>(
+                    "maintain_media_sessions",
+                    "SELECT 1 FROM sqlite_master
+                      WHERE type='table' AND name='media_resource_requests'",
+                    params!(),
+                )
+                .await?
+                .is_empty();
+        if adaptive {
+            seen.store(true, std::sync::atomic::Ordering::Release);
+        }
         let adaptive_layout = match session_layout(self, true).await? {
             SessionLayout::Legacy => attempt_schema::Layout::Legacy,
             SessionLayout::Principal => attempt_schema::Layout::Principal,
