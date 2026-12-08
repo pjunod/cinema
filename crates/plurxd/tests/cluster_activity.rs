@@ -3101,9 +3101,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // adaptive attempt tables only until this store has seen them: they are
     // permanent once installed, so the probe is cached (32 -> 31, and
     // `maintain_media_sessions` 2 -> 1 below).
+    // The published V2 index adds an attestation read, artifact lookup,
+    // and location publication on indexed Copy starts. A missing Copy
+    // index enrolls preparation and viewer interest before rolling starts.
     let expected = [
-        ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (31, 1, 8)),
+        ("first play, VOD index", (23, 1, 7)),
+        ("reopen, new position", (33, 1, 9)),
         (
             "Auto encode, VOD",
             if adaptive_auto {
@@ -3115,9 +3118,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "index miss, rolling copy",
             if adaptive_auto {
-                (19, 1, 7)
+                (22, 1, 9)
             } else {
-                (18, 1, 8)
+                (21, 1, 10)
             },
         ),
         (
@@ -3163,14 +3166,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("get_setting", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 // Two timed writes, one physical UPDATE: Confirm is double-timed
                 // (`source_layout_idempotent` times its retry loop and the inner
@@ -3186,17 +3191,19 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (3, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("complete_media_session_handoff", (1, 0, 1)),
                 ("complete_media_session_terminal_projection", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("maintain_media_sessions", (1, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
                 ("session_layout", (13, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
@@ -3246,13 +3253,15 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("claim_media_session_request", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("enqueue_analysis_request_with", (2, 0, 1)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 #[cfg(target_os = "linux")]
                 ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("queue_sql", (0, 0, 1)),
                 #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
