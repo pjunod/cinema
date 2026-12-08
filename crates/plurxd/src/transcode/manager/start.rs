@@ -1855,7 +1855,7 @@ impl TranscodeManager {
             .await
         {
             start_settlement.disarm();
-            return Err(format!("rolling session registration rejected: {reason:?}"));
+            return Err(reason.start_error("rolling session"));
         }
         if executor_activation.send(()).is_err() {
             let reason = "prepublication executor ended before manager publication".to_owned();
@@ -2968,9 +2968,7 @@ impl TranscodeManager {
             // Registration rejection owns synchronous/detached retirement;
             // do not race that exact settlement with this start guard.
             start_settlement.disarm();
-            return Err(format!(
-                "rolling copy session registration rejected: {reason:?}"
-            ));
+            return Err(reason.start_error("rolling copy session"));
         }
         if executor_activation.send(()).is_err() {
             let reason = "copy producer executor ended before manager publication".to_owned();
