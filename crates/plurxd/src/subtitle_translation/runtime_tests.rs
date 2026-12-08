@@ -12,7 +12,7 @@ use plurx_core::{
         background_jobs::{
             CandidateQuery, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
         },
-        subtitle_translation::TranslationProfile,
+        subtitle_translation::{SourceProofKind, TranslationProfile},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
     },
@@ -1103,4 +1103,203 @@ async fn media_program_resolves_path_defaults_and_explicit_aliases_without_silen
         media_program("ffprobe", &cancel).await,
         "worker_interrupted",
     );
+}
+
+async fn operation_row(f: &Fixture) -> serde_json::Value {
+    f.state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::state::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Operation {
+                    operation_id: f.operation.clone(),
+                },
+            },
+        )
+        .await
+        .expect("operation read")
+        .pop()
+        .expect("operation")
+}
+
+/// Prepare a new operation the way the manager does, then bind its
+/// provisional proof. Returns the held source and its asset.
+async fn provisional(f: &mut Fixture) -> (Arc<VerifiedSource>, String) {
+    let admission = f
+        .state
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle speech admission");
+    let (held, proof) = super::super::manager::prepare_source(
+        &f.state,
+        &f.file,
+        &f.revision,
+        &f.operation,
+        &f.fence(),
+        &admission,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("local attestation");
+    drop(admission);
+    assert!(
+        matches!(proof, super::super::manager::PrepareProof::Local),
+        "{proof:?}"
+    );
+    // Nothing was hashed: the binding rests on this boot's attestation.
+    assert!(held.content_sha256().is_none());
+    assert_eq!(
+        held.local_key(),
+        local_revision_key(
+            &f.state.node_id,
+            &f.state.subtitle_models.boot_id,
+            held.identity(),
+            &f.revision,
+        )
+        .expect("local key")
+    );
+    assert!(f
+        .fence()
+        .bind_translation_source(
+            f.prepare_payload.clone(),
+            held.local_key().into(),
+            SourceProofKind::Local,
+            None,
+            crate::subtitle_models::artifacts::identity_key(held.identity()),
+            None,
+        )
+        .await
+        .expect("provisional binding"));
+    f.finish().await;
+    let op = operation_row(f).await;
+    assert_eq!(op["source_proof_kind"], "local");
+    assert_eq!(op["content_revision"], held.local_key());
+    assert!(op["content_sha256"].is_null());
+    let asset = op["asset_id"].as_str().expect("bound asset").to_owned();
+    assert!(
+        super::super::manager::this_boot_binding(&f.state, &asset, &f.operation, 1)
+            .await
+            .expect("binding read")
+            .is_some_and(|(key, kind)| kind == SourceProofKind::Local && key == held.local_key()),
+        "ranges can run before any content is hashed"
+    );
+    (held, asset)
+}
+
+fn promotion(
+    f: &Fixture,
+    held: &Arc<VerifiedSource>,
+    asset: &str,
+) -> super::super::promotion::Promotion {
+    super::super::promotion::Promotion {
+        asset_id: asset.into(),
+        operation_id: f.operation.clone(),
+        operation_epoch: 1,
+        revision_key: held.local_key().into(),
+        file: f.file.clone(),
+        source: Arc::clone(held),
+    }
+}
+
+#[tokio::test]
+async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix() {
+    let mut f = fixture(false).await;
+    let (held, asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+
+    // Playback pressure parked a prefix of the same held object. Mark its
+    // digest state: only a resumed hash can produce the expected digest.
+    let fence = open_source_playback_fence(&f.file, None)
+        .await
+        .expect("held source");
+    let identity = plurx_core::media_io::identity(&fence.handle)
+        .await
+        .expect("held identity");
+    let mut hash =
+        SourceHash::new(fence.handle.try_clone().expect("held"), identity).expect("source hash");
+    assert!(hash
+        .step(&CancellationToken::new())
+        .expect("first chunk")
+        .is_none());
+    let prefix = hash.bytes;
+    assert!(prefix > 0 && prefix < f.file.size as u64);
+    hash.hash = Sha256::new();
+    hash.hash.update(b"parked prefix");
+    translation.park_verification(PausedVerification::new(
+        f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    ));
+    let mut expected = Sha256::new();
+    expected.update(b"parked prefix");
+    expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
+    let expected = hex::encode(expected.finalize());
+
+    super::super::promotion::enqueue(&f.state, promotion(&f, &held, &asset));
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        super::super::promotion::pass(&f.state)
+            .await
+            .expect("promotion pass");
+        if operation_row(&f).await["content_sha256"] == expected.as_str() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The asset kept its revision key; the complete digest sits beside it.
+    let op = operation_row(&f).await;
+    assert_eq!(op["asset_id"], asset.as_str());
+    assert_eq!(op["content_revision"], held.local_key());
+    assert_eq!(held.content_sha256(), Some(expected.as_str()));
+    assert!(translation.resume_verification(&f.revision).is_none());
+    assert!(super::super::promotion::queued(&f.state).is_empty());
+}
+
+#[tokio::test]
+async fn promotion_discards_when_final_recheck_sees_replaced_inode() {
+    let mut f = fixture(false).await;
+    let (held, asset) = provisional(&mut f).await;
+    // The background hash of the held object finished...
+    let bytes = std::fs::read(&f.file.path).expect("source bytes");
+    held.set_content_sha256(hex::encode(Sha256::digest(&bytes)));
+    // ...but the path now names another inode with the same bytes and the
+    // same catalogue revision.
+    let previous = f.file.path.with_extension("old");
+    std::fs::rename(&f.file.path, &previous).expect("hold previous inode");
+    std::fs::write(&f.file.path, &bytes).expect("same bytes at a different inode");
+
+    super::super::promotion::enqueue(&f.state, promotion(&f, &held, &asset));
+    super::super::promotion::pass(&f.state)
+        .await
+        .expect("promotion pass");
+    let op = operation_row(&f).await;
+    assert!(
+        op["asset_id"].is_null(),
+        "the replaced provisional asset retired"
+    );
+    assert_eq!(op["operation_epoch"], "2");
+    assert!(op["content_sha256"].is_null());
+    assert!(super::super::promotion::queued(&f.state).is_empty());
+    let retired: Vec<serde_json::Value> = f
+        .state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::state::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Asset {
+                    asset_id: asset.clone(),
+                },
+            },
+        )
+        .await
+        .expect("asset read");
+    assert!(retired.is_empty(), "no reader can reach the retired asset");
 }

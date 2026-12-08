@@ -13,7 +13,9 @@ use plurx_core::{
         subtitle_translation::{
             cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, SourceProofKind, TranslationCue,
         },
-        subtitle_translation_publication::{BindTranslationSource, PublishTranslationSegment},
+        subtitle_translation_publication::{
+            BindTranslationSource, PromoteTranslationSource, PublishTranslationSegment,
+        },
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
     },
 };
@@ -2192,4 +2194,49 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
             .await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn after_restart_local_asset_reads_return_source_unverified_without_starting_read_attestation(
+) {
+    let f = fixture().await;
+    // A provisional asset whose attestation this process does not hold, as
+    // after a restart: only the attesting node and boot could vouch for it.
+    let key = "c".repeat(64);
+    let recipe = bound_with(&f, "de", SourceProofKind::Local, &key).await;
+    refused(
+        super::super::authorize_asset_source(&f.state, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    refused(
+        asset_row(&f.state, f.viewer.id, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    assert_eq!(
+        f.state.subtitle_models.translation.reads.entry_count(),
+        0,
+        "an unpromoted key has no digest to attest"
+    );
+    // Once promoted, its complete digest is attested like any stored asset.
+    assert!(f
+        .state
+        .store
+        .promote_translation_source(PromoteTranslationSource {
+            asset_id: recipe.asset_id.clone(),
+            operation_id: recipe.operation_id.clone(),
+            node_id: f.state.node_id.clone(),
+            boot_id: f.state.subtitle_models.boot_id.clone(),
+            local_identity: "synthetic-claimed-source-publication".into(),
+            revision_key: key,
+            sha256: f.sha256.clone(),
+            now_ms: crate::state::clock_ms(),
+        })
+        .await
+        .expect("promotion"));
+    authorize(&f, &recipe.asset_id).await;
+    assert_eq!(f.state.subtitle_models.translation.reads.entry_count(), 1);
 }
