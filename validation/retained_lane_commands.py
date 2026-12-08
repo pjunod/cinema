@@ -284,6 +284,17 @@ JVM_PLAYBACK_DESKTOP_CHILDREN_FILES = {
 }
 
 
+# PR #2346 updates task and timer counts for the Rust FFmpeg tests in the
+# server ownership ledger. Android JVM fixtures retain their exact bytes.
+JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES = ('c152b66c5402d7c5ee103006806882a093102329',
+                                      '0bc3e68657534f30aed388306e4d34fa10db5616')
+JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES = {
+    'rolling-producer-owners.toml': (
+        'f6b0c463c5f7c21f510a05e93a8fa90a8258e57df685e910d9086c767a521b7f',
+        'd4cdfdfbb8cb4b84f86795ff06c4b7b50b8a9de816a9efe0af5e2bc7136f588f'),
+}
+
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -296,6 +307,7 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
         JVM_PLAYBACK_HEVC_OWNERSHIP_TREES: JVM_PLAYBACK_HEVC_OWNERSHIP_FILES,
         JVM_PLAYBACK_ADAPTIVE_TREES: JVM_PLAYBACK_ADAPTIVE_FILES,
         JVM_PLAYBACK_DESKTOP_CHILDREN_TREES: JVM_PLAYBACK_DESKTOP_CHILDREN_FILES,
+        JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES: JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None
