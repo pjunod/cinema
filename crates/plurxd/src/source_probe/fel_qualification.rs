@@ -863,7 +863,8 @@ async fn render_owned(
     if failed || lattices.is_err() {
         let helper_log = std::fs::read_to_string(scratch.join(format!("{mode}-{export}.log")))
             .unwrap_or_default();
-        // The helper is the group's first child.
+        // The helper is the group's first child (`ChildGroup::start` holds
+        // it, the consumer is added after it, and `close` reaps in order).
         if let Some(reason) = renderer_content_refusal(statuses.first(), &helper_log) {
             return Err(WindowError::Refused(reason));
         }
@@ -1612,6 +1613,7 @@ async fn qualify_with_mode(
         file_id = file.id,
         admitted = verdict.admitted,
         windows = verdict.windows.len(),
+        refused = verdict.refused.as_deref(),
         served_mean = verdict.served_mean,
         dropped_mean = verdict.dropped_mean,
         served_p99 = verdict.served_p99,
@@ -1626,10 +1628,6 @@ async fn qualify_with_mode(
 mod tests {
     use super::*;
 
-    /// A window that stops short names how far it got, and the stage's
-    /// error carries every child's exit, the helper log and the consumer's
-    /// stderr instead of the bare short read (titles looped for days on
-    /// "the window ended early" with the cause discarded).
     fn exited(code: i32) -> std::io::Result<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         Ok(std::process::ExitStatus::from_raw(code << 8))
@@ -1718,6 +1716,10 @@ mod tests {
         assert!(header.contains(&format!("\"{RPU_PARSER_REFUSAL}: %s\\n\"")));
     }
 
+    /// A window that stops short names how far it got, and the stage's
+    /// error carries every child's exit, the helper log and the consumer's
+    /// stderr instead of the bare short read (titles looped for days on
+    /// "the window ended early" with the cause discarded).
     #[tokio::test]
     async fn a_short_window_reports_its_count_and_the_childrens_evidence() {
         use std::os::unix::process::ExitStatusExt;
@@ -2753,6 +2755,82 @@ mod tests {
                 .held_by_qualification
         );
         // With a verdict current, the next attempt does not measure again.
+        let again = qualify_with(
+            &state,
+            &file,
+            &stored,
+            &renderer,
+            &admission,
+            &token,
+            slow_measurement,
+        )
+        .await
+        .expect("not due");
+        assert!(matches!(again, Qualification::NotDue), "{again:?}");
+    }
+
+    fn refused_measurement<'a>(
+        _sample: &'a Sample<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(Measurement {
+                windows: Vec::new(),
+                served: Vec::new(),
+                dropped: Vec::new(),
+                refused: Some("fresh P7 FEL profile"),
+            })
+        })
+    }
+
+    /// 7049: the renderer refuses the title's metadata on a window. The
+    /// title stores a refusal naming the reason and is not measured again.
+    #[tokio::test]
+    async fn a_renderer_content_refusal_is_stored_and_not_measured_again() {
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = state
+            .transcode
+            .admit_dv_title(false)
+            .await
+            .expect("title admission");
+        let renderer_path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &renderer_path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let outcome = qualify_with(
+            &state,
+            &file,
+            &document,
+            &renderer,
+            &admission,
+            &token,
+            refused_measurement,
+        )
+        .await
+        .expect("qualified");
+        let Qualification::Stored(verdict) = outcome else {
+            panic!("no verdict: {outcome:?}");
+        };
+        assert!(!verdict.admitted);
+        assert!(verdict.windows.is_empty());
+        assert_eq!(verdict.refused.as_deref(), Some("fresh P7 FEL profile"));
+        assert!(
+            verdict.refusal().contains("(fresh P7 FEL profile)"),
+            "{}",
+            verdict.refusal()
+        );
+        let stored = state
+            .store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
         let again = qualify_with(
             &state,
             &file,

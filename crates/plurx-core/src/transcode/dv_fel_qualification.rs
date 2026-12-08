@@ -349,8 +349,9 @@ impl FelVerdict {
 
     /// A title whose Dolby Vision content the FEL renderer refuses
     /// (`reason` is the renderer's own refusal): a stored refusal, so it is
-    /// not rendered again until its source, renderer, recipe or encoder
-    /// changes.
+    /// not rendered again until its source, recipe, encoder class or
+    /// reconstruction version changes (the version is bumped whenever what
+    /// the renderer refuses changes).
     pub fn renderer_refused(
         identity: String,
         source_size: i64,

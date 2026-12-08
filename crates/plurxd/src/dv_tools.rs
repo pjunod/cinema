@@ -80,9 +80,13 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// absolute-light conversion the measurement reads it through. Stored FEL
 /// verdicts are keyed to it (with the recipe and encoder class), not to the
 /// whole helper bundle, so an M7, refit or title-scanner change, or a rebuild
-/// that renders the same bytes, keeps every title's verdict. Bump it only
-/// when what the reconstruction exports changes; [`FEL_RECONSTRUCTION_SOURCES`]
-/// makes any change to its sources fail a test until someone decides which.
+/// that renders the same bytes, keeps every title's verdict. Bump it when
+/// what the reconstruction exports changes, or when what it refuses changes:
+/// a title whose metadata the renderer refused stores that refusal
+/// (`FelVerdict::refused`), and only a bump measures it again once a
+/// `require_content` check or the RPU parser accepts more.
+/// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
+/// until someone decides which.
 pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v1";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
@@ -99,7 +103,8 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
-/// `pq-bilinear` bytes is re-pinned without a bump.
+/// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
+/// bump.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
     "da03bf112ae68ee8d5b4aeffa65d92a07f0c339d6d1d1e144674e3c96f3ba53a";
@@ -926,8 +931,10 @@ mod title_scanner_identity_tests {
             hex::encode(sources.finalize()),
             FEL_RECONSTRUCTION_SOURCES,
             "the FEL reconstruction changed: if the pq-bilinear picture it exports \
-             changed, bump FEL_RECONSTRUCTION_VERSION (every title is measured again); \
-             either way re-pin FEL_RECONSTRUCTION_SOURCES"
+             changed, or it refuses different metadata (a require_content check or \
+             the RPU parser in PLURX_DV_DEPENDENCY_INPUTS; stored refusals clear only \
+             on a bump), bump FEL_RECONSTRUCTION_VERSION (every title is measured \
+             again); either way re-pin FEL_RECONSTRUCTION_SOURCES"
         );
         let tools = ToolSet::lifecycle_fixture(backend(b"renderer one"));
         let other = ToolSet::lifecycle_fixture(backend(b"renderer two"));
