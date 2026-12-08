@@ -477,6 +477,11 @@ pub struct HiqliteAuthStore {
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
     enhancement_admin_priority_schema: Arc<AtomicBool>,
+    /// Set once this process has seen the committed adaptive attempt tables
+    /// (`media_resource_requests`). They are installed by an append-only
+    /// migration and never dropped, so a seen table stays installed and
+    /// session maintenance stops re-reading the catalogue for it.
+    pub(super) adaptive_attempt_tables_seen: Arc<AtomicBool>,
     /// Conformance observation slot for the chosen fenced insertion; shared
     /// by clones of this handle, private to it. Contract-test builds only.
     #[cfg(feature = "hiqlite-contract-tests")]
@@ -8046,6 +8051,7 @@ impl HiqliteAuthStore {
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),
         }

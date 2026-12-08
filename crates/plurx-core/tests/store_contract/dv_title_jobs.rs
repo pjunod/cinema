@@ -1102,6 +1102,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
             measured_at_ms: 2_000,
             windows: Vec::new(),
             derived_from: None,
+            refused: None,
         };
         let value = serde_json::to_value(&verdict).expect("verdict");
         // Another source generation never receives this verdict.

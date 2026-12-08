@@ -1083,7 +1083,15 @@ impl TranscodeManager {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut planning = runtime
             .prepare_fixed_planning_probe(request, deadline)
-            .map_err(|error| format!("admitting rolling copy planning: {error}"))?;
+            .map_err(|error| {
+                rolling_admission_error(
+                    runtime,
+                    "admitting rolling copy planning",
+                    error.admission_refusal(),
+                    error.definitely_before_reservation(),
+                    &error,
+                )
+            })?;
         let application = planning
             .take_application_lease(application_bytes)
             .map_err(|error| format!("retaining rolling copy planning owner: {error}"))?;
@@ -3830,7 +3838,13 @@ impl TranscodeManager {
                     if error.definitely_before_reservation() {
                         quota.known_closed();
                     }
-                    return Err(format!("admitting selected rolling copy: {error}"));
+                    return Err(rolling_admission_error(
+                        runtime,
+                        "admitting selected rolling copy",
+                        error.admission_refusal(),
+                        error.definitely_before_reservation(),
+                        &error,
+                    ));
                 }
             };
             if owner.directory_path() != quota_path {
@@ -4784,4 +4798,103 @@ pub(super) fn hdr10_4k_encoder_refusal(
         ));
     }
     Ok(())
+}
+
+/// A ledger refusal the node can outlive, made before any reservation: with
+/// no contained leaf limits an unknown-peak producer serializes against every
+/// other producer (`docs/performance/ADAPTIVE-PLAYBACK-DELIVERY.md`), so a
+/// rolling copy that asks while another title encodes is refused until that
+/// producer finishes. That is busy capacity, not a server fault: it joins the
+/// capacity class, which the viewer sees as a 503 `transcode_capacity_pending`
+/// its client retries, and which placement and yield already read. Any other
+/// failure, or a refusal whose reservation may have happened, stays as it was.
+#[cfg(target_os = "linux")]
+fn rolling_admission_error(
+    runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+    what: &str,
+    refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
+    before_reservation: bool,
+    error: &dyn std::fmt::Display,
+) -> String {
+    let Some(refusal) = refusal.filter(|_| before_reservation) else {
+        return format!("{what}: {error}");
+    };
+    let accounting = runtime.accounting();
+    let (dimension, unknown) = crate::cluster_features::classify_ledger_refusal(
+        Some(refusal),
+        accounting.as_ref().ok().map(|snapshot| &snapshot.capacity),
+    );
+    crate::cluster_features::record_admission_refusal(
+        crate::cluster_features::AdmissionPath::CopyVod,
+        dimension,
+        unknown,
+    );
+    rolling_refusal_message(what, Some(refusal), before_reservation, error)
+}
+
+/// The create error a rolling-copy admission failure becomes. Only a
+/// waitable ledger refusal made before any reservation joins the capacity
+/// class; everything else keeps the plain message it always had.
+#[cfg(target_os = "linux")]
+fn rolling_refusal_message(
+    what: &str,
+    refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
+    before_reservation: bool,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if before_reservation && refusal.is_some_and(rolling_capacity_refusal) {
+        capacity_error(format!("{what}: {error}"))
+    } else {
+        format!("{what}: {error}")
+    }
+}
+
+/// The ledger refusals a retry of the same rolling copy can outlive: the same
+/// set finite software VOD answers as capacity.
+#[cfg(target_os = "linux")]
+fn rolling_capacity_refusal(refusal: plurx_core::adaptive_resources::AdmissionRefusal) -> bool {
+    use plurx_core::adaptive_resources::AdmissionRefusal;
+    matches!(
+        refusal,
+        AdmissionRefusal::InsufficientEvidence
+            | AdmissionRefusal::HardLimit(_)
+            | AdmissionRefusal::TrialAlreadyHeld
+            | AdmissionRefusal::LedgerFull
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod rolling_admission_tests {
+    use plurx_core::adaptive_resources::AdmissionRefusal;
+
+    /// A rolling copy refused because another title's unknown-peak producer
+    /// is running answers 503 `transcode_capacity_pending`, which clients
+    /// retry, not a 500. CI saw the 500 on a node encoding another title.
+    #[test]
+    fn a_busy_node_refuses_rolling_copy_as_retryable_capacity() {
+        let busy = super::rolling_refusal_message(
+            "admitting rolling copy planning",
+            Some(AdmissionRefusal::InsufficientEvidence),
+            true,
+            &"resource admission refused: InsufficientEvidence",
+        );
+        assert_eq!(
+            crate::http::hls::session_start_error_status_for_test(3, busy),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A refusal whose reservation may already have happened, or a failure
+    /// that is not a ledger refusal, is not claimed as busy capacity.
+    #[test]
+    fn uncertain_or_unrelated_rolling_failures_keep_their_plain_error() {
+        for (refusal, before) in [
+            (Some(AdmissionRefusal::InsufficientEvidence), false),
+            (None, true),
+            (Some(AdmissionRefusal::Unavailable), true),
+        ] {
+            let error = super::rolling_refusal_message("admitting", refusal, before, &"x");
+            assert_eq!(error, "admitting: x", "{refusal:?} before={before}");
+        }
+    }
 }
