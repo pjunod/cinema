@@ -247,6 +247,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task
         .should_yield(&state)
@@ -448,6 +449,7 @@ async fn title_stop_awaits_owned_work_instead_of_dropping_it() {
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task.stop().await);
     assert!(reaped.load(std::sync::atomic::Ordering::Acquire));
@@ -941,7 +943,7 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .find("fel_requalification_unrequestable(file_id)")
         .expect("an unrequestable title waits the long retry");
     assert!(lookup < unrequestable);
-    assert!(arm[lookup..unrequestable].contains("open.is_empty()"));
+    assert!(arm[lookup..unrequestable].contains("open.is_none()"));
     // The stale pass lists titles; it issues no request of its own, and
     // honours both switches the request checks.
     let pass = source

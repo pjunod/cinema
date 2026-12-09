@@ -321,7 +321,7 @@ impl TitleTask {
                     .store
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?;
-                if open.is_empty() {
+                if open.is_none() {
                     // Nothing reopened on any node: the request's own
                     // preconditions rule this title out for now.
                     state.transcode.fel_requalification_unrequestable(file_id);
