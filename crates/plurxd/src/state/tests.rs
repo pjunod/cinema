@@ -4330,21 +4330,20 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     ));
     assert!(jobs.schedule_tick(&transcode).await);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if store
-                .dv_recovery_guard_by_id(&intent.guard_id)
-                .await
-                .expect("poll guard")
-                .is_none()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        jobs.dv_disk_tick_finished.notified(),
+    )
     .await
-    .expect("tool-independent cleanup completes");
+    .expect("scheduled Dolby Vision disk pass finishes");
+    assert!(
+        store
+            .dv_recovery_guard_by_id(&intent.guard_id)
+            .await
+            .expect("read guard after scheduled cleanup")
+            .is_none(),
+        "the scheduled tool-independent cleanup retires the guard"
+    );
 }
 
 /// The live property. The same manager, never restarted, starts acquiring
