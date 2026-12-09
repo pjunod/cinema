@@ -182,7 +182,7 @@ class SessionHttp:
 
     def request(self, method, path, timeout, auth=True):
         self.calls.append((method, path, auth))
-        assert not auth and timeout == 2.0
+        assert not auth and timeout == (2.0 if method == "HEAD" else 0.5)
         if method == "HEAD":
             return self.range_status, None
         session = path.split("/")[4]

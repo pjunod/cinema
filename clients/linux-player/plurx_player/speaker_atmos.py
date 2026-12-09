@@ -15,6 +15,10 @@ from .audio_route import ROG_SPEAKER_SINK as SINK
 from .mpv import MpvError
 
 
+# The HLS discovery blocks each session load; it reads only owner-local state.
+SESSION_DISCOVERY_TIMEOUT = 0.5
+
+
 class SpeakerAtmos:
     def __init__(self, mpv, http, file_id, log):
         self.mpv, self.http, self.file_id, self.log = mpv, http, file_id, log
@@ -59,7 +63,9 @@ class SpeakerAtmos:
                 return
             path = f"/api/v1/hls/{quote(sid, safe='')}/speaker-atmos/{source_audio}"
             # The session id is the credential, as for every per-session route.
-            status, response = self.http.request("GET", path, auth=False, timeout=2.0)
+            # Every session load (replacements included) waits on this owner-
+            # local lookup, so it is bounded tightly; a miss is ordinary audio.
+            status, response = self.http.request("GET", path, auth=False, timeout=SESSION_DISCOVERY_TIMEOUT)
         except ApiError:
             return
         version = response.get("version") if isinstance(response, dict) else None
