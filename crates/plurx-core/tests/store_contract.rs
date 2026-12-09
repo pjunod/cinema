@@ -39527,12 +39527,28 @@ async fn plex_session_contract_runs_through_dyn_store() {
             ),
             (Some(user.id), Some(1), PlexDelivery::Transcode)
         );
+        // The answer publishes only the delivery the row was proposed with,
+        // so a row never moves between the transcode and direct budgets.
         assert_eq!(
             store
                 .activate_plex_session(
                     &authority,
                     &owner(1),
                     PlexDelivery::Direct,
+                    r#"{"session":"plex"}"#,
+                    None
+                )
+                .await
+                .expect("other delivery"),
+            PlexSessionWrite::Refused,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store
+                .activate_plex_session(
+                    &authority,
+                    &owner(1),
+                    PlexDelivery::Transcode,
                     r#"{"session":"plex"}"#,
                     None
                 )
