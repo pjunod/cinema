@@ -2611,6 +2611,8 @@ impl TranscodeManager {
             automatic,
             kind: session_kind,
             audio_delivery: opts.audio.clone(),
+            source_audio_index: audio_index,
+            speaker_atmos_source: std::sync::OnceLock::new(),
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -4138,6 +4140,8 @@ impl TranscodeManager {
             automatic,
             kind: copy_kind,
             audio_delivery: audio_delivery.cloned(),
+            source_audio_index: audio_index,
+            speaker_atmos_source: std::sync::OnceLock::new(),
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,

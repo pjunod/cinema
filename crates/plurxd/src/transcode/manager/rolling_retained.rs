@@ -168,6 +168,8 @@ impl TranscodeManager {
             automatic,
             kind,
             audio_delivery: audio.clone(),
+            source_audio_index: None,
+            speaker_atmos_source: std::sync::OnceLock::new(),
             method,
             start_seconds,
             media_origin_seconds: 0.0,

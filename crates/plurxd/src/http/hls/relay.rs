@@ -425,6 +425,21 @@ pub(crate) async fn relay_local(
             ))
             .await
         }
+        RelayResource::SpeakerAtmos {
+            track,
+            version,
+            head,
+        } => {
+            Box::pin(speaker_atmos_local(
+                state,
+                &request.session_id,
+                track,
+                version.as_deref(),
+                head,
+                &request.headers,
+            ))
+            .await
+        }
         RelayResource::PassivePresence {
             user,
             player,

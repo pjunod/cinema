@@ -913,6 +913,26 @@ pub struct SessionRequest {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_telemetry: Option<SourceTelemetry>,
+    /// The source object version (`fragment_index_cluster::inspect_source`)
+    /// this session's create fenced, pinned for speaker-sidecar eligibility
+    /// only: `/api/v1/hls/{session}/speaker-atmos` serves a render solely
+    /// while the current source still equals it. Absence never fails
+    /// playback; it only means the session has no speaker sidecar. Carried in
+    /// the durable recipe so a successor or remote owner binds the same pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_atmos_source: Option<String>,
+}
+
+/// What a speaker sidecar for one HLS session is bound to: the session's own
+/// file, its pinned source version, its selected source soundtrack and the
+/// achieved media origin its responses report as `media_origin_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpeakerAtmosSessionFacts {
+    pub(crate) file_id: i64,
+    pub(crate) source_version: String,
+    /// 0-based among the file's audio streams; `None` is the first stream.
+    pub(crate) audio_index: Option<i64>,
+    pub(crate) media_origin_seconds: f64,
 }
 
 /// How long a retired presentation is kept readable after the exact viewer
@@ -2152,6 +2172,7 @@ impl SessionRequest {
             block_budget_secs: _,
             transport,
             source_telemetry: _,
+            speaker_atmos_source,
         } = self;
         let mut bytes = playback_id
             .capacity()
@@ -2159,6 +2180,7 @@ impl SessionRequest {
             .checked_add(requested_optional_string_bytes(request_id))?
             .checked_add(requested_optional_string_bytes(previous_session_id))?
             .checked_add(requested_optional_string_bytes(transport))?
+            .checked_add(requested_optional_string_bytes(speaker_atmos_source))?
             .checked_add(audio_heap_bytes(audio_claim, audio_delivery)?)?;
         if let Some(layout) = vod_copy_layout {
             bytes = bytes.checked_add(vod_copy_layout_heap_bytes(layout)?)?;
@@ -2582,6 +2604,10 @@ mod requested_heap_tests {
             Some(request.playback_id.capacity())
         );
         let base = request.requested_heap_bytes().expect("bare bytes");
+
+        request.speaker_atmos_source = Some(String::with_capacity(40));
+        assert_eq!(request.requested_heap_bytes(), Some(base + 40));
+        request.speaker_atmos_source = None;
 
         let mut soundtracks = Vec::with_capacity(2);
         soundtracks.push(VodSoundtrackIdentity {

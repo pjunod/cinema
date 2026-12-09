@@ -400,6 +400,8 @@
             #[cfg(target_os = "linux")]
             playback_lane: std::sync::Mutex::new(None),
             audio_delivery: None,
+            source_audio_index: None,
+            speaker_atmos_source: std::sync::OnceLock::new(),
             dir: dir.to_path_buf(),
             recovery: None,
             response_incarnation: uuid::Uuid::new_v4(),

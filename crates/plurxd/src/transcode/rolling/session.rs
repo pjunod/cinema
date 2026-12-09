@@ -206,6 +206,14 @@ pub(super) struct Session {
     /// turning an Original/copy delivery into a transcode.
     pub(super) kind: SessionKind,
     pub(super) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
+    /// The selected source soundtrack (0-based among the file's audio
+    /// streams) this session was started with; `None` is the default track.
+    /// Speaker-sidecar eligibility reads it; delivery does not.
+    pub(super) source_audio_index: Option<i64>,
+    /// The create's pinned source object version
+    /// (`SessionRequest::speaker_atmos_source`), bound once after start by
+    /// the request that owns this session. Unset means no speaker sidecar.
+    pub(super) speaker_atmos_source: std::sync::OnceLock<String>,
     /// Re-encoding the picture, or only repackaging it. Immutable, unlike
     /// `encoder_label`: what this session *is* does not change when the
     /// encoder behind it does, and the activity page must not relabel a copy

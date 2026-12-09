@@ -1865,6 +1865,9 @@ impl TranscodeManager {
                 .lock()
                 .await
                 .bind_startup_transport(req.transport.as_deref());
+            if let Some(version) = req.speaker_atmos_source.as_ref() {
+                let _ = session.speaker_atmos_source.set(version.clone());
+            }
         }
         started.degraded_processing = degraded_processing;
         Ok(started)

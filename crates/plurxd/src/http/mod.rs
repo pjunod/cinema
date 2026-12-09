@@ -640,6 +640,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/hls/{session}/subs/{index}/index.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/{segment}"
         | "/api/v1/hls/{session}/status"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}/{version}"
         | "/api/v1/hls/{session}/quality-control"
         | "/api/v1/hls/{session}/quality-schedule"
         | "/api/v1/hls/{session}/retain-output"
@@ -2522,6 +2524,14 @@ pub fn router(state: AppState) -> Router {
         // Before the `{segment}` catch-all in intent, though the router
         // prefers the static segment regardless of registration order.
         .route("/hls/{session}/status", get(hls::status))
+        .route(
+            "/hls/{session}/speaker-atmos/{track}",
+            get(hls::speaker_atmos),
+        )
+        .route(
+            "/hls/{session}/speaker-atmos/{track}/{version}",
+            get(hls::speaker_atmos_media),
+        )
         .route("/hls/{session}/quality-family", get(hls::continuous_family))
         .route(
             "/hls/{session}/control",

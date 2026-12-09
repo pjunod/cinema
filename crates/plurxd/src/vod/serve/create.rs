@@ -3122,6 +3122,7 @@ impl VodServe {
             #[cfg(target_os = "linux")]
             succession: None,
             requested_audio_index: req.audio_index,
+            speaker_atmos_source: req.speaker_atmos_source.clone(),
             vod_copy_layout: vod_copy_layout.clone(),
             encoded_projection: None,
             root_admission,
@@ -4289,6 +4290,7 @@ impl VodServe {
             #[cfg(target_os = "linux")]
             succession: None,
             requested_audio_index: req.audio_index,
+            speaker_atmos_source: req.speaker_atmos_source.clone(),
             vod_copy_layout: None,
             encoded_projection: None,
             root_admission,
@@ -5251,6 +5253,7 @@ mod principal_demand_tests {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,

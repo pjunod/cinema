@@ -315,6 +315,11 @@ impl SourceLinkIdentity {
         Ok(identity)
     }
 
+    /// The exact source object version this request fenced.
+    pub(crate) fn source_object_version(&self) -> &str {
+        &self.source_object_version
+    }
+
     fn describes(&self, network: &NetworkIdentity, file: &MediaFile) -> bool {
         Some(self.user_id) == network.user_id
             && network
@@ -2140,6 +2145,7 @@ mod tests {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,

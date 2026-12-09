@@ -363,6 +363,7 @@ impl VodServe {
                 original_subtitle_catalog,
                 adopted_reader: None,
                 requested_audio_index: None,
+                speaker_atmos_source: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
                 children: Vec::new(),
