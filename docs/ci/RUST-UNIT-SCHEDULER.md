@@ -31,11 +31,11 @@ carries.
 - **Trust.** `same_repository`: any pull request from this repository's own
   branches, as the persistent runners run them. CI Fleet refuses forks, runs
   that need approval and runs on deleted refs.
-- **Where.** Only the slots the scheduler policy lists in `hosts`: non-voter
-  hosts enrolled for unit tests. The heavy slot on `media1` serves the same
-  VM image but is not listed, so a shard never runs on a voter, and that slot
-  stays free for agent compiles.
-- **Size.** The catalog profile: 3 vCPU, 9 GiB, no swap. The guest gives the
+- **Where.** Only the slots the scheduler policy lists in `hosts`: today one
+  non-voter slot of 7 vCPU and 24 GiB (two shards or one compile at a time).
+  The heavy slot on a production voter serves the same VM image but is not
+  listed, so a shard never runs on a voter.
+- **Size.** The catalog profile: 3 vCPU, 9 GiB, 24 GiB disk, no swap. The guest gives the
   container its vCPUs and its memory minus 2 GiB: the 3 CPUs and 7 GiB the
   job declares, without the `general` pool's 7 GiB of swap.
 - **Egress.** The VM has no network card. Forgejo (checkout, registry,

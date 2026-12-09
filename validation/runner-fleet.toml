@@ -219,15 +219,14 @@ os = "Linux"
 arch = "X64"
 labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 
-# Forgejo registration 63, `gha-lab2-plurx-heavy-01`, was recorded here as
-# retired from CI eligibility on 2026-11-13 (its service then advertised
-# 20 GiB inside an Android guest of about 10 GiB). On 2026-12-09 it was found
-# live: its `forgejo-runner-plurx-heavy` service runs in the 24 GiB
-# `gha-nuc2-android-02` guest under a 4 CPU / 20 GiB `plurx-heavy.slice` and
-# takes heavy, compile and Store jobs. It has no row, so no workflow's
-# satisfiability counts on it. The owner chose to retire it and turn the
-# guest's memory into a CI Fleet Firecracker slot on lab2 (effort
-# E-88E18700D4); the slot's row is added when that is done.
+# Forgejo registration 63, `gha-lab2-plurx-heavy-01` (heavy, compile and
+# Store, in a 24 GiB Incus guest on lab2), was retired on
+# 2026-12-09 (effort E-88E18700D4): its service is stopped and disabled and
+# the guest is stopped with autostart off, kept intact. Its memory became a
+# CI Fleet Firecracker slot (7 vCPU, 24 GiB, 48 GiB disk, up to two VMs), which serves the heavy image's policies (compile, fast Rust gate,
+# archive and the other heavy jobs) and is the only slot the Rust unit shard
+# policy lists. Firecracker slots are ephemeral capacity, not registrations,
+# so they have no row here; `[[ephemeral_jobs]]` names the jobs they take.
 
 # --- lab5 (`asus` in the ansible inventory): baremetal, non-voter ---------
 # lab5 is not a plurx voter (it is absent from `voter_hosts`; this header
