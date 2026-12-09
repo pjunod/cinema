@@ -1047,8 +1047,6 @@ const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
 
 /// Frame reads one tick of that walk may start: each opens and decodes media.
-/// Candidate pages a generation tick reads past unreadable titles.
-const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
 const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
 
 /// Where a first-frame walk's cursor ends after a page whose every attempted

@@ -56,14 +56,25 @@ pub(crate) enum StreamKind {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Control {
-    StopStream { kind: StreamKind, id: String },
-    StopProcess { pid: u32 },
-    ReleaseRetained { nonce: String },
-    StopOffline { id: String },
+    StopStream {
+        kind: StreamKind,
+        id: String,
+    },
+    StopProcess {
+        pid: u32,
+    },
+    ReleaseRetained {
+        nonce: String,
+    },
+    StopOffline {
+        id: String,
+    },
     SkipProducer,
     StopProducer,
     /// Read a disk again now: lifts the node's back-off after a starved read.
-    RetryDisk { disk: String },
+    RetryDisk {
+        disk: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -360,7 +371,9 @@ async fn run_here(state: &AppState, control: Control) -> Result<Value, ApiError>
         Control::StopProducer => super::system::stop_producer_here(state),
         Control::RetryDisk { disk } => {
             if crate::hdr10plus_generation::release_disk(&disk) {
-                Ok(serde_json::json!({ "ok": true, "note": "the disk is read again on the next tick" }))
+                Ok(
+                    serde_json::json!({ "ok": true, "note": "the disk is read again on the next tick" }),
+                )
             } else {
                 Err(ApiError::NotFound("disk wait"))
             }

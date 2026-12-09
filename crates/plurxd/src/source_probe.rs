@@ -376,7 +376,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let ordinary_idle =
-        title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none();
+            title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ordinary_idle = true;
         let published = if ordinary_idle {

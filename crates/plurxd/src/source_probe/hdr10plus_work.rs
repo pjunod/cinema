@@ -41,6 +41,13 @@ const STARVED_RETRY: Duration = Duration::from_secs(30 * 60);
 /// Titles inspected a maintenance tick before the lane gives up for now.
 const PAGE: i64 = 16;
 
+/// This node's resumable-scan progress, under its data directory. `None`
+/// when the node runs without one (tests).
+fn progress_dir(state: &AppState) -> Option<std::path::PathBuf> {
+    (!state.system.data_dir.is_empty())
+        .then(|| std::path::Path::new(&state.system.data_dir).join("hdr10plus-scan-progress"))
+}
+
 fn retry_delay(failed_attempts: i64) -> Duration {
     RETRY_FIRST
         .saturating_mul(1 << failed_attempts.clamp(0, 16))
@@ -81,6 +88,12 @@ impl Hdr10PlusTask {
             .await?;
         if page.is_empty() {
             *after = 0;
+            // A full pass over the candidates: drop progress no scan has
+            // touched for long (its title was replaced, removed or is now
+            // scanned on another node).
+            if let Some(dir) = progress_dir(state) {
+                crate::hdr10plus_generation::prune_progress(&dir).await;
+            }
             return Ok(None);
         }
         for candidate in page {
@@ -283,9 +296,7 @@ struct HeldTitle<'a> {
 }
 
 impl TitleSource for HeldTitle<'_> {
-    fn open(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>> {
+    fn open(&self) -> Pin<Box<dyn Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>> {
         Box::pin(async move {
             let held = SourceFence::clone_held(&self.source.handle, self.source.object_version())
                 .map_err(|error| ScanError::Transient(error.to_string()))?;
@@ -320,14 +331,8 @@ async fn run(
     let device = crate::hdr10plus_generation::title_identity(&path)
         .await
         .map_or(0, |(_, device)| device);
-    let resume = (!state.data_dir.as_os_str().is_empty()).then(|| {
-        crate::hdr10plus_generation::Resume::new(
-            &state.data_dir.join("hdr10plus-scan-progress"),
-            file.id,
-            file.size,
-            file.mtime,
-            VERSION,
-        )
+    let resume = progress_dir(&state).map(|dir| {
+        crate::hdr10plus_generation::Resume::new(&dir, file.id, file.size, file.mtime, VERSION)
     });
     crate::hdr10plus_generation::set_scan_status(Some(crate::hdr10plus_generation::ScanStatus {
         job_id: job.id.clone(),
@@ -389,9 +394,8 @@ async fn run(
     .await;
     crate::hdr10plus_generation::set_scan_status(None);
     let now = super::now_ms();
-    let generation = |why: &str| {
-        Hdr10PlusGeneration::failed(file.id, file.size, file.mtime, VERSION, why)
-    };
+    let generation =
+        |why: &str| Hdr10PlusGeneration::failed(file.id, file.size, file.mtime, VERSION, why);
     let outcome = match read {
         _ if cancel.is_cancelled() || shutdown.is_cancelled() => Err(JobSettlement::Yield {
             error_code: Some("hdr10plus_preempted".into()),

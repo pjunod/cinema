@@ -45,6 +45,7 @@ mod desktop_control;
 mod diagnostics;
 mod diagnostics_delivery;
 mod discovery;
+mod disk_io;
 mod dv_disk;
 mod dv_refit_serving;
 #[cfg(unix)]
@@ -57,7 +58,6 @@ mod fontenv;
 mod fragindex;
 mod fragment_index_cluster;
 mod hdr10plus_copy_serving;
-mod disk_io;
 mod hdr10plus_generation;
 mod hdr10plus_rolling;
 mod hevc_census;

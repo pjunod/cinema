@@ -190,13 +190,7 @@ pub(crate) struct Resumed {
 const RESUME_MAGIC: &str = "plurx-hdr10plus-scan-progress 1";
 
 impl Resume {
-    pub(crate) fn new(
-        dir: &Path,
-        file_id: i64,
-        size: i64,
-        mtime: i64,
-        version: &str,
-    ) -> Self {
+    pub(crate) fn new(dir: &Path, file_id: i64, size: i64, mtime: i64, version: &str) -> Self {
         Self {
             path: dir.join(format!("{file_id}.progress")),
             fence: format!("{file_id} {size} {mtime} {version}"),
@@ -473,15 +467,15 @@ pub(crate) fn disk_waits() -> Vec<DiskWait> {
     waits
 }
 
-
-
 /// Opens the title for one read. Each child gets its own input, so a held
 /// source's budget meters every read and is released when the child is
 /// reaped.
 pub(crate) trait TitleSource: Send + Sync {
     fn open(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>,
+    >;
 }
 
 /// One read's view of the title: the URL the child reads, and the input
@@ -507,8 +501,9 @@ pub(crate) struct PathSource<'a>(pub(crate) &'a Path);
 impl TitleSource for PathSource<'_> {
     fn open(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<OpenedTitle, ScanError>> + Send + '_>,
+    > {
         Box::pin(async move {
             Ok(OpenedTitle {
                 url: self.0.to_string_lossy().into_owned(),
@@ -520,7 +515,6 @@ impl TitleSource for PathSource<'_> {
 
 /// The facts of the title a scan reads.
 pub(crate) struct ScanTitle<'a> {
-    pub(crate) path: &'a Path,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) duration_ms: i64,
@@ -530,7 +524,6 @@ pub(crate) struct ScanTitle<'a> {
 impl<'a> ScanTitle<'a> {
     pub(crate) fn of(file: &'a MediaFile, probe_json: &'a str) -> Self {
         Self {
-            path: &file.path,
             width: u32::try_from(file.width.unwrap_or(0)).unwrap_or(0),
             height: u32::try_from(file.height.unwrap_or(0)).unwrap_or(0),
             duration_ms: file.duration_ms.unwrap_or(0),
@@ -784,7 +777,33 @@ pub(crate) async fn scan_title(
 
 /// One RPU read through its own input: `args` builds the child's arguments
 /// from the URL it reads.
-async fn read(
+///
+/// The future is built outside the caller's polling frame. It holds a bounded
+/// child read, and a scan awaits several of them in a row; built inline,
+/// unoptimized builds lay each out in the scan's own frame, and the scan
+/// overflowed an 8 MiB test stack. Boxing it here keeps the scan, and the
+/// stack that polls it, small. The same pattern as HLS
+/// `vod_resurrected_before`.
+#[inline(never)]
+fn read<'a>(
+    program: &'a Path,
+    source: &'a dyn TitleSource,
+    args: impl FnOnce(&str) -> Vec<String> + Send + 'a,
+    runtime_cache: &'a Path,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    max_bytes: u64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ScanError>> + Send + 'a>> {
+    Box::pin(read_unboxed(
+        program,
+        source,
+        args,
+        runtime_cache,
+        cancel,
+        max_bytes,
+    ))
+}
+
+async fn read_unboxed(
     program: &Path,
     source: &dyn TitleSource,
     args: impl FnOnce(&str) -> Vec<String>,
@@ -842,7 +861,6 @@ mod tests {
         let scanned = scan_title(
             &program,
             ScanTitle {
-                path: &path,
                 width: 640,
                 height: 360,
                 duration_ms: 12_000,
@@ -870,6 +888,36 @@ mod tests {
         }
     }
 
+    /// The scan runs as a background job on a Tokio worker (2 MiB stack). Its
+    /// future, built without being polled, must stay small enough that the
+    /// stack polling it fits that worker in an unoptimized build.
+    #[test]
+    fn a_scan_future_fits_a_normal_worker_stack() {
+        let path = std::path::PathBuf::from("/nonexistent");
+        let source = PathSource(&path);
+        let cache = std::env::temp_dir();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let program = std::path::PathBuf::from("ffmpeg");
+        let scan = scan_title(
+            &program,
+            ScanTitle {
+                width: 640,
+                height: 360,
+                duration_ms: 1_000,
+                probe_json: "{}",
+            },
+            &source,
+            &cache,
+            None,
+            &cancel,
+        );
+        let read = read(&program, &source, |_| Vec::new(), &cache, &cancel, 1);
+        let ceiling = 64 * 1024;
+        let (scan, read) = (std::mem::size_of_val(&scan), std::mem::size_of_val(&read));
+        assert!(scan < ceiling, "scan future is {scan} bytes");
+        assert!(read < ceiling, "read future is {read} bytes");
+    }
+
     /// A Dolby Vision title that carries HDR10+ of its own (a hybrid) is
     /// never scanned: its own messages are what a stripped copy passes on.
     #[tokio::test]
@@ -890,7 +938,6 @@ mod tests {
         let scanned = scan_title(
             &std::path::PathBuf::from(testfixtures::ffmpeg()),
             ScanTitle {
-                path: &path,
                 width: 640,
                 height: 360,
                 duration_ms: 12_000,
@@ -918,8 +965,14 @@ mod tests {
     async fn finished_spans_resume_and_an_unfinished_one_is_dropped() {
         let dir = std::env::temp_dir().join(format!("hdr10plus-resume-{}", std::process::id()));
         let resume = Resume::new(&dir, 7, 1000, 55, "v1");
-        let marked = Some(ShotMark { level1: Some((1, 2000, 300)), refresh: true });
-        let bare = Some(ShotMark { level1: None, refresh: false });
+        let marked = Some(ShotMark {
+            level1: Some((1, 2000, 300)),
+            refresh: true,
+        });
+        let bare = Some(ShotMark {
+            level1: None,
+            refresh: false,
+        });
         resume
             .finish_span(0, (1, 24000), &[(0, marked), (1001, None)])
             .await
@@ -945,8 +998,14 @@ mod tests {
         assert_eq!(resume.load().await.next_span, 2);
 
         // Another identity or version starts over.
-        assert_eq!(Resume::new(&dir, 7, 1001, 55, "v1").load().await, Resumed::default());
-        assert_eq!(Resume::new(&dir, 7, 1000, 55, "v2").load().await, Resumed::default());
+        assert_eq!(
+            Resume::new(&dir, 7, 1001, 55, "v1").load().await,
+            Resumed::default()
+        );
+        assert_eq!(
+            Resume::new(&dir, 7, 1000, 55, "v2").load().await,
+            Resumed::default()
+        );
 
         resume.clear().await;
         assert_eq!(resume.load().await, Resumed::default());
@@ -958,8 +1017,14 @@ mod tests {
         let mountinfo = "22 1 0:21 / / rw - ext4 /dev/sda1 rw\n\
             90 22 0:50 / /mnt/media rw - nfs4 nas:/media rw\n\
             91 90 0:51 / /mnt/media/20t rw - nfs4 nas:/20T rw\n";
-        assert_eq!(mount_in(mountinfo, Path::new("/mnt/media/20t/tv/a.mkv")), "nas:/20T");
-        assert_eq!(mount_in(mountinfo, Path::new("/mnt/media/film/b.mkv")), "nas:/media");
+        assert_eq!(
+            mount_in(mountinfo, Path::new("/mnt/media/20t/tv/a.mkv")),
+            "nas:/20T"
+        );
+        assert_eq!(
+            mount_in(mountinfo, Path::new("/mnt/media/film/b.mkv")),
+            "nas:/media"
+        );
         assert_eq!(mount_in(mountinfo, Path::new("/srv/c.mkv")), "/");
     }
 

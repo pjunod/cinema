@@ -138,10 +138,18 @@ fn pressure(previous: Pressure, read_ms: Option<u64>, write_ms: Option<u64>) -> 
         _ => Pressure::Ok,
     };
     // Entering: at the threshold. Staying: above half of it.
-    let entering = level(read_ms, READ_STRAINED_MS, READ_SATURATED_MS, 2)
-        .max(level(write_ms, WRITE_STRAINED_MS, WRITE_SATURATED_MS, 2));
-    let staying = level(read_ms, READ_STRAINED_MS, READ_SATURATED_MS, 4)
-        .max(level(write_ms, WRITE_STRAINED_MS, WRITE_SATURATED_MS, 4));
+    let entering = level(read_ms, READ_STRAINED_MS, READ_SATURATED_MS, 2).max(level(
+        write_ms,
+        WRITE_STRAINED_MS,
+        WRITE_SATURATED_MS,
+        2,
+    ));
+    let staying = level(read_ms, READ_STRAINED_MS, READ_SATURATED_MS, 4).max(level(
+        write_ms,
+        WRITE_STRAINED_MS,
+        WRITE_SATURATED_MS,
+        4,
+    ));
     entering.max(staying.min(previous))
 }
 
@@ -163,12 +171,7 @@ impl Ord for Pressure {
 }
 
 /// One export's reading from two samples of its counters.
-fn reading(
-    export: &Export,
-    before: &Counters,
-    elapsed: Duration,
-    previous: Pressure,
-) -> Reading {
+fn reading(export: &Export, before: &Counters, elapsed: Duration, previous: Pressure) -> Reading {
     let now = &export.counters;
     let seconds = elapsed.as_secs_f64().max(0.001);
     let rate = |after: u64, before: u64| (after.saturating_sub(before) as f64 / seconds) as u64;
@@ -177,7 +180,12 @@ fn reading(
         (ops > 0).then(|| ms.saturating_sub(ms_before) / ops)
     };
     let read_ms = mean(now.read_ms, before.read_ms, now.read_ops, before.read_ops);
-    let write_ms = mean(now.write_ms, before.write_ms, now.write_ops, before.write_ops);
+    let write_ms = mean(
+        now.write_ms,
+        before.write_ms,
+        now.write_ops,
+        before.write_ops,
+    );
     Reading {
         source: export.source.clone(),
         mount_point: export.mount_point.clone(),
@@ -218,21 +226,21 @@ pub(crate) fn readings() -> Vec<Reading> {
     let readings = exports
         .iter()
         .map(|export| {
-            let (before, previous) = sampler.as_ref().map_or(
-                (export.counters, Pressure::Ok),
-                |last| {
-                    (
-                        last.counters
-                            .get(&export.source)
-                            .copied()
-                            .unwrap_or(export.counters),
-                        last.readings
-                            .iter()
-                            .find(|reading| reading.source == export.source)
-                            .map_or(Pressure::Ok, |reading| reading.pressure),
-                    )
-                },
-            );
+            let (before, previous) =
+                sampler
+                    .as_ref()
+                    .map_or((export.counters, Pressure::Ok), |last| {
+                        (
+                            last.counters
+                                .get(&export.source)
+                                .copied()
+                                .unwrap_or(export.counters),
+                            last.readings
+                                .iter()
+                                .find(|reading| reading.source == export.source)
+                                .map_or(Pressure::Ok, |reading| reading.pressure),
+                        )
+                    });
             let elapsed = sampler
                 .as_ref()
                 .map_or(Duration::from_secs(1), |last| now.duration_since(last.at));
@@ -323,7 +331,10 @@ device lab1:/processing mounted on /processing with fstype fuse.glusterfs
             pressure(Pressure::Saturated, Some(100), None),
             Pressure::Strained
         );
-        assert_eq!(pressure(Pressure::Strained, Some(31), None), Pressure::Strained);
+        assert_eq!(
+            pressure(Pressure::Strained, Some(31), None),
+            Pressure::Strained
+        );
         assert_eq!(pressure(Pressure::Strained, Some(29), None), Pressure::Ok);
         // No reads or writes in an interval: nothing to hold a state on.
         assert_eq!(pressure(Pressure::Saturated, None, None), Pressure::Ok);

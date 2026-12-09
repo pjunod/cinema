@@ -5499,7 +5499,9 @@ LIMIT 1
             )
             .await?;
         rows.first()
-            .map(|row| serde_json::from_str(row).map_err(|error| StoreError::Task(error.to_string())))
+            .map(|row| {
+                serde_json::from_str(row).map_err(|error| StoreError::Task(error.to_string()))
+            })
             .transpose()
             .map(Option::unwrap_or_default)
     }

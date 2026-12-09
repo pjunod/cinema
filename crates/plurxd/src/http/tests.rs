@@ -11149,6 +11149,9 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // The Work tab's HDR10+ generation tally, for an admin only; read
+            // from the store, so SQLite has it too.
+            "hdr10plus_generation",
             // Topology for an admin only; a household reader gets none.
             "leader_node_id",
             "live_tv",

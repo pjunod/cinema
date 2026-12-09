@@ -5756,7 +5756,11 @@ async fn curator_key_presented(state: &AppState, headers: &HeaderMap) -> Result<
     else {
         return Ok(false);
     };
-    let key = state.applied.setting(keys::MONARR_API_KEY).await?.unwrap_or_default();
+    let key = state
+        .applied
+        .setting(keys::MONARR_API_KEY)
+        .await?
+        .unwrap_or_default();
     let key = key.trim();
     Ok(!key.is_empty() && constant_time_eq(presented.as_bytes(), key.as_bytes()))
 }

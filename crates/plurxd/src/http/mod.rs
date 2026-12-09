@@ -2243,10 +2243,7 @@ pub fn router(state: AppState) -> Router {
             "/activity/producer/stop",
             post(activity_controls::stop_producer),
         )
-        .route(
-            "/activity/disks/retry",
-            post(activity_controls::retry_disk),
-        )
+        .route("/activity/disks/retry", post(activity_controls::retry_disk))
         .route(
             "/cluster/nodes/{node_id}/intake",
             post(activity_controls::set_intake),
