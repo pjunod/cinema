@@ -27,7 +27,7 @@ class Route:
 
     def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=(), speaker_atmos_sink=None):
         self.sink = sink
-        self.speaker_atmos_sink = speaker_atmos_sink or (sink if sink == ROG_SPEAKER_SINK else None)
+        self.speaker_atmos_sink = speaker_atmos_sink
         self.pcm_channels = pcm_channels
         self.encoded = tuple(c for c in encoded if c in CODECS)
         self.encoded_rates = tuple(sorted(set(encoded_rates)))
@@ -84,27 +84,29 @@ def default_sink_name(objects):
     return None
 
 
-def tuned_speaker_sink_for_default(objects, props):
-    """Recognize the onboard speaker port while the protected virtual sink is available."""
+def active_builtin_speakers(objects, props):
     device, profile_device = props.get("device.id"), props.get("card.profile.device")
     if type(device) is not int or type(profile_device) is not int:
-        return None
-    tuned = any(
-        node.get("type") == "PipeWire:Interface:Node"
-        and _props(node).get("media.class") == "Audio/Sink"
-        and _props(node).get("node.name") == ROG_SPEAKER_SINK
-        for node in objects
-    )
-    if not tuned:
-        return None
+        return False
     for obj in objects:
         if obj.get("type") != "PipeWire:Interface:Device" or obj.get("id") != device:
             continue
         routes = ((obj.get("info") or {}).get("params") or {}).get("Route") or []
-        if any(route.get("device") == profile_device and route.get("direction") == "Output"
-               and route.get("name") == "analog-output-speaker" for route in routes):
-            return ROG_SPEAKER_SINK
-    return None
+        return any(route.get("device") == profile_device and route.get("direction") == "Output"
+                   and route.get("name") == "analog-output-speaker" for route in routes)
+    return False
+
+
+def tuned_speaker_sink_for_default(objects, props):
+    """Recognize the onboard speaker port even when the virtual sink is default."""
+    sinks = [_props(node) for node in objects if node.get("type") == "PipeWire:Interface:Node"
+             and _props(node).get("media.class") == "Audio/Sink"]
+    if not any(sink.get("node.name") == ROG_SPEAKER_SINK for sink in sinks):
+        return None
+    if props.get("node.name") != ROG_SPEAKER_SINK:
+        return ROG_SPEAKER_SINK if active_builtin_speakers(objects, props) else None
+    physical = [sink for sink in sinks if active_builtin_speakers(objects, sink)]
+    return ROG_SPEAKER_SINK if len(physical) == 1 else None
 
 
 def route_from_dump(objects):

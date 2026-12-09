@@ -471,14 +471,17 @@ pub async fn scoped_direct(
     .await
 }
 
+pub(super) fn speaker_atmos_source_key(version: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(version.as_bytes()))
+}
+
 /// Resolve only a published speaker render for this admitted source generation.
 async fn speaker_atmos_asset(
     state: &AppState,
     id: i64,
     track: usize,
 ) -> Result<(String, std::path::PathBuf), ApiError> {
-    use sha2::{Digest, Sha256};
-
     let missing = || ApiError::NotFound("speaker Atmos render");
     let file = super::stream::load_file(state, id).await?;
     if !file
@@ -502,7 +505,7 @@ async fn speaker_atmos_asset(
     let source = crate::fragment_index_cluster::inspect_source(&file)
         .await
         .map_err(|_| missing())?;
-    let source_key = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let source_key = speaker_atmos_source_key(&source);
     let wave = directory.join(format!("{source_key}.wav"));
     if !tokio::fs::symlink_metadata(&wave)
         .await

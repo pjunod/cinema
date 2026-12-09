@@ -171,6 +171,7 @@ class Playback:
         self.log = log or (lambda message: None)
         self.file_id = handoff["file_id"]
         self.speaker_atmos = SpeakerAtmos(mpv, http, self.file_id, self.log)
+        self.speaker_atmos_unpinned = False
         self.item_id = _track(handoff.get("item_id"))
         self.start_ms = max(0, _track(handoff.get("start_ms")) or 0)
         self.audio = _track(handoff.get("audio"))
@@ -258,12 +259,14 @@ class Playback:
         if self.routes is None or not self.started or self.loading:
             return
         current = self.routes.current
+        if current.speaker_atmos_sink is None:
+            self.speaker_atmos.follow(current)
         if current.mpv_audio_spdif != self.audio_spdif:
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)
-        if self.mode == "direct":
-            self.speaker_atmos.follow(current, self.decision, self.audio)
+        if self.mode == "direct" and current.speaker_atmos_sink is not None:
+            self.speaker_atmos.follow(current)
 
     def follow_route_claim(self):
         """Replace the session once a settled route changes this player's claim."""
@@ -464,11 +467,8 @@ class Playback:
             self.reset_renderer_facts()
 
     def load(self, url, start_local_s):
-        if self.speaker_atmos.external is not None:
-            try:
-                self.speaker_atmos.detach()
-            except MpvError as error:
-                self.log(f"speaker Atmos release: {error}")
+        if not self.speaker_atmos.detach():
+            raise MpvError("Could not restore the original audio route")
         self.speaker_atmos.reset()
         self.reset_renderer_facts()
         self.split_audio_probe = None
@@ -486,7 +486,10 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
-        self.apply_audio_route(self.routes.current if self.routes is not None else NO_ROUTE)
+        route = self.routes.current if self.routes is not None else NO_ROUTE
+        self.apply_audio_route(route)
+        if self.mode == "direct" and not self.speaker_atmos_unpinned:
+            url = self.speaker_atmos.prepare_direct(url, route, self.decision, self.audio)
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -577,7 +580,7 @@ class Playback:
                 if self.audio in indices:
                     self.mpv.set("aid", indices.index(self.audio) + 1)
             if self.mode == "direct" and self.routes is not None:
-                self.speaker_atmos.follow(self.routes.current, self.decision, self.audio)
+                self.speaker_atmos.follow(self.routes.current)
             self.observe_split_audio()
         except MpvError as error:
             self.log(f"track selection failed: {error}")
@@ -666,6 +669,7 @@ class Playback:
         return max(ends) if ends else None
 
     def on_seek(self):
+        self.speaker_atmos.seek()
         if self.session is None or self.session.get("vod") or not self.started or self.loading:
             return
         seconds = _number(self.mpv.get("time-pos"))
@@ -1110,6 +1114,7 @@ class Playback:
         if not isinstance(text, str):
             return
         prefix = str(event.get("prefix") or "")
+        self.speaker_atmos.on_media_error(prefix, event.get("level"))
         if prefix == "vo/gpu-next" and event.get("level") == "info" and len(text) <= 512:
             native = NATIVE_TARGET.fullmatch(text.rstrip("\r\n"))
             peak = _float(native["peak"]) if native else None
@@ -1238,6 +1243,10 @@ class Playback:
             reason = event.get("reason")
             if reason == "eof":
                 self.reached_end()
+            elif reason == "error" and self.mode == "direct" and self.speaker_atmos.pin and not self.speaker_atmos_unpinned:
+                self.speaker_atmos_unpinned = True
+                position = self.position_ms() if self.started else self.start_ms
+                self.load(self.http.url(self.delivery["url"]), (position or 0) / 1000)
             elif reason == "error" and self.pending_quality is not None:
                 self.settle_quality("The new quality could not play; restored the previous quality")
             elif reason == "error":

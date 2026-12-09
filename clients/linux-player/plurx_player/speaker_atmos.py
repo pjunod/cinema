@@ -1,61 +1,79 @@
 """Select a source-bound speaker render and preserve the original mpv track."""
 
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .api import ApiError
-from .mpv import MpvError
-
 from .audio_route import ROG_SPEAKER_SINK as SINK
+from .mpv import MpvError
 
 
 class SpeakerAtmos:
     def __init__(self, mpv, http, file_id, log):
-        self.mpv = mpv
-        self.http = http
-        self.file_id = file_id
-        self.log = log
+        self.mpv, self.http, self.file_id, self.log = mpv, http, file_id, log
+        self.external = self.original = self.restore_device = None
         self.reset()
 
     def reset(self):
-        self.attempted = False
-        self.original = None
-        self.external = None
-        self.restore_device = None
+        self.asset = self.pin = self.source_aid = None
+        self.attempted = self.failed = False
 
-    def follow(self, route, decision, source_audio):
-        audio = decision.get("audio") if isinstance(decision, dict) else None
-        for offset, track in enumerate(audio or []):
+    def prepare_direct(self, url, route, decision, source_audio):
+        if (route.speaker_atmos_sink != SINK or not isinstance(decision, dict)
+                or decision.get("declared_offset_ms") not in (None, 0)):
+            return url
+        for offset, track in enumerate(decision.get("audio") or []):
             if (isinstance(track, dict) and type(source_audio) is int and source_audio >= 0
                     and track.get("index") == source_audio and track.get("codec") in ("truehd", "eac3")):
-                source_aid = offset + 1
                 break
         else:
+            return url
+        try:
+            if self.mpv.get("audio-device") not in ("auto", f"pipewire/{SINK}"):
+                return url
+            path = f"/api/v1/files/{self.file_id}/speaker-atmos/{source_audio}"
+            status, response = self.http.request("GET", path, timeout=2.0)
+        except ApiError:
+            return url
+        version = response.get("version") if isinstance(response, dict) else None
+        if status != 200 or not isinstance(version, str) or re.fullmatch(r"[a-f0-9]{64}", version) is None:
+            return url
+        parts = urlsplit(url)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        if any(key == "speaker_source" for key, _ in query):
+            return url
+        self.pin, self.source_aid = version, offset + 1
+        self.asset = f"{path}/{version}"
+        query.append(("speaker_source", version))
+        return urlunsplit(parts._replace(query=urlencode(query)))
+
+    def follow(self, route):
+        if not self.asset or (self.failed and self.external is None and self.restore_device is None):
             return
-        if decision.get("declared_offset_ms") not in (None, 0):
+        if route.speaker_atmos_sink != SINK:
+            if self.detach() and not self.failed:
+                self.attempted = False
             return
         try:
             device = self.mpv.get("audio-device")
             target = f"pipewire/{SINK}"
-            if route.speaker_atmos_sink != SINK or device not in ("auto", target):
+            if self.failed or device not in ("auto", target):
                 self.detach()
+                if not self.failed:
+                    self.attempted = False
                 return
             if self.attempted:
                 return
             self.attempted = True
-            path = f"/api/v1/files/{self.file_id}/speaker-atmos/{source_audio}"
             tracks = self.mpv.get("track-list") or []
             normal = [track for track in tracks if track.get("type") == "audio" and track.get("selected")
-                      and not track.get("external") and track.get("id") == source_aid
+                      and not track.get("external") and track.get("id") == self.source_aid
                       and track.get("codec") in ("truehd", "eac3")]
             if len(normal) != 1:
                 return
             self.original = normal[0]["id"]
             known_ids = {track.get("id") for track in tracks if track.get("type") == "audio"}
-            status, asset = self.http.request("GET", path, timeout=2.0)
-            version = asset.get("version") if isinstance(asset, dict) else None
-            if status != 200 or not isinstance(version, str) or re.fullmatch(r"[a-f0-9]{64}", version) is None:
-                return
-            url = self.http.url(f"{path}/{version}")
+            url = self.http.url(self.asset)
             self.mpv.command("audio-add", url, "auto", "Atmos on built-in speakers")
             added = [track for track in (self.mpv.get("track-list") or [])
                      if track.get("type") == "audio" and track.get("external")
@@ -65,27 +83,53 @@ class SpeakerAtmos:
             item = added[0]
             self.external = item["id"]
             if (item.get("codec"), item.get("demux-channel-count"), item.get("demux-samplerate")) != ("pcm_f32le", 2, 48000):
-                self.detach()
-                self.attempted = True
+                self.fallback()
                 return
             if device == "auto" and route.sink != SINK:
                 self.restore_device = device
                 self.mpv.set("audio-device", target)
             self.mpv.set("aid", self.external)
             self.log("speaker Atmos: selected object-rendered stereo")
-        except (ApiError, MpvError):
-            try:
-                self.detach()
-                self.attempted = True
-            except MpvError:
-                pass
+        except MpvError:
+            self.fallback()
+
+    def seek(self):
+        if self.external is None or self.mpv.get("aid") != self.external:
+            return
+        try:
+            status, _ = self.http.request("HEAD", self.asset, timeout=2.0)
+        except ApiError:
+            status = 0
+        if status != 200:
+            self.fallback()
+
+    def on_media_error(self, prefix, level):
+        if (self.external is not None and level in ("fatal", "error")
+                and prefix.split("/", 1)[0] in ("ffmpeg", "demux", "ad")
+                and self.mpv.get("aid") == self.external):
+            self.fallback()
+
+    def fallback(self):
+        if not self.failed:
             self.log("speaker Atmos: regular audio fallback")
+        self.failed = True
+        self.detach()
 
     def detach(self):
+        """Retry interrupted restoration without forgetting either owned property."""
+        if self.restore_device is not None:
+            try:
+                if self.mpv.get("audio-device") == f"pipewire/{SINK}":
+                    self.mpv.set("audio-device", self.restore_device)
+                self.restore_device = None
+            except MpvError:
+                pass
         if self.external is not None:
-            if self.mpv.get("aid") == self.external:
-                self.mpv.set("aid", self.original)
-            self.mpv.command("audio-remove", self.external)
-        if self.restore_device is not None and self.mpv.get("audio-device") == f"pipewire/{SINK}":
-            self.mpv.set("audio-device", self.restore_device)
-        self.reset()
+            try:
+                if self.mpv.get("aid") == self.external:
+                    self.mpv.set("aid", self.original)
+                self.mpv.command("audio-remove", self.external)
+                self.external = self.original = None
+            except MpvError:
+                pass
+        return self.restore_device is None and self.external is None
