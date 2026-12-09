@@ -7393,12 +7393,23 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
         let catalog = body.selection_catalog_request(&source, &caps, scope);
         assert_eq!(catalog.copy_contract, Some((!copies, true, true)), "{case}");
         if quality_auto.is_none() && split_audio.is_none() {
-            // The decision preview asks for the automatic default start.
+            // The decision preview asks for the automatic default start and
+            // reads an omitted transport as possibly native (stream.rs).
             let decision_claim = muxed_catalog_audio_claim(
                 &source, &caps, Some(0), offset_ms, caps.plays_split_av(), scope,
-                crate::transcode::native_fel_eligible(&caps, transport, true, caps.plays_split_av()),
+                crate::transcode::native_fel_eligible(
+                    &caps, Some(transport.unwrap_or("native")), true, caps.plays_split_av(),
+                ),
             ).expect("valid audio caps");
-            assert_eq!(decision_claim, catalog.audio_claim, "{case}");
+            if transport.is_some() || !caps.accepts_in_band_hevc_hls() {
+                assert_eq!(decision_claim, catalog.audio_claim, "{case}");
+            }
+            // The preview never promises a copy that create does not plan.
+            assert!(
+                decision_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_none()
+                    || catalog.audio_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_some(),
+                "{case}",
+            );
         }
         let split_requested = split_audio.unwrap_or_else(|| caps.plays_split_av());
         let mut request = body.into_request(source.id, 2160);

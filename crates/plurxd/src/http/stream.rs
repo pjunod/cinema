@@ -2907,10 +2907,13 @@ async fn decision_for_file(
                 hls_copy_scope,
                 // The preview knows neither the quality mode nor a muxed
                 // retry, so it asks for the automatic default start: the
-                // case that can still be native FEL.
+                // case that can still be native FEL. Clients that omit the
+                // transport here may still send `native` at create, so an
+                // unknown transport previews as native and only
+                // under-promises a source-audio copy.
                 crate::transcode::native_fel_eligible(
                     caps,
-                    q.transport.as_deref(),
+                    Some(q.transport.as_deref().unwrap_or("native")),
                     true,
                     caps.plays_split_av(),
                 ),

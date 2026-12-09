@@ -1874,7 +1874,7 @@ HLS sample entry, and either a split request (`split_audio` true or omitted)
 or a client without the `hls-split-av-v1` token. A split-capable client's
 `split_audio: false` retry is therefore muxed. Send the same `transport` in
 the decision query and the create body; the decision previews the automatic
-default start. When native FEL is possible, conversion keeps its established
+default start and reads an omitted `transport` as `native`. When native FEL is possible, conversion keeps its established
 audio policy. Split HLS, direct
 play, progressive remux, and encoded VOD use their existing audio contracts.
 Read the session's `delivered_audio` for the selected track's actual copy or encode decision.
