@@ -403,6 +403,12 @@ pub trait PlexSessionStore: Send + Sync {
         &self,
         limit: usize,
     ) -> Result<Vec<UnsettledPlexSession>, StoreError>;
+    /// Whether this node's own replica holds any Plex row not yet `ended`,
+    /// read without consensus. A hint that tells the End sweep whether its
+    /// consistent [`Self::unsettled_plex_sessions`] read is owed at all; it
+    /// never decides what is swept. Independent of the Plex switch: rows
+    /// left when the switch turns off still owe their End.
+    async fn local_unsettled_plex_hint(&self) -> Result<bool, StoreError>;
     /// The unsettled Plex rows of one viewer's player (`user_id`'s routes
     /// whose row carries `player_key`), oldest first: what a fresh Start
     /// from that player supersedes.
@@ -776,6 +782,20 @@ impl<T: Backend> PlexSessionStore for T {
             )
             .await?;
         unsettled_rows(&rows)
+    }
+
+    async fn local_unsettled_plex_hint(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .sharing_local_read(
+                "SELECT json_quote(EXISTS(SELECT 1 FROM sharing_plex_sessions WHERE state<>'ended')) AS payload",
+                vec![],
+            )
+            .await?;
+        match rows.first().map(String::as_str) {
+            Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => Err(invalid()),
+        }
     }
 
     async fn player_plex_sessions(

@@ -18,7 +18,7 @@ use crate::token::PlexToken;
 use crate::tv::ClientInfo;
 
 /// Largest JSON body read from a server (a 200-item batch is well under).
-const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Largest image body read from a server.
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Each connection probe's deadline (plan §5).
