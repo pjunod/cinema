@@ -584,6 +584,88 @@ impl SourceWorkerNoAdmission {
 const SOURCE_SETTLEMENT_RETRY: Duration = Duration::from_secs(5);
 const SOURCE_SETTLEMENT_ATTEMPTS: u32 = 24;
 
+/// How long a Source start waits before reading a passing refusal again.
+const SOURCE_START_REREAD: Duration = Duration::from_millis(250);
+
+impl TranscodeManager {
+    /// This start's Source members, observed again while the observation
+    /// passes.
+    ///
+    /// A start reads its membership at each proof boundary. A store that
+    /// could not answer, or a membership guard not yet satisfied, passes --
+    /// the rule `current_owned_read` states for a live session. A quorum stall
+    /// of a few seconds early in a start is ordinary, and recording the first
+    /// such read as the start's final answer ended the viewer's session over
+    /// it. The start's own deadline bounds the wait and answers `Deadline`,
+    /// which a waiting viewer is told passes; a retirement requested meanwhile
+    /// ends the start as before.
+    async fn source_start_members(
+        owner: &SourceViewerInner,
+        deadline: Instant,
+    ) -> Result<plurx_core::cluster::membership::SourceAdmissionMembers, SourceWorkerError> {
+        loop {
+            if let Ok(Some(members)) = owner.gate.source_members.observe().await {
+                return Ok(members);
+            }
+            Self::source_start_reread(owner, deadline).await?;
+        }
+    }
+
+    /// This start's publication authority, read again while the Store says
+    /// its refusal passes (a stale membership guard, a lost lease race, a
+    /// route not yet published) or could not answer. A refused authority or
+    /// held capacity stays the start's answer, as before. The read is
+    /// read-only, so reading it again commits nothing twice.
+    async fn source_start_publication_proof(
+        &self,
+        owner: &SourceViewerInner,
+        deadline: Instant,
+    ) -> Result<
+        Box<plurx_core::sharing_source_sessions::SourcePublicationAuthority>,
+        SourceWorkerError,
+    > {
+        loop {
+            let members = Self::source_start_members(owner, deadline).await?;
+            match self
+                .store
+                .prepare_source_publication_authority(&owner.assignment, &owner.gate.master, &members)
+                .await
+            {
+                Ok(SourcePublicationAuthorityRead::Ready(proof)) => return Ok(proof),
+                Ok(SourcePublicationAuthorityRead::Unavailable(reason)) if reason.passes() => {}
+                Err(_) => {}
+                Ok(
+                    SourcePublicationAuthorityRead::Unavailable(_)
+                    | SourcePublicationAuthorityRead::Capacity,
+                ) => return Err(SourceWorkerError::Unavailable),
+            }
+            Self::source_start_reread(owner, deadline).await?;
+        }
+    }
+
+    /// One pause between reads of a start's passing refusal: the start ends
+    /// at a retirement or at its deadline instead.
+    async fn source_start_reread(
+        owner: &SourceViewerInner,
+        deadline: Instant,
+    ) -> Result<(), SourceWorkerError> {
+        if owner
+            .state
+            .lock()
+            .expect("Source worker state")
+            .retirement_requested
+        {
+            return Err(SourceWorkerError::Unavailable);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SourceWorkerError::Deadline);
+        }
+        tokio::time::sleep(SOURCE_START_REREAD.min(left)).await;
+        Ok(())
+    }
+}
+
 /// Why one settlement attempt did not release this owner's Source row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceSettlementFault {
@@ -3017,13 +3099,7 @@ impl TranscodeManager {
                 // Capacity waiting invalidates the caller's earlier snapshot. Mint
                 // actual current authority after admission and response construction.
                 startup_stage = "activation_members";
-                let members = owner
-                    .gate
-                    .source_members
-                    .observe()
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
+                let members = Self::source_start_members(&owner, deadline).await?;
                 startup_stage = "activation_authority";
                 let SourceWriteAuthorityRead::Ready(authority) = self
                     .store
@@ -3114,26 +3190,8 @@ impl TranscodeManager {
                     .await
                     .map_err(|_| SourceWorkerError::Unavailable)?;
                 }
-                let members = owner
-                    .gate
-                    .source_members
-                    .observe()
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
                 startup_stage = "publication_authority";
-                let SourcePublicationAuthorityRead::Ready(proof) = self
-                    .store
-                    .prepare_source_publication_authority(
-                        &owner.assignment,
-                        &owner.gate.master,
-                        &members,
-                    )
-                    .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                else {
-                    return Err(SourceWorkerError::Unavailable);
-                };
+                let proof = self.source_start_publication_proof(&owner, deadline).await?;
                 startup_stage = "publication_write";
                 let route = self
                     .store

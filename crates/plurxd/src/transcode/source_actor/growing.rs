@@ -1193,13 +1193,7 @@ impl TranscodeManager {
                 return Err(SourceWorkerError::Deadline);
             }
             startup_stage = "growing.activation_authority";
-            let members = owner
-                .gate
-                .source_members
-                .observe()
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?
-                .ok_or(SourceWorkerError::Unavailable)?;
+            let members = Self::source_start_members(&owner, deadline).await?;
             let SourceWriteAuthorityRead::Ready(authority) = self
                 .store
                 .prepare_source_activation_authority(
@@ -1265,25 +1259,7 @@ impl TranscodeManager {
             }
             owner.gate.activated(&outcome.route);
             startup_stage = "growing.publication_authority";
-            let members = owner
-                .gate
-                .source_members
-                .observe()
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?
-                .ok_or(SourceWorkerError::Unavailable)?;
-            let SourcePublicationAuthorityRead::Ready(proof) = self
-                .store
-                .prepare_source_publication_authority(
-                    &owner.assignment,
-                    &owner.gate.master,
-                    &members,
-                )
-                .await
-                .map_err(|_| SourceWorkerError::Unresolved)?
-            else {
-                return Err(SourceWorkerError::Unavailable);
-            };
+            let proof = self.source_start_publication_proof(&owner, deadline).await?;
             startup_stage = "growing.published_physical_fence";
             actual.physical_fence().await?;
             startup_stage = "growing.retirement_requested";

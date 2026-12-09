@@ -974,6 +974,7 @@ impl TranscodeManager {
         owner: &Arc<SourceViewerInner>,
         direct: &SourceDirectFile,
         unowned_existing: &mut bool,
+        deadline: Instant,
     ) -> Result<SourceDirectStart, SourceWorkerError> {
         let incarnation = owner.assignment.binding().incarnation_id().to_string();
         if self
@@ -1000,13 +1001,7 @@ impl TranscodeManager {
             length: direct.length,
             mime: direct.mime.to_owned(),
         };
-        let members = owner
-            .gate
-            .source_members
-            .observe()
-            .await
-            .map_err(|_| SourceWorkerError::Unavailable)?
-            .ok_or(SourceWorkerError::Unavailable)?;
+        let members = Self::source_start_members(owner, deadline).await?;
         let SourceWriteAuthorityRead::Ready(authority) = self
             .store
             .prepare_source_activation_authority(&owner.assignment, &owner.gate.master, &members)
@@ -1063,21 +1058,7 @@ impl TranscodeManager {
         {
             return Err(SourceWorkerError::Unavailable);
         }
-        let members = owner
-            .gate
-            .source_members
-            .observe()
-            .await
-            .map_err(|_| SourceWorkerError::Unavailable)?
-            .ok_or(SourceWorkerError::Unavailable)?;
-        let SourcePublicationAuthorityRead::Ready(proof) = self
-            .store
-            .prepare_source_publication_authority(&owner.assignment, &owner.gate.master, &members)
-            .await
-            .map_err(|_| SourceWorkerError::Unresolved)?
-        else {
-            return Err(SourceWorkerError::Unavailable);
-        };
+        let proof = self.source_start_publication_proof(owner, deadline).await?;
         let route = self
             .store
             .complete_source_media_session_publication(&proof)
@@ -1127,7 +1108,7 @@ impl TranscodeManager {
             Box::pin(async {
                 #[cfg(target_os = "linux")]
                 self.open_admitted_source_direct(&direct, deadline).await?;
-                self.publish_source_direct(&owner, &direct, &mut unowned_existing)
+                self.publish_source_direct(&owner, &direct, &mut unowned_existing, deadline)
                     .await
             }),
         )
