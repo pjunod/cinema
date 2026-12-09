@@ -270,6 +270,18 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(current.replace(wal, changed, 1))
 
+    def test_official_daemon_shards_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'aba57eaac85214531f6477d45b441e58b1ef9217', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        self.assertIn(b'"daemon-0","daemon-1","daemon-2"', current)
+        changed = current.replace(b'"daemon-0","daemon-1","daemon-2"', b'"daemon-0","daemon-1"')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)
