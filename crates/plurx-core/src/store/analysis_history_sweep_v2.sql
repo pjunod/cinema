@@ -27,6 +27,17 @@
 --   only what the rule allows. A request inserted already terminal does the
 --   same through `analysis_requests_bound_terminal_generations`.
 --
+-- Only a transition into a terminal state fires the trigger. A statement
+-- that changes many rows runs it once per row, and a delete must never
+-- reach a row the same statement has yet to change: its own triggers would
+-- not fire and the statement's count would drop. Every statement that moves
+-- requests into a terminal state changes only active ones, and the trigger
+-- deletes only terminal ones. (Version 1 also fired on terminal-to-terminal
+-- updates, where the window could delete an unreached row.) Such an update,
+-- like a retire, can change which rows lie beyond the 20 newest of a group
+-- but never how many there are; what it makes deletable goes at the group's
+-- next transition, or past 30 days in the cursor's lap.
+--
 -- Deletion is driven by terminal transitions instead of the hour: the rows
 -- that go are the ones the prune deleted, at the next transition in their
 -- group (beyond 20) or within one lap of the cursor (past 30 days).
@@ -44,6 +55,7 @@ DROP TRIGGER analysis_requests_bound_terminal_history;
 CREATE TRIGGER analysis_requests_bound_terminal_history
 AFTER UPDATE OF state ON analysis_requests
 WHEN NEW.state IN ('ready', 'failed', 'cancelled')
+ AND OLD.state NOT IN ('ready', 'failed', 'cancelled')
 BEGIN
     -- NEW's group beyond its 20 newest terminal requests.
     DELETE FROM analysis_requests

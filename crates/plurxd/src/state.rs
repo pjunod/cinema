@@ -2076,8 +2076,6 @@ pub struct JobManager {
     dv_disk_working: std::sync::atomic::AtomicBool,
     /// Boot-time availability of the two pinned destructive-media tools.
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
-    /// Throttle bounded, replicated analysis-history pruning so an idle queue
-    /// does not produce a Raft write on every scheduler tick.
     /// The peer activity inventory (shared with `AppState`'s client, so one
     /// fan-out serves both) that carries each worker's engine digest.
     peer_activity: Option<crate::http::internal_activity::PeerActivityClient>,

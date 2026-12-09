@@ -16088,9 +16088,17 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
 
     // The upgraded trigger sweeps: the older of two ready requests with one
     // identity goes when the newer one, 30 days on, transitions.
+    // Only a transition into a terminal state fires the sweep.
     client
         .execute(
-            "UPDATE analysis_requests SET state = state WHERE request_id = 'sweep-new'",
+            "UPDATE analysis_requests SET state = 'submitted' WHERE request_id = 'sweep-new'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("back to active");
+    client
+        .execute(
+            "UPDATE analysis_requests SET state = 'ready' WHERE request_id = 'sweep-new'",
             hiqlite::params!(),
         )
         .await

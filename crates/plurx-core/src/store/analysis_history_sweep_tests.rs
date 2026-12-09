@@ -187,11 +187,26 @@ fn aged_rule_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
     candidates
 }
 
+/// Moves terminal `request` back to an active state and into its terminal
+/// state again: only a transition into a terminal state fires the sweep.
+/// Returns the virtual machine steps of the transition alone.
 fn fire(conn: &Connection, request: &str) -> i32 {
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM analysis_requests WHERE request_id = ?1",
+            [request],
+            |row| row.get(0),
+        )
+        .expect("terminal state");
+    conn.execute(
+        "UPDATE analysis_requests SET state = 'submitted' WHERE request_id = ?1",
+        [request],
+    )
+    .expect("back to active");
     let mut statement = conn
-        .prepare_cached("UPDATE analysis_requests SET state = state WHERE request_id = ?1")
+        .prepare_cached("UPDATE analysis_requests SET state = ?2 WHERE request_id = ?1")
         .expect("terminal transition");
-    assert_eq!(statement.execute([request]).expect("transition"), 1);
+    assert_eq!(statement.execute([request, &state]).expect("transition"), 1);
     let steps = statement.get_status(StatementStatus::VmStep);
     statement.reset_status(StatementStatus::VmStep);
     steps
@@ -482,6 +497,75 @@ fn a_multi_row_transition_fires_once_per_row() {
     );
     // Two firings over a three-row table: two short windows, two wraps.
     assert_eq!(cursor(&conn).0, "");
+}
+
+/// A statement that moves terminal requests to another terminal state (a
+/// subtitle retire, `retire_subtitle_source_ready_for_ordinal`) fires no
+/// sweep: a delete there could reach a row the statement has yet to change,
+/// skipping that row's own triggers and its count. Here a group of 25 old
+/// ready requests, the ten oldest forced, is retired at once.
+#[test]
+fn a_terminal_retire_changes_every_row_it_matches() {
+    let conn = current();
+    seed_files(&conn);
+    let triggers = ids(
+        &conn,
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger'
+            AND name IN ('analysis_requests_bound_terminal_history',
+                         'analysis_requests_bound_terminal_generations')",
+    );
+    assert_eq!(triggers.len(), 2);
+    conn.execute_batch(
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;
+         DROP TRIGGER analysis_requests_bound_terminal_history;",
+    )
+    .expect("seed a group past 20");
+    for index in 0..25_i64 {
+        insert(
+            &conn,
+            &Request {
+                id: format!("retire-{index:02}"),
+                file_id: 1,
+                size: 10,
+                mtime: 1,
+                component: "subtitle_source",
+                pipeline: "p1",
+                generation: format!("g{index}"),
+                target: "node-a",
+                force: i64::from(index < 10),
+                state: "ready",
+                updated: index,
+            },
+        );
+    }
+    for trigger in &triggers {
+        conn.execute_batch(trigger).expect("sweep triggers");
+    }
+    let changed = conn
+        .execute(
+            "UPDATE analysis_requests SET state = 'cancelled', last_error_code = 'artifact_lost',
+                    updated_at_ms = ?1
+              WHERE file_id = 1 AND component = 'subtitle_source' AND state = 'ready'",
+            [2 * AGE_MS],
+        )
+        .expect("retire");
+    assert_eq!(changed, 25);
+    let epochs: i64 = conn
+        .query_row(
+            "SELECT next_epoch FROM subtitle_source_repair_epochs WHERE file_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("repair epoch");
+    assert_eq!(epochs, 25, "one repair epoch per retired request");
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT request_id FROM analysis_requests WHERE state = 'cancelled'"
+        )
+        .len(),
+        25
+    );
 }
 
 /// The rows of the generation-cap fixture: group `node-a` mixes forced
