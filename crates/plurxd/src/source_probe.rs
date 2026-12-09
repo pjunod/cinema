@@ -190,6 +190,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut prioritized_after = String::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut prefer_prioritized = true;
+    // A stale-FEL title turn alternates with the maintenance walk, so an
+    // encoder-class change (every FEL title stale) cannot starve the backlog.
+    #[cfg(target_os = "linux")]
+    let mut prefer_requalify = true;
     // The F+ fit shares the title lane: it starts only when no title scan
     // does, and either one yields to ordinary probes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -342,6 +346,43 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 Err(error) => tracing::warn!(%error, "prepared titles unavailable"),
             }
         }
+        // A stale-FEL title the stale pass listed: requested and claimed in
+        // one turn under ordinary admission, behind Prepare requests.
+        #[cfg(target_os = "linux")]
+        if prefer_requalify
+            && title.is_none()
+            && refit.is_none()
+            && !yielded
+            && !shutdown.is_cancelled()
+        {
+            if let Some(file_id) = state.transcode.next_fel_requalification() {
+                match box_background_work(|| {
+                    title_work::TitleTask::start(
+                        &state,
+                        &boot,
+                        &mut title_cursor,
+                        &mut live_title_after,
+                        title_work::TitleDispatch::Requalify(file_id),
+                    )
+                })
+                .await
+                {
+                    Ok(work) => {
+                        state
+                            .transcode
+                            .fel_requalification_turn(file_id, work.is_some());
+                        if work.is_some() {
+                            prefer_requalify = false;
+                        }
+                        title = work;
+                    }
+                    Err(error) => {
+                        state.transcode.fel_requalification_turn(file_id, false);
+                        tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                    }
+                }
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let ordinary_idle = title.is_none() && refit.is_none() && levels.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -436,6 +477,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            #[cfg(target_os = "linux")]
+            {
+                prefer_requalify = true;
+            }
             if title.is_none() && refit.is_none() {
                 match box_background_work(|| {
                     title_work::TitleTask::start(

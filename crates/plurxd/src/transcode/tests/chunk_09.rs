@@ -3411,7 +3411,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
             crate::transcode::FelGate::Decline(TranscodeManager::fel_recipe_unqualified().into())
         );
     }
-    assert!(crate::transcode::FEL_REQUALIFICATION_INTERVAL >= std::time::Duration::from_secs(3600));
+    assert!(crate::transcode::fel_requalification::REQUALIFY_RETRY >= std::time::Duration::from_secs(3600));
 }
 
 /// One rolling worker registered under `id`, with a real child the
@@ -3665,5 +3665,5 @@ fn the_stale_fel_pass_is_due_once_per_interval() {
     );
     assert!(manager.fel_stale_pass_due());
     assert!(!manager.fel_stale_pass_due());
-    assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::FEL_REQUALIFICATION_INTERVAL);
+    assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::fel_requalification::REQUALIFY_RETRY);
 }

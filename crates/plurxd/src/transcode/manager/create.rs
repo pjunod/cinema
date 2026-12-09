@@ -2729,23 +2729,38 @@ impl TranscodeManager {
         "waiting for this title and reconstruction recipe's quality measurement (queued or running)"
     }
 
-    /// Whether this node may ask for `file_id`'s FEL measurement now: at most
-    /// once per title per six hours, so a sweep that finds a title still
-    /// unmeasured (queued behind other work, or its measurement deferred)
-    /// does not re-request it on every pass.
+    /// Replace this node's stale-FEL listing with the stale pass's.
     #[cfg(target_os = "linux")]
-    pub(crate) fn fel_requalification_due(&self, file_id: i64) -> bool {
-        let mut requests = self
-            .fel_requalification_requests
+    pub(crate) fn list_stale_fel_titles(&self, titles: Vec<i64>) {
+        self.fel_requalification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(titles, std::time::Instant::now());
+    }
+
+    /// The next stale-FEL title for a targeted `Requalify` turn, if any.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn next_fel_requalification(&self) -> Option<i64> {
+        self.fel_requalification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next(std::time::Instant::now())
+    }
+
+    /// Record how `file_id`'s `Requalify` turn went: started (its
+    /// measurement runs) or not (it waits a short backoff).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_turn(&self, file_id: i64, started: bool) {
+        let mut queue = self
+            .fel_requalification
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = std::time::Instant::now();
-        requests.retain(|_, at| now.duration_since(*at) < FEL_REQUALIFICATION_INTERVAL);
-        if requests.contains_key(&file_id) {
-            return false;
+        if started {
+            queue.started(file_id, now);
+        } else {
+            queue.defer(file_id, now);
         }
-        requests.insert(file_id, now);
-        true
     }
 
     /// Whether this node's stale-FEL pass is due: at most once per

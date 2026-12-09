@@ -872,6 +872,7 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
     for dispatch in [
         TitleDispatch::Prepared(9),
         TitleDispatch::NativePrewarm(9),
+        TitleDispatch::Requalify(9),
         TitleDispatch::Maintenance,
     ] {
         assert!(
@@ -899,6 +900,42 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
         .expect("prepared dispatch arm");
     assert!(arm.contains("dv_title_demand_for_file"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
+}
+
+/// A stale-FEL title is requested and claimed in the same turn: the arm asks
+/// for the measurement (never the prewarm's rendered head) and takes only the
+/// demand reopened for this node. A request left for the maintenance walk
+/// lapsed at its waiter deadline behind the title backlog.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
+    let source = include_str!("title_work.rs");
+    let arm = source
+        .split("TitleDispatch::Requalify(file_id) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("TitleDispatch::Prepared(file_id) => {").next())
+        .expect("requalify dispatch arm");
+    let request = arm
+        .find("request_native_fel_measurement")
+        .expect("the turn requests the measurement");
+    let lookup = arm
+        .find("dv_title_demand_for_file")
+        .expect("the turn looks up its own demand");
+    assert!(request < lookup, "request first, then claim");
+    assert!(
+        arm.contains("false,\n"),
+        "measurement only, no rendered head"
+    );
+    assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
+    assert!(!arm.contains("queue_missing_native_fel_head"));
+    // The stale pass lists titles; it issues no request of its own.
+    let pass = source
+        .split("async fn stale_fel_pass(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL pass");
+    assert!(pass.contains("list_stale_fel_titles"));
+    assert!(!pass.contains("request_native_fel_measurement"));
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this
