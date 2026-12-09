@@ -18,9 +18,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::AsyncReadExt;
-#[cfg(any(test, not(target_os = "linux")))]
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::error::ApiError;
 use super::extract::AuthUser;
