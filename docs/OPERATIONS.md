@@ -3376,16 +3376,14 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-09: protocol 23 adds the optional speaker-Atmos source pin
-  (`speaker_atmos_source`) to SessionRequest.
+- 2026-12-09: protocol 23 adds SessionRequest `speaker_atmos_source`.
 - 2026-12-07: protocol 22 names a delivery's companion audio; 21 adds `route` reopens.
-- 2026-12-06: protocol 20 — bounded adaptive planning: offers carry
-  `bounded_planning` and a signed `whole_planner_quote`; Prepare gains
-  purpose `whole_planner_create`; drain cohorts.
-- 2026-12-03: protocol 19 keeps the HDR10+ peak decision for remote starts
-  and recovery; a conflicting start retries with a new request ID.
-- 2026-12-01: protocol 18 carries the audio claim and delivery for muxed
-  fMP4 with qualified TrueHD.
+- 2026-12-06: protocol 20 — bounded planning: `bounded_planning` offers,
+  signed `whole_planner_quote`, Prepare purpose `whole_planner_create`.
+- 2026-12-03: protocol 19 keeps the HDR10+ peak decision on remote starts
+  and recovery; a conflict retries with a new request ID.
+- 2026-12-01: protocol 18 carries muxed fMP4 audio claim and delivery
+  for qualified TrueHD.
 - 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
   prepared TrueHD proof.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
