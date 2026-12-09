@@ -5318,7 +5318,10 @@ impl JobManager {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
                 let table = self.store.dv_refit_curves(file_id).await?;
-                if table.as_ref().is_some_and(|table| refit_keeps_el(&table.title)) {
+                if table
+                    .as_ref()
+                    .is_some_and(|table| refit_keeps_el(&table.title))
+                {
                     Ok(Some(EL_PAIRING_KEEPS_EL))
                 } else if table.is_some() {
                     Ok(Some(

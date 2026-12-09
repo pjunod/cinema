@@ -7321,7 +7321,10 @@ fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
         &el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration"),
     );
     assert!(refit_keeps_el(&paired));
-    let content = refusal(&source, "Segment refused: full-resolution enhancement layer");
+    let content = refusal(
+        &source,
+        "Segment refused: full-resolution enhancement layer",
+    );
     assert!(!refit_keeps_el(&content));
     let identity = plurx_core::store::dv_refit_jobs::RefitTitle {
         verdict: RefitVerdict::Identity,
