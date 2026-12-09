@@ -200,10 +200,15 @@ class Forge:
         from validation import effort_qualification_landing
         from validation import python_unit_receipts as receipts
         api = receipts.API(self.url + '/api/v1', self.repo, self._token)
+        from validation.qualification import QualificationError
         try:
             return effort_qualification_landing.verify(api, number, head, main, root, run_id)
-        except receipts.ReceiptError as error:
+        except (receipts.ReceiptError, QualificationError, subprocess.CalledProcessError) as error:
             raise LandRefused('Effort qualification receipt refused: ' + str(error)) from error
+        except (KeyError, TypeError, ValueError) as error:
+            # Fail closed with a refusal, not a traceback: the forge's answer lacks what the proof needs.
+            raise LandRefused(f'Effort qualification receipt refused: the forge answer is not the '
+                              f'expected shape ({type(error).__name__}: {error})') from error
 
     def merge(self, number: int, head: str, title: str, message: str) -> None:
         self._call("POST", f"/pulls/{number}/merge", {
@@ -532,12 +537,19 @@ def require_green(forge, number: int, head: str, untested: str | None,
 
 
 def promotion_branch(pull: dict) -> str | None:
-    """The pull request's head branch when it is an effort promotion, else None."""
+    """The pull request's head branch when it is an effort promotion, else None.
 
-    from validation.qualification import promotion_ref
+    By prefix and suffix alone, as ci.yml's scope job and `build_receipt`
+    classify it: a promotion branch whose name fails the stricter
+    `qualification.promotion_ref` is still a promotion, and its receipt check
+    refuses it rather than letting it land as an ordinary pull request.
+    """
 
     branch = str((pull.get("head") or {}).get("ref") or "")
-    return branch if promotion_ref(branch) else None
+    promotion = (branch.startswith("effort/") and len(branch) > len("effort/")) or (
+        branch.startswith("integration/") and branch.endswith("-into-main")
+        and len(branch) > len("integration/-into-main"))
+    return branch if promotion else None
 
 
 def require_qualified(forge, pull: dict, number: int, head: str, main: str, root: Path,
@@ -571,7 +583,7 @@ def require_qualified(forge, pull: dict, number: int, head: str, main: str, root
         say(f"WARNING: LANDING AN UNQUALIFIED EFFORT PROMOTION. {missing}.")
         say(f"WARNING: accepted with --accept-untested: {untested}")
         say(f"WARNING: the reason goes into the landing commit as `{UNTESTED_TRAILER}:`, and "
-            f"publish-qualified-main and release evidence will refuse this landing.")
+            f"release evidence will refuse this landing.")
         return True
     raise LandRefused(
         f"{missing}. Dispatch ci.yml on {branch} with promotion_pr={number}, promotion_head_sha={head} and "

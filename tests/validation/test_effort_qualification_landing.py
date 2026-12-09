@@ -210,6 +210,17 @@ class VerifyCase(unittest.TestCase):
         with self.assertRaisesRegex(receipts.ReceiptError, "not an ancestor"):
             self.p.verify(later)
 
+    def test_retained_rust_units_qualify_a_promotion_whose_rust_job_was_skipped(self):
+        self.p.record["jobs"]["rust"] = "skipped"
+        self.p.record["retained_unit_evidence"] = {
+            "version": 1, "candidate_sha": self.p.head, "base_sha": self.p.main, "pull_request": 19,
+            "sha256": "a" * 64, "attestation_comments": [1], "attachment_id": 5, "attachment_uuid": "u",
+            "lanes": {"rust": {"mode": "retained-unit-evidence"}}}
+        next(job for job in self.p.jobs if job["name"] == "Rust unit and SQLite contracts")["status"] = "skipped"
+        self.assertEqual(self.p.verify()["run"], 32)
+        self.p.record["retained_unit_evidence"] = None
+        self.refused("lacks applicable successful evidence")
+
     def test_an_ordinary_branch_is_not_a_promotion(self):
         self.p.pull["head"]["ref"] = "fix/queue"
         self.refused("not an effort/")
@@ -246,6 +257,20 @@ class LandingCase(unittest.TestCase):
         self.pull["head"] = dict(self.pull["head"], ref="integration/queue-into-main")
         with self.assertRaisesRegex(landing.LandRefused, "qualification receipt"):
             self.prepare()
+
+    def test_a_promotion_branch_with_unusual_characters_is_still_a_promotion(self):
+        for branch in ("effort/a+b", "effort/café", "integration/a@b-into-main"):
+            with self.subTest(branch=branch):
+                self.pull["head"] = dict(self.pull["head"], ref=branch)
+                with self.assertRaisesRegex(landing.LandRefused, "names no qualification receipt"):
+                    self.prepare()
+
+    def test_an_unexpected_forge_answer_is_a_refusal_not_a_traceback(self):
+        forge = landing.Forge("http://forge.lan", "example/cinema", "token")
+        for error in (KeyError("event_payload"), qualification.QualificationError("no tree"), TypeError("x")):
+            with self.subTest(error=error), patch.object(gate, "verify", side_effect=error):
+                with self.assertRaisesRegex(landing.LandRefused, "Effort qualification receipt refused"):
+                    forge.effort_qualification(19, self.p.head, self.p.main, self.p.root, 32)
 
     def test_a_named_run_whose_receipt_verifies_lands_with_no_untested_trailer(self):
         _subject, message, _lines, main = self.prepare(qualification_run=self.p.run_id)

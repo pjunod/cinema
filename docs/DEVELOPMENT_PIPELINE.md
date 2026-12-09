@@ -390,11 +390,15 @@ scripts/land <number> --head <sha> --qualification-run <run-id>
 The receipt is evidence, and `scripts/land`, the only landing path for
 `main`, enforces it: an effort promotion lands only with
 `--qualification-run` naming a run whose receipt binds the head being landed
-and the current `main`, and the landing commit is read back to check that its
-parents are exactly those two (docs/ci/REQUESTED-LANE.md, "Effort
-promotions"). The owner's `--accept-untested '<reason>'` is the one override,
-recorded in the landing commit, and `publish-qualified-main` cannot publish
-such a landing. The forge itself has no branch protection or rulesets on this
+and the current `main` (docs/ci/REQUESTED-LANE.md, "Effort promotions").
+Afterwards it reads the landing commit back and reports (exit 3) a merge
+whose parents are not exactly those two, which only `main` moving in the
+instant before the merge can cause. The owner's `--accept-untested
+'<reason>'` is the one override, recorded in the landing commit; release
+evidence refuses such a landing. What counts as qualified is the effort's
+own `ci.yml` at the qualified head: nothing pins that workflow (unlike the
+ordinary source gate's reviewed recipe), so a promotion that edits `ci.yml`
+needs that edit reviewed as part of the promotion. The forge itself has no branch protection or rulesets on this
 account plan, so a raw merge could still bypass it; that is why every merge
 goes through `scripts/land`. Keep non-CI blockers ahead of the lane: request
 the lane and dispatch the qualification together once only CI is left.

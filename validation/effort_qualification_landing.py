@@ -107,7 +107,8 @@ def verify(api, number: int, head: str, main: str, root: Path, run_id: int) -> d
                        PLURX_PROMOTION_PR=str(number), PLURX_PROMOTION_HEAD_SHA=head,
                        PLURX_PROMOTION_BASE_SHA=main, PLURX_PROMOTION_BINDING=json.dumps(binding))
     # The recorded job results are the forge's own, not the receipt's word.
-    surfaces.require_surfaces(jobs, record, run_id, repo_id, owner_id, record.get("retained_unit_evidence"))
+    surfaces.require_surfaces(jobs, record, run_id, repo_id, owner_id, record.get("retained_unit_evidence"),
+                              rust_retainable=True)
     if record.get("retained_unit_evidence") is not None:
         environment["PLURX_RETAINED_UNITS"] = json.dumps(record["retained_unit_evidence"])
     tree = qualification.git_object(root, head + "^{tree}")
