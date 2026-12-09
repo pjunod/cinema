@@ -88,6 +88,19 @@ label = "ci-fleet-plurx-markers-v1"
 switch_variable = "CI_FLEET_MARKER_UNITS"
 switch_value = "firecracker"
 
+# The lane's Rust unit shards (docs/ci/RUST-UNIT-FANOUT.md), on CI Fleet's
+# resource-matched scheduler. Trusted as the persistent runners trust this
+# repository's own pull requests (never a fork); the switch routes every shard
+# to this label, and with it off the shards keep the `general` route. CI
+# Fleet places them only on the non-voter shard slots its policy lists.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/rust-units.yml"
+job = "shard"
+label = "ci-fleet-plurx-shards-v1"
+trust = "same_repository"
+switch_variable = "CI_FLEET_RUST_SHARDS"
+switch_value = "firecracker"
+
 # An agent session's RAM-heavy build, submitted with `ci-fleet compile`. CI
 # Fleet trusts it as it trusts this repository's own branches (a dispatch on
 # main whose inputs name a snapshot ref); its compile policy is a background

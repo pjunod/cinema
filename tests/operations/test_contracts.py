@@ -5520,12 +5520,38 @@ assert.equal(context.ACT_TIMER, null);
                 profile = ephemeral.get((path, name))
                 if profile:
                     seen_ephemeral.add((path, name))
-                    declaration = f"[{profile['label']}]"
-                    self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
-                                     [declaration])
-                    ephemeral_declarations.append(declaration)
                     main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    if profile.get("trust") == "same_repository":
+                    routed = profile.get("trust") == "same_repository" and "switch_variable" in profile
+                    if routed:
+                        # A pull-request job CI Fleet may run, trusted as the persistent
+                        # runners trust this repository's own branches. Its switch routes it
+                        # to the ephemeral label; otherwise it keeps a rostered route, which
+                        # the satisfiability check below holds like any other selector.
+                        self.assertNotIn("commit_variable", profile)
+                        declarations = re.findall(r"(?m)^ +runs-on: (.+)$", block)
+                        self.assertEqual(len(declarations), 1)
+                        switched = runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.fullmatch(
+                            "    runs-on: " + declarations[0])
+                        self.assertIsNotNone(switched, f"{path}:{name} is not switch-routed")
+                        self.assertEqual(switched.groups()[:3], (profile["switch_variable"],
+                                                                 profile["switch_value"], profile["label"]))
+                        fallback = tuple(json.loads(switched.group(4)))
+                        self.assertIn(fallback, runner_fleet_module.self_hosted_label_sets(
+                            "    runs-on: [" + ", ".join(fallback) + "]\n"))
+                        # Not a subtest: with the switch off this is the job's only route.
+                        self.assertTrue([runner for runner, carried in runners if set(fallback) <= carried],
+                                        f"{path}:{name} falls back to {list(fallback)}, which no runner carries")
+                        ephemeral_declarations.append(declarations[0])
+                    else:
+                        declaration = f"[{profile['label']}]"
+                        self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
+                                         [declaration])
+                        ephemeral_declarations.append(declaration)
+                    if routed:
+                        # Its runs come from pull requests and their callers, never from
+                        # a target-branch trigger that would run a fork's code as ours.
+                        self.assertNotRegex(workflow, r"(?m)^  pull_request_target:")
+                    elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
@@ -5639,6 +5665,35 @@ assert.equal(context.ACT_TIMER, null);
         with mock.patch(f"{__name__}.read", side_effect=add_job):
             with self.assertRaisesRegex(AssertionError, "has a non-local runner declaration"):
                 self.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner()
+
+    def test_a_switch_routed_ephemeral_job_keeps_its_own_switch_label_and_route(self):
+        profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
+                       if profile["job"] == "shard")
+        self.assertEqual((profile["trust"], profile["switch_value"]), ("same_repository", "firecracker"))
+        original_read = read
+        route = (f"vars.{profile['switch_variable']} == 'firecracker' && "
+                 f"'[\"{profile['label']}\"]'")
+        for broken, message in (
+                # Another variable cannot route the job.
+                (lambda text: text.replace(f"vars.{profile['switch_variable']} ==", "vars.OTHER_SWITCH ==", 1),
+                 "Tuples differ"),
+                # The fallback must be a route a rostered runner can take.
+                (lambda text: text.replace('\'["self-hosted","Linux","X64","lab","general"]\') }}',
+                                           '\'["self-hosted","Linux","X64","lab","no-such-label"]\') }}', 1),
+                 "which no runner carries"),
+                # A second job cannot borrow the ephemeral label.
+                (lambda text: text.replace("\njobs:\n", f"\njobs:\n  borrower:\n    runs-on: [{profile['label']}]\n", 1),
+                 "has a non-local runner declaration")):
+            def edit(path, broken=broken):
+                text = original_read(path)
+                if path == profile["workflow"]:
+                    self.assertIn(route, text)
+                    text = broken(text)
+                return text
+
+            with self.subTest(message=message), mock.patch(f"{__name__}.read", side_effect=edit):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner()
 
     def test_the_runner_roster_keeps_heavy_cluster_lanes_off_shared_hosts(self):
         # The roster is only worth what its own shape guarantees. `ci-store`
@@ -5783,7 +5838,8 @@ assert.equal(context.ACT_TIMER, null);
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
                     or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
-                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)
+                    or runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
@@ -5813,7 +5869,12 @@ assert.equal(context.ACT_TIMER, null);
                 with self.subTest(job=where):
                     # A matrix or reordered selector would hide the job from
                     # the rest of this test's reader.
-                    self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
+                    switched = runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.search(header)
+                    if switched:
+                        # The general route is the switch's fallback, spelled exactly.
+                        self.assertEqual(json.loads(switched.group(4)), list(expected_labels))
+                    else:
+                        self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
                     if (relative, name) in outside:
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")

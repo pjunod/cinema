@@ -182,7 +182,8 @@ The stage is six jobs (names are part of receipt authentication):
 3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
    runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
    7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
-   like every general job). Runs `cargo-nextest nextest run --archive-file …
+   like every general job; or a CI Fleet VM,
+   [RUST-UNIT-SCHEDULER.md](RUST-UNIT-SCHEDULER.md)). Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit

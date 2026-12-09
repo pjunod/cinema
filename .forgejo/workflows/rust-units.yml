@@ -264,7 +264,12 @@ jobs:
     # Any idle x64 `general` runner. The container caps each shard at the
     # fleet's general-job budget, so a shard on a production voter host is
     # bounded exactly like every other general job (docs/ci/RUNNER-DISK.md).
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # With CI_FLEET_RUST_SHARDS set to `firecracker`, every shard instead asks
+    # for CI Fleet's ephemeral label: its scheduler starts a one-job VM for the
+    # shard on whichever enrolled non-voter slot has the room
+    # (validation/runner-fleet.toml `[[ephemeral_jobs]]`). The VM's size is
+    # the shard's catalog profile; the container keeps 7 GiB and 3 CPUs.
+    runs-on: ${{ fromJSON(vars.CI_FLEET_RUST_SHARDS == 'firecracker' && '["ci-fleet-plurx-shards-v1"]' || '["self-hosted","Linux","X64","lab","general"]') }}
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
