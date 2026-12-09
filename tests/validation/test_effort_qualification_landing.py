@@ -210,6 +210,36 @@ class VerifyCase(unittest.TestCase):
         with self.assertRaisesRegex(receipts.ReceiptError, "not an ancestor"):
             self.p.verify(later)
 
+    def partition_rust(self, partitions=("core", "store", "daemon-0", "daemon-1", "daemon-2")):
+        whole = next(job for job in self.p.jobs if job["name"] == "Rust unit and SQLite contracts")
+        self.p.jobs.remove(whole)
+        legs = [dict(whole, name=f"Rust unit and SQLite contracts ({partition})", id=300 + index)
+                for index, partition in enumerate(partitions)]
+        self.p.jobs.extend(legs)
+        return whole, legs
+
+    def test_a_promotion_run_on_the_official_rust_partitions_qualifies(self):
+        # Full promotion qualification runs Rust as the five official
+        # partitions; the gate job verified their receipts before recording.
+        _, legs = self.partition_rust()
+        self.assertEqual(self.p.verify()["run"], 32)
+        legs[2]["status"] = "failure"
+        self.refused("Recorded source-gate surface status differs")
+        legs[2]["status"] = "success"
+        legs[2]["attempt"] = 2
+        self.refused("execution identity differs")
+
+    def test_partitioned_rust_must_be_exactly_the_official_set(self):
+        whole, legs = self.partition_rust()
+        self.p.jobs.remove(legs[-1])
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit")
+        self.p.jobs.append(legs[-1])
+        self.p.jobs.append(whole)
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit")
+        self.p.jobs.remove(whole)
+        self.p.jobs.append(dict(legs[0], name="Rust unit and SQLite contracts (daemon-3)", id=399))
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit")
+
     def test_retained_rust_units_qualify_a_promotion_whose_rust_job_was_skipped(self):
         self.p.record["jobs"]["rust"] = "skipped"
         self.p.record["retained_unit_evidence"] = {

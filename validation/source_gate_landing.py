@@ -19,6 +19,7 @@ from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import qualification
 from validation import nextest_shard_continuation as nextest
+from validation import workspace_rust_partitions as partitions
 
 WORKFLOW_SHA256 = '33f5e34f9805e81fa788178110f0c06dc5bfafcac8b6d506a6c6bf490591dfae'
 JOB_NAMES = {
@@ -147,15 +148,31 @@ def uploaded(api, artifacts, name, job, task, members):
         return values
 
 
+def surface_jobs(jobs, surface, name, run, repository, owner):
+    """The jobs that make up one surface. Rust is either one whole job or,
+    when the run used the official partitions, exactly one leg per partition
+    (the gate job verified their receipts); never a mix, never a subset."""
+    if surface != 'rust':
+        return [one_job(jobs, name, run, repository, owner)]
+    legs = [f'{name} ({partition})' for partition in partitions.PARTITIONS]
+    found = [job for job in jobs if job['name'] == name or job['name'] in legs
+             or job['name'].startswith(name + ' (')]
+    names = sorted(job['name'] for job in found)
+    r.require(names == [name] or names == sorted(legs),
+              'Missing or ambiguous required source-gate surface: ' + name)
+    return [one_job(jobs, job_name, run, repository, owner) for job_name in names]
+
+
 def require_surfaces(jobs, record, run, repository, owner, retained, rust_retainable=False):
     """Every required surface ran in `run` as `record` says. An ordinary source
     gate carries its own Rust evidence, so only an effort promotion
     (`rust_retainable`) may skip `rust` on retained unit evidence."""
     r.require(set(record['jobs']) == qualification.REQUIRED_JOBS, 'Missing required source-gate surfaces')
     for surface, name in JOB_NAMES.items():
-        job = one_job(jobs, name, run, repository, owner)
         expected = record['jobs'][surface]
-        r.require(job['status'] == expected, 'Recorded source-gate surface status differs from actual job')
+        r.require(all(job['status'] == expected
+                      for job in surface_jobs(jobs, surface, name, run, repository, owner)),
+                  'Recorded source-gate surface status differs from actual job')
         r.require(expected == 'success' or (expected == 'skipped' and retained is not None
                   and surface in retained['lanes'] and (rust_retainable or surface != 'rust')),
                   'Required source-gate surface lacks applicable successful evidence')
@@ -236,8 +253,9 @@ def verify(api, number, head, main, root, run_id):
     r.require(binding['schema'] == 2, 'Release or full-workspace qualification cannot supply a PR source gate')
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
     gate = one_job(jobs, 'Main promotion gate', run_id, repository, owner)
-    rust = one_job(jobs, JOB_NAMES['rust'], run_id, repository, owner)
-    r.require(gate['status'] == rust['status'] == 'success', 'Actual source-gate jobs did not succeed')
+    rust = surface_jobs(jobs, 'rust', JOB_NAMES['rust'], run_id, repository, owner)
+    r.require(gate['status'] == 'success' and all(job['status'] == 'success' for job in rust),
+              'Actual source-gate jobs did not succeed')
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')
     record = uploaded(api, artifacts, f'effort-qualification-{number}', gate, 'pr_gate',
                       {'qualification-receipt.json'})['qualification-receipt.json']
