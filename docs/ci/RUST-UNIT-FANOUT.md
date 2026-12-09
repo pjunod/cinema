@@ -206,10 +206,8 @@ The stage is six jobs (names are part of receipt authentication):
    gate also requires success when Rust units were selected; a skipped
    selected stage cannot bypass the verdict.
 
-What `make unit` runs and this stage does not: doctests (nextest cannot run
-them; `make unit` runs them through `cargo test`), and `spike-lock-check` /
-`test-socket-permission-check` (preconditions, not tests; the Rust gate runs
-`spike-lock-check`). Each test runs in its own process under nextest, where
+Not run here: doctests (`make unit` runs them through `cargo test`) and the
+`spike-lock-check` / `test-socket-permission-check` preconditions. Each test runs in its own process under nextest, where
 `make unit` runs a binary's tests as threads of one process. Two harness
 adjustments follow from that, both in files that are key inputs:
 
@@ -329,8 +327,10 @@ literal re-keys only its reader.
 `ci-fleet compile submit --units 'crate …' [--units-filter FILTERSET]` runs
 those tests in the compile workflow with this stage's harness and publishes
 receipts under the same names. `select` adopts them by the same rule, with the
-forge's record of the dispatch in place of the run's commit:
-[RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
+forge's record of the dispatch in place of the run's commit, and only when the
+whole workspace's inputs match: [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
+It lists what both paths still trust: the warm Cargo target cache, and code
+outside a crate's closure beside it.
 
 ## 5. Continuing after a failure
 

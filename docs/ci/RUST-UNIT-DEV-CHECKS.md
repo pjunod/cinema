@@ -41,7 +41,10 @@ job name, so the ci-fleet background policy and its catalog profile are
 unchanged) takes the `units` branch instead of running a command:
 
 1. builds `cargo nextest archive --workspace --exclude plurx-cluster-check` of
-   the named crates' test binaries, so feature unification is the lane's;
+   the named crates' test binaries, so feature unification is the lane's.
+   Crate sources come from a fresh Cargo home, downloaded and checked against
+   `Cargo.lock`, not from the cache disk other jobs write; the target
+   directory stays warm (see the trust base below);
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
    with nothing adopted, narrowed to the matching tests, in one shard;
@@ -66,6 +69,12 @@ when the forge's own records show all of these:
   not cancelled, and its log shows this artifact being uploaded;
 - the key recomputed by the lane's code from the snapshot commit equals the
   key the lane looks up;
+- the snapshot's **workspace key** equals the head's. It covers every
+  workspace member's inputs, because the check built the whole workspace (every
+  member's build scripts and proc macros ran) and ran all the named crates'
+  tests in the job that wrote the evidence. So only a check of the workspace
+  being merged counts; a later change to any crate's inputs runs the tests
+  again, while documentation and other exempt changes do not;
 - `compile.yml` as it ran (at the run's commit on `main`) is byte-identical to
   the snapshot's copy, which the key covers;
 - each adopted pass is in a complete JUnit frame in that job's log. A
@@ -75,32 +84,45 @@ Anything else leaves the tests due, and the reason is printed in the select
 log. An adopted pass prints as `adopted N passes from development check
 (compile) run R at <snapshot>`.
 
-## Why a pull request cannot forge one
+## Why a pull request cannot forge one, and what is still trusted
 
-Everything the job runs from the snapshot before and during the tests is an
-input of every crate's key: the test code, `rust_units.py`, the FFmpeg and
-native-deps actions, and, since this change, `compile.yml`, the Cargo cache
-action and the scripts it runs (`scripts/ci-cargo-jobs`, `ci-require-disk`,
-`ci-runner-cache-audit`, `ci-cache-prune`, `ci-cargo-cache-prepare`). A snapshot
-that prints a forged frame can only claim passes under a key that contains the
-forging code, so it matches only a head that merges that code. The archive job
-ran the same cache action and scripts without them being key inputs; that gap
-is closed for the lane too.
+Everything the job runs from the snapshot is in the workspace key, which must
+equal the head's: the crates, the manifests and lockfile, and the harness.
+The harness includes `compile.yml`, the FFmpeg, native-deps and Cargo cache
+actions, the scripts the cache action and the build run
+(`scripts/ci-cargo-jobs`, `ci-require-disk`, `ci-runner-cache-audit`,
+`ci-cache-prune`, `ci-cargo-cache-prepare`, `ci-cargo-cache-refresh`), and
+the Python the tools import (`validation/__init__.py`, `runner.py`,
+`rust_units.py`). A snapshot that prints a forged frame therefore forges only
+for a head that merges the forging code. A command request cannot pose as a
+check, because its recorded dispatch has a command. A branch's own
+`compile.yml` cannot either, because the run must be a dispatch of `main`.
 
-A command request cannot pose as a check: its recorded dispatch has a command,
-and the authenticator refuses it. A branch's own `compile.yml` cannot either:
-the run must be a dispatch of `main`.
+Still in the trust base, as for the lane's own receipts:
 
-The trust base is otherwise the lane's: the forge, main's reviewed
-`compile.yml`, the pinned image, and the persistent Cargo cache, which a build
-script can write in the compile job as it can in the lane's archive job.
+- **The persistent target directory.** It is on the compile slot's cache
+  disk, which other jobs write: CI Rust jobs and `--command` requests. A job
+  that plants a stale-fingerprinted artifact there can change what a later
+  check runs. The lane's compile-pool archive build has the same exposure.
+  Fresh crate sources narrow it. A cache seeded only by `main` and read-only to
+  evidence jobs would close it for both. Cold builds would also close it, at
+  about three times the cost of a check. That choice is the owner's, and is
+  recorded as an ask on E-5F914D7C8C.
+- **The job's runtime token.** Code in the job can read it, as in a lane
+  shard. It is scoped to the run, and adoption reads only that run's records.
+- **Across heads, the lane is weaker than a check.** A lane receipt is keyed
+  on its crate alone. Code outside that closure ran in the same run: another
+  member's build script in the archive job, or another crate's tests in a
+  shard. A check requires the whole workspace to match. Every receipt now
+  records its workspace key, so the lane can adopt the same rule.
 
 ## Limits
 
 - The lane needs the snapshot commit to recompute its key. `ci-fleet compile
   prune` deletes snapshot refs after three days; a later lane runs the tests.
 - Main changing `compile.yml` or any other harness file between the check and
-  the lane re-keys everything; the lane then runs the tests.
+  the lane re-keys everything; the lane then runs the tests. So does merging
+  main into the branch after the check when main changed any crate.
 - The check's VM has 20 GiB; a lane shard has 7 GiB. Resource-dependent
   outcomes can differ, as between the lane's general runners.
 - Doctests are not run by either.

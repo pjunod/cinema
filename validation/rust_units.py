@@ -54,6 +54,7 @@ from validation.runner import matches
 
 SCHEMA = 1
 KEY_VERSION = "rust-units-key-v1"
+WORKSPACE_KEY_VERSION = "rust-units-workspace-key-v1"
 CONFIG = Path("validation/rust-unit-inputs.toml")
 STATE = Path("target/rust-units")
 JUNIT_REPORT = Path("target/nextest/ci/rust-units.xml")
@@ -482,6 +483,22 @@ class Keys:
             lines.append(f"{mode} {oid} {path}")
         return digest_lines(lines)
 
+    def workspace_key(self):
+        """One key over every workspace member's inputs: all the code a workspace build can run.
+
+        A crate's key covers what its tests can observe. A job that builds the
+        workspace also runs every other member's build scripts and proc macros,
+        so evidence produced in that job is only as trustworthy as all of them.
+        """
+        paths = set()
+        for name in self.crates:
+            paths |= self.inputs(name)
+        lines = [WORKSPACE_KEY_VERSION]
+        for path in sorted(paths):
+            mode, oid = self.tree.entries[path]
+            lines.append(f"{mode} {oid} {path}")
+        return digest_lines(lines)
+
     def all_keys(self):
         return {name: self.key(name) for name in self.units}
 
@@ -531,7 +548,7 @@ def selection(head_rev, base_rev, repository=".", config=None):
             only = head.dynamic_tests(name)
         crates[name] = {"key": key, "base_key": base_key, "due": due, "only": only, "reason": reason}
     return {"schema": SCHEMA, "head": head_tree.commit, "base": base_tree.commit,
-            "crates": crates}
+            "workspace": head.workspace_key(), "crates": crates}
 
 
 # --------------------------------------------------------------------------
@@ -743,21 +760,27 @@ class Authenticator:
     workflow and the CI image, a run whose harness differs can never match.
     """
 
-    def __init__(self, forge, current_run, config, repository="."):
+    def __init__(self, forge, current_run, config, repository=".", workspace_key=None):
         self.forge, self.current_run, self.config = forge, current_run, config
         self.repository = repository
+        # The workspace key of the head being tested: a development check's
+        # receipt is adopted only when everything its job built is this code.
+        self.workspace_key = workspace_key
         self._keys = {}
         self._jobs = {}
         self._logs = {}
         self._outcomes = {}
         self._workflows = {}
 
-    def key_at(self, commit, crate):
+    def keys_at(self, commit):
         if commit not in self._keys:
             require(ensure_commit(commit, self.repository), f"commit {commit[:12]} is not fetchable", NotAdopted)
             tree = Tree(commit, self.repository)
             self._keys[commit] = Keys(tree, self.config)
-        keys = self._keys[commit]
+        return self._keys[commit]
+
+    def key_at(self, commit, crate):
+        keys = self.keys_at(commit)
         require(crate in keys.units, f"{crate} is not a unit crate at {commit[:12]}", NotAdopted)
         return keys.key(crate)
 
@@ -793,6 +816,13 @@ class Authenticator:
         inputs, units = self.dispatched_inputs(meta)
         require(receipt["commit"] == inputs["commit"], "receipt commit is not the dispatched snapshot", NotAdopted)
         require(crate in units, f"the development check did not name {crate}", NotAdopted)
+        # The check built the whole workspace and ran every named crate's tests
+        # in the job that wrote this evidence, so all of that code must be the
+        # code under test, not only this crate's closure.
+        require(self.workspace_key is not None
+                and self.keys_at(receipt["commit"]).workspace_key() == self.workspace_key,
+                "the checked workspace differs from the head's (only an identical workspace adopts a check)",
+                NotAdopted)
         require(receipt.get("publisher") == JOB_COMPILE and receipt["evidence_jobs"] == [JOB_COMPILE],
                 "receipt names jobs that cannot publish or evidence one", NotAdopted)
         # The workflow that ran is main's at dispatch; the key covers the
@@ -1049,7 +1079,7 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
     if executor == "fanout":
         count = 1
     return {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
-            "shards": count, "executor": executor, "crates": crates,
+            "workspace": selection_doc.get("workspace"), "shards": count, "executor": executor, "crates": crates,
             "filters": filter_expressions(partitioned, suites) if partitioned else [],
             "serial_filters": filter_expressions(serial_all, {}) if serial_all else []}
 
@@ -1436,7 +1466,8 @@ def crate_receipt(plan, crate, outcome, run, publisher, evidence_jobs, key=None,
     entry = plan["crates"].get(crate, {})
     ran = [t for t in outcome if crate_of(t.split(" ", 1)[0]) == crate]
     return {"schema": SCHEMA, "producer": "validation.rust_units", "crate": crate,
-            "key": key or entry["key"], "commit": commit or plan["head"], "run": run,
+            "key": key or entry["key"], "workspace": plan.get("workspace"),
+            "commit": commit or plan["head"], "run": run,
             "publisher": publisher, "evidence_jobs": evidence_jobs,
             "listing": entry.get("listing") if listing else None,
             "passed": sorted(t for t in ran if outcome[t] == "passed"),
@@ -1487,7 +1518,9 @@ def command_adopt(args):
     config = Config.load(Tree(doc["head"]).text(str(CONFIG)))
     pending = {"schema": SCHEMA, "head": doc["head"], "base": doc["base"], "crates": {}, "adopted": {}}
     forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
-    authenticator = Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config) if forge else None
+    workspace_key = doc.get("workspace") or Keys(Tree(doc["head"]), config).workspace_key()
+    authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
+                                   workspace_key=workspace_key) if forge else None)
     for crate, entry in sorted(doc["crates"].items()):
         if not entry["due"]:
             continue
@@ -1690,7 +1723,7 @@ def devcheck_plan(head, crates, keys, listing, config, run, matching=None):
         serial_all += entry["serial"]
     require(partitioned or serial_all, "the development check selects no test of the named crates")
     suites = nextest_suites(listing)
-    plan.update(shards=1, executor="shards",
+    plan.update(shards=1, executor="shards", workspace=keys.workspace_key(),
                 filters=filter_expressions(partitioned, suites) if partitioned else [],
                 serial_filters=filter_expressions(serial_all, {}) if serial_all else [])
     return plan

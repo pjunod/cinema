@@ -46,11 +46,15 @@ harness = [
     # check, so they can change what the tests are: the Cargo cache action and
     # every script it or the build step runs.
     ".github/actions/cargo-cache/**",
+    ".github/actions/cargo-cache-finalize/**",
+    "scripts/ci-cargo-cache-refresh",
     "scripts/ci-cargo-jobs",
     "scripts/ci-require-disk",
     "scripts/ci-runner-cache-audit",
     "scripts/ci-cache-prune",
     "scripts/ci-cargo-cache-prepare",
+    "validation/__init__.py",
+    "validation/runner.py",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",
     # Runs a fanned-out plan's tests: the executor program, its VM image and the CI job's driver.

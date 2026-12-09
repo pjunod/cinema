@@ -539,8 +539,12 @@ class DevelopmentCheckReceiptTests(unittest.TestCase):
 
         return Forge()
 
-    def history(self, forge, key=None):
-        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root))
+    def workspace(self, commit=None):
+        return ru.Keys(ru.Tree(commit or self.snapshot, self.repo.root), self.config).workspace_key()
+
+    def history(self, forge, key=None, head=None):
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root),
+                                         workspace_key=self.workspace(head))
         return ru.history(forge, authenticator, "app", key or self.key)
 
     def adopted(self, forge):
@@ -571,9 +575,26 @@ class DevelopmentCheckReceiptTests(unittest.TestCase):
             "commit": self.snapshot, "run": 41, "publisher": ru.JOB_COMPILE, "evidence_jobs": [ru.JOB_COMPILE],
             "listing": None, "passed": self.passes, "failed": []})
         self.assertEqual(self.history(forge, key=head_key)["passed"], set())
-        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root))
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root),
+                                         workspace_key=self.workspace())
         with self.assertRaisesRegex(ru.NotAdopted, "key recomputed"):
             authenticator.authenticate(forge.get("/actions/artifacts")[0], "app", head_key)
+
+    def test_a_check_of_another_workspace_is_refused_even_with_the_crates_key(self):
+        # The snapshot differs from main only in leaf, which app does not depend
+        # on: app's key is equal, but leaf's build scripts and tests ran in the
+        # job that wrote app's evidence, so a head without that leaf cannot adopt it.
+        self.assertEqual(ru.Keys(ru.Tree(self.main, self.repo.root), self.config).key("app"), self.key)
+        self.assertNotEqual(self.workspace(self.main), self.workspace())
+        self.assertEqual(self.history(self.forge(), head=self.main)["passed"], set())
+        # Without a head workspace key (no head known) nothing from a check is adopted.
+        authenticator = ru.Authenticator(self.forge(), current_run=99, config=self.config,
+                                         repository=str(self.repo.root))
+        self.assertEqual(ru.history(self.forge(), authenticator, "app", self.key)["passed"], set())
+
+    def test_a_documentation_change_keeps_the_workspace_key(self):
+        self.repo.write("manual/guide.md", "edited after the check\n")
+        self.assertEqual(self.workspace(self.repo.commit("docs")), self.workspace())
 
     def test_a_receipt_for_a_commit_the_check_was_not_dispatched_on_is_refused(self):
         self.assertEqual(self.adopted(self.forge(inputs={"commit": self.main})), set())
@@ -683,6 +704,35 @@ class CompileWorkflowContractTests(unittest.TestCase):
         cache = (ROOT / ".github/actions/cargo-cache/action.yml").read_text()
         for script in set(re.findall(r"scripts/[A-Za-z0-9_.-]+", cache)):
             self.assertTrue(ru.matches(script, tuple(self.config.harness)), script)
+
+    def test_every_module_the_tools_import_from_the_snapshot_is_a_key_input(self):
+        import ast
+        seen, queue = set(), ["validation/__init__.py", "validation/rust_units.py"]
+        while queue:
+            path = queue.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for node in ast.walk(ast.parse((ROOT / path).read_text())):
+                names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                for name in names:
+                    if name.split(".")[0] == "validation":
+                        module = ROOT / (name.replace(".", "/") + ".py")
+                        queue.append(module.relative_to(ROOT).as_posix() if module.exists()
+                                     else name.replace(".", "/") + "/__init__.py")
+        for path in sorted(seen):
+            self.assertTrue(ru.matches(path, tuple(self.config.harness)), path)
+
+    def test_the_job_runs_its_steps_in_bash(self):
+        self.assertIn("    defaults:\n      run:\n        shell: bash\n", self.compile)
+
+    def test_a_check_reads_crate_sources_from_a_fresh_cargo_home(self):
+        step = self.compile.split("      - name: Use a fresh Cargo home for crate sources\n", 1)[1]
+        self.assertIn('echo "CARGO_HOME=$home" >> "$GITHUB_ENV"', step.split("      - ", 1)[0])
+        # After the cache action, which would otherwise point Cargo at the shared cache disk.
+        self.assertLess(self.compile.index("uses: ./.github/actions/cargo-cache\n"),
+                        self.compile.index("Use a fresh Cargo home for crate sources"))
 
     def test_the_job_policy_and_profile_still_match(self):
         self.assertIn("\n  compile:\n    name: compile\n", self.compile)

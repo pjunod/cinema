@@ -74,6 +74,9 @@ jobs:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check the request
         env:
@@ -81,6 +84,7 @@ jobs:
           SOURCE: ${{ inputs.source }}
           COMMIT: ${{ inputs.commit }}
           COMMAND: ${{ inputs.command }}
+          ARTIFACTS: ${{ inputs.artifacts }}
           UNITS: ${{ inputs.units }}
           UNITS_FILTER: ${{ inputs.units_filter }}
         run: |
@@ -90,9 +94,10 @@ jobs:
           printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
           # Exactly one of a command and a development check.
           if [ -n "$UNITS" ]; then
-            [ -z "$COMMAND" ]
+            [ -z "$COMMAND" ] && [ -z "$ARTIFACTS" ]
             printf '%s' "$UNITS" | grep -Eqx '[a-z0-9][a-z0-9_-]{0,63}( [a-z0-9][a-z0-9_-]{0,63}){0,39}'
             [ "${#UNITS_FILTER}" -le 2000 ]
+            case "$UNITS_FILTER" in *$'\n'*|*$'\r'*) exit 1 ;; esac
           else
             [ -n "$COMMAND" ] && [ -z "$UNITS_FILTER" ]
           fi
@@ -137,6 +142,16 @@ jobs:
           TMPDIR="$scratch" env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"
       # A development check: the lane shard's harness on the named tests. Every
       # file these steps run from the snapshot is a key input of every crate.
+      # Crate sources are downloaded and checked against Cargo.lock afresh, not
+      # read from the cache disk other jobs write (RUST-UNIT-DEV-CHECKS.md).
+      - name: Use a fresh Cargo home for crate sources
+        if: ${{ inputs.units != '' }}
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/rust-units-cargo-home"
+          rm -rf -- "$home"
+          mkdir -p -- "$home"
+          echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
       - name: Provision the private D-Bus session runtime for unit tests
         if: ${{ inputs.units != '' }}
         run: |
