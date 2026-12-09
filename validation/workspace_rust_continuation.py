@@ -338,6 +338,13 @@ RELEASE_CARRIER_WITH_WAL_BUDGET_WORKFLOW_SHA256 = 'e86d0c84cc80353af2898ea3f0103
 OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed517920720241b3d23bbfb578bc1ee5f'
 # The exact merged workflow also carries the standalone and release fixture setup.
 RELEASE_CARRIER_WITH_DAEMON_SHARDS_WORKFLOW_SHA256 = '1b48803f51a9b7420d5e5848be58426a5e404e1228f871b85cef8510332e049f'
+# Full promotion qualification uses the official partitions, its gate verifies
+# their receipts, and VOD acceptance keeps its server on custody storage. The
+# check job and the selected preflight are unchanged.
+PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The exact merged workflow keeps the release carrier and standalone fixture
+# setup together with the promotion partitions and VOD custody storage.
+RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256 = 'e6d108ee6fc4b1fada16c43d9164e4883c3d0f39ddd48e66e42a8c15d01a674d'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -429,6 +436,12 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     RELEASE_CARRIER_WITH_DAEMON_SHARDS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
@@ -640,6 +653,8 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
+    # Only a whole Rust job can seed a continuation. A partitioned promotion
+    # run has suffixed legs and is refused here; a failed leg means a fresh run.
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id

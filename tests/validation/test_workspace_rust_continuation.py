@@ -316,6 +316,22 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
+    def test_promotion_partitions_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'ce77e3f151f60692f9cba6a1a08c5cbb49d648a8', '.forgejo/workflows/ci.yml',
+        )
+        # The projection itself pins the reviewed check job digest
+        # ('Unreviewed official Rust partition job'), so equal projections
+        # mean the partition change left the selected recipe untouched.
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        marker = b'{ [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }'
+        self.assertIn(marker, current)
+        changed = current.replace(marker, b'{ [ "$mode" = promotion ]; }')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)

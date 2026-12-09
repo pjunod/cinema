@@ -17824,6 +17824,129 @@ async fn seeded_read_surface() {
 }
 
 #[tokio::test]
+async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .expect("source generation")
+                .as_bytes()
+        )
+    );
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    let discovery = format!("/api/v1/files/{id}/speaker-atmos/0");
+    assert_eq!(
+        status_of(&app, get(&discovery, Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, b"RIFF012345")
+        .await
+        .expect("derived data fixture");
+    assert_eq!(
+        status_of(&app, get(&discovery, None)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, discovered) = call(&app, get(&discovery, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], key);
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{discovery}/{key}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("range", "bytes=4-6")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await
+        .expect("range response");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
+    assert_eq!(
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
+        b"012"
+    );
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/other"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("/api/v1/files/{id}/speaker-atmos/1"), Some(&admin)),
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/{key}"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     use plurx_core::domain::{AudioStream, ItemKind, NewItem, ProbeResult};
 
