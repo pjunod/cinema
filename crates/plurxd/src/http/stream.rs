@@ -2905,7 +2905,15 @@ async fn decision_for_file(
                 file.audio_offset_ms,
                 caps.plays_split_av(),
                 hls_copy_scope,
-                q.transport.as_deref(),
+                // The preview knows neither the quality mode nor a muxed
+                // retry, so it asks for the automatic default start: the
+                // case that can still be native FEL.
+                crate::transcode::native_fel_eligible(
+                    caps,
+                    q.transport.as_deref(),
+                    true,
+                    caps.plays_split_av(),
+                ),
             )
         })
         .transpose()
