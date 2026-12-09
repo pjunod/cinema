@@ -323,7 +323,6 @@ async function pollSubtitleModelOperations(setup,ids){
 function hevcCopyCard(settings){
   const enabled=!!settings.hevc_unverified_copy;
   const trace=settings.hevc_header_trace_available;
-  const indexing=!!settings.vod_index_cluster_cache||Number(settings.vod_index_mins)>0;
   return setCard(`${cardHead("Unverified HEVC copy","Let a VOD copy drop in-band parameter sets before the title is proved.",`<span class="pill${enabled?" warn":""}">${enabled?"Enabled":"Verified VOD only"}</span>`)}
     ${togRow("hevc-unverified","Enable unverified HEVC copy","Can bring back pink/green corruption on files whose parameter sets change. New playback starts only.",enabled)}
     <div class="err" id="hevc-copy-error" role="alert"></div>${setCardFoot("saveHevcCopy")}`,{id:"hevc-copy-card"});

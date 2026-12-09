@@ -4,6 +4,74 @@ use std::process::Command;
 
 use crate::testfixtures::{ffmpeg, ffprobe, pipe, pipe_path, run};
 
+#[test]
+fn legacy_input_limit_checks_reservation_boundary_and_reclaims_padding() {
+    let mut reader = FragmentReader::new();
+    let padding = [0, 0, 0, 8, b'f', b'r', b'e', b'e'];
+    let limit = padding.len();
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    assert_eq!(reader.buf.capacity(), limit);
+    assert!(
+        reader.try_push_with_input_limit(&[0], limit).is_err(),
+        "one extra byte is refused before growing the input buffer"
+    );
+    assert_eq!(reader.buf, padding);
+    assert_eq!(reader.buf.capacity(), limit);
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(reader.remaining_input_capacity(limit), limit);
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    assert_eq!(reader.buf, padding);
+    assert_eq!(reader.buf.capacity(), limit);
+}
+
+#[test]
+fn legacy_input_limit_reclaims_padding_ahead_of_pending_init() {
+    let mut reader = FragmentReader::new();
+    let padding = [0, 0, 0, 8, b'f', b'r', b'e', b'e'];
+    let ftyp = [
+        0, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+    ];
+    let limit = 64;
+    let moov_size = u8::try_from(limit - ftyp.len()).unwrap();
+    let moov_header = [0, 0, 0, moov_size, b'm', b'o', b'o', b'v'];
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    reader.try_push_with_input_limit(&ftyp, limit).unwrap();
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(
+        reader.remaining_input_capacity(limit),
+        limit - ftyp.len(),
+        "padding ahead of ftyp is not part of the pending init"
+    );
+    reader
+        .try_push_with_input_limit(&moov_header, limit)
+        .unwrap();
+    assert_eq!(&reader.buf[..ftyp.len()], &ftyp);
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(
+        reader.remaining_input_capacity(limit),
+        limit - ftyp.len() - moov_header.len()
+    );
+}
+
+#[test]
+fn legacy_input_limit_refuses_oversized_fragment_at_media_header() {
+    let mut reader = FragmentReader {
+        init_done: true,
+        ..FragmentReader::new()
+    };
+    let limit = 64;
+    let moof = [0, 0, 0, 8, b'm', b'o', b'o', b'f'];
+    let mdat = [0, 0, 0, 57, b'm', b'd', b'a', b't'];
+    reader.try_push_with_input_limit(&moof, limit).unwrap();
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    reader.try_push_with_input_limit(&mdat, limit).unwrap();
+    let capacity = reader.buf.capacity();
+    let failure = reader.next_unit_with_input_limit(limit).unwrap_err();
+    assert!(failure.to_string().contains("declared legacy fMP4 unit"));
+    assert_eq!(reader.buffered(), moof.len() + mdat.len());
+    assert_eq!(reader.buf.capacity(), capacity);
+}
+
 fn shared_audio_init() -> Init {
     Init {
         bytes: vec![],

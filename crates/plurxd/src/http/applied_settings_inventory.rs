@@ -57,6 +57,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/hls/start_plan.rs", "confirm_unbound_remote", 1, true),
     ("http/hls/start_plan.rs", "ingress_plan", 2, true),
     ("http/hls/start_plan.rs", "owner_plan", 2, true),
+    // A peer's catalog plans through `owner_plan` off the bounded Linux
+    // build; on it, the bounded view read matches the sender's binding.
+    ("http/hls/start_plan.rs", "peer_catalog_plan", 1, true),
     // A4 (`docs/cluster/IDLE-QUORUM-POLLERS-BUILD.md`): background loops
     // that read a switch or tunable to decide their next tick. Each is in a
     // stays file and is pinned again in `IDLE_LOOP_READS` below.
@@ -67,7 +70,6 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // The background work lanes' switches and tunables between passes; the
     // claim, the output drain and every build or publication read the Store.
     ("state.rs", "lane_analysis_retry_policy", 1, true),
-    ("state.rs", "lane_cluster_fragment_index_enabled", 1, true),
     ("state.rs", "lane_subtitle_source_queue_enabled", 1, true),
     ("state.rs", "read_preparation_lanes", 1, true),
     // Live TV loops: whether this node has recording, reminder, library or
@@ -218,12 +220,6 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "state.rs",
-        "lane_cluster_fragment_index_enabled",
-        "state.rs",
-        "background_work_loop_with_ready",
-    ),
-    (
-        "state.rs",
         "lane_subtitle_source_queue_enabled",
         "subtitle_work.rs",
         "work_subtitle_queue",
@@ -268,6 +264,20 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "http/hls/create.rs",
         "prepare_startup",
     ),
+    // The bounded create re-plans ordinarily after a bounded refusal.
+    (
+        "http/hls/start_plan.rs",
+        "ingress_plan",
+        "http/hls/start_plan.rs",
+        "ordinary_after_bounded_refusal",
+    ),
+    // A peer's catalog answer plans at the sender's binding.
+    (
+        "http/hls/start_plan.rs",
+        "peer_catalog_plan",
+        "media_pool.rs",
+        "local_quality_catalog",
+    ),
     // D3d: a peers catalog request plans at the senders binding.
     (
         "http/hls/start_plan.rs",
@@ -304,7 +314,6 @@ const STAYS_CHAINS: &[(&str, &str, &str, &str)] = &[(
 const IDLE_LOOP_READS: &[(&str, &str)] = &[
     ("playback_cache.rs", "ceiling_setting"),
     ("state.rs", "lane_analysis_retry_policy"),
-    ("state.rs", "lane_cluster_fragment_index_enabled"),
     ("state.rs", "lane_subtitle_source_queue_enabled"),
     ("state.rs", "read_preparation_lanes"),
 ];

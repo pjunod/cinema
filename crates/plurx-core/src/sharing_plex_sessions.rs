@@ -127,7 +127,7 @@ pub struct PlexSessionRow {
     /// The user whose own link plays (`user:` and `viewer:`); `None` under
     /// `admin:`.
     pub playing_user_id: Option<i64>,
-    /// That link's Plex `account_uuid` when it was chosen (v159). Set
+    /// That link's Plex `account_uuid` when it was chosen (v164). Set
     /// exactly when `playing_user_id` is: renewal and activation require
     /// the link to still be that account.
     pub playing_account_uuid: Option<String>,
@@ -282,17 +282,17 @@ pub struct UnsettledPlexSession {
     pub playing_account: String,
     pub playing_user_id: Option<i64>,
     /// The Plex account the row plays as; `None` under `admin:` and on
-    /// rows written before v159.
+    /// rows written before v164.
     pub playing_account_uuid: Option<String>,
     pub connection: String,
     pub rating_key: String,
     pub part_key: String,
     pub delivery: PlexDelivery,
     pub viewer_address: Option<String>,
-    /// The viewer's player; `None` on rows written before v157.
+    /// The viewer's player; `None` on rows written before v162.
     pub player_key: Option<String>,
     /// The predecessor a successor names; `None` for an ordinary Start and
-    /// on rows written before v158.
+    /// on rows written before v163.
     pub predecessor: Option<Uuid>,
     pub state: PlexSessionState,
     pub created_at_ms: i64,

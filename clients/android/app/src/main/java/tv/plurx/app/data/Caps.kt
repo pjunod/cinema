@@ -28,7 +28,8 @@ internal data class CapabilitySnapshot(
     val audioOutputRoute: AudioOutputRoute?,
 )
 
-data class AudioOutputDevice(val id: Int, val type: Int)
+/** [channels] is the largest channel count the platform reports for the device, 0 when it reports none. */
+data class AudioOutputDevice(val id: Int, val type: Int, val channels: Int = 0)
 data class AudioOutputRoute(val devices: Set<AudioOutputDevice>) {
     val present: Boolean get() = devices.isNotEmpty()
 }
@@ -87,11 +88,7 @@ object Caps {
         } catch (_: Exception) {
             emptyArray()
         }
-        val decoderMimes = buildSet {
-            codecs.forEach { info ->
-                if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
-            }
-        }
+        val decoderMimes = decoderMimes(codecs)
         val videoLimits = videoDecoderLimits(codecs).toMutableList()
         // AVC decoding is mandatory on Android. If a vendor registry is
         // temporarily unreadable, retain that baseline conservatively instead
@@ -172,6 +169,27 @@ object Caps {
         )
     }
 
+    /**
+     * The canonical audio claim for the route as it is now: the same
+     * [audioSinkClaims] the decision document carries, so an unchanged route
+     * gives an equal claim and a playing session can be compared with it.
+     */
+    internal suspend fun currentAudioSinkClaims(context: Context): List<AudioSinkClaim> =
+        withContext(Dispatchers.IO) {
+            val codecs = try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            } catch (_: Exception) {
+                emptyArray()
+            }
+            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels)
+        }
+
+    private fun decoderMimes(codecs: Array<MediaCodecInfo>): Set<String> = buildSet {
+        codecs.forEach { info ->
+            if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
+        }
+    }
+
     /** The active media route on API 33+, with the available outputs as the older fallback. */
     internal fun audioOutputRoute(context: Context): AudioOutputRoute? = try {
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -185,7 +203,7 @@ object Caps {
         } else {
             manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }
-        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type) })
+        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type, it.channelCounts.maxOrNull() ?: 0) })
     } catch (_: Exception) {
         // A failed route query is unknown, not proof that the output vanished.
         null

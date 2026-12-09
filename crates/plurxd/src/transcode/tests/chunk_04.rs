@@ -1,4 +1,79 @@
 #[test]
+fn native_fel_return_staging_releases_only_the_active_soft_time_hold() {
+    use crate::playback_control::{ClientPlatform, PlaybackDemand, PlaybackDemandSnapshot};
+
+    let mut demand = PlaybackDemandSnapshot::test_default(ClientPlatform::Web);
+    demand.demand = PlaybackDemand::Active;
+    demand.playback_rate = 1.0;
+    demand.position_ms = 20_000;
+    demand.buffered_through_ms = 20_000;
+    let input = FlowInputs {
+        physical_ahead: Some(Ahead {
+            seconds: 49,
+            bytes: 500,
+        }),
+        produced_end_ms: Some(20_000 + rolling_source_bank_target_ms(1.0, true) + 1),
+        staged_publication_seconds: Some(49),
+        needs_native_fel_return: true,
+        startup_protected: false,
+        media_origin_ms: 0,
+        lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
+        demand: Some(&demand),
+        demand_observation_age: None,
+        global_live_bytes: 500,
+        global_ahead_bytes: 500,
+        limits: AheadLimits {
+            max_secs: 180,
+            max_bytes: 2_000,
+            global_max_bytes: 8_000,
+        },
+        currently_suspended: true,
+        scratch_grant_exhausted: None,
+    };
+    let hold = |inputs| evaluate_flow(inputs).hold.map(|hold| hold.reason);
+    assert_eq!(hold(input), None);
+    assert_eq!(
+        hold(FlowInputs {
+            needs_native_fel_return: false,
+            ..input
+        }),
+        Some(AheadHoldReason::Time)
+    );
+    assert_eq!(
+        hold(FlowInputs {
+            produced_end_ms: Some(20_000 + ROLLING_RESERVE_MAX_MS - ROLLING_SEGMENT_MAX_MS + 1),
+            ..input
+        }),
+        Some(AheadHoldReason::Time)
+    );
+    assert_eq!(
+        hold(FlowInputs {
+            produced_end_ms: Some(20_000 + ROLLING_RESERVE_MAX_MS - ROLLING_SEGMENT_MAX_MS),
+            ..input
+        }),
+        None
+    );
+    assert_eq!(
+        hold(FlowInputs {
+            scratch_grant_exhausted: Some(500),
+            ..input
+        }),
+        Some(AheadHoldReason::Global)
+    );
+    let paused = PlaybackDemandSnapshot {
+        demand: PlaybackDemand::Hold,
+        ..demand.clone()
+    };
+    assert_eq!(
+        hold(FlowInputs {
+            demand: Some(&paused),
+            ..input
+        }),
+        Some(AheadHoldReason::Demand)
+    );
+}
+
+#[test]
 fn explicit_flow_uses_reported_runway_and_preserves_capacity_bounds() {
     let limits = AheadLimits {
         max_secs: 180,
@@ -22,6 +97,7 @@ fn explicit_flow_uses_reported_runway_and_preserves_capacity_bounds() {
         staged_publication_seconds: None,
         // Pre-existing coverage: the startup grant is already spent, so
         // these assertions are about steady-state flow control.
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 100_000,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -45,6 +121,7 @@ fn explicit_flow_uses_reported_runway_and_preserves_capacity_bounds() {
         staged_publication_seconds: None,
         // Pre-existing coverage: the startup grant is already spent, so
         // these assertions are about steady-state flow control.
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 100_000,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -73,6 +150,7 @@ fn explicit_flow_uses_reported_runway_and_preserves_capacity_bounds() {
         staged_publication_seconds: None,
         // Pre-existing coverage: the startup grant is already spent, so
         // these assertions are about steady-state flow control.
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 100_000,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -99,6 +177,7 @@ fn explicit_flow_uses_reported_runway_and_preserves_capacity_bounds() {
         staged_publication_seconds: None,
         // Pre-existing coverage: the startup grant is already spent, so
         // these assertions are about steady-state flow control.
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 0,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -156,6 +235,7 @@ fn a_starting_client_cannot_hold_a_session_that_has_published_nothing() {
             physical_ahead: None,
             produced_end_ms: published_end_ms,
             staged_publication_seconds: None,
+            needs_native_fel_return: false,
             startup_protected: true,
             media_origin_ms,
             lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -179,6 +259,7 @@ fn a_starting_client_cannot_hold_a_session_that_has_published_nothing() {
             }),
             produced_end_ms: Some(published_end_ms),
             staged_publication_seconds: None,
+            needs_native_fel_return: false,
             startup_protected: true,
             media_origin_ms,
             lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -265,6 +346,7 @@ fn a_starting_client_cannot_hold_a_session_that_has_published_nothing() {
         }),
         produced_end_ms: Some(2_000),
         staged_publication_seconds: None,
+        needs_native_fel_return: false,
         startup_protected: true,
         media_origin_ms: 0,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -288,6 +370,7 @@ fn a_starting_client_cannot_hold_a_session_that_has_published_nothing() {
         physical_ahead: None,
         produced_end_ms: None,
         staged_publication_seconds: None,
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 0,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -312,6 +395,7 @@ fn a_starting_client_cannot_hold_a_session_that_has_published_nothing() {
         physical_ahead: None,
         produced_end_ms: None,
         staged_publication_seconds: None,
+        needs_native_fel_return: false,
         startup_protected: true,
         media_origin_ms: 0,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -365,6 +449,7 @@ fn a_seek_uses_its_target_rather_than_the_playhead_it_left() {
         staged_publication_seconds: None,
         // Pre-existing coverage: the startup grant is already spent, so
         // these assertions are about steady-state flow control.
+        needs_native_fel_return: false,
         startup_protected: false,
         media_origin_ms: 100_000,
         lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -856,6 +941,10 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
         .expect("seeded file");
     file.hdr = Some("dolby_vision".into());
     file.audio_streams = vec![AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
         index: 0,
         codec: "eac3".into(),
         channels: Some(6),

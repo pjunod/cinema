@@ -6,7 +6,21 @@ use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
 use plurx_core::cluster::migration::SelectedStore;
 use plurx_core::config::Config;
+#[cfg(target_os = "linux")]
+use plurx_core::process::containment::NativeDomainLimits;
 use plurx_core::resource_custody::InstallationContext;
+
+#[cfg(target_os = "linux")]
+fn parse_native_leaf_limits(value: &str) -> anyhow::Result<NativeDomainLimits> {
+    let (memory, tasks) = value
+        .split_once(',')
+        .context("native leaf limits must be a byte count and task count separated by a comma")?;
+    let memory = memory
+        .parse()
+        .context("invalid native leaf memory byte count")?;
+    let tasks = tasks.parse().context("invalid native leaf task count")?;
+    Ok(NativeDomainLimits::new(memory, tasks)?)
+}
 
 /// Inspect the namespace without following a symlink. Once any custody namespace
 /// exists, a missing/malformed witness or database can NEVER become a new install.
@@ -41,6 +55,13 @@ pub(crate) async fn open_before_cleanup(
     let rendition_root = dirs.renditions.clone();
     #[cfg(target_os = "linux")]
     let native_root = std::env::var_os("PLURX_NATIVE_CGROUP_ROOT").map(std::path::PathBuf::from);
+    #[cfg(target_os = "linux")]
+    let native_leaf_limits = std::env::var_os("PLURX_NATIVE_CGROUP_LEAF_LIMITS")
+        .map(|value| {
+            parse_native_leaf_limits(value.to_str().context("native leaf limits must be UTF-8")?)
+        })
+        .transpose()
+        .context("reading PLURX_NATIVE_CGROUP_LEAF_LIMITS")?;
     let mut excluded = vec![
         dirs.transcode,
         dirs.artwork,
@@ -60,18 +81,27 @@ pub(crate) async fn open_before_cleanup(
     // Enqueued blocking startup is not raced against a cancellation timeout.
     // Its real owner drains and retains the lock even if its async waiter goes.
     let runtime = tokio::task::spawn_blocking(move || {
-        let runtime = NodeResourceRuntime::open_with_rendition_root(options, rendition_root)?;
+        let runtime = NodeResourceRuntime::open_with_rendition_root(options, rendition_root)
+            .context("opening authoritative resource custody before cleanup")?;
         #[cfg(target_os = "linux")]
         let runtime = {
             let mut runtime = runtime;
-            runtime.configure_finite_native_root(native_root);
+            runtime
+                .configure_finite_native_root(native_root, native_leaf_limits)
+                .context(
+                    "validating PLURX_NATIVE_CGROUP_LEAF_LIMITS against its delegated parent",
+                )?;
+            if let Err(error) =
+                runtime.configure_fixed_planning_engine_package(&crate::ffmpeg::ffmpeg_bin())
+            {
+                tracing::debug!(%error, "installed FFmpeg planning package authority unavailable");
+            }
             runtime
         };
-        Ok::<_, plurx_core::adaptive_resources::runtime::RuntimeOpenError>(runtime)
+        Ok::<_, anyhow::Error>(runtime)
     })
     .await
-    .context("resource custody startup owner failed")?
-    .context("opening authoritative resource custody before cleanup")?;
+    .context("resource custody startup owner failed")??;
     runtime
         .reconcile_startup_recovery()
         .await
@@ -94,6 +124,17 @@ fn require_no_unreconciled_custody(runtime: &NodeResourceRuntime) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_leaf_limit_override_requires_both_finite_dimensions() {
+        let limits = parse_native_leaf_limits("1048576,8").expect("finite tuple");
+        assert_eq!(limits.memory_bytes(), 1048576);
+        assert_eq!(limits.tasks(), 8);
+        for invalid in ["", "1048576", "0,8", "1048576,0", "max,8", "1048576,4,8"] {
+            assert!(parse_native_leaf_limits(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn any_existing_namespace_is_existing_not_a_first_installation_retry() {

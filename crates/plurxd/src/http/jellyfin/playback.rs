@@ -1604,6 +1604,7 @@ async fn serve_direct(
         Path(play.negotiation.file_id),
         Query(super::super::stream::DirectQuery {
             stream: Some(format!("jellyfin-direct:{}", play.negotiation.play_id)),
+            speaker_source: None,
         }),
         method,
         headers,

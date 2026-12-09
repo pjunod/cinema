@@ -70,23 +70,23 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
-/// The Plex session player key (v157); an older source has none, which the
+/// The Plex session player key (v162); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 157;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 162;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v158); an older source has none, which the
+/// The Plex session predecessor (v163); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 158;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 163;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v159); an older source has
+/// The Plex session's playing account uuid (v164); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 159;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 164;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -149,6 +149,13 @@ const _: () = assert!(
         super::background_jobs::ENCODED_OUTPUT_SCHEMA
     ),
     "background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA,
+        super::subtitle_translation_schema::PROVISIONAL_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
 );
 
 /// First SQLite schemas containing the continuous-quality tables: the
@@ -1432,19 +1439,32 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: personal access tokens and API-key end dates.
     super::access_tokens::SCHEMA,
-    // v153: linked Plex accounts (Plex source connector).
+    // v153: a job's required resources are searched per job, not rebuilt for
+    // every job on each correlated background-job write.
+    super::source_leases::JOB_RESOURCES_MIGRATION,
+    // v154: indexes for lookups that replicated applies make on every node.
+    super::apply_indexes::SCHEMA,
+    // v155: terminal analysis history is swept a window at a time behind a
+    // replicated cursor, not rescanned on every terminal transition.
+    super::analysis_history_sweep::SCHEMA,
+    // v156: F+ curve retention drives from the expired tables, by key.
+    super::dv_refit_jobs::MIGRATION_V2,
+    // v157: AI subtitles bind a node-local provisional source proof that a
+    // later complete content digest promotes.
+    super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
+    // v158: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v154: Plex imports beside their sharing_imports rows.
+    // v159: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v155: Plex playback sessions.
+    // v160: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v156: each Plex server's durable catalogue epoch.
+    // v161: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v157: the viewer's player on each Plex session row.
+    // v162: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v158: the predecessor a make-before-break Plex successor names.
+    // v163: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v159: the Plex account a session plays as, under a user's own link.
+    // v164: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -1993,10 +2013,27 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+                super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
                 ));
+            }
+            if version == 153 {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue; damage there is reported as what it is.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
             }
             tx.execute_batch(sql)
                 .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
@@ -2111,6 +2148,11 @@ impl SqliteStore {
                 "source lease AI authority schema is incomplete".into(),
             ));
         }
+        if !super::source_leases::job_resources_installed(&catalogue(conn)?)? {
+            return Err(StoreError::Migration(
+                "per-job required resources view is missing".into(),
+            ));
+        }
         super::ai_subtitle_compat::verify_sqlite(conn)?;
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
@@ -2118,6 +2160,8 @@ impl SqliteStore {
         super::resource_settings_schema::install_sqlite(conn)?;
         super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
         super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::trial_domain::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::dvr_capture_custody::install_sqlite(conn)?;
         super::encoded_output_publications::install_sqlite(conn)?;
         background_jobs::install_enhancement_admin_priority_schema(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
@@ -2126,6 +2170,8 @@ impl SqliteStore {
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
+        super::apply_indexes::verify_sqlite(conn)?;
+        super::analysis_history_sweep::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

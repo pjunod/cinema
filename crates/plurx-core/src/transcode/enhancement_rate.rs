@@ -162,6 +162,24 @@ pub fn enhancement_stream_rate(document: &serde_json::Value, absolute_stream: u3
         .filter(|v| *v > 0)
 }
 
+/// The HEVC level the selected source stream signals (ffprobe's `level`,
+/// the general_level_idc), when it names a level of the High-tier table.
+///
+/// A native FEL split copies this stream's base layer, so a session already
+/// playing it is bound to this level. Requests planned without such a session
+/// prefer the same level, so one title and client yield one rate envelope
+/// whether or not a native split is already committed.
+pub fn source_hevc_level_idc(document: &serde_json::Value, absolute_stream: u32) -> Option<u8> {
+    let stream = document.get("streams")?.as_array()?.iter().find(|stream| {
+        stream.get("index").and_then(serde_json::Value::as_u64) == Some(u64::from(absolute_stream))
+    })?;
+    if stream.get("codec_name").and_then(serde_json::Value::as_str) != Some("hevc") {
+        return None;
+    }
+    let idc = u8::try_from(stream.get("level")?.as_u64()?).ok()?;
+    EnhancementRateEnvelope::hevc_level_name(idc).map(|_| idc)
+}
+
 pub fn enhancement_source_budget(
     source: &crate::domain::MediaFile,
     held_video_bps: Option<u64>,
@@ -456,6 +474,26 @@ impl EnhancementRateEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_hevc_level_reads_only_the_selected_hevc_stream() {
+        let document = serde_json::json!({"streams": [
+            {"index": 0, "codec_name": "hevc", "level": 153},
+            {"index": 1, "codec_name": "truehd", "level": 156},
+            {"index": 2, "codec_name": "hevc", "level": 999},
+            {"index": 3, "codec_name": "hevc"}
+        ]});
+        assert_eq!(source_hevc_level_idc(&document, 0), Some(153));
+        assert_eq!(source_hevc_level_idc(&document, 1), None, "not video");
+        assert_eq!(
+            source_hevc_level_idc(&document, 2),
+            None,
+            "not a table level"
+        );
+        assert_eq!(source_hevc_level_idc(&document, 3), None, "unsignalled");
+        assert_eq!(source_hevc_level_idc(&document, 4), None, "absent stream");
+    }
+
     fn envelope(
         target: u32,
         profile81: bool,

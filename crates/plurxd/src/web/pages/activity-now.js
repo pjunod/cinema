@@ -198,14 +198,14 @@ function activityAttentionItems(d){
     for(const c of (o.causes||[]).slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
       acts:`<button onclick='activityShowCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Show them</button>${c.retryable?`<button${activityBusy(`cause:${c.group}:${c.code}`)} onclick='activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Retry all ${actNum(c.count)}</button>`:""}`});
     for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${j.refused_by?` on ${activityNodeName(j.refused_by)}`:""}`,s:j.reason||"It can’t start as things are.",
-      acts:`${j.library_id!=null?'<a class="ghost sm" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
+      acts:`${j.library_id!=null?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
     if(o.overdue_manual)items.push({key:"attn:manual",tone:"warn",t:`${actPlural(o.overdue_manual,"manual library job")} waiting more than 5 minutes`,s:"A request you made has not started. Check the node that should run it and its source readers.",acts:`<button onclick="activityShowWork('library','queued')">Show them</button>`});
   }
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
-  for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="ghost sm" href="#/recordings/attention">Review</a>`});}
+  for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
   if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:`They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running. ${holders.slice(0,3).map(h=>`${h.origin_job_kind?String(h.origin_job_kind).replace(/_/g," ")+" ":""}${h.work_id}${h.origin_node_id?` on ${activityNodeName(h.origin_node_id)}`:""}`).join("; ")}${holders.length>3?"; …":""}`,acts:`<button onclick="activityShowWork('all','running')">Show the work</button>`});}
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
-    if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:`attn:scan:${sc.node_id||""}:${sc.library_id}`,node:sc.node_id||undefined,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(sc.node_id)||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="ghost sm" href="#/settings/libraries">Review library locations</a>':""});
+    if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:`attn:scan:${sc.node_id||""}:${sc.library_id}`,node:sc.node_id||undefined,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(sc.node_id)||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""});
   return items.filter(i=>!ACTIVITY_UI.scope||!i.node||i.node===ACTIVITY_UI.scope);
 }
 function activityRunOnButtons(j){
@@ -224,6 +224,24 @@ function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,sta
 // so this is the earliest last_scan_at + interval over scheduled libraries.
 // Null when no library scans on a schedule or the list has not loaded yet.
 let ACTIVITY_LIBS_ASKED=false;
+// What idle background work does next, as the renderings word it: "Next
+// library check in 38 min · next look for new files to analyze in 12 min."
+// The look for new files is this node's own pass, so a cluster leaves it out.
+// Its time is the server's, counted from the server's clock (analysis.now_ms)
+// so a browser clock that is off does not move it. The pass is stamped only
+// when it examined a file, so a time already past promises nothing and is not
+// shown.
+function activityIdleNext(d){
+  const now=Date.now(),parts=[];
+  const lib=activityNextLibraryScanMs();
+  if(lib!=null)parts.push(lib<=now+60000?"a library check is due now":`next library check in ${actSpan(lib-now)}`);
+  const a=!activityClustered(d)&&d&&d.analysis,look=a&&a.discovery?a.discovery.next_ms:null;
+  const left=look!=null?look-(a.now_ms??now):null;
+  if(left!=null&&left>60000)parts.push(`next look for new files to analyze in ${actSpan(left)}`);
+  if(!parts.length)return "";
+  const text=parts.join(" · ");
+  return ` ${esc(text.charAt(0).toUpperCase()+text.slice(1))}.`;
+}
 function activityNextLibraryScanMs(){
   if(!LIBS_CACHE){if(!ACTIVITY_LIBS_ASKED){ACTIVITY_LIBS_ASKED=true;libsCached().then(()=>activityRepaint()).catch(()=>{});}return null;}
   let next=null;
@@ -260,7 +278,7 @@ function activityBackgroundHtml(d){
   if(t.syncing)lanes.push(`<div class="act-sub" data-key="sub:trakt">Trakt<span class="n">syncing</span><span class="sp"></span></div>${actRow({fixedKey:"trakt",icon:"work",t:"Syncing Trakt",d:`as ${t.linked?.trakt_username||"?"}`,mid:'<div class="d">Watched history and ratings</div>',state:actState("acc","Running")})}`);
   if(trakt)idle.push(trakt);
   const o2=ACTIVITY_DATA.overview,running=o2?o2.groups.reduce((n,g)=>n+g.running,0):0,queued=o2?o2.groups.reduce((n,g)=>n+g.queued,0):0;
-  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${(()=>{const at=activityNextLibraryScanMs();return at==null?"":at<=Date.now()+60000?" A library scan is due now.":` Next library scan in ${esc(actSpan(at-Date.now()))}.`})()}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
+  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${activityIdleNext(d)}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
   return actLane("lane:work","Background work",lanes.length?`${running} running · ${actNum(queued)} queued`:"idle",body,admin?`<a href="#/activity" onclick="activitySetTab('work');return false">Open the queue →</a>`:"");
 }
 function activityOfflineRow(ow,admin){

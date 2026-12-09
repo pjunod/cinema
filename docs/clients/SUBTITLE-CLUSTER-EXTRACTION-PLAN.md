@@ -391,8 +391,9 @@ A consumer asking for representation `r` of track `n` of file `f` on node
    claims the row itself as a foreground job** — bypassing
    `pretranscode_worker_idle()` for this one claim — and runs the worker
    inline in the flight, with a progress row. One producer either way.
-5. Queue disabled (`cluster_fragment_index_enabled()` false, a single-node
-   install, or the §3.7 switch off), enqueue refused, the row terminal
+5. Queue unavailable (a single-node install; the shared index cache is
+   always on and `cluster_fragment_index_enabled()` is removed), enqueue
+   refused, the row terminal
    (`attempt_limit`, `stored_probe_invalid`, `cancelled` inside its memo), or
    the source MPEG-TS → today's inline extraction on `N`, with its memo and
    its window (§2.1), byte-for-byte today.

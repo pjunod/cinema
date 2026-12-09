@@ -110,14 +110,14 @@ mod operations {
             self.cluster.membership.issue_learner_token(ttl).await
         }
         /// Issued, unused join tokens for the Settings access-token list.
-        pub(crate) async fn outstanding_join_tokens(
+        pub(crate) async fn list_issued_join_tokens(
             &self,
         ) -> Result<Vec<plurx_core::cluster::membership::OutstandingJoinToken>, MembershipError>
         {
             self.cluster.membership.outstanding_join_tokens().await
         }
         /// Withdraw one issued, unused join token by fingerprint.
-        pub(crate) async fn revoke_join_token(
+        pub(crate) async fn withdraw_issued_join_token(
             &self,
             fingerprint: &str,
         ) -> Result<bool, MembershipError> {

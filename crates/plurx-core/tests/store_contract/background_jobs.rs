@@ -6312,6 +6312,8 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                     token: job.token.expect("token"),
                     source: prep.supported_payload().expect("payload"),
                     source_sha256: "b".repeat(64),
+                    proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+                    content_sha256: None,
                     resolved_language: None,
                     local_identity: "held-current-boot".into(),
                     now_ms: 1300
@@ -6339,6 +6341,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             operation_epoch: 1,
             source,
             source_sha256: "b".repeat(64),
+            source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
             profile: profile.clone(),
             audio_index: 0,
             spoken_language: "de".into(),
@@ -7092,6 +7095,227 @@ async fn expired_lease_sweep_charges_participating_fragment_waiters() {
             assert_eq!(again.attempts, round, "{backend}");
             now += 1;
         }
+    })
+    .await;
+}
+
+/// One complete-output preparation per output. Playbacks of the same output
+/// carry different candidate catalogs (binding generation, presentation
+/// target revision); a later one joins the queued job instead of conflicting,
+/// and hands it its newer catalog while no worker has claimed it.
+#[tokio::test]
+async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "output-catalog").await;
+        let intent = EncodedOutputIntent {
+            target_node_id: "node-a".into(),
+            target_height: 360,
+            requested_height: Some(360),
+            copy_for_burn: None,
+            audio_index: None,
+            audio_offset_ms: 0,
+            audio_claim: plurx_core::playback::audio::AudioClaim {
+                muxed_copy: None,
+                hls_truehd_sample_entry: None,
+                decoders: vec!["aac".into()],
+                sinks: vec![],
+            },
+            audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                source_index: None,
+                action: plurx_core::playback::audio::AudioAction::None,
+                downmix: None,
+                reason: "no_audio".into(),
+            },
+            subtitle_burn: None,
+            subtitle_digest: None,
+            hdr10_requested: false,
+            grade: plurx_core::transcode::OutputGrade::Sdr,
+            normalized_geometry: false,
+            profile: None,
+            width: 640,
+            height: 360,
+            plan_digest: "a".repeat(64),
+            executable_digest: "b".repeat(64),
+            engine_digest: "c".repeat(64),
+            candidate_id: None,
+            candidate_digest: None,
+        };
+        let payload = |generation: i64, scratch_bytes: i64| JobPayload::EncodedOutputPrepare {
+            encoded_output_version: 1,
+            file_id,
+            source_generation: "source:1".into(),
+            source_size: 10_000,
+            source_mtime: 1,
+            source_object_version: "object:1".into(),
+            policy_generation: "policy:1".into(),
+            intent: intent.clone(),
+            candidate_catalog: Some(serde_json::json!({ "binding": { "generation": generation } })),
+            scratch_bytes,
+            reason: "recent_demand".into(),
+        };
+        let key = "output-catalog-key".to_owned();
+        let enqueue = |id: &str, playback: &str, payload: JobPayload| EnqueueJob {
+            id: id.to_owned(),
+            payload,
+            dedupe_key: key.clone(),
+            priority: 1,
+            not_before_ms: 1000,
+            now_ms: 1000,
+            request: JobRequest {
+                scope: "encoded_output_prepare".into(),
+                request_id: format!("{key}:{playback}"),
+                request_digest: "d".repeat(64),
+                consumer_kind: "encoded_output".into(),
+                consumer_ref: file_id.to_string(),
+                target_node_id: Some("node-a".into()),
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        let first = uuid::Uuid::new_v4().to_string();
+        assert!(
+            matches!(
+                store.enqueue_job(enqueue(&first, "a", payload(74, 1000))).await.expect("first"),
+                EnqueueOutcome::Accepted { ref job_id, .. } if *job_id == first
+            ),
+            "{backend}"
+        );
+        let second = uuid::Uuid::new_v4().to_string();
+        match store
+            .enqueue_job(enqueue(&second, "b", payload(76, 1000)))
+            .await
+            .expect("second")
+        {
+            EnqueueOutcome::Accepted { job_id, .. } => {
+                assert_eq!(
+                    job_id, first,
+                    "{backend}: the later playback joins the queued job"
+                );
+            }
+            other => panic!("{backend}: a catalog-only difference must join, got {other:?}"),
+        }
+        assert!(
+            store
+                .background_job(&second)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{backend}"
+        );
+        assert!(
+            matches!(
+                store
+                    .enqueue_job(enqueue(
+                        &uuid::Uuid::new_v4().to_string(),
+                        "c",
+                        payload(76, 2000)
+                    ))
+                    .await
+                    .expect("other output"),
+                EnqueueOutcome::Conflict
+            ),
+            "{backend}: a different output under the same key still conflicts"
+        );
+
+        let before = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        let refresh = |payload: JobPayload, now_ms: i64| RefreshOutputJobCatalog {
+            job_id: first.clone(),
+            dedupe_key: key.clone(),
+            payload,
+            now_ms,
+        };
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 2000), 1001))
+                .await
+                .expect("refresh"),
+            "{backend}: a different output is never swapped in"
+        );
+        assert!(
+            store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1001))
+                .await
+                .expect("refresh"),
+            "{backend}"
+        );
+        let refreshed = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        assert_eq!(refreshed.revision, before.revision + 1, "{backend}");
+        assert_eq!(refreshed.state, JobState::Queued, "{backend}");
+        match &refreshed.supported_payload().expect("payload") {
+            JobPayload::EncodedOutputPrepare {
+                candidate_catalog, ..
+            } => assert_eq!(
+                candidate_catalog,
+                &Some(serde_json::json!({ "binding": { "generation": 76 } })),
+                "{backend}"
+            ),
+            other => panic!("{backend}: {other:?}"),
+        }
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1002))
+                .await
+                .expect("same"),
+            "{backend}: an unchanged catalog writes nothing"
+        );
+
+        let stale = store
+            .claim_job(ClaimJob {
+                job_id: first.clone(),
+                expected_revision: before.revision,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::EncodedOutputPrepare,
+                payload_version: 1,
+                now_ms: 1003,
+                dispatched_at_ms: 1003,
+            })
+            .await
+            .expect("stale claim");
+        assert!(
+            !matches!(stale, ClaimOutcome::Claimed { .. }),
+            "{backend}: a claim read against the old payload must lose"
+        );
+        let claimed = match store
+            .claim_job(ClaimJob {
+                job_id: first.clone(),
+                expected_revision: refreshed.revision,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::EncodedOutputPrepare,
+                payload_version: 1,
+                now_ms: 1004,
+                dispatched_at_ms: 1004,
+            })
+            .await
+            .expect("claim")
+        {
+            ClaimOutcome::Claimed { job } => job,
+            other => panic!("{backend}: claim {other:?}"),
+        };
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(80, 1000), 1005))
+                .await
+                .expect("running"),
+            "{backend}: a claimed job keeps the catalog it restores from"
+        );
+        let running = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        assert_eq!(running.revision, claimed.revision, "{backend}");
     })
     .await;
 }

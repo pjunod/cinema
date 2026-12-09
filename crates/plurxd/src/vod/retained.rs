@@ -337,6 +337,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         .await
         .expect("source fence");
     let audio = plurx_core::playback::audio::AudioDelivery {
+        source_index: None,
         action: plurx_core::playback::audio::AudioAction::None,
         downmix: None,
         reason: "synthetic producer has no audio".to_owned(),
@@ -548,6 +549,110 @@ pub(crate) fn manual_source_metadata(file: &MediaFile) -> Option<[u8; 32]> {
     ))
     .ok()?;
     (bytes.len() <= 64 * 1024).then(|| Sha256::digest(bytes).into())
+}
+
+/// Fixed part of a copy preparation's footprint beside its media: the init
+/// segment, playlist and identity metadata the allowance charges, and the
+/// retained manifest ([`super::retained_manifest::MAX_MANIFEST`]) publication
+/// moves out of the same reservation.
+const COPY_FOOTPRINT_SLACK: u64 = 64 * 1024 * 1024;
+
+/// The most a copy preparation of a `source_size`-byte source writes, and so
+/// the reservation it holds against the retained-output budget while it runs.
+///
+/// A copy keeps the source's video bitstream, and publication hard-links the
+/// prepared segments into the retained artifact rather than copying them
+/// (`retained_hard_link`), so the peak is one copy of the output, never two.
+/// The output is the source's bitstream re-wrapped in fragmented MP4 (a
+/// sixty-fourth of the source covers its per-sample fragment headers over
+/// the source container's own), plus `added_audio_bytes` for a soundtrack
+/// the copy encodes rather than carries ([`copy_added_audio_bytes`]), plus
+/// [`COPY_FOOTPRINT_SLACK`]. Writes past it fail the preparation, and
+/// assembly refuses wire bytes above it, so it must not under-count.
+pub(crate) fn copy_preparation_footprint(source_size: i64, added_audio_bytes: u64) -> Option<u64> {
+    let source = u64::try_from(source_size).ok()?;
+    source
+        .checked_add(source / 64)?
+        .checked_add(added_audio_bytes)?
+        .checked_add(COPY_FOOTPRINT_SLACK)
+}
+
+/// Audio bytes a copy writes beyond the source's own: a soundtrack it encodes
+/// at `bitrate_kbps` for the title's duration. A copied or absent soundtrack
+/// adds nothing (its bytes are part of the source). `None` when an encoded
+/// soundtrack's duration is unknown, so its size cannot be bounded.
+pub(crate) fn copy_added_audio_bytes(
+    audio: &plurx_core::playback::audio::AudioDelivery,
+    duration_ms: Option<i64>,
+) -> Option<u64> {
+    match &audio.action {
+        plurx_core::playback::audio::AudioAction::Encode { bitrate_kbps, .. } => {
+            let duration_ms = u64::try_from(duration_ms?).ok().filter(|ms| *ms > 0)?;
+            // kbit/s × ms = bits; ÷ 8 for bytes.
+            u64::from(*bitrate_kbps)
+                .checked_mul(duration_ms)
+                .map(|bits| bits.div_ceil(8))
+        }
+        _ => Some(0),
+    }
+}
+
+/// Whether a copy preparation reserving `footprint` bytes can ever be
+/// admitted into a retained-output budget of `budget` bytes. Enqueue refuses
+/// a copy this rejects, and the output drain cancels a queued one: no claim
+/// pass and no reservation can ever admit more than the whole budget.
+pub(crate) fn copy_fits_output_budget(footprint: Option<u64>, budget: u64) -> bool {
+    footprint.is_some_and(|bytes| bytes <= budget)
+}
+
+/// The cap a VOD start queues for a copy of a `source_size`-byte source
+/// delivering `audio`: its [`copy_preparation_footprint`]. `None` when an
+/// encoded soundtrack's duration is unknown, so it cannot be bounded.
+pub(crate) fn copy_output_cap(
+    source_size: i64,
+    duration_ms: Option<i64>,
+    audio: &plurx_core::playback::audio::AudioDelivery,
+) -> Option<u64> {
+    copy_added_audio_bytes(audio, duration_ms)
+        .and_then(|added| copy_preparation_footprint(source_size, added))
+}
+
+/// What the output drain does with a queued copy row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueuedCopyCap {
+    /// Its cap is the one a VOD start queues now, and the budget holds it.
+    Keep,
+    /// No reservation can ever admit it: its footprint, or what it asks
+    /// for, is larger than the whole budget (or cannot be bounded).
+    Unpublishable,
+    /// It asks for more than its footprint: queued under the former
+    /// twice-the-source cap, which clamped a source over half the budget to
+    /// the whole budget. The next playback queues the same output with its
+    /// footprint (the cap is part of the dedupe key), so this row only
+    /// waits beside it and holds an active-row slot.
+    Superseded,
+}
+
+/// Judge a queued copy row asking for `scratch_bytes` against `current`, the
+/// cap a VOD start would queue for it now ([`copy_output_cap`]). `exact` is
+/// false when `current` is only the floor (its encoded soundtrack's duration
+/// could not be read); a floor proves a row unpublishable, never superseded.
+pub(crate) fn queued_copy_cap(
+    scratch_bytes: i64,
+    current: Option<u64>,
+    exact: bool,
+    budget: u64,
+) -> QueuedCopyCap {
+    let Ok(asked) = u64::try_from(scratch_bytes) else {
+        return QueuedCopyCap::Unpublishable;
+    };
+    if asked > budget || !copy_fits_output_budget(current, budget) {
+        return QueuedCopyCap::Unpublishable;
+    }
+    if exact && current.is_some_and(|current| asked > current) {
+        return QueuedCopyCap::Superseded;
+    }
+    QueuedCopyCap::Keep
 }
 
 /// Closed manual intent binding; source metadata alone cannot identify a
@@ -1017,6 +1122,12 @@ impl RetainedArtifactRegistry {
             state.cold_capacity,
             state.artifact_count(),
         )
+    }
+
+    /// Charge `bytes` of retained output as a published artifact would.
+    #[cfg(test)]
+    pub(super) fn test_hold_retained_bytes(&self, bytes: u64) {
+        self.state.lock().expect("retained registry lock").bytes += bytes;
     }
 
     #[cfg(test)]
@@ -2742,6 +2853,10 @@ mod tests {
         );
         if encoded_candidate {
             file.audio_streams = vec![plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "aac".into(),
                 channels: Some(2),
@@ -2820,7 +2935,8 @@ mod tests {
         }
         let mut resolved_request = request.clone();
         if encoded_candidate {
-            let audio = plurx_core::playback::audio::resolve_audio(
+            let audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 file.audio_streams.first(),
                 &request.audio_claim.as_ref().expect("typed claim").profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -2994,6 +3110,7 @@ mod tests {
         );
         altered = request.clone();
         altered.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "wrong retained snapshot".into(),
@@ -3014,6 +3131,7 @@ mod tests {
         );
         let mut invalid = request.clone();
         invalid.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 0,
@@ -4120,6 +4238,7 @@ mod tests {
         let digest = [42; 32];
         let candidate_id = CandidateId::for_recipe_digest(digest);
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "actual fixture producer has no audio".to_owned(),

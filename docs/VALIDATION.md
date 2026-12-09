@@ -793,8 +793,10 @@ Never regenerate the golden merely to make a failure disappear. Rewriting the
 expected answer without reviewing the diff turns the check into an automatic
 approval of whatever the application did.
 
-The repository contains the activated `tests/ui-structure.golden`: 54 captures
-across every registered layout, route, and desktop/mobile viewport. A check
+The repository contains the activated `tests/ui-structure.golden`: 130
+captures — five registered layouts, thirteen routes, desktop and mobile
+viewports. Registering a layout adds its captures and its registry line, so a
+new layout is an intentional change that needs `make ui-golden`. A check
 rebuilds `plurxd` first so it cannot accidentally serve an old embedded web
 app, then runs a real browser sweep. It needs Python Playwright with Chromium,
 `ffmpeg`, and a buildable `plurxd`; expect it to take minutes rather than

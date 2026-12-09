@@ -1013,15 +1013,11 @@ fn a_moved_generation_reuses_no_stored_aggregate() {
     assert_eq!(reusable_aggregate(&unscanned, 7), None);
 }
 
-/// Discovery waits for the local index pass on a fresh title, decides reuse
-/// from the generation its own bind returned, and only then rebinds the
-/// demand it carries to the job.
+/// Discovery decides reuse from the generation its own bind returned, and
+/// only then rebinds the demand it carries to the job.
 #[test]
-fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
+fn title_discovery_reuses_by_generation() {
     let source = include_str!("title_work.rs");
-    let wait = source
-        .find("state.jobs.title_scan_awaits_index_pass(file.id)")
-        .expect("discovery waits for the index pass");
     let bind = source
         .find(".bind_dv_title_demand(demand.probe_revision, &scanner, generation, now_ms())")
         .expect("bind");
@@ -1031,48 +1027,11 @@ fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
     let moved = source
         .find("demand.probe_revision = revision;")
         .expect("rebind");
-    assert!(wait < bind && bind < reuse && reuse < moved);
+    assert!(bind < reuse && reuse < moved);
     // A reusable generation aggregate replaces the title scan in every mode.
     assert!(source.contains(
         "match reused {\n            Some(stats) => Ok(stats),\n            None => scan.await,"
     ));
-}
-
-// AppState owns the DVR capture driver it spawns, so it is built inside
-// a runtime, as the daemon builds it.
-#[tokio::test]
-async fn a_fresh_title_waits_only_for_a_local_index_pass() {
-    let dir = crate::test_tempdir().expect("scratch");
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let state = AppState::new(
-        "test".into(),
-        Arc::clone(&store),
-        crate::state::Dirs {
-            artwork: dir.path().join("artwork"),
-            transcode: dir.path().join("transcode"),
-            cache: dir.path().join("cache"),
-            subs: dir.path().join("subs"),
-            runtime_cache: dir.path().join("runtime"),
-            renditions: dir.path().join("renditions"),
-        },
-        "title-node".into(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::logbuf::LogBuffer::new(16)),
-    );
-    state.jobs.note_fresh_index_files(vec![5]);
-    // The cluster queue never drains the fresh list: nothing waits on it.
-    assert!(!state.jobs.title_scan_awaits_index_pass(5));
-    state.jobs.set_local_index_pass(true);
-    assert!(state.jobs.title_scan_awaits_index_pass(5));
-    assert!(!state.jobs.title_scan_awaits_index_pass(6));
-    // Never forever: a pass that has not reached the file reads it no later.
-    if let Some(long_ago) = std::time::Instant::now()
-        .checked_sub(crate::state::TITLE_SCAN_INDEX_WAIT + std::time::Duration::from_secs(1))
-    {
-        state.jobs.note_fresh_index_files_at(vec![7], long_ago);
-        assert!(!state.jobs.title_scan_awaits_index_pass(7));
-    }
 }
 
 #[tokio::test]
@@ -1521,6 +1480,16 @@ async fn live_title_admission_uses_spare_capacity_and_yields_to_waiting_viewers(
         manager.fragment_worker_idle(&qualification),
         "playing is compatible with bounded work"
     );
+    let starting = admissions.queue_for_slot();
+    let second_viewer = admissions
+        .try_admit_software(4, 1, Priority::Live)
+        .expect("a second viewer that fits starts beside the qualification");
+    assert!(
+        manager.fragment_worker_idle(&qualification),
+        "a live start that got capacity leaves the qualification running"
+    );
+    drop(starting);
+    drop(second_viewer);
     let waiting = admissions.wait_for_slot();
     assert!(
         !manager.fragment_worker_idle(&qualification),
@@ -1543,7 +1512,7 @@ async fn live_title_admission_uses_spare_capacity_and_yields_to_waiting_viewers(
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // A real producer fixture proves physical teardown ownership.
-async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_waiter() {
+async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder_waiter() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = crate::test_tempdir().expect("scratch");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
@@ -1577,21 +1546,42 @@ async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_
         let manager = Arc::clone(&manager);
         let reaped = Arc::clone(&reaped);
         async move {
-            let result =
-                crate::state::local_index_until_foreground(&manager, &admission, async move {
-                    let cancel = plurx_core::process::bounded::cancellation()
-                        .expect("inherited cancellation");
-                    let _ = started_tx.send(());
-                    cancel.cancelled().await;
-                    child.start_kill().expect("signal producer stop");
-                    let _ = stopping_tx.send(());
-                    // A kill request is not a reap acknowledgment. Keep ownership
-                    // while the physical producer/companion cleanup is pending.
-                    let _ = ack_rx.await;
-                    child.wait().await.expect("physically reap producer");
-                    reaped.store(true, Ordering::Release);
-                })
-                .await;
+            let original =
+                crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
+                    .expect("disposable registration");
+            let cancel = original.cancellation();
+            let build = original.run(async move {
+                let cancel =
+                    plurx_core::process::bounded::cancellation().expect("inherited cancellation");
+                let _ = started_tx.send(());
+                cancel.cancelled().await;
+                child.start_kill().expect("signal producer stop");
+                let _ = stopping_tx.send(());
+                // A kill request is not a reap acknowledgment. Keep ownership
+                // while the physical producer/companion cleanup is pending.
+                let _ = ack_rx.await;
+                child.wait().await.expect("physically reap producer");
+                reaped.store(true, Ordering::Release);
+            });
+            let build = plurx_core::process::bounded::cancellable(cancel.clone(), build);
+            tokio::pin!(build);
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = build.await;
+                    None
+                },
+                () = async {
+                    while !manager.fragment_must_yield(&admission) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => {
+                    cancel.cancel();
+                    let _ = build.await;
+                    None
+                },
+                result = &mut build => Some(result),
+            };
             drop(admission);
             result
         }

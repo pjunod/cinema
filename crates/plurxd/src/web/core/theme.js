@@ -120,6 +120,20 @@ const THEMES={
   copper:{name:"Copper", darkOnly:true,
     dark:{"--bg":"#000000","--panel":"#181818","--panel2":"#242424","--line":"rgba(255,255,255,.06)","--text":"#e8e6e1","--muted":"#9a9aa0","--accent":"#cf7643","--accent2":"#70402b","--good":"#5fb582","--bad":"#ff7a66","--warn":"#d9a05b","--radius":"10px","--btn-ink":"#160b06","--prose":"#c8c6c1","--font":FONT_INTER,"--font-mono":FONT_MONO,
       "--accent-dim":"rgba(207,118,67,.12)","--glow":"rgba(207,118,67,.28)","--glass":"rgba(24,24,24,.88)","--glass-strong":"rgba(0,0,0,.94)","--hairline":"rgba(255,255,255,.06)","--shadow":"0 4px 14px rgba(0,0,0,.8)"}},
+  // Marquee — the suite trial palette, Cinema's amber accent
+  // (docs/clients/MARQUEE-DESIGN-CONTRACT.md §2). Contract role → variable:
+  // bg → --bg · surface → --panel · raised → --panel2 · border → --line ·
+  // text → --text · text-2 → --muted, and --prose (no prose role; nearest is
+  // text-2) · text-3 → --text-3 · accent-text → --accent and --accent2 (this
+  // app paints --accent as text and outlines far more often than as a fill) ·
+  // accent / on-accent → --action-bg / --action-ink (the filled primary action)
+  // · ok → --good · warn → --warn · danger → --bad · info → --info.
+  // --btn-ink is the ink for the older layouts' --accent fills; in light that
+  // fill is the dark accent-text, so its ink is white rather than on-accent.
+  // tests/web/marquee-contrast.test.js measures every pair.
+  marquee:{name:"Marquee",
+    dark:{"--bg":"#0e0f13","--panel":"#16181d","--panel2":"#1f2128","--line":"#2d3039","--text":"#eeeff2","--muted":"#b0b3bc","--prose":"#b0b3bc","--text-3":"#8a8e99","--accent":"#e8b04a","--accent2":"#e8b04a","--action-bg":"#e8b04a","--action-ink":"#16181d","--btn-ink":"#16181d","--good":"#4cc38a","--warn":"#f0b429","--bad":"#f2766b","--info":"#6ca8f0","--radius":"12px","--font":FONT_UI,"--font-mono":FONT_SYS_MONO},
+    light:{"--bg":"#f7f8fa","--panel":"#ffffff","--panel2":"#eceef2","--line":"#dcdfe5","--text":"#1b1d23","--muted":"#555a66","--prose":"#555a66","--text-3":"#656a79","--accent":"#7a4f00","--accent2":"#7a4f00","--action-bg":"#e0a12e","--action-ink":"#16181d","--btn-ink":"#ffffff","--good":"#18794e","--warn":"#8a5a00","--bad":"#c5312a","--info":"#1d5fbf","--radius":"12px","--font":FONT_UI,"--font-mono":FONT_SYS_MONO}},
 };
 // Favicons: the noirr theme wears the kit icon (icon-a — n + cursor, midnight
 // in both showtimes); everything else gets a neutral play mark.
@@ -167,7 +181,12 @@ function applyTheme(){
   // to a different theme in light mode — swaps the whole personality of the UI
   // on a control that claims to change brightness.
   const mode=theme.darkOnly?"dark":resolveMode(app||"auto");
-  const palette=theme[mode]||theme.dark,action=themeActionRole(theme[mode]||theme.dark);
+  const palette=theme[mode]||theme.dark;
+  // A palette may name its filled action explicitly (Marquee's amber fill is
+  // not its text accent); only a pair that passes is honoured. No palette
+  // before Marquee names one, so every other theme resolves exactly as before.
+  const action=palette["--action-bg"]&&palette["--action-ink"]&&themeContrast(palette["--action-ink"],palette["--action-bg"])>=4.5
+    ?{background:palette["--action-bg"],ink:palette["--action-ink"]}:themeActionRole(palette);
   // Geometry never selects a palette. Resolve every shared semantic role on
   // every paint, so leaving Meridian cannot leak its selection/button colors.
   const vars=Object.assign({},palette,{
@@ -212,6 +231,7 @@ const LAYOUTS={
   catalog:{name:"Catalog", surfaces:["desktop","mobile","tv"]},
   theater:{name:"Theater", surfaces:["desktop","mobile","tv"]},
   meridian:{name:"Meridian", surfaces:["desktop","mobile","tv"]},
+  marquee:{name:"Marquee", surfaces:["desktop","mobile","tv"]},
 };
 // Which kind of surface this browser is, from viewport and input capability —
 // never a user-agent string. UA sniffing is wrong the moment someone resizes a
@@ -247,7 +267,16 @@ function layoutId(){
 }
 // Layouts scope their structural CSS under [data-layout=…] — the same shape the
 // themes use for [data-theme=…]. Setting it before first paint is the point.
-function applyLayout(){ document.documentElement.dataset.layout=layoutId(); }
+// A layout that holds anything outside its own chrome (Marquee's player
+// observers and root classes) releases it in an optional leave() hook, called
+// once when the layout in force changes away from it. Layouts without the hook
+// are untouched, and the first, pre-paint call has no previous layout.
+function applyLayout(){
+  const root=document.documentElement,previous=root.dataset.layout,next=layoutId();
+  root.dataset.layout=next;
+  const left=previous&&previous!==next?LAYOUTS[previous]:null;
+  if(left&&typeof left.leave==="function") left.leave();
+}
 applyLayout();
 try{ document.title=`Noirr ${APP_NAME[0].toUpperCase()}${APP_NAME.slice(1)}`; }catch(e){}
 if(window.matchMedia){ try{ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{ if((localStorage.getItem("plurx_appearance")||"auto")==="auto") applyTheme(); }); }catch(e){} }

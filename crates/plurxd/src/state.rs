@@ -2024,13 +2024,6 @@ impl IntegrationMetrics {
     }
 }
 
-/// How long a fresh title's Dolby Vision scan waits for the node-local index
-/// pass, which reads fresh files ahead of its backlog and scans the title in
-/// the same read. Past it, the title job reads the file itself.
-#[cfg(target_os = "linux")]
-pub(crate) const TITLE_SCAN_INDEX_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(60 * 60);
-
 pub struct JobManager {
     pub(crate) copy_analysis: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
     store: Arc<dyn Store>,
@@ -2163,18 +2156,16 @@ pub struct JobManager {
     subtitle_source_sweep_cursor: Mutex<Option<String>>,
     /// The subtitle sidecar sweep's cursor: the last file id examined.
     subtitle_sidecar_sweep_cursor: Mutex<Option<i64>>,
-    /// Files the last scans added or changed, oldest first, which the
-    /// node-local fragment-index pass examines before its round-robin
-    /// backlog. Without it a changed title waited for the cursor to wrap the
-    /// whole library — about 56 hours behind 900 files (lab N4, 2026-10-11).
+    /// Where the oversized-copy drain's bounded scan resumes: the last queued
+    /// copy row id it examined, or `None` once a scan has reached the end.
+    /// Without it, more fitting rows than one tick examines would hide every
+    /// oversized row behind them forever.
+    oversized_copy_drain_cursor: Mutex<Option<String>>,
+    /// Files this node's scans added or changed, oldest first, which its
+    /// fragment-index discovery examines before the round-robin backlog.
+    /// Without it a changed title waited for the cursor to wrap the whole
+    /// library — about 56 hours behind 900 files (lab N4, 2026-10-11).
     fresh_index_files: std::sync::Mutex<std::collections::VecDeque<i64>>,
-    /// The node-local index pass, not the cluster queue, ran last. Only then
-    /// does `fresh_index_files` drain, so only then may a Dolby Vision title
-    /// scan wait for the pass that would read its title anyway.
-    local_index_pass: std::sync::atomic::AtomicBool,
-    /// When each fresh file was noted: a title scan waits for the pass only
-    /// for [`TITLE_SCAN_INDEX_WAIT`] after that.
-    fresh_noted_at: std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
     /// Process-local discovery count shown in the Developer backfill item.
     subtitle_backfill_enqueued_process: AtomicU64,
     /// A genre-backfill pass is running. Same reasoning as `producing`: the
@@ -2789,17 +2780,6 @@ const INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC: u64 = 24 * 1024 * 1024;
 /// queued passes yield to viewers, so a long one costs playback nothing.
 const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = 6 * 60 * 60;
 
-/// The progress-row key of a local (non-queue) index pass: the file and the
-/// pipeline's argv fingerprint, so a file's identities get a row each, and a
-/// prefix no queue cache key (a hex digest) can take.
-fn local_index_job_id(file_id: i64, identity: &plurx_core::segplan::SourceIdentity) -> String {
-    let fingerprint = identity
-        .argv_fingerprint
-        .get(..12)
-        .unwrap_or(&identity.argv_fingerprint);
-    format!("local-index:{file_id}:{fingerprint}")
-}
-
 /// The wall-clock budget for one whole-file index read.
 ///
 /// Three bounds, the largest wins: the film's length read at eight times real
@@ -2930,121 +2910,29 @@ impl Drop for OriginalSourceReadClose {
     }
 }
 
-/// Siblings still retry separately to get their own verdict. They share the
-/// elapsed time and coverage from the read that just timed out.
-fn index_file_budget_after_shared_pass(
-    duration_ms: Option<i64>,
-    size_bytes: i64,
-    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
-    shared_outcome: &crate::fragindex::IndexOutcome,
-) -> Duration {
-    let measured = match shared_outcome {
-        crate::fragindex::IndexOutcome::Failed(failure)
-            if failure.code
-                == plurx_core::content_analysis::IndexFailureCode::IndexBudgetExceeded =>
-        {
-            measured_index_budget_secs(duration_ms, &failure.diagnostic).unwrap_or(0)
-        }
-        _ => 0,
-    };
-    index_file_budget(duration_ms, size_bytes, previous).max(Duration::from_secs(measured))
-}
-
-/// A local whole-file read owes viewers the same preemption as a queued
-/// cluster pass. Cancellation must join the child and companion and remove
-/// the partial subtitle stage before the admission can be released. Callers
-/// return without recording a refusal or advancing the cursor, so the
-/// interrupted file remains due.
-///
-/// The read runs under `admission`, its turn on the heavy-background lane,
-/// so the pool is never idle while it runs: what preempts it is foreground
-/// demand beyond that admission's own claim, not the claim itself.
-///
-/// A pending playback qualification also marks maintenance pressure so this
-/// read yields even when native copy playback has no encoder permit. Bare
-/// copy or VOD playback that requests no qualification remains invisible, and
-/// a preempted read starts over from the beginning next time.
-pub(crate) async fn local_index_until_foreground<T>(
-    transcode: &TranscodeManager,
-    admission: &Arc<crate::transcode::FragmentAdmission>,
-    build: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    let original = OriginalDisposableSourceRead::register(Arc::clone(admission))?;
-    let cancel = original.cancellation();
-    let build = original.run(build);
-    #[cfg(target_os = "linux")]
-    let build = plurx_core::process::bounded::pausable(
-        plurx_core::process::bounded::SourcePauseController::new(Duration::ZERO),
-        build,
-    );
-    // Local builders inherit this token through every probe/child stage. Keep
-    // polling the owner after cancellation: dropping it skips its explicit
-    // child wait, source bridge closure and joined DV companion cleanup.
-    let build = plurx_core::process::bounded::cancellable(cancel.clone(), build);
-    tokio::pin!(build);
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            let _ = build.await;
-            None
-        },
-        () = async {
-            while !transcode.fragment_must_yield(admission) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        } => {
-            cancel.cancel();
-            let _ = build.await;
-            None
-        },
-        result = &mut build => Some(result),
-    }
-}
-
-async fn admit_local_fragment_work(
-    transcode: &TranscodeManager,
-    took_queued_turn: &mut bool,
-) -> Option<crate::transcode::FragmentAdmission> {
-    if *took_queued_turn {
-        transcode.admit_fragment().await
-    } else {
-        *took_queued_turn = true;
-        transcode.admit_fragment_queued().await
-    }
-}
-
-/// Stable, wrapping order for one bounded pass. The cursor is the last file a
-/// prior pass examined, successful or not; starting after it prevents a few
-/// permanently slow/unsupported rows from starving every later title.
-/// The local pass's examination order: files a refused start demanded (newest
-/// first), then files the scans added or changed (oldest first), then the
-/// round-robin backlog from the cursor. Only files still in a library are
-/// returned, each once; the flag marks the backlog entries, the only ones
-/// that advance the cursor.
-fn prioritised_index_paths(
-    paths: Vec<(i64, PathBuf)>,
-    cursor: Option<i64>,
-    demanded: &[i64],
-    fresh: &[i64],
-) -> Vec<(i64, PathBuf, bool)> {
-    let wanted: HashSet<i64> = demanded.iter().chain(fresh).copied().collect();
+/// The discovery order: files this node's scans added or changed, oldest
+/// first, then `ordered` (the round-robin backlog from the cursor). Only
+/// files still in a library are returned, each once; the flag marks the
+/// backlog entries, the only ones that advance the cursor.
+fn fresh_first(ordered: Vec<(i64, PathBuf)>, fresh: &[i64]) -> Vec<(i64, PathBuf, bool)> {
+    let wanted: HashSet<i64> = fresh.iter().copied().collect();
     let mut found = HashMap::new();
     let mut backlog = Vec::new();
-    for (file_id, path) in ordered_index_paths(paths, cursor) {
+    for (file_id, path) in ordered {
         if wanted.contains(&file_id) {
             found.insert(file_id, path);
         } else {
             backlog.push((file_id, path, true));
         }
     }
-    let mut ordered = Vec::with_capacity(found.len() + backlog.len());
-    for file_id in demanded.iter().chain(fresh) {
+    let mut paths = Vec::with_capacity(found.len() + backlog.len());
+    for file_id in fresh {
         if let Some(path) = found.remove(file_id) {
-            ordered.push((*file_id, path, false));
+            paths.push((*file_id, path, false));
         }
     }
-    ordered.extend(backlog);
-    ordered
+    paths.extend(backlog);
+    paths
 }
 
 fn ordered_index_paths(mut paths: Vec<(i64, PathBuf)>, cursor: Option<i64>) -> Vec<(i64, PathBuf)> {
@@ -3078,17 +2966,6 @@ fn setting_enabled(value: Option<String>) -> bool {
     plurx_core::store::stored_switch(value.as_deref(), false)
 }
 
-/// [`JobManager::cluster_fragment_index_enabled`] from the applied settings
-/// view, for the fragments lane's look between passes (A4). The pass it opens
-/// re-reads the switch from the Store before it builds or publishes.
-async fn lane_cluster_fragment_index_enabled(applied: &plurx_core::store::AppliedView) -> bool {
-    applied
-        .setting(keys::VOD_INDEX_CLUSTER_CACHE)
-        .await
-        .ok()
-        .is_some_and(setting_enabled)
-}
-
 /// The settings [`AnalysisRetryPolicy::from_settings`] reads.
 const ANALYSIS_RETRY_KEYS: [&str; 4] = [
     keys::ANALYSIS_LEASE_SECS,
@@ -3113,20 +2990,14 @@ async fn lane_analysis_retry_policy(
 }
 
 /// [`JobManager::subtitle_source_queue_enabled`] from the applied settings
-/// view, for the subtitle lane's look between passes (A4). Both switches in
-/// one read; an unreadable view closes the lane for the tick, as an
-/// unreadable Store did.
+/// view, for the subtitle lane's look between passes (A4). An unreadable
+/// view closes the lane for the tick, as an unreadable Store did.
 async fn lane_subtitle_source_queue_enabled(applied: &plurx_core::store::AppliedView) -> bool {
-    match applied
-        .setting_pair(
-            keys::VOD_INDEX_CLUSTER_CACHE,
-            keys::SUBTITLE_CLUSTER_SOURCES,
-        )
+    applied
+        .setting(keys::SUBTITLE_CLUSTER_SOURCES)
         .await
-    {
-        Ok((index, sources)) => setting_enabled(index) && setting_enabled(sources),
-        Err(_) => false,
-    }
+        .ok()
+        .is_some_and(setting_enabled)
 }
 
 /// The preparation lanes the settings open (the speculative discovery
@@ -4601,9 +4472,8 @@ impl JobManager {
             fragment_index_sweep_cursor: Mutex::new(None),
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
+            oversized_copy_drain_cursor: Mutex::new(None),
             fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            local_index_pass: std::sync::atomic::AtomicBool::new(false),
-            fresh_noted_at: std::sync::Mutex::new(std::collections::HashMap::new()),
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
@@ -6197,20 +6067,29 @@ impl JobManager {
         Ok((request, joined))
     }
 
-    pub async fn analysis_queue_enabled(&self) -> bool {
-        self.cluster_fragment_index_enabled().await
+    /// Whether Activity has paused the analysis group, or all background
+    /// work: the replicated switches every analysis claim already honours
+    /// (`analysis_lane_unpaused_sql`). Paused claims nothing in the
+    /// background; a viewer waiting on a title is still served. An unreadable
+    /// Store reports not paused, since this is a report and never a guard.
+    pub async fn analysis_paused(&self) -> bool {
+        let all = plurx_core::store::background_jobs::job_pause_key(None);
+        let analysis = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+        self.store
+            .get_settings(&[all.as_str(), analysis.as_str()])
+            .await
+            .is_ok_and(|values| values.values().any(|value| value == "true"))
     }
 
     /// The queue switch is an operator choice. Developer readiness facts are
     /// advisory; none of them silently overrides an enabled switch.
     pub(crate) async fn subtitle_source_queue_enabled(&self) -> bool {
-        self.cluster_fragment_index_enabled().await
-            && setting_enabled(
-                self.store
-                    .get_setting(keys::SUBTITLE_CLUSTER_SOURCES)
-                    .await
-                    .unwrap_or(None),
-            )
+        setting_enabled(
+            self.store
+                .get_setting(keys::SUBTITLE_CLUSTER_SOURCES)
+                .await
+                .unwrap_or(None),
+        )
     }
 
     pub(crate) fn subtitle_backfill_enqueued_process(&self) -> u64 {
@@ -7762,9 +7641,7 @@ impl JobManager {
                     .is_ok_and(|pending| !pending.is_empty());
                 if ((may_build || pending_chapters)
                     && !self.cluster_analysis_working.load(Ordering::Acquire))
-                    || (may_build
-                        && !self.cluster_index_working.load(Ordering::Acquire)
-                        && lane_cluster_fragment_index_enabled(&self.applied).await)
+                    || (may_build && !self.cluster_index_working.load(Ordering::Acquire))
                 {
                     // Keep listening for viewer wakeups while a source read or
                     // artifact build owns its own fenced pass. The independent
@@ -7866,6 +7743,7 @@ impl JobManager {
             upkeep.maintain_background_queue().await;
         });
         let libraries = self.store.list_libraries().await?;
+        let (vod_index_mins, last_vod_index) = self.analysis_discovery().await;
         let global = GlobalSchedule {
             probe_retry_mins: self.job_interval(keys::JOB_PROBE_RETRY_MINS).await,
             last_probe_retry: self.job_stamp(keys::JOB_LAST_PROBE_RETRY).await,
@@ -7890,13 +7768,8 @@ impl JobManager {
                 .await,
             cache_produce_mins: self.job_interval(keys::JOB_CACHE_PRODUCE_MINS).await,
             last_cache_produce: self.job_stamp(keys::JOB_LAST_CACHE_PRODUCE).await,
-            // VOD is the only HLS presentation, so an absent index cadence
-            // cannot mean "leave the library permanently unplayable". An
-            // explicit stored zero still pauses indexing.
-            vod_index_mins: self.job_interval_or(keys::VOD_INDEX_MINS, 15).await,
-            last_vod_index: self
-                .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
-                .await,
+            vod_index_mins,
+            last_vod_index,
         };
         for job in due_jobs(now(), &libraries, global) {
             match job {
@@ -7987,12 +7860,7 @@ impl JobManager {
         // an active shared queue: every scheduler tick lets voters compete for
         // the two cluster-wide media-read slots. A request miss can therefore
         // enqueue an exact key without waiting for another discovery pass.
-        if setting_enabled(
-            self.store
-                .get_setting(keys::VOD_INDEX_CLUSTER_CACHE)
-                .await
-                .unwrap_or(None),
-        ) {
+        {
             let state = Arc::clone(self);
             let transcode = Arc::clone(transcode);
             tokio::spawn(async move {
@@ -10048,32 +9916,6 @@ impl JobManager {
         }
     }
 
-    /// Whether a Dolby Vision title scan for `file_id` should wait: within
-    /// [`TITLE_SCAN_INDEX_WAIT`] of the file being noted, the
-    /// node-local index pass has the file at the front of its queue and its
-    /// ride-along reads the title's RPUs in the same read. Once the pass has
-    /// examined the file, built or not, the scan no longer waits.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn set_local_index_pass(&self, local: bool) {
-        self.local_index_pass.store(local, Ordering::Relaxed);
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn title_scan_awaits_index_pass(&self, file_id: i64) -> bool {
-        self.local_index_pass.load(Ordering::Relaxed)
-            && self
-                .fresh_index_files
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&file_id)
-            && self
-                .fresh_noted_at
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&file_id)
-                .is_some_and(|noted| noted.elapsed() < TITLE_SCAN_INDEX_WAIT)
-    }
-
     /// Offer an index pass's Dolby Vision title aggregate to the title's
     /// demand — both paths, cluster and not, after the caller's freshness
     /// checks. A refusal or failure leaves the demand to the title job.
@@ -10104,30 +9946,21 @@ impl JobManager {
         }
     }
 
-    /// A pass has examined `file_id`: it no longer goes ahead of the backlog.
-    fn settle_index_priority(&self, transcode: &TranscodeManager, file_id: i64) {
-        transcode.settle_local_index_demand(file_id);
+    /// Discovery has examined `file_id`: it no longer goes ahead of the
+    /// backlog.
+    fn settle_fresh_index_file(&self, file_id: i64) {
         self.fresh_index_files
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|fresh| *fresh != file_id);
-        self.fresh_noted_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&file_id);
     }
 
-    /// Queue the files a scan added or changed for the local index pass.
+    /// Put the files a scan added or changed ahead of this node's discovery
+    /// backlog.
     ///
-    /// Bounded like the demand list: the oldest fall back to the backlog,
-    /// which is where they would have been without this. On a node whose
-    /// pass runs the cluster queue instead, nothing consumes this and the
-    /// bound is all that keeps it.
+    /// Bounded: the oldest fall back to the backlog, which is where they
+    /// would have been without this.
     pub(crate) fn note_fresh_index_files(&self, changed: Vec<i64>) {
-        self.note_fresh_index_files_at(changed, std::time::Instant::now());
-    }
-
-    pub(crate) fn note_fresh_index_files_at(&self, changed: Vec<i64>, at: std::time::Instant) {
         const FRESH_INDEX_CAP: usize = 4_096;
         if changed.is_empty() {
             return;
@@ -10136,19 +9969,10 @@ impl JobManager {
             .fresh_index_files
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut noted = self
-            .fresh_noted_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         fresh.retain(|file_id| !changed.contains(file_id));
-        for file_id in &changed {
-            noted.insert(*file_id, at);
-        }
         fresh.extend(changed);
         while fresh.len() > FRESH_INDEX_CAP {
-            if let Some(dropped) = fresh.pop_front() {
-                noted.remove(&dropped);
-            }
+            fresh.pop_front();
         }
     }
 
@@ -10169,512 +9993,15 @@ impl JobManager {
         self.sweep_subtitle_sources(&transcode).await;
         self.sweep_orphaned_subtitle_sidecars(&transcode).await;
 
-        let cluster_cache_enabled =
-            match self.store.get_setting(keys::VOD_INDEX_CLUSTER_CACHE).await {
-                Ok(value) => setting_enabled(value),
-                Err(error) => {
-                    tracing::warn!(%error, "could not read the cluster fragment-index gate");
-                    false
-                }
-            };
-        self.local_index_pass
-            .store(!cluster_cache_enabled, Ordering::Relaxed);
-        if cluster_cache_enabled {
-            if self.may_run_cluster_jobs().await {
-                self.discover_subtitle_sources(Arc::clone(&transcode)).await;
-                self.discover_cluster_fragment_indexes(transcode).await;
-            }
-            return;
-        }
-
-        let deadline = std::time::Instant::now() + INDEX_WINDOW;
-        let have_dovi = transcode.dv_strippable();
-        // The live answer, not the one this process booted with. The indexer
-        // is what builds the converting identity a Dolby Vision client is
-        // later served, so an operator who turns the conversion on in
-        // Settings and gets a boot-latched `false` here has a switch that
-        // says convert, a decision path that agrees, and nothing that ever
-        // builds the index the player then waits on — forever, and only a
-        // restart heals it.
-        let convert = transcode.dv_convert_enabled().await;
-        let runtime_cache = transcode.runtime_cache_dir().to_path_buf();
-        let max_index_attempts = self.analysis_retry_policy().await.max_attempts;
-        let node_id = self.coordinator.node_id().to_owned();
-        let libraries = match self.store.list_libraries().await {
-            Ok(libraries) => libraries,
-            Err(error) => {
-                tracing::warn!(error = %error, "fragment indexing could not list libraries");
-                return;
-            }
-        };
-
-        let mut paths = Vec::new();
-        for library in libraries {
-            match self.store.library_file_paths(library.id).await {
-                Ok(library_paths) => paths.extend(library_paths),
-                Err(error) => {
-                    tracing::warn!(library = library.id, error = %error, "listing files to index");
-                }
-            }
-        }
-        let cursor_key = self.local_job_key(keys::JOB_VOD_INDEX_CURSOR);
-        let cursor = self.job_stamp(&cursor_key).await;
-        // Demand drives order, not throughput: the same bounds below apply,
-        // a refused title and a new one are simply examined before the
-        // backlog.
-        let fresh: Vec<i64> = self
-            .fresh_index_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect();
-        let paths = prioritised_index_paths(paths, cursor, &transcode.local_index_demand(), &fresh);
-
-        let mut built = 0usize;
-        let mut built_file_ids = Vec::new();
-        let mut attempted = 0usize;
-        let mut last_examined = None;
-        let mut cursor_at = None;
-        // The heavy lane has one permit, and every other heavy worker
-        // try-acquires it, so a waiter would win every turn. The pass waits
-        // for the lane once; after that it takes the lane only when it is
-        // free and nobody is queued for it, and otherwise ends here.
-        let mut took_queued_turn = false;
-        for (examined, (file_id, _path, backlog)) in paths.into_iter().enumerate() {
-            // Both bounds stop different runaways: attempts bound the
-            // whole-file reads a pass will start, while examined bounds a
-            // fully indexed library's queries. Attempts count identities
-            // rather than files now, and the check stays here, at the top of
-            // the FILE loop, on purpose — see the identity loop below.
-            if attempted >= INDEX_MAX_PER_PASS
-                || examined >= INDEX_MAX_EXAMINED_PER_PASS
-                || std::time::Instant::now() >= deadline
-            {
-                break;
-            }
-            // Foreground demand ends the pass; other background work (a
-            // Dolby Vision title scan holding its admission) does not -- the
-            // read below queues behind it for the heavy lane.
-            if transcode.background_yield_reason().is_some() {
-                return;
-            }
-            last_examined = Some(file_id);
-            if backlog {
-                cursor_at = Some(file_id);
-            }
-            let Ok(Some(file)) = self.store.get_file(file_id).await else {
-                self.settle_index_priority(&transcode, file_id);
-                continue;
-            };
-            if !crate::copyseg::supports(file.video_codec.as_deref()) {
-                self.settle_index_priority(&transcode, file_id);
-                continue;
-            }
-            let mut admission = None;
-            if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-                let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
-                    self.settle_index_priority(&transcode, file_id);
-                    continue;
-                };
-                if plurx_core::transcode::hevc_census::needs_conclusive_census(
-                    &file,
-                    probe.as_deref(),
-                ) {
-                    let Some(held) =
-                        admit_local_fragment_work(&transcode, &mut took_queued_turn).await
-                    else {
-                        return;
-                    };
-                    let held = Arc::new(held);
-                    let established = local_index_until_foreground(
-                        &transcode,
-                        &held,
-                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
-                    )
-                    .await;
-                    match established {
-                        Some(Ok(crate::hevc_census::IndexCensus::Ready)) => admission = Some(held),
-                        Some(Ok(_) | Err(_)) => {
-                            attempted += 1;
-                            continue;
-                        }
-                        None => return,
-                    }
-                }
-            }
-            let videos = match fragment_index_video_identities(
-                self.store.as_ref(),
-                &file,
-                have_dovi,
-                convert,
-            )
-            .await
-            {
-                Ok(videos) => videos,
-                Err(error) => {
-                    tracing::warn!(file_id, %error, "reading probe for fragment index");
-                    self.settle_index_priority(&transcode, file_id);
-                    continue;
-                }
-            };
-            // One file, one index per pipeline a client can request.
-            //
-            // No pass bound is re-checked in here, and that is the whole
-            // design: a file this loop starts, it finishes. The cursor is
-            // stamped per file, and `ordered_index_paths` resumes strictly
-            // *after* it, so a break in the middle of an identity set would
-            // hand the rest of that set to the next full wrap of the library —
-            // hours on a mid-size one, and never at all for a file whose first
-            // identity reliably eats the whole window. Both bounds are checked
-            // at the top of the file loop instead, which costs at most one
-            // file's worth of overshoot per pass and buys the invariant that
-            // makes the cursor safe.
-            // Which of the file's identities still need a pass. Same checks,
-            // same order as when each had a pass of its own.
-            let mut missing = Vec::with_capacity(videos.len());
-            for video in videos {
-                let identity = crate::fragindex::identity_for(&file, video);
-                match self.store.fragment_index(file_id, &identity).await {
-                    Ok(Some(index)) => {
-                        if !matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-                            continue;
-                        }
-                        // Size/mtime alone miss inode/ctime-only replacement.
-                        // The local pass must refresh such proofs even when
-                        // the cluster request resolver is disabled. A current
-                        // refusal is already analyzed and must not rescan.
-                        match crate::fragment_index_cluster::inspect_source(&file).await {
-                            Ok(object)
-                                if index.promotion.hevc_configuration.as_ref().is_some_and(
-                                    |proof| proof.current_on_node(&object, &node_id),
-                                ) =>
-                            {
-                                continue
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                tracing::debug!(file_id, %error, "local HEVC index source unavailable");
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        // The sidecar is failing reads. Give up on the whole
-                        // file rather than the identity: the alternative is to
-                        // stop asking "is this already built?" and go straight
-                        // to a multi-minute whole-file pass whose store write
-                        // is about to fail too.
-                        tracing::warn!(file_id, error = %error, "reading a fragment index");
-                        break;
-                    }
-                }
-                // What the last attempt learned. Without this the pass spends
-                // the same whole-file read — up to thirty minutes of this
-                // node's disk — on every wrap of the library, for a file that
-                // already answered, while `vodserve` says `vod_index_pending`
-                // for a title that may never have an index at all.
-                //
-                // Checked per identity rather than per file: a Dolby Vision
-                // title holds up to three, and one refusing is not the others
-                // refusing. It costs a cheap keyed read per identity examined,
-                // which is what `ordered_index_paths`' own bound is for.
-                let previous = match self.store.fragment_index_outcome(file_id, &identity).await {
-                    Ok(Some(outcome)) if !outcome.is_due(clock_ms()) => continue,
-                    Ok(previous) => previous,
-                    Err(error) => {
-                        tracing::warn!(file_id, error = %error, "reading a fragment index outcome");
-                        break;
-                    }
-                };
-                missing.push((video, identity, previous));
-            }
-            if missing.is_empty() {
-                continue;
-            }
-            // One read of the source builds every missing identity (§5.4),
-            // under this node's heavy-background lane, held for this file
-            // only. The pass's first read waits for the lane in its FIFO queue
-            // behind whoever holds it (a Dolby Vision title scan) instead of
-            // abandoning the pass whenever the pool is not idle; later reads
-            // in the same pass take it only if it is free with nobody queued
-            // (a speech pass waiting goes first). Either is still refused when
-            // foreground work holds the pool. Deliberately a return: it skips
-            // the cursor stamp, so the file stays due rather than half done.
-            let admission = match admission {
-                Some(held) => Some(held),
-                None => admit_local_fragment_work(&transcode, &mut took_queued_turn)
-                    .await
-                    .map(Arc::new),
-            };
-            let Some(admission) = admission else {
-                tracing::info!(
-                    file_id,
-                    "local fragment index left the heavy lane to other work before its read"
-                );
-                return;
-            };
-            attempted += missing.len();
-            // Asked per pass, so the switch turning off stops the next
-            // pass from riding without a restart.
-            let ride_along = crate::subtitle_ride_along::RideAlongGate::open(
-                Arc::clone(&self.store),
-                &runtime_cache,
-            )
-            .await;
-            // A progress row per identity, like the queue worker's, so Content
-            // analysis shows this pass — what it keeps, and that its rows are
-            // one read — on an install that never turns the queue on. Keyed by
-            // file and pipeline, on this node; dropped when the pass ends.
-            let progress_jobs = missing
-                .iter()
-                .map(|(_, identity, _)| local_index_job_id(file_id, identity))
-                .collect::<Vec<_>>();
-            let _progress = progress_jobs
-                .iter()
-                .map(|job| {
-                    self.start_analysis_progress(
-                        (job, &node_id),
-                        file_id,
-                        "fragment_index",
-                        "fragment_index",
-                        file.size.max(0) as u64,
-                        file.duration_ms.unwrap_or(0),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if progress_jobs.len() > 1 {
-                for job in &progress_jobs {
-                    self.set_analysis_shared_read(job, &node_id, progress_jobs.len());
-                }
-            }
-            let reporters = progress_jobs
-                .iter()
-                .map(|job| self.index_pass_reporter(job, &node_id))
-                .collect::<Vec<_>>();
-            let reporter: crate::fragindex::SharedIndexProgress =
-                Arc::new(move |progress: &crate::fragindex::PassProgress| {
-                    for reporter in &reporters {
-                        reporter(progress);
-                    }
-                });
-            let Some(mut builds) = local_index_until_foreground(
-                &transcode,
-                &admission,
-                crate::fragindex::build_riding_shared_with_store(
-                    &file,
-                    &missing
-                        .iter()
-                        .map(|(video, _, _)| *video)
-                        .collect::<Vec<_>>(),
-                    &runtime_cache,
-                    missing
-                        .iter()
-                        .map(|(_, _, previous)| {
-                            index_file_budget(file.duration_ms, file.size, previous.as_ref())
-                        })
-                        .max()
-                        .unwrap_or_else(|| index_file_budget(file.duration_ms, file.size, None)),
-                    ride_along.as_ref(),
-                    Some(reporter),
-                    Some(self.store.as_ref()),
-                ),
-            )
-            .await
-            else {
-                tracing::info!(
-                    file_id,
-                    "local fragment index yielded to foreground playback"
-                );
-                return;
-            };
-            // §5.6 for the local pass: a shared read that failed as a pass —
-            // the child failed or the budget ran out — says nothing about what
-            // each identity does alone, so each of those is read again on its
-            // own now rather than recorded against every identity at once.
-            if missing.len() > 1
-                && builds
-                    .iter()
-                    .any(|build| failed_as_a_shared_pass(&build.outcome))
-            {
-                tracing::info!(
-                    file_id,
-                    identities = missing.len(),
-                    "a shared index read failed as a pass; building its identities one at a time"
-                );
-                for (slot, (video, _, previous)) in missing.iter().enumerate() {
-                    let Some(shared) = builds
-                        .get(slot)
-                        .filter(|build| failed_as_a_shared_pass(&build.outcome))
-                    else {
-                        continue;
-                    };
-                    let budget = index_file_budget_after_shared_pass(
-                        file.duration_ms,
-                        file.size,
-                        previous.as_ref(),
-                        &shared.outcome,
-                    );
-                    if transcode.fragment_must_yield(&admission) {
-                        // As above: no cursor stamp, the file stays due.
-                        return;
-                    }
-                    attempted += 1;
-                    let Some(build) = local_index_until_foreground(
-                        &transcode,
-                        &admission,
-                        crate::fragindex::build_riding_with_store(
-                            &file,
-                            *video,
-                            &runtime_cache,
-                            budget,
-                            None,
-                            Some(self.index_pass_reporter(&progress_jobs[slot], &node_id)),
-                            Some(self.store.as_ref()),
-                        ),
-                    )
-                    .await
-                    else {
-                        tracing::info!(
-                            file_id,
-                            "local fragment index retry yielded to foreground playback"
-                        );
-                        return;
-                    };
-                    builds[slot] = build;
-                }
-            }
-            for ((_, identity, _), build) in missing.iter().zip(builds) {
-                let crate::fragindex::IndexBuild {
-                    outcome,
-                    ride_along: harvest,
-                    dv_title,
-                    source_unchanged,
-                } = build;
-                let refusal = match outcome {
-                    crate::fragindex::IndexOutcome::Built(mut index) => {
-                        if !source_unchanged {
-                            continue;
-                        }
-                        if let Some(proof) = index.promotion.hevc_configuration.as_mut() {
-                            proof.source_node_id = node_id.clone();
-                        }
-                        if let Err(error) = self.store.put_fragment_index(file_id, &index).await {
-                            tracing::warn!(file_id, error = %error, "storing a fragment index");
-                        } else {
-                            built += 1;
-                            if built_file_ids.last() != Some(&file_id) {
-                                built_file_ids.push(file_id);
-                            }
-                        }
-                        if let Some(pending) = harvest {
-                            self.settle_ride_along(&file, pending, source_unchanged)
-                                .await;
-                        }
-                        if let Some(pending) = dv_title {
-                            self.settle_dv_title(&file, pending).await;
-                        }
-                        continue;
-                    }
-                    // These make an HLS title unavailable, so the reason stays
-                    // in the ordinary operator log — and is now also recorded,
-                    // so the next pass knows what this one found out.
-                    crate::fragindex::IndexOutcome::Unsupported(reason) => {
-                        tracing::warn!(file_id, "file cannot be indexed: {reason}");
-                        (plurx_core::segplan::IndexRefusal::Unsupported, reason)
-                    }
-                    crate::fragindex::IndexOutcome::Failed(failure) => {
-                        tracing::warn!(
-                            file_id,
-                            code = failure.code.as_str(),
-                            rows = failure.rows,
-                            reason = %failure.reason,
-                            "fragment index failed"
-                        );
-                        let rows = u32::try_from(failure.rows).unwrap_or(u32::MAX);
-                        match self
-                            .store
-                            .record_fragment_index_typed_outcome(
-                                file_id,
-                                identity,
-                                failure.code,
-                                failure.transient_allowlisted,
-                                &failure.reason,
-                                rows,
-                                &failure.diagnostic,
-                                max_index_attempts,
-                            )
-                            .await
-                        {
-                            Ok(recorded) => tracing::info!(
-                                file_id,
-                                code = failure.code.as_str(),
-                                attempts = recorded.attempts,
-                                retryable = recorded.typed_retryable.unwrap_or(false),
-                                retry_deadline_ms = recorded.retry_deadline_ms,
-                                "recorded typed fragment-index failure"
-                            ),
-                            Err(error) => tracing::warn!(
-                                file_id,
-                                error = %error,
-                                "recording typed fragment-index failure"
-                            ),
-                        }
-                        continue;
-                    }
-                };
-                match self
-                    .store
-                    .record_fragment_index_outcome(file_id, identity, refusal.0, &refusal.1)
-                    .await
-                {
-                    Ok(recorded) => tracing::info!(
-                        file_id,
-                        outcome = refusal.0.code(),
-                        attempts = recorded.attempts,
-                        retry_in_s = recorded
-                            .next_attempt_at_ms
-                            .saturating_sub(clock_ms())
-                            .max(0)
-                            / 1_000,
-                        terminal = !refusal.0.is_retryable(),
-                        "recorded why this pipeline has no fragment index"
-                    ),
-                    Err(error) => tracing::warn!(
-                        file_id,
-                        error = %error,
-                        "recording a fragment index outcome"
-                    ),
-                }
-            }
-            self.settle_index_priority(&transcode, file_id);
-        }
-        // The scheduler can tick before a first-run library has been created
-        // or before its initial scan has published any files. Stamping that
-        // empty pass would make a default-on VOD server refuse every new title
-        // for a full cadence. A pass that examined media is complete even when
-        // everything was already current or unsupported; an empty or
-        // preempted pass remains due for the next minute tick.
-        if let Some(file_id) = cursor_at {
-            if let Err(error) = self
-                .store
-                .put_setting(&cursor_key, &file_id.to_string())
-                .await
-            {
-                tracing::warn!(error = %error, key = cursor_key, "recording VOD index cursor failed");
-            }
-        }
-        if last_examined.is_some() {
-            self.stamp_local(keys::JOB_LAST_VOD_INDEX).await;
-        }
-        if attempted > 0 {
-            tracing::info!(
-                attempted,
-                built,
-                built_files = ?built_file_ids,
-                "fragment indexing pass finished"
-            );
+        // Every node sweeps its own rows above; discovery is cluster work.
+        // Building happens in the durable analysis queue, which every node
+        // works and which Activity pauses, drains or runs as one group. A
+        // paused group looks for nothing: rows queued under the pause could
+        // not be claimed, and would only age toward expiry. The discovery
+        // stamp is left alone, so Run makes the next tick look at once.
+        if self.may_run_cluster_jobs().await && !self.analysis_paused().await {
+            self.discover_subtitle_sources(Arc::clone(&transcode)).await;
+            self.discover_cluster_fragment_indexes(transcode).await;
         }
     }
 
@@ -10921,13 +10248,20 @@ impl JobManager {
         }
         let cursor_key = self.local_job_key(keys::JOB_VOD_INDEX_CURSOR);
         let cursor = self.job_stamp(&cursor_key).await;
-        let paths = ordered_cluster_index_paths(paths, cursor, &node_id);
+        let fresh: Vec<i64> = self
+            .fresh_index_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let paths = fresh_first(ordered_cluster_index_paths(paths, cursor, &node_id), &fresh);
         let deadline = std::time::Instant::now() + INDEX_WINDOW;
         let mut attempted = 0_usize;
         let mut enqueued = 0_usize;
         let mut last_examined = None;
 
-        for (examined, (file_id, _)) in paths.into_iter().enumerate() {
+        for (examined, (file_id, _, backlog)) in paths.into_iter().enumerate() {
             if permit_lost.is_cancelled()
                 || attempted >= INDEX_MAX_PER_PASS
                 || examined >= INDEX_MAX_EXAMINED_PER_PASS
@@ -10938,7 +10272,10 @@ impl JobManager {
             if !transcode.pretranscode_worker_idle() {
                 break;
             }
-            last_examined = Some(file_id);
+            self.settle_fresh_index_file(file_id);
+            if backlog {
+                last_examined = Some(file_id);
+            }
             let Ok(Some(file)) = self.store.get_file(file_id).await else {
                 continue;
             };
@@ -11089,12 +10426,10 @@ impl JobManager {
         }
         let _guard = ClusterIndexWorkingGuard(Arc::clone(&self));
         let may_produce = self.may_run_cluster_jobs().await;
-        let fragment_index_enabled = self.cluster_fragment_index_enabled().await;
-        let fragment_engine_current =
-            fragment_index_enabled && crate::ffmpeg::fragment_index_engine_is_current().await;
+        let fragment_engine_current = crate::ffmpeg::fragment_index_engine_is_current().await;
 
         let now = clock_ms();
-        if may_produce && fragment_index_enabled {
+        if may_produce {
             if let Err(error) = self.store.settle_analysis_requests(now).await {
                 tracing::warn!(%error, "settling analysis requests");
             }
@@ -11230,11 +10565,9 @@ impl JobManager {
             {
                 break;
             }
-            // Chapter work requires neither the optional index cache nor
-            // compatibility with the fragment-index engine.
-            let engine = if self.cluster_fragment_index_enabled().await
-                && crate::ffmpeg::fragment_index_engine_is_current().await
-            {
+            // Chapter work does not require compatibility with the
+            // fragment-index engine.
+            let engine = if crate::ffmpeg::fragment_index_engine_is_current().await {
                 Some(crate::ffmpeg::fragment_index_engine_digest().await)
             } else {
                 None
@@ -11653,7 +10986,7 @@ impl JobManager {
                     .await?;
                 return Ok(());
             }
-            // A local pass may have committed its manifest before the
+            // An earlier node-local pass may have committed its manifest before the
             // replicated publication writes, or a migration may introduce
             // the publication table after that manifest. Reassert only
             // verified, locally extracted rows instead of rereading media.
@@ -11683,7 +11016,7 @@ impl JobManager {
                     return Ok(());
                 }
             }
-            // A concurrently running local pass may hold the file claim;
+            // An older binary's node-local pass may hold the file claim;
             // retry after its ordinary backoff. An old failed ride latch or
             // an unreadable manifest is also possible, so charge the attempt
             // rather than keeping an immortal queued row.
@@ -12456,12 +11789,6 @@ impl JobManager {
         // The read is over; what remains is submission, which the same
         // admission decision must still cover.
         self.admit_background_source(request, lost).await?;
-        if !self.cluster_fragment_index_enabled().await {
-            return Err(AnalysisResolutionError::Retry {
-                code: "foreground_preempted",
-                charge_attempt: false,
-            });
-        }
         self.store
             .record_fragment_index_source(&attested.observation)
             .await
@@ -12751,7 +12078,6 @@ impl JobManager {
         let mut built = 0_usize;
         for _ in 0..MAX_JOBS_PER_SLOT {
             if !transcode.pretranscode_worker_idle()
-                || !self.cluster_fragment_index_enabled().await
                 || !crate::ffmpeg::fragment_index_engine_is_current().await
             {
                 break;
@@ -12808,14 +12134,6 @@ impl JobManager {
             drop(admission);
         }
         built
-    }
-
-    async fn cluster_fragment_index_enabled(&self) -> bool {
-        self.store
-            .get_setting(keys::VOD_INDEX_CLUSTER_CACHE)
-            .await
-            .ok()
-            .is_some_and(setting_enabled)
     }
 
     async fn analysis_retry_policy(&self) -> AnalysisRetryPolicy {
@@ -12936,7 +12254,6 @@ impl JobManager {
             // submission each ask it outright.
             let may_continue = if ticks == 0 {
                 self.analysis_source_may_continue(transcode, request).await
-                    && self.cluster_fragment_index_enabled().await
             } else {
                 match request {
                     Some(request) => self.analysis_source_local_rule(transcode, request).await,
@@ -12978,10 +12295,7 @@ impl JobManager {
         lost: &tokio_util::sync::CancellationToken,
     ) {
         loop {
-            if lost.is_cancelled()
-                || !transcode.fragment_worker_idle(admission)
-                || !self.cluster_fragment_index_enabled().await
-            {
+            if lost.is_cancelled() || !transcode.fragment_worker_idle(admission) {
                 return;
             }
             tokio::select! {
@@ -14051,7 +13365,6 @@ impl JobManager {
         };
         if lost.is_cancelled()
             || !transcode.fragment_worker_idle(admission)
-            || !self.cluster_fragment_index_enabled().await
             || !crate::ffmpeg::fragment_index_engine_is_current().await
         {
             let now = clock_ms();
@@ -14103,7 +13416,6 @@ impl JobManager {
         }
         if lost.is_cancelled()
             || !transcode.fragment_worker_idle(admission)
-            || !self.cluster_fragment_index_enabled().await
             || !crate::ffmpeg::fragment_index_engine_is_current().await
         {
             let now = clock_ms();
@@ -14148,14 +13460,158 @@ impl JobManager {
     }
 
     /// The preparation lane's minute drain: cancel the queued rows the
-    /// Store's output switch no longer admits. Never the view's switch: the
-    /// drain cancels work, and a view that has not applied an enable yet
-    /// would cancel what the operator just asked for.
+    /// Store's settings no longer admit, the output switch's disabled kinds
+    /// and copies the retained-output budget can never hold. Never the
+    /// view's settings: the drain cancels work, and a view that has not
+    /// applied an enable yet would cancel what the operator just asked for.
     pub(crate) async fn drain_output_preparation_from_store(&self) -> usize {
-        match self.output_preparation_for_drain().await {
+        let disabled = match self.output_preparation_for_drain().await {
             Some(mode) => self.drain_disabled_output_preparation(mode).await,
             None => 0,
+        };
+        let oversized = match self.store.get_setting(keys::CACHE_MAX_GB).await {
+            // The budget exactly as a VOD start reads it to refuse such a copy.
+            // No budget (the cache is off, or the value is unusable) is not a
+            // zero budget: claims pause and the rows wait, as they would for
+            // the claim loop, rather than being cancelled wholesale.
+            Ok(value) => match crate::cachekeep::cache_budget(value.as_deref()) {
+                Some(budget) => self.drain_unpublishable_copy_preparation(budget).await,
+                None => 0,
+            },
+            Err(error) => {
+                tracing::debug!(%error, "output budget unreadable; oversized-copy drain skipped");
+                0
+            }
+        };
+        disabled + oversized
+    }
+
+    /// Cancel queued copy preparations the retained-output budget can never
+    /// admit, and those still asking for the former twice-the-source cap
+    /// ([`crate::vodserve::retained::queued_copy_cap`]).
+    ///
+    /// No claim pass admits a row asking for more than the whole budget, so
+    /// it waits, unclaimable, until its waiters expire. A row asking for
+    /// more than its footprint is claimable only while little else is
+    /// retained, and the next playback queues the same output beside it with
+    /// its footprint. Enqueue refuses new
+    /// ones; this retires the ones queued before that refusal existed, or
+    /// before the operator lowered the budget. A guarded cancel, as the
+    /// disabled-kind drain: a row claimed meanwhile goes to `cancelling` and
+    /// its executor settles it. Bounded: eight pages of 32 rows per tick,
+    /// resuming where the previous tick stopped and wrapping at the end.
+    pub(crate) async fn drain_unpublishable_copy_preparation(&self, budget: u64) -> usize {
+        use plurx_core::store::background_jobs::{
+            CancelJob, JobKind, JobPayload, JobQuery, JobState,
+        };
+        const PAGE: usize = 32;
+        const PAGES: usize = 8;
+        let mut drained = 0;
+        let mut after_id = self.oversized_copy_drain_cursor.lock().await.clone();
+        let mut scanned_to_end = false;
+        for _ in 0..PAGES {
+            let page = match self
+                .store
+                .list_jobs(JobQuery {
+                    node_id: None,
+                    state: Some(JobState::Queued),
+                    kind: Some(JobKind::CopyOutputPrepare),
+                    after_id: after_id.take(),
+                    limit: PAGE,
+                })
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::debug!(%error, "could not list queued copy preparation");
+                    break;
+                }
+            };
+            for job in page.jobs {
+                let Ok(JobPayload::CopyOutputPrepare {
+                    file_id,
+                    source_size,
+                    scratch_bytes,
+                    intent,
+                    ..
+                }) = job.supported_payload()
+                else {
+                    continue;
+                };
+                // Only an encoded soundtrack needs the title's duration; a
+                // row whose file cannot be read is judged by its source.
+                let duration = match &intent.audio_delivery.action {
+                    plurx_core::playback::audio::AudioAction::Encode { .. } => {
+                        match self.store.get_file(file_id).await {
+                            Ok(Some(file)) => Some(file.duration_ms),
+                            _ => None,
+                        }
+                    }
+                    _ => Some(None),
+                };
+                let current = match duration {
+                    Some(duration_ms) => crate::vodserve::retained::copy_output_cap(
+                        source_size,
+                        duration_ms,
+                        &intent.audio_delivery,
+                    ),
+                    None => crate::vodserve::retained::copy_preparation_footprint(source_size, 0),
+                };
+                let reason = match crate::vodserve::retained::queued_copy_cap(
+                    scratch_bytes,
+                    current,
+                    duration.is_some(),
+                    budget,
+                ) {
+                    crate::vodserve::retained::QueuedCopyCap::Keep => continue,
+                    crate::vodserve::retained::QueuedCopyCap::Unpublishable => {
+                        "copy_larger_than_output_budget"
+                    }
+                    crate::vodserve::retained::QueuedCopyCap::Superseded => "copy_cap_superseded",
+                };
+                match self
+                    .store
+                    .cancel_job(CancelJob {
+                        job_id: job.id.clone(),
+                        now_ms: clock_ms(),
+                    })
+                    .await
+                {
+                    Ok(Some(cancelled)) => {
+                        drained += 1;
+                        if reason == "copy_cap_superseded" {
+                            crate::telemetry::record_superseded_copy_preparation_drained();
+                        } else {
+                            crate::telemetry::record_oversized_copy_preparation_drained();
+                        }
+                        tracing::info!(
+                            job = %job.id,
+                            source_size,
+                            scratch_bytes,
+                            current_cap = ?current,
+                            budget,
+                            state = ?cancelled.state,
+                            reason,
+                            "cancelled queued copy preparation"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(job = %job.id, %error, "oversized copy drain failed")
+                    }
+                }
+            }
+            match page.next_after_id {
+                Some(next) => after_id = Some(next),
+                None => {
+                    scanned_to_end = true;
+                    break;
+                }
+            }
         }
+        *self.oversized_copy_drain_cursor.lock().await =
+            if scanned_to_end { None } else { after_id };
+        drained
     }
 
     /// `lanes` narrowed to what this node's job authority lets it execute.
@@ -15267,6 +14723,22 @@ impl JobManager {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(default_value)
             .max(0)
+    }
+
+    /// This node's pass that looks for new files to analyze: its interval in
+    /// minutes and when it last ran on this node, in Unix seconds. The
+    /// scheduler and Activity read it from here, so the time the page names
+    /// is the time the scheduler uses.
+    pub(crate) async fn analysis_discovery(&self) -> (i64, Option<i64>) {
+        // The cadence is how often to look, never a stop: analysis has one
+        // stop, Activity's pause of the analysis group, and the startup
+        // migration carried an old stored `0` into that pause. Anything
+        // shorter than the settings floor reads as the floor.
+        let mins = self.job_interval_or(keys::VOD_INDEX_MINS, 15).await.max(15);
+        let last = self
+            .job_stamp(&self.local_job_key(keys::JOB_LAST_VOD_INDEX))
+            .await;
+        (mins, last)
     }
 
     async fn job_stamp(&self, key: &str) -> Option<i64> {

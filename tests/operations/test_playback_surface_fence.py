@@ -328,7 +328,13 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # that has not reached its switch; it draws no surface.
         self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
         self.assertEqual(published, [
-            "currentMs", "decision", "deliveredDolbyVisionProfile", "deliveredRange",
+            "currentMs", "decision",
+            # Not a surface: the server's delivered-audio answer (copy or
+            # encode, codec, channels, reason) behind the Playback info
+            # "Delivered audio" row (E-7C1CCB6AAD). No fault prose; a stop or a
+            # new session clears it.
+            "deliveredAudio",
+            "deliveredDolbyVisionProfile", "deliveredRange",
             # Not surfaces: the accepted processing report behind the HDR10-E
             # media badge and the playback generation it belongs to (#968).
             # They feed media facts only, carry no fault prose, and recovery

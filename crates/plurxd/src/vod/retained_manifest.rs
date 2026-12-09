@@ -135,7 +135,10 @@ impl PartialEq for LogicalOutput {
             && *hdr10 == other.hdr10
             && *copy_video_args == other.copy_video_args
             && *audio_claim == other.audio_claim
-            && *audio_delivery == other.audio_delivery
+            && plurx_core::playback::audio::AudioDelivery::same_bytes_opt(
+                audio_delivery.as_ref(),
+                other.audio_delivery.as_ref(),
+            )
             && *candidate == other.candidate
             && *production == other.production
     }
@@ -268,7 +271,8 @@ impl LogicalOutput {
                     .find(|stream| stream.index == index)
             },
         );
-        let resolved = plurx_core::playback::audio::resolve_audio(
+        let resolved = plurx_core::playback::audio::resolve_program_audio(
+            &file.audio_streams,
             selected,
             &claim.profile(),
             plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -390,12 +394,8 @@ impl LogicalOutput {
                 build: e.ffmpeg_build.clone(),
                 subtitle: e.subtitle_digest.clone(),
                 args: {
-                    let grid = e.grid.plan(file.duration_ms.unwrap_or(0), 0);
-                    let end = grid
-                        .entries
-                        .last()
-                        .map_or(0, |entry| entry.start_ticks + entry.duration_ticks);
-                    e.args(file, 0.0, end as f64 / f64::from(grid.timescale))
+                    let end = e.grid.duration_ticks(file.duration_ms.unwrap_or(0));
+                    e.args(file, 0.0, end as f64 / f64::from(e.grid.numerator))
                 },
             }),
         }

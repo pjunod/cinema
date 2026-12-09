@@ -886,6 +886,8 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
           // operator can tell "declined" from "never asked".
           p.controlLastPreparation=(response.delivery&&response.delivery.preparation)||null;
           p.controlLastResponse=response;
+          if(response.effective_selection)
+            p.deliveredSelection={sessionId:p.sessionId,selection:response.effective_selection};
           p.controlLastExchangeAt=Date.now();
           p.controlLastError=null;
           if(recovered) clientLog({level:"info",event:"playback_control",detail:"recovered",
@@ -1268,6 +1270,7 @@ function attachSession(v, t, info, wantSec){
   t.offset=Number.isSafeInteger(info.media_origin_ms)?info.media_origin_ms/1000:(Number.isFinite(info.start_seconds)?info.start_seconds:0);
   t.encoder=info.encoder||null;
   t.sessionId=info.session_id||null;
+  t.deliveredAudio=info.delivered_audio&&typeof info.delivered_audio==='object'?info.delivered_audio:null;
   if(t.fileContext&&playbackFileContext(t.fileContext).source_ref.kind!=="local"){
     t.fileContext=info._sharedContext;
     t.meta={...(t.meta||{}),fileContext:t.fileContext};

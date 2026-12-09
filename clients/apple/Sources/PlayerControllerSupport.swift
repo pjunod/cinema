@@ -1753,6 +1753,15 @@ enum PlayerOpenIntent: Equatable {
     /// viewer action it inherits the resume attempt's absolute deadline.
     case resumeRepair
     case stallReopen(StallReopenTicket)
+    /// The audio route's canonical claim no longer matches the installed
+    /// session's (`AudioRouteReopenState`). Not a failure: it spends no stall
+    /// budget and a refusal leaves the incumbent playing.
+    case routeReopen(RouteReopenTicket)
+
+    var isRouteReopen: Bool {
+        if case .routeReopen = self { return true }
+        return false
+    }
 }
 
 /// The bound half of a same-session stall reopen: the exact predecessor the

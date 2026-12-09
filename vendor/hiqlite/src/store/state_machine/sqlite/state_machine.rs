@@ -684,6 +684,9 @@ impl StateMachineSqlite {
         Ok(())
     }
 
+    /// The writer's page cache, in SQLite's negative-KiB form (64 MiB).
+    const WRITER_CACHE_SIZE_KIB: i64 = -65_536;
+
     fn apply_pragmas(
         conn: &rusqlite::Connection,
         read_only: bool,
@@ -720,6 +723,12 @@ impl StateMachineSqlite {
             // the serialized apply path. Keep writer plans stable across binds
             // while SQLite continues to reprepare after schema changes.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+            // Every replicated apply runs on this one connection, serially.
+            // SQLite's 2 MiB default page cache re-reads the hot indexes and
+            // trigger targets of a database hundreds of MiB large on each
+            // apply; 64 MiB keeps them resident. The read pool keeps the
+            // default, so the cost is one connection's cache per node.
+            conn.pragma_update(None, "cache_size", Self::WRITER_CACHE_SIZE_KIB)?;
         }
 
         // TODO make configurable
@@ -1664,6 +1673,23 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
 mod writer_plan_contracts {
     use super::{DbConfig, StateMachineSqlite};
     use rusqlite::{Connection, StatementStatus};
+
+    #[test]
+    fn only_the_writer_gets_the_larger_page_cache() -> rusqlite::Result<()> {
+        let cache_size = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.pragma_query_value(None, "cache_size", |row| row.get(0))
+        };
+        let writer = Connection::open_in_memory()?;
+        StateMachineSqlite::apply_pragmas(&writer, false, 32)?;
+        let reader = Connection::open_in_memory()?;
+        let reader_default = cache_size(&reader)?;
+        StateMachineSqlite::apply_pragmas(&reader, true, 32)?;
+
+        assert_eq!(cache_size(&writer)?, -65_536);
+        assert_eq!(cache_size(&reader)?, reader_default);
+        assert_ne!(reader_default, -65_536);
+        Ok(())
+    }
 
     #[test]
     fn bind_stable_writer_reprepares_after_trigger_ddl() -> rusqlite::Result<()> {
