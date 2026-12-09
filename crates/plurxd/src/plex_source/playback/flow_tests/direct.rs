@@ -830,11 +830,14 @@ async fn a_direct_play_marks_through_the_same_end_as_a_transcode() {
         );
     }
     // Watched by the viewer's own measure, below Plex's: End scrobbles
-    // (count 0 -> 1).
+    // (count 0 -> 1). A direct play's timeline carries the part's own
+    // duration (90 015 ms), so the position must stay under Plex's 90 % of
+    // it, or the stopped timeline counts the view and End rightly sends
+    // nothing.
     let h = direct_harness().await;
     let (answer, _) = started(&h, "tv-mark").await;
     let session = session_of(&answer);
-    watched_beat(&h, session, 85_000).await;
+    watched_beat(&h, session, 75_000).await;
     let base = format!("/api/v1/hls/{session}");
     assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
     h.settled().await;
