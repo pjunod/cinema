@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use plurx_core::error::StoreError;
 use plurx_core::sharing_plex_sessions::{
     PlexDelivery, PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
 };
@@ -52,12 +53,13 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
 
 /// One pass over the unsettled rows.
 pub(crate) async fn sweep_once(state: &AppState, attempts: &mut Attempts) {
-    let rows = match state.store.unsettled_plex_sessions(256).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(target: "plurx::sharing", %error, "Plex session sweep could not read");
-            return;
-        }
+    let store = &state.store;
+    let Some(rows) = owed_rows(store.local_unsettled_plex_hint(), || {
+        store.unsettled_plex_sessions(256)
+    })
+    .await
+    else {
+        return;
     };
     let now = clock_ms();
     attempts.retain(|incarnation, _| rows.iter().any(|r| r.incarnation_id == *incarnation));
@@ -77,6 +79,37 @@ pub(crate) async fn sweep_once(state: &AppState, attempts: &mut Attempts) {
             attempts.remove(&row.incarnation_id);
         } else {
             *attempt = attempt.saturating_add(1);
+        }
+    }
+}
+
+/// The rows this pass owes, read in two steps. The sweep runs every 30 s on
+/// every node whether or not Plex was ever used, so this node's own replica
+/// is asked first (no consensus); only a replica holding an unsettled Plex
+/// row pays the linearizable read, which alone decides what is swept. The
+/// hint ignores the Plex switch: rows left when it turns off still owe their
+/// End. A row this replica has not applied yet is swept on the first pass
+/// after it applies (or by a node that has it). A hint that fails is no
+/// answer, so the consistent read runs. `None` skips this pass.
+async fn owed_rows<H, R, F>(hint: H, rows: R) -> Option<Vec<UnsettledPlexSession>>
+where
+    H: std::future::Future<Output = Result<bool, StoreError>>,
+    R: FnOnce() -> F,
+    F: std::future::Future<Output = Result<Vec<UnsettledPlexSession>, StoreError>>,
+{
+    match hint.await {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(error) => {
+            tracing::debug!(target: "plurx::sharing", %error,
+                "Plex session sweep hint unavailable; reading the cluster");
+        }
+    }
+    match rows().await {
+        Ok(rows) => Some(rows),
+        Err(error) => {
+            tracing::warn!(target: "plurx::sharing", %error, "Plex session sweep could not read");
+            None
         }
     }
 }
@@ -256,5 +289,47 @@ fn settled(attempt: EndAttempt) -> Option<Settlement> {
     match attempt {
         EndAttempt::Settled(settlement) => Some(settlement),
         EndAttempt::Retry(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// The hint gates the consistent read: a replica with no unsettled
+    /// Plex row costs no consistent read; one with rows, or a hint that
+    /// failed, still reads the cluster.
+    #[tokio::test]
+    async fn plex_source_sweep_reads_the_cluster_only_when_the_replica_has_rows() {
+        let reads = AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        };
+        for _ in 0..10 {
+            assert!(owed_rows(async { Ok(false) }, read).await.is_none());
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "an idle node does no consistent read"
+        );
+
+        assert!(owed_rows(async { Ok(true) }, read).await.is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "rows here: one read");
+
+        assert!(owed_rows(
+            async { Err(StoreError::Database("replica unavailable".into())) },
+            read
+        )
+        .await
+        .is_some());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "an unavailable hint is no answer"
+        );
     }
 }

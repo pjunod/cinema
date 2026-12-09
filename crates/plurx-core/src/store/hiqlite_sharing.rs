@@ -87,6 +87,22 @@ impl Backend for HiqliteAuthStore {
             .map(|r| r.0)
             .collect())
     }
+    async fn sharing_local_read(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        let (sql, params) = super::sharing::ordered(sql, params)?;
+        super::hiqlite::validate_sql(&sql)?;
+        Ok(self
+            .client()
+            // hint only: this node's replica, no leader round trip (see the trait).
+            .query_map::<Payload, _>("sharing_local_read", sql, values(params))
+            .await?
+            .into_iter()
+            .map(|r| r.0)
+            .collect())
+    }
     async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError> {
         let mut stmts = Vec::new();
         for (sql, params) in statements {

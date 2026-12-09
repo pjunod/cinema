@@ -1350,6 +1350,60 @@ async fn the_sweep_stops_and_settles_a_session_whose_owner_lapsed() {
     assert!(stops[0].contains(&session.incarnation.to_string()));
 }
 
+/// The sweep's local hint sees an orphan's row, so it is still read and
+/// swept after the Plex switch turns off; once it settles, the replica
+/// shows none and the sweep owes no consistent read.
+#[tokio::test]
+async fn plex_source_sweep_still_ends_rows_after_the_switch_turns_off() {
+    let h = harness().await;
+    assert!(
+        !h.state()
+            .store
+            .local_unsettled_plex_hint()
+            .await
+            .expect("hint"),
+        "a node with no Plex rows"
+    );
+    let (status, answer, code) = h.start(VIEWER, &start_request("tv-off")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let session_id = session_of(&answer);
+    let session = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_id)
+        .expect("registered");
+    h.state().sharing.plex_sessions.remove(session_id);
+    rusqlite::Connection::open(h.receiver.path())
+        .expect("writer")
+        .execute(
+            "UPDATE media_sessions SET lease_expires_at_ms=?1 WHERE incarnation_id=?2",
+            rusqlite::params![clock_ms() - 1, session.incarnation.to_string()],
+        )
+        .expect("lapse");
+    h.state()
+        .store
+        .put_setting(PLEX_SOURCE_ENABLED, "false")
+        .await
+        .expect("switch off");
+    assert!(h
+        .state()
+        .store
+        .local_unsettled_plex_hint()
+        .await
+        .expect("hint"));
+
+    let mut attempts = super::super::sweep::Attempts::new();
+    super::super::sweep::sweep_once(h.state(), &mut attempts).await;
+    assert_eq!(h.unsettled().await, 0, "the orphan was ended");
+    assert!(!h
+        .state()
+        .store
+        .local_unsettled_plex_hint()
+        .await
+        .expect("hint"));
+}
+
 /// A predecessor still starting on this node (Plex has not answered its
 /// decision yet) is registered, so a fresh Start from the same player ends
 /// it through its own End: the predecessor is never published, Plex is
