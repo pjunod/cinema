@@ -388,6 +388,12 @@ async fn source_fixture_probe(file: &std::path::Path) -> std::process::Output {
         .expect("actual scan fixture probe")
 }
 
+/// How long the fixture's Start and its readiness waits run before the test
+/// calls it a hang. It is not the viewer's startup budget: a cold copy and
+/// index of the HDR10 fixture on a loaded runner can take tens of seconds,
+/// and these tests assert on what the owner publishes, not on how quickly.
+const SOURCE_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(60);
+
 async fn source_copy_preadmission_fixture_with_hdr10(mode: u8, video: SourceFixtureVideo) {
     Box::pin(source_copy_preadmission_fixture_with_video(
         mode, video, None, None,
@@ -2027,7 +2033,7 @@ async fn source_actual_actor(
         *activation,
         ingress_permission,
         prepared,
-        Instant::now() + Duration::from_secs(15),
+        Instant::now() + SOURCE_FIXTURE_HANG_GUARD,
     ))
     .await;
     #[cfg(target_os = "linux")]
@@ -2046,7 +2052,7 @@ async fn source_actual_actor(
     let actor = admitted.expect("owned Source task");
     if mode == 54 {
         actor
-            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .wait_ready(Instant::now() + SOURCE_FIXTURE_HANG_GUARD)
             .await
             .expect("actual admitted owner");
         ingress_fixture.close_transport(false, None).await;
@@ -2191,7 +2197,7 @@ async fn source_actual_actor(
         // The hook is armed before Start. Publication must happen without
         // reaching a native child, for both copy and encoded recipes.
         actor
-            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .wait_ready(Instant::now() + SOURCE_FIXTURE_HANG_GUARD)
             .await
             .expect("native subtitle work cannot gate publication");
         assert_eq!(manager.source_workers.native_hooks.spawned_pid(), 0);
@@ -2521,7 +2527,7 @@ async fn source_actual_actor(
         Err(SourceWorkerError::Deadline)
     ));
     let response = actor
-        .wait_ready(Instant::now() + Duration::from_secs(15))
+        .wait_ready(Instant::now() + SOURCE_FIXTURE_HANG_GUARD)
         .await
         .expect("actual published actor");
     assert!(response.control.is_some());

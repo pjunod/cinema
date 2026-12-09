@@ -4432,7 +4432,8 @@ impl LiveTvManager {
             );
         }
         drop(scratch_creation);
-        let result = run_graph_probe(encoder, &self.system, height, &probe_dir).await;
+        let result =
+            run_graph_probe(encoder, &self.system, height, &probe_dir, READINESS_PROBE_TIME).await;
         let _ = tokio::fs::remove_dir_all(&probe_dir).await;
         match result {
             Ok(()) => (
@@ -11113,11 +11114,19 @@ pub(crate) async fn fetch_bounded(
     Ok(body)
 }
 
+/// Run the readiness graph once and check what it published.
+///
+/// `budget` is the caller's: the readiness check passes
+/// [`READINESS_PROBE_TIME`], the bound for a background probe nobody is
+/// waiting on. A test of the graph's output passes its own hang guard, because
+/// a nice-15 encode on a loaded runner can outlast the production budget
+/// without saying anything about the playlist it publishes.
 async fn run_graph_probe(
     encoder: Encoder,
     system: &SystemInfo,
     height: u16,
     directory: &Path,
+    budget: Duration,
 ) -> Result<(), String> {
     let playlist = directory.join("index.m3u8");
     let plan = LiveTvTranscodePlan::new(
@@ -11131,7 +11140,7 @@ async fn run_graph_probe(
         live_ffmpeg_command_for_input(system, &plan, directory, LiveTvFfmpegInput::GraphProbe)
             .map_err(|error| format!("could not build live-TV graph probe: {error}"))?;
     let output = tokio::time::timeout(
-        READINESS_PROBE_TIME,
+        budget,
         crate::process_control::output_job_owned(
             &mut command,
             crate::process_control::ChildWork::background("Live TV readiness probe"),

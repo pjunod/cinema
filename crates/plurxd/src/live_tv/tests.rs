@@ -5510,9 +5510,17 @@ async fn the_graph_probe_publishes_the_production_cadence() {
         ffmpeg: "ffmpeg".to_owned(),
         ..SystemInfo::default()
     };
-    run_graph_probe(Encoder::Software, &system, 720, temp.path())
-        .await
-        .expect("production graph probe");
+    // The cadence is the assertion, not the encode's speed: the hang guard,
+    // not the readiness budget, bounds a nice-15 encode on a loaded runner.
+    run_graph_probe(
+        Encoder::Software,
+        &system,
+        720,
+        temp.path(),
+        LIVE_TV_TEST_HANG_GUARD,
+    )
+    .await
+    .expect("production graph probe");
     let manifest = tokio::fs::read_to_string(temp.path().join("index.m3u8"))
         .await
         .expect("graph probe playlist");

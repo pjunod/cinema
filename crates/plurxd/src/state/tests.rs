@@ -6241,6 +6241,14 @@ async fn startup_scan_is_opt_in_and_runs_each_library_after_settling() {
     );
 }
 
+/// How long the scheduler test waits on an event before calling it a hang.
+/// It is not a latency promise: a loaded runner can take seconds to run the
+/// scheduler's first tick, and the test asserts on what happens, not on how
+/// quickly.
+const SCHEDULE_TEST_HANG_GUARD: Duration = Duration::from_secs(60);
+/// How often the scheduler test looks again.
+const SCHEDULE_TEST_POLL: Duration = Duration::from_millis(10);
+
 #[tokio::test]
 async fn schedule_loop_dispatches_a_due_library_scan() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
@@ -6269,15 +6277,19 @@ async fn schedule_loop_dispatches_a_due_library_scan() {
     ));
 
     let scheduler = tokio::spawn(Arc::clone(&jobs).schedule_loop(Arc::clone(&transcode)));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The waits poll on a short sleep, not `yield_now`: a spinning poll is a
+    // Store query back to back, competing with the scheduler's own queries for
+    // the same Store, and on a loaded runner that alone outlasted a five-second
+    // bound. The bound is a hang guard; the assertions are what happened.
+    tokio::time::timeout(SCHEDULE_TEST_HANG_GUARD, async {
         while jobs.scan_requests().await.is_empty() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(SCHEDULE_TEST_POLL).await;
         }
     })
     .await
     .expect("scheduler durably admitted scan");
     assert!(jobs.work_library_queue(&transcode, Some(library.id)).await);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(SCHEDULE_TEST_HANG_GUARD, async {
         loop {
             if jobs
                 .all_statuses()
@@ -6287,7 +6299,7 @@ async fn schedule_loop_dispatches_a_due_library_scan() {
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(SCHEDULE_TEST_POLL).await;
         }
     })
     .await
