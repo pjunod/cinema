@@ -156,9 +156,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
+# rust-units.yml re-reviewed for #2378: the shard job's runs-on is the CI_FLEET_RUST_SHARDS
+# switch (CI Fleet's ephemeral label, else the same general labels); the plan never fans out
+# to AWS while the switch is on, and the shard step gets the AWS key only off the switch.
+# The archive command, nextest invocation, image and container bounds are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': '7550e6d0722de67ebbafa8cefa5095d735329c14168480d96b6a9dbfd7cc9a34',
+ '.github/workflows/rust-units.yml': '939fd44716896308900e6424be12df826c804fd04d3fca9d1016caab0ae335d8',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
