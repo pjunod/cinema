@@ -272,7 +272,7 @@ jobs:
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
-            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
           else
             # An empty include creates one job without a generated name suffix.
             echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
@@ -603,9 +603,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Runs 13066 and 13073 reached the daemon's VOD tests at the 180-minute
-    # deadline after running about 6,000 of 6,247 cases. Leave up to one hour
-    # for the remaining cases on the same bounded workers.
+    # Run 13264 hit the runner's 180-minute execution cap before completing
+    # the daemon binary. Split its exact test inventory across bounded jobs.
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -1396,9 +1395,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 5447 passed 213 commands; the next feature target was still compiling
-    # at 30 minutes. Full completion time remains unmeasured.
-    timeout-minutes: 60
+    # Run 13264 passed 227 test result groups before the 60-minute limit
+    # interrupted compilation of the first Store promotion test.
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
