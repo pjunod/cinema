@@ -14,6 +14,7 @@ class Player:
         self.aid = 1
         self.render = None
         self.commands = []
+        self.fail_property = None
 
     def get(self, name):
         if name == "audio-device":
@@ -33,6 +34,10 @@ class Player:
             self.aid = value
 
     def command(self, name, *args):
+        if name == "get_property":
+            if args[0] == self.fail_property:
+                raise MpvError("property read timed out")
+            return self.get(args[0])
         self.commands.append((name, *args))
         if name == "audio-remove":
             self.render = None
@@ -126,13 +131,24 @@ class SpeakerRouteTests(unittest.TestCase):
             {"type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
              "metadata": [{"key": "default.audio.sink", "value": {"name": SINK}}]},
             sink(SINK),
-            sink("onboard", **{"device.id": 48, "card.profile.device": 7}),
+            sink("alsa_output.pci-0000_00_1f.3.analog-stereo", **{"device.id": 48, "card.profile.device": 7}),
             {"type": "PipeWire:Interface:Device", "id": 48,
              "info": {"params": {"Route": [route]}}},
         ]
         self.assertEqual(route_from_dump(objects).speaker_atmos_sink, SINK)
         route["name"] = "analog-output-headphones"
         self.assertIsNone(route_from_dump(objects).speaker_atmos_sink)
+
+    def test_timed_out_device_read_preserves_restoration_ownership(self):
+        route = Route("onboard", 2, speaker_atmos_sink=SINK)
+        self.prepare(route)
+        self.atmos.follow(route)
+        self.mpv.fail_property = "audio-device"
+        self.assertFalse(self.atmos.detach())
+        self.assertEqual((self.mpv.aid, self.mpv.device), (1, f"pipewire/{SINK}"))
+        self.mpv.fail_property = None
+        self.assertTrue(self.atmos.detach())
+        self.assertEqual(self.mpv.device, "auto")
 
     def test_attach_failure_leaves_regular_audio(self):
         def fail(*args):

@@ -119,14 +119,14 @@ class SpeakerAtmos:
         """Retry interrupted restoration without forgetting either owned property."""
         if self.restore_device is not None:
             try:
-                if self.mpv.get("audio-device") == f"pipewire/{SINK}":
+                if self.mpv.command("get_property", "audio-device") == f"pipewire/{SINK}":
                     self.mpv.set("audio-device", self.restore_device)
                 self.restore_device = None
             except MpvError:
                 pass
         if self.external is not None:
             try:
-                if self.mpv.get("aid") == self.external:
+                if self.mpv.command("get_property", "aid") == self.external:
                     self.mpv.set("aid", self.original)
                 self.mpv.command("audio-remove", self.external)
                 self.external = self.original = None

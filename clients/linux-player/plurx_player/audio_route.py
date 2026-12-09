@@ -85,6 +85,9 @@ def default_sink_name(objects):
 
 
 def active_builtin_speakers(objects, props):
+    name = props.get("node.name")
+    if not isinstance(name, str) or not name.startswith("alsa_output.pci-") or not name.endswith(".analog-stereo"):
+        return False
     device, profile_device = props.get("device.id"), props.get("card.profile.device")
     if type(device) is not int or type(profile_device) is not int:
         return False
