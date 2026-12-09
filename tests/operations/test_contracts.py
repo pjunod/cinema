@@ -699,15 +699,17 @@ assert.equal(context.ACT_TIMER, null);
         fail = contract["Fail"]
         root_attach = contract["RetryableRootAttach"]
 
-        self.assertIn("releaseSession(PLAYER.sessionId);", script)
         self.assertIn(
             'call == "GET /api/v1/files/<id>/direct"',
             script,
         )
-        cleanup = script.index(
-            "releaseSession(PLAYER.sessionId);", script.index("def capture_route")
-        )
-        self.assertNotIn("closePlayer();", script[cleanup : cleanup + 500])
+        capture = script[script.index("def capture_route") : script.index("def context_prefs")]
+        interceptor = capture.index('"**/api/v1/items/*/progress"')
+        report = capture.index('page.evaluate("() => reportProgress(PLAYER.fileId)")')
+        cleanup = capture.index("return closePlayer({routeLeave:true});")
+        self.assertLess(interceptor, report)
+        self.assertLess(report, cleanup)
+        self.assertLess(cleanup, capture.index("page.close()", cleanup))
         self.assertIn("class RetryableRootAttach(Fail):", script)
         self.assertIn("except PlaywrightTimeoutError as error:", script)
         self.assertIn("attempts = 2", script)
