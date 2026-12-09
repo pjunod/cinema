@@ -782,8 +782,7 @@ pub(crate) async fn scan_title(
 /// child read, and a scan awaits several of them in a row; built inline,
 /// unoptimized builds lay each out in the scan's own frame, and the scan
 /// overflowed an 8 MiB test stack. Boxing it here keeps the scan, and the
-/// stack that polls it, small. The same pattern as HLS
-/// `vod_resurrected_before`.
+/// stack that polls it, small, as the HLS segment path boxes its own.
 #[inline(never)]
 fn read<'a>(
     program: &'a Path,
