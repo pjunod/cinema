@@ -112,8 +112,10 @@ pub enum RefitVerdict {
     /// Every scene serves identity curves, for the recorded reason.
     Identity,
     /// The helper refused the title for its content (exit 3, one stderr
-    /// line), recorded so the title is not decoded again until its identity
-    /// changes.
+    /// line), or because its layers do not pair (exit 4, a reason starting
+    /// `dv_el_pairing_refused: `), recorded so the title is not decoded again
+    /// until its identity changes. Only a content refusal lets a disk
+    /// conversion discard the enhancement layer.
     Refused,
 }
 

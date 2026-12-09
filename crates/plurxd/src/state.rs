@@ -5317,7 +5317,10 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                if self.store.dv_refit_curves(file_id).await?.is_some() {
+                let table = self.store.dv_refit_curves(file_id).await?;
+                if table.as_ref().is_some_and(|table| refit_keeps_el(&table.title)) {
+                    Ok(Some(EL_PAIRING_KEEPS_EL))
+                } else if table.is_some() {
                     Ok(Some(
                         "Waiting for conversion slot and current F+ fit verification",
                     ))
@@ -5408,11 +5411,15 @@ impl JobManager {
         {
             return Err("waiting for a current F+ fit for this source, stream and helper".into());
         }
+        if refit_keeps_el(&table.title) {
+            return Err(EL_PAIRING_KEEPS_EL.into());
+        }
         if table.title.verdict == RefitVerdict::Fitted {
             Ok(Some((table, tools)))
         } else {
-            // Identity and content refusal are terminal fit outcomes. The
-            // existing dovi_tool conversion stays correct for both.
+            // Identity and a content refusal are terminal fit outcomes, and
+            // the existing dovi_tool conversion stays correct for both. A
+            // pairing refusal is not one of them (`refit_keeps_el`).
             Ok(None)
         }
     }
@@ -14773,6 +14780,25 @@ fn error_status(message: &str) -> ScanStatus {
         error: Some(message.to_owned()),
         ..Default::default()
     }
+}
+
+/// Why a queued disk conversion of a FEL title keeps waiting after its F+
+/// pass refused it because the layers do not pair.
+const EL_PAIRING_KEEPS_EL: &str =
+    "F+ fit refused: base and enhancement layers do not pair frame for frame; the enhancement layer is kept";
+
+/// Whether a stored F+ verdict forbids discarding the enhancement layer. A
+/// pairing refusal (`dv_el_pairing_refused`) says nothing was measured about
+/// the EL's content, and it may depend on where a run started, so it never
+/// licenses the plain conversion that drops the EL: the request stays queued
+/// until a later helper identity fits the title or refuses its content.
+fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool {
+    title.verdict == plurx_core::store::dv_refit_jobs::RefitVerdict::Refused
+        && title
+            .reason
+            .as_deref()
+            .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
+            .is_some()
 }
 
 #[cfg(test)]

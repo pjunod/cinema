@@ -7299,3 +7299,33 @@ fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
     assert!(jobs.analysis_progress_snapshot().is_empty());
     assert!(idle());
 }
+
+/// A pairing refusal never licenses the disk conversion that drops the
+/// enhancement layer; a content refusal, identity or fit keeps its old
+/// meaning.
+#[test]
+fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
+    use plurx_core::store::dv_refit_jobs::RefitVerdict;
+    use plurx_core::transcode::dv_processing::el_pairing_refusal;
+    use plurx_core::transcode::dv_refit_title::{refusal, RefitSource};
+    let source = RefitSource {
+        file_id: 7,
+        source_size: 1,
+        source_mtime: 2,
+        video_index: 0,
+        probe_revision: 3,
+        helper_identity: "helper".into(),
+    };
+    let paired = refusal(
+        &source,
+        &el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration"),
+    );
+    assert!(refit_keeps_el(&paired));
+    let content = refusal(&source, "Segment refused: full-resolution enhancement layer");
+    assert!(!refit_keeps_el(&content));
+    let identity = plurx_core::store::dv_refit_jobs::RefitTitle {
+        verdict: RefitVerdict::Identity,
+        ..paired
+    };
+    assert!(!refit_keeps_el(&identity));
+}
