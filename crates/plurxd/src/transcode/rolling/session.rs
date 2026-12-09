@@ -206,10 +206,16 @@ pub(super) struct Session {
     /// turning an Original/copy delivery into a transcode.
     pub(super) kind: SessionKind,
     pub(super) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
-    /// The selected source soundtrack (0-based among the file's audio
-    /// streams) this session was started with; `None` is the default track.
-    /// Speaker-sidecar eligibility reads it; delivery does not.
+    /// The source soundtrack (0-based among the file's audio streams) this
+    /// session's producer resolved, default included; `None` means it is not
+    /// known, and the speaker sidecar is then unavailable. Speaker-sidecar
+    /// eligibility reads it; delivery does not.
     pub(super) source_audio_index: Option<i64>,
+    /// Whether `media_origin_seconds` is known exactly: a measured keyframe
+    /// (copy), the requested start of an accurate transcode, or zero. A probe
+    /// fallback to the requested start is not, and a sample-exact consumer
+    /// (the speaker sidecar) refuses it.
+    pub(super) media_origin_exact: bool,
     /// The create's pinned source object version
     /// (`SessionRequest::speaker_atmos_source`), bound once after start by
     /// the request that owns this session. Unset means no speaker sidecar.

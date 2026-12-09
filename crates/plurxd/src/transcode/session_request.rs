@@ -923,6 +923,11 @@ pub struct SessionRequest {
     pub(crate) speaker_atmos_source: Option<String>,
 }
 
+/// The longest source object version a request may pin. Real versions are
+/// short `device:inode:generation`-style strings; the bound lets a rolling
+/// session reserve the pin's heap before the pin is bound.
+pub(crate) const SPEAKER_ATMOS_SOURCE_MAX_BYTES: usize = 256;
+
 /// What a speaker sidecar for one HLS session is bound to: the session's own
 /// file, its pinned source version, its selected source soundtrack and the
 /// achieved media origin its responses report as `media_origin_ms`.
@@ -930,8 +935,10 @@ pub struct SessionRequest {
 pub(crate) struct SpeakerAtmosSessionFacts {
     pub(crate) file_id: i64,
     pub(crate) source_version: String,
-    /// 0-based among the file's audio streams; `None` is the first stream.
-    pub(crate) audio_index: Option<i64>,
+    /// The soundtrack the session's producer resolved (0-based among the
+    /// file's audio streams). A session whose soundtrack is unknown has no
+    /// facts at all.
+    pub(crate) audio_index: i64,
     pub(crate) media_origin_seconds: f64,
 }
 

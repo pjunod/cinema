@@ -162,6 +162,11 @@ fn selected_copy_session_dynamic_bytes(session: &Session) -> Option<usize> {
         .checked_add(session.user_name.capacity())?
         .checked_add(session.supersession_user.capacity())?
         .checked_add(session.playback_id.capacity())?
+        // Reserved at its maximum: the pin is bound after start.
+        .checked_add(session.speaker_atmos_source.get().map_or(
+            crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES,
+            String::capacity,
+        ))?
         .checked_add(session.audio_delivery.as_ref().map_or(
             Some(0),
             plurx_core::playback::audio::AudioDelivery::requested_heap_bytes,
@@ -2611,8 +2616,10 @@ impl TranscodeManager {
             automatic,
             kind: session_kind,
             audio_delivery: opts.audio.clone(),
-            source_audio_index: audio_index,
+            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
+            // An accurate transcode starts exactly at the requested start.
+            media_origin_exact: true,
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -3694,14 +3701,17 @@ impl TranscodeManager {
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
-        let media_origin_seconds = if let Some(origin) = proved_cra_origin {
-            origin
+        let MediaOrigin {
+            seconds: media_origin_seconds,
+            exact: media_origin_exact,
+        } = if let Some(origin) = proved_cra_origin {
+            MediaOrigin::exact(origin)
         } else if selected_core_copy {
             // The only selected seek is exactly zero. The keyframe probe's
             // source-backed implementation returns zero without native entry.
-            0.0
+            MediaOrigin::exact(0.0)
         } else {
-            probe_media_origin(&file.path, start_seconds).await
+            probe_media_origin_measured(&file.path, start_seconds).await
         };
         context.media_origin_seconds = media_origin_seconds;
         let frozen_presentation = FrozenHlsPresentation::new(file.clone(), context, &copy_kind);
@@ -3747,6 +3757,9 @@ impl TranscodeManager {
                 .and_then(|n| n.checked_add(user_name.len()))
                 .and_then(|n| n.checked_add(supersession_user.len()))
                 .and_then(|n| n.checked_add(playback_id.len()))
+                // The speaker pin bound after start (`SessionRequest::
+                // speaker_atmos_source`), reserved at its maximum.
+                .and_then(|n| n.checked_add(crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES))
                 .and_then(|n| {
                     n.checked_add(audio_delivery.map_or(
                         Some(0),
@@ -4140,8 +4153,9 @@ impl TranscodeManager {
             automatic,
             kind: copy_kind,
             audio_delivery: audio_delivery.cloned(),
-            source_audio_index: audio_index,
+            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
+            media_origin_exact,
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,

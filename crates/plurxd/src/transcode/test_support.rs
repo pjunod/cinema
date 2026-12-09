@@ -840,6 +840,7 @@ impl TranscodeManager {
         file_id: i64,
         audio_index: Option<i64>,
         media_origin_seconds: f64,
+        media_origin_exact: bool,
         pin: Option<&str>,
         dir: PathBuf,
     ) {
@@ -851,6 +852,7 @@ impl TranscodeManager {
         session.file_id = file_id;
         session.source_audio_index = audio_index;
         session.media_origin_seconds = media_origin_seconds;
+        session.media_origin_exact = media_origin_exact;
         if let Some(pin) = pin {
             session
                 .speaker_atmos_source
@@ -907,6 +909,7 @@ fn test_session_with_optional_child(
         audio_delivery: None,
         source_audio_index: None,
         speaker_atmos_source: std::sync::OnceLock::new(),
+        media_origin_exact: true,
         dir,
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),

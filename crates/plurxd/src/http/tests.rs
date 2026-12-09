@@ -18042,13 +18042,17 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
     // sessions are otherwise identical.
     let origin = 10.0 / 48_000.0;
     let sessions = [
-        ("pinned", Some(0), Some(pin.as_str())),
-        ("unpinned", Some(0), None),
-        ("replaced", Some(0), Some("another-source-generation")),
-        ("other-track", Some(1), Some(pin.as_str())),
+        ("pinned", Some(0), true, Some(pin.as_str())),
+        ("unpinned", Some(0), true, None),
+        ("replaced", Some(0), true, Some("another-source-generation")),
+        ("other-track", Some(1), true, Some(pin.as_str())),
+        // A retained attach records no soundtrack: unknown is not track 0.
+        ("unknown-track", None, true, Some(pin.as_str())),
+        // A copy whose keyframe probe fell back to the requested start.
+        ("guessed-origin", Some(0), false, Some(pin.as_str())),
     ];
     let mut ids = std::collections::HashMap::new();
-    for (name, audio, session_pin) in sessions {
+    for (name, audio, exact, session_pin) in sessions {
         let session = uuid::Uuid::new_v4().to_string();
         state
             .transcode
@@ -18057,6 +18061,7 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
                 id,
                 audio,
                 origin,
+                exact,
                 session_pin,
                 directory.path().join(name),
             )
@@ -18086,6 +18091,8 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
         ("replaced", 0),
         ("other-track", 0),
         ("other-track", 1),
+        ("unknown-track", 0),
+        ("guessed-origin", 0),
     ] {
         assert_eq!(
             status_of(&app, get(&discovery(name, track), None)).await,
@@ -18093,11 +18100,23 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
             "{name} track {track}"
         );
     }
+    // Owner-only: a session this node does not serve (another node's, or
+    // none) is a plain 404 for discovery, GET and HEAD, never a relay.
+    let foreign = format!("/api/v1/hls/{}/speaker-atmos/0", uuid::Uuid::new_v4());
+    for (uri, method) in [
+        (foreign.clone(), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "HEAD"),
+    ] {
+        let response = send(uri.clone(), method, None).await.expect("foreign");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    // A malformed version never reaches the session lookup.
     assert_eq!(
         status_of(
             &app,
             get(
-                &format!("/api/v1/hls/{}/speaker-atmos/0", uuid::Uuid::new_v4()),
+                &format!("{}/{}", discovery("pinned", 0), "A".repeat(64)),
                 None
             )
         )

@@ -402,6 +402,7 @@
             audio_delivery: None,
             source_audio_index: None,
             speaker_atmos_source: std::sync::OnceLock::new(),
+            media_origin_exact: true,
             dir: dir.to_path_buf(),
             recovery: None,
             response_incarnation: uuid::Uuid::new_v4(),

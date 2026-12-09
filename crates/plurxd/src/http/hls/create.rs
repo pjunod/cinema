@@ -5649,7 +5649,7 @@ async fn create_with_purpose_inner(
 /// unpinned: the session then has no speaker sidecar, and playback is
 /// otherwise unchanged. The processed candidate's ordinary request carries the
 /// same pin, so a degraded dispatch keeps it.
-async fn pin_speaker_atmos_source(
+pub(super) async fn pin_speaker_atmos_source(
     request: &mut crate::transcode::SessionRequest,
     identity: Option<&crate::telemetry::NetworkIdentity>,
     source: Option<&MediaFile>,

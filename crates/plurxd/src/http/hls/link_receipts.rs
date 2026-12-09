@@ -3592,6 +3592,59 @@ mod tests {
         assert!(tokio::time::Instant::now() + Duration::from_millis(2_000) <= budget.deadline);
     }
 
+    /// The speaker pin create stores is the fence's object version, which
+    /// the sidecar compares with `inspect_source`: the two must be one format.
+    /// `pin_speaker_atmos_source` pins only a source with an object soundtrack.
+    #[tokio::test]
+    async fn the_create_speaker_pin_is_the_inspected_source_version() {
+        let (_state, user, mut file, _root) = actual_intake_state().await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("user-agent", "Mozilla/5.0".parse().expect("UA"));
+        let remote = "10.42.4.9:1234".parse().expect("peer");
+        let mut network = crate::http::network::identity(&headers, Some(remote)).expect("network");
+        network.user_id = Some(user.id);
+        network.credential_generation = Some(plurx_core::domain::CredentialGeneration::derive(
+            user.id,
+            user.created_at,
+            &user.password_hash,
+        ));
+        let identity = SourceLinkIdentity::capture(&network, &file)
+            .await
+            .expect("fenced identity");
+        let inspected = crate::fragment_index_cluster::inspect_source(&file)
+            .await
+            .expect("inspected source");
+        assert_eq!(identity.source_object_version(), inspected);
+
+        let request = || {
+            serde_json::from_value::<crate::transcode::SessionRequest>(serde_json::json!({
+                "file_id": file.id, "playback_id": "pin", "automatic": true,
+                "kind": {"kind": "transcode", "height": 720}, "start_seconds": 0.0,
+                "audio_offset_ms": 0, "hdr10": false, "presentation": "vod"
+            }))
+            .expect("request")
+        };
+        file.audio_streams = vec![plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            ..Default::default()
+        }];
+        let mut unpinned = request();
+        super::super::create::pin_speaker_atmos_source(&mut unpinned, Some(&network), Some(&file))
+            .await;
+        assert_eq!(unpinned.speaker_atmos_source, None);
+        file.audio_streams[0].codec = "truehd".into();
+        let mut pinned = request();
+        super::super::create::pin_speaker_atmos_source(&mut pinned, None, Some(&file)).await;
+        assert_eq!(pinned.speaker_atmos_source, None, "no identity, no fence");
+        super::super::create::pin_speaker_atmos_source(&mut pinned, Some(&network), Some(&file))
+            .await;
+        assert_eq!(
+            pinned.speaker_atmos_source.as_deref(),
+            Some(inspected.as_str())
+        );
+    }
+
     /// Inside a create the pre-start reads reuse the create's one source
     /// fence; the post-acceptance comparison (`binding`) fences again and so
     /// still sees a source replaced during the create.

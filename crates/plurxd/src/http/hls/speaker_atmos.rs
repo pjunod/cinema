@@ -26,84 +26,56 @@ const IEEE_FLOAT_SUBFORMAT: [u8; 16] = [
 /// Capability auth like its per-session siblings: the session id is the
 /// credential. `track` is the session's selected source soundtrack (0-based
 /// among the file's audio streams); any other track, a split or unpinned
-/// session, a replaced source or a missing render is a 404, and the player
-/// keeps its ordinary audio.
+/// session, an origin that was not measured exactly, a replaced source or a
+/// missing render is a 404, and the player keeps its ordinary audio.
+///
+/// Served only by the node that owns the session: the render lives in that
+/// node's runtime cache and is never relayed. A session owned by another node
+/// answers 404 here and plays its ordinary audio until renders are placed
+/// with their sessions.
 pub async fn speaker_atmos(
     State(state): State<AppState>,
     AxPath((session, track)): AxPath<(String, u32)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let request_deadline = response_publication_deadline();
-    let relay_headers = RelayHeaders::from_http(&headers);
-    if let Some(response) = relay_if_remote(
-        &state,
-        &session,
-        RelayResource::SpeakerAtmos {
-            track,
-            version: None,
-            head: false,
-        },
-        relay_headers.clone(),
-        request_deadline,
-    )
-    .await?
-    {
-        return Ok(response);
-    }
-    speaker_atmos_local(&state, &session, track, None, false, &relay_headers).await
+    speaker_atmos_local(&state, &session, track, None, false, &headers).await
 }
 
 /// GET, HEAD /api/v1/hls/{session}/speaker-atmos/{track}/{version} — the
 /// render rebased to the session origin: a synthesized 44-byte float WAVE
 /// header followed by the prepared samples from the session's first sample.
-/// Every request re-derives the version; a stale one is a 404.
+/// Every request re-derives the version; a stale one is a 404. Owner-only,
+/// like discovery.
 pub async fn speaker_atmos_media(
     State(state): State<AppState>,
     AxPath((session, track, version)): AxPath<(String, u32, String)>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let request_deadline = response_publication_deadline();
-    let relay_headers = RelayHeaders::from_http(&headers);
-    let head = method == Method::HEAD;
-    let resource = RelayResource::SpeakerAtmos {
-        track,
-        version: Some(version.clone()),
-        head,
-    };
-    if !resource.is_valid() {
+    if !speaker_version_is_well_formed(&version) {
         return Err(ApiError::NotFound("speaker Atmos render"));
     }
-    if let Some(response) = relay_if_remote(
-        &state,
-        &session,
-        resource,
-        relay_headers.clone(),
-        request_deadline,
-    )
-    .await?
-    {
-        return Ok(response);
-    }
-    speaker_atmos_local(
-        &state,
-        &session,
-        track,
-        Some(&version),
-        head,
-        &relay_headers,
-    )
-    .await
+    let head = method == Method::HEAD;
+    speaker_atmos_local(&state, &session, track, Some(&version), head, &headers).await
 }
 
-/// The owner's answer for both routes.
-pub(super) async fn speaker_atmos_local(
+/// A version is exactly 64 lowercase hex digits.
+pub(crate) fn speaker_version_is_well_formed(version: &str) -> bool {
+    version.len() == 64
+        && version
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The owning node's answer for both routes. A session this node does not
+/// serve has no facts here and is a plain 404.
+async fn speaker_atmos_local(
     state: &AppState,
     session: &str,
     track: u32,
     version: Option<&str>,
     head: bool,
-    headers: &RelayHeaders,
+    headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let missing = || ApiError::NotFound("speaker Atmos render");
     let facts = state
@@ -134,16 +106,13 @@ pub(super) async fn speaker_atmos_local(
     serve_rebased_wave(&wave, origin_samples, head, headers).await
 }
 
-/// The session's selected soundtrack, resolved as its producer resolved it
-/// (`None` is the first stream), must be exactly the asked-for track.
+/// The session's resolved soundtrack must be exactly the asked-for track,
+/// and the track's position must be its index.
 pub(crate) fn speaker_track_is_selected(
     streams: &[plurx_core::domain::AudioStream],
-    selected: Option<i64>,
+    selected: i64,
     track: usize,
 ) -> bool {
-    let Some(selected) = selected.or_else(|| streams.first().map(|audio| audio.index)) else {
-        return false;
-    };
     usize::try_from(selected).ok() == Some(track)
         && streams
             .get(track)
@@ -315,7 +284,7 @@ async fn serve_rebased_wave(
     path: &Path,
     origin_samples: u64,
     head: bool,
-    relay_headers: &RelayHeaders,
+    headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let missing = || ApiError::NotFound("speaker Atmos render");
     let mut file = plurx_core::fs_secure::open_read_nofollow(path)
@@ -335,18 +304,9 @@ async fn serve_rebased_wave(
     let rebased = SpeakerWave::parse(&prefix, file_len)
         .ok_or_else(missing)?
         .rebase(origin_samples);
-    let mut headers = HeaderMap::new();
-    for (name, value) in [
-        (header::RANGE, relay_headers.range.as_deref()),
-        (header::IF_RANGE, relay_headers.if_range.as_deref()),
-    ] {
-        if let Some(value) = value.and_then(|value| value.parse().ok()) {
-            headers.insert(name, value);
-        }
-    }
     let method = if head { Method::HEAD } else { Method::GET };
     let total = rebased.len();
-    let plan = crate::http::stream::plan_file_range(&headers, &method, total);
+    let plan = crate::http::stream::plan_file_range(headers, &method, total);
     let span = match plan {
         _ if head => None,
         crate::http::stream::FileRangePlan::Unsatisfiable => None,
@@ -514,45 +474,23 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert!(speaker_track_is_selected(&file, None, 0));
-        assert!(!speaker_track_is_selected(&file, None, 1));
-        assert!(speaker_track_is_selected(&file, Some(1), 1));
-        assert!(!speaker_track_is_selected(&file, Some(1), 0));
-        assert!(!speaker_track_is_selected(&file, Some(2), 2));
+        assert!(speaker_track_is_selected(&file, 0, 0));
+        assert!(!speaker_track_is_selected(&file, 0, 1));
+        assert!(speaker_track_is_selected(&file, 1, 1));
+        assert!(!speaker_track_is_selected(&file, 1, 0));
+        assert!(!speaker_track_is_selected(&file, 2, 2));
     }
 
     #[test]
-    fn speaker_relay_resource_validates_track_and_version() {
-        let valid = RelayResource::SpeakerAtmos {
-            track: 1,
-            version: Some("a".repeat(64)),
-            head: true,
-        };
-        assert!(valid.is_valid());
-        assert!(valid.is_read());
-        let wire = serde_json::to_value(&valid).expect("wire");
-        let decoded: RelayResource = serde_json::from_value(wire).expect("round trip");
-        assert!(matches!(
-            decoded,
-            RelayResource::SpeakerAtmos {
-                track: 1,
-                head: true,
-                ..
-            }
-        ));
-        for version in ["A".repeat(64), "a".repeat(63), "../etc".into()] {
-            assert!(!RelayResource::SpeakerAtmos {
-                track: 0,
-                version: Some(version),
-                head: false,
-            }
-            .is_valid());
+    fn speaker_version_must_be_lowercase_sha256_hex() {
+        assert!(speaker_version_is_well_formed(&"a".repeat(64)));
+        for version in [
+            "A".repeat(64),
+            "a".repeat(63),
+            "g".repeat(64),
+            "../etc".into(),
+        ] {
+            assert!(!speaker_version_is_well_formed(&version), "{version}");
         }
-        assert!(!RelayResource::SpeakerAtmos {
-            track: 5_000,
-            version: None,
-            head: false,
-        }
-        .is_valid());
     }
 }

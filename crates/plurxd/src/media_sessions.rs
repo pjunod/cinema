@@ -2290,7 +2290,12 @@ impl SessionRequest {
                     .map_or(0, String::capacity),
             )?
             .checked_add(self.transport.as_ref().map_or(0, String::capacity))?
-            .checked_add(self.dv_refit_digest.as_ref().map_or(0, String::capacity))?;
+            .checked_add(self.dv_refit_digest.as_ref().map_or(0, String::capacity))?
+            .checked_add(
+                self.speaker_atmos_source
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?;
         if let Some(delivery) = &self.audio_delivery {
             bytes = bytes.checked_add(delivery.requested_heap_bytes()?)?;
         }
@@ -2418,7 +2423,7 @@ fn session_request_fields_are_valid(request: &SessionRequest, source_ids: bool) 
             request.passive_vod && request.vod_only && (64_000..=1_000_000_000).contains(&limit))
         && request.speaker_atmos_source.as_deref().is_none_or(|version| {
             !version.is_empty()
-                && version.len() <= 256
+                && version.len() <= crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES
                 && !version.chars().any(char::is_control)
         })
         && (request.file_id > 0 || (source_ids && request.file_id == 0))
@@ -3564,15 +3569,6 @@ pub(crate) enum RelayResource {
         child: crate::vodserve::ChildMediaRequest,
     },
     Delete,
-    /// The session's speaker-Atmos sidecar: discovery without `version`,
-    /// the rebased WAVE bytes (GET or HEAD) with it.
-    SpeakerAtmos {
-        track: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        version: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        head: bool,
-    },
     /// Authenticated compatibility presence for one exact passive play.
     PassivePresence {
         user: String,
@@ -3708,15 +3704,6 @@ impl RelayResource {
             }
             Self::Segment { segment } => valid_resource_name(segment),
             Self::ChildSegment { child } => child.is_valid(),
-            Self::SpeakerAtmos { track, version, .. } => {
-                *track <= 1_024
-                    && version.as_ref().is_none_or(|version| {
-                        version.len() == 64
-                            && version
-                                .bytes()
-                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                    })
-            }
             Self::ChildPlaylist { role, rendition } => {
                 crate::vodserve::ChildMediaRequest::valid_identity(role, rendition)
             }
@@ -3747,10 +3734,6 @@ impl RelayResource {
                 RELAY_PLAYLIST_MAX_LIFETIME
             }
             Self::Segment { .. } | Self::ChildSegment { .. } => RELAY_SEGMENT_MAX_LIFETIME,
-            Self::SpeakerAtmos {
-                version: Some(_), ..
-            } => RELAY_SEGMENT_MAX_LIFETIME,
-            Self::SpeakerAtmos { version: None, .. } => RELAY_SHORT_MAX_LIFETIME,
             Self::Status
             | Self::SubtitleSegment { .. }
             | Self::Delete

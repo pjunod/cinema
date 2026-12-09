@@ -1865,8 +1865,15 @@ impl TranscodeManager {
                 .lock()
                 .await
                 .bind_startup_transport(req.transport.as_deref());
-            if let Some(version) = req.speaker_atmos_source.as_ref() {
-                let _ = session.speaker_atmos_source.set(version.clone());
+            // Within the bound the session's metadata reserved for it.
+            if let Some(version) = req
+                .speaker_atmos_source
+                .as_ref()
+                .filter(|version| version.len() <= crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES)
+            {
+                let _ = session
+                    .speaker_atmos_source
+                    .set(version.as_str().to_owned());
             }
         }
         started.degraded_processing = degraded_processing;

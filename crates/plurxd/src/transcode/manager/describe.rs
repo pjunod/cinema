@@ -3,7 +3,8 @@ use super::*;
 impl TranscodeManager {
     /// Speaker-sidecar facts for one session this node serves: a muxed VOD
     /// session, else a live muxed rolling one. A split rendition, a failed
-    /// rolling producer and an unpinned session have none.
+    /// rolling producer, an origin not known exactly, an unknown soundtrack
+    /// and an unpinned session have none.
     pub(crate) async fn speaker_atmos_facts(
         &self,
         session_id: &str,
@@ -13,6 +14,7 @@ impl TranscodeManager {
         }
         let session = self.sessions.lock().await.get(session_id).cloned()?;
         if session.native_split.is_some()
+            || !session.media_origin_exact
             || session.failed.load(std::sync::atomic::Ordering::Acquire)
         {
             return None;
@@ -20,7 +22,7 @@ impl TranscodeManager {
         Some(super::SpeakerAtmosSessionFacts {
             file_id: session.file_id,
             source_version: session.speaker_atmos_source.get()?.clone(),
-            audio_index: session.source_audio_index,
+            audio_index: session.source_audio_index?,
             media_origin_seconds: session.media_origin_seconds,
         })
     }

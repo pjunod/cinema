@@ -370,7 +370,16 @@ impl VodServe {
         Some(crate::transcode::SpeakerAtmosSessionFacts {
             file_id: rendition.recipe.file.id,
             source_version: session.speaker_atmos_source.clone()?,
-            audio_index: rendition.recipe.audio_index,
+            // The VOD copy maps the selected soundtrack, or the first one
+            // when none was selected (`vod::plan::copy_has_audio`).
+            audio_index: rendition.recipe.audio_index.or_else(|| {
+                rendition
+                    .recipe
+                    .file
+                    .audio_streams
+                    .first()
+                    .map(|audio| audio.index)
+            })?,
             media_origin_seconds: 0.0,
         })
     }

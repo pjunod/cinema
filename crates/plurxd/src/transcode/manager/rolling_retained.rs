@@ -168,8 +168,11 @@ impl TranscodeManager {
             automatic,
             kind,
             audio_delivery: audio.clone(),
+            // A retained attach does not record its soundtrack: unknown, so
+            // the speaker sidecar is unavailable rather than guessed.
             source_audio_index: None,
             speaker_atmos_source: std::sync::OnceLock::new(),
+            media_origin_exact: true,
             method,
             start_seconds,
             media_origin_seconds: 0.0,
