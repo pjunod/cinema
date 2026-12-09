@@ -239,6 +239,21 @@ class VerifyCase(unittest.TestCase):
         self.p.jobs.remove(whole)
         self.p.jobs.append(dict(legs[0], name="Rust unit and SQLite contracts (daemon-3)", id=399))
         self.refused("Missing or ambiguous required source-gate surface: Rust unit")
+        self.p.jobs.pop()
+        self.p.jobs.append(dict(legs[0], id=398))
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit")
+
+    def test_skipped_partition_legs_need_retained_rust_units(self):
+        _, legs = self.partition_rust()
+        for leg in legs:
+            leg["status"] = "skipped"
+        self.p.record["jobs"]["rust"] = "skipped"
+        self.refused("lacks applicable successful evidence")
+        self.p.record["retained_unit_evidence"] = {
+            "version": 1, "candidate_sha": self.p.head, "base_sha": self.p.main, "pull_request": 19,
+            "sha256": "a" * 64, "attestation_comments": [1], "attachment_id": 5, "attachment_uuid": "u",
+            "lanes": {"rust": {"mode": "retained-unit-evidence"}}}
+        self.assertEqual(self.p.verify()["run"], 32)
 
     def test_retained_rust_units_qualify_a_promotion_whose_rust_job_was_skipped(self):
         self.p.record["jobs"]["rust"] = "skipped"

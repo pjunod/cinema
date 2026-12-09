@@ -151,12 +151,12 @@ def uploaded(api, artifacts, name, job, task, members):
 def surface_jobs(jobs, surface, name, run, repository, owner):
     """The jobs that make up one surface. Rust is either one whole job or,
     when the run used the official partitions, exactly one leg per partition
-    (the gate job verified their receipts); never a mix, never a subset."""
+    (the gate job verified their receipts); never a mix, a subset, a
+    duplicate or an unknown partition suffix."""
     if surface != 'rust':
         return [one_job(jobs, name, run, repository, owner)]
     legs = [f'{name} ({partition})' for partition in partitions.PARTITIONS]
-    found = [job for job in jobs if job['name'] == name or job['name'] in legs
-             or job['name'].startswith(name + ' (')]
+    found = [job for job in jobs if job['name'] == name or job['name'].startswith(name + ' (')]
     names = sorted(job['name'] for job in found)
     r.require(names == [name] or names == sorted(legs),
               'Missing or ambiguous required source-gate surface: ' + name)
@@ -253,9 +253,10 @@ def verify(api, number, head, main, root, run_id):
     r.require(binding['schema'] == 2, 'Release or full-workspace qualification cannot supply a PR source gate')
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
     gate = one_job(jobs, 'Main promotion gate', run_id, repository, owner)
-    rust = surface_jobs(jobs, 'rust', JOB_NAMES['rust'], run_id, repository, owner)
-    r.require(gate['status'] == 'success' and all(job['status'] == 'success' for job in rust),
-              'Actual source-gate jobs did not succeed')
+    # An ordinary source gate always carries workspace Rust evidence, which
+    # keeps its Rust job whole; only evidence-free promotions are partitioned.
+    rust = one_job(jobs, JOB_NAMES['rust'], run_id, repository, owner)
+    r.require(gate['status'] == rust['status'] == 'success', 'Actual source-gate jobs did not succeed')
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')
     record = uploaded(api, artifacts, f'effort-qualification-{number}', gate, 'pr_gate',
                       {'qualification-receipt.json'})['qualification-receipt.json']
