@@ -31,7 +31,11 @@ head you mean to land, when you ask for it.
    requested run is the receipt, even if a later cheap or label event on the
    same head posted a newer `skipped` gate. It lands with the description (its
    `Regression-Test:` lines) and `Reviewed-on:` in the landing commit and reads
-   the landing commit back.
+   the landing commit back. An `effort/` or `integration/*-into-main`
+   promotion needs more than the green lane: it lands only with
+   `--qualification-run <run>` naming the `ci.yml` qualification whose
+   `effort-qualification-<pr>` receipt binds this head and the current `main`
+   ("Effort promotions" below).
 
 **After a failure**, fix it, push, and request again on the new head. To rerun
 the same head (a flake, a runner outage), request again on that head: ci-fleet
@@ -146,6 +150,27 @@ merge-result coverage, and sessions never merge `main` just to get it.
   requested run. When `lane` was the only label, Forgejo sends
   `label_cleared`, which matches no trigger and cancels nothing, so
   `ci-fleet lane leave` also cancels the requested run through the API.
+
+## Effort promotions
+
+An `effort/<project>` (or `integration/<project>-into-main`) pull request into
+`main` takes the requested lane like any other, and also needs the exact-tree
+`ci.yml` qualification ([DEVELOPMENT_PIPELINE.md §5](../DEVELOPMENT_PIPELINE.md)).
+A green lane on such a head is therefore not "merge it": `scripts/land`
+refuses the head until `--qualification-run <run>` names a successful
+first-attempt `ci.yml` promotion dispatch for this pull request, this head
+and the current `main`, whose `Main promotion gate` job uploaded a matching
+`effort-qualification-<pr>` receipt
+(`validation/effort_qualification_landing.py`).
+That receipt is one of the exact-tree proofs a moved `main` voids.
+
+Take the lane last. While the promotion still waits on anything other than
+CI (a review, the owner's sign-off, device QA), do not request the lane: the
+qualification must bind the `main` of the moment you land, so `main` moving
+during the wait means merging it into the effort, and that new head needs the
+lane again. When nothing but CI is left, freeze the effort, merge `main`,
+request the lane and dispatch the qualification on that one head, and land
+as soon as both are green.
 
 ## Manual source gate
 

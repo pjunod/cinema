@@ -147,14 +147,17 @@ def uploaded(api, artifacts, name, job, task, members):
         return values
 
 
-def require_surfaces(jobs, record, run, repository, owner, retained):
+def require_surfaces(jobs, record, run, repository, owner, retained, rust_retainable=False):
+    """Every required surface ran in `run` as `record` says. An ordinary source
+    gate carries its own Rust evidence, so only an effort promotion
+    (`rust_retainable`) may skip `rust` on retained unit evidence."""
     r.require(set(record['jobs']) == qualification.REQUIRED_JOBS, 'Missing required source-gate surfaces')
     for surface, name in JOB_NAMES.items():
         job = one_job(jobs, name, run, repository, owner)
         expected = record['jobs'][surface]
         r.require(job['status'] == expected, 'Recorded source-gate surface status differs from actual job')
         r.require(expected == 'success' or (expected == 'skipped' and retained is not None
-                  and surface in retained['lanes'] and surface != 'rust'),
+                  and surface in retained['lanes'] and (rust_retainable or surface != 'rust')),
                   'Required source-gate surface lacks applicable successful evidence')
     packages = [job for job in jobs if re.fullmatch(r'package and smoke \((amd64|arm64)\)(?: \([^\n]*\))?', job['name'])]
     r.require(len(packages) == 2 and {re.match(r'package and smoke \(([^)]+)\)', j['name'])[1]
