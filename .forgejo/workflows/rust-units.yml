@@ -215,8 +215,9 @@ jobs:
         id: plan
         # RUST_UNITS_FANOUT=aws (a repository variable, so switching it re-keys nothing) runs a plan
         # of two or more shards as one shard job on AWS spot VMs (validation/fanout/ci.py).
+        # Not while CI_FLEET_RUST_SHARDS sends shards to CI Fleet: its VMs reach no AWS API.
         env:
-          FANOUT: ${{ vars.RUST_UNITS_FANOUT == 'aws' && '--fanout' || '' }}
+          FANOUT: ${{ vars.RUST_UNITS_FANOUT == 'aws' && vars.CI_FLEET_RUST_SHARDS != 'firecracker' && '--fanout' || '' }}
         run: |
           cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
             --workspace-remap . --profile ci --run-ignored all --message-format json \
@@ -333,8 +334,9 @@ jobs:
         # here (validation/fanout/ci.py); the key reaches only this step.
         env:
           PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_FANOUT_CI_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_FANOUT_CI_SECRET }}
+          # A shard on a CI Fleet VM never fans out, so it never gets the key.
+          AWS_ACCESS_KEY_ID: ${{ vars.CI_FLEET_RUST_SHARDS != 'firecracker' && secrets.AWS_FANOUT_CI_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ vars.CI_FLEET_RUST_SHARDS != 'firecracker' && secrets.AWS_FANOUT_CI_SECRET || '' }}
           RUST_UNITS_FANOUT_VCPU: ${{ vars.RUST_UNITS_FANOUT_VCPU }}
           RUST_UNITS_FANOUT_SLOTS: ${{ vars.RUST_UNITS_FANOUT_SLOTS }}
         run: |

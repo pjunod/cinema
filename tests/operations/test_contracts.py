@@ -5754,6 +5754,24 @@ assert.equal(context.ACT_TIMER, null);
             "the Store shard count exceeds the number of ci-nonvoter-store slots",
         )
 
+    def test_only_a_declared_ephemeral_job_routes_by_a_switch(self):
+        # A switch routes a job to CI Fleet's ephemeral label. Only the job the
+        # roster declares may do so, with its own variable, value and label:
+        # anything else would take a label no trust rule covers.
+        declared = {(profile["workflow"], profile["job"]): (
+            profile["switch_variable"], profile["switch_value"], profile["label"])
+            for profile in runner_fleet().get("ephemeral_jobs", []) if "switch_variable" in profile}
+        found = set()
+        for path in all_workflow_paths():
+            relative = path.relative_to(ROOT).as_posix()
+            for name, block in workflow_job_blocks(relative).items():
+                for switched in runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.finditer(block):
+                    with self.subTest(job=f"{relative}:{name}"):
+                        self.assertIn((relative, name), declared, "an undeclared job routes by a switch")
+                        self.assertEqual(declared[(relative, name)], switched.groups()[:3])
+                        found.add((relative, name))
+        self.assertIn((".forgejo/workflows/rust-units.yml", "shard"), found)
+
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
         ephemeral = {(profile["workflow"], profile["job"]): f"    runs-on: [{profile['label']}]"

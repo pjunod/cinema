@@ -42,7 +42,8 @@ carries.
   artifacts) is reached through the slot's relay, anything else only through
   the slot's allowlist. The `plurx-ci` image already carries D-Bus and
   Jellyfin FFmpeg 8, so the shard's one download is nextest's GitHub release
-  asset.
+  asset. AWS fan-out (`RUST_UNITS_FANOUT=aws`) needs AWS APIs, so while the
+  switch is on the plan never fans out and the shard gets no AWS key.
 
 ## When to turn it on
 
