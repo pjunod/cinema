@@ -1701,16 +1701,21 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             through_tick: 0,
         }),
     };
+    // Prepare and append-window requests can generate real video and AAC
+    // fragments on capped test runners. Use the same bounded media wait as
+    // the direct readiness check above.
+    let media_wait = Duration::from_secs(30);
+    let preparation_started = Instant::now();
     let prepared = serve
-        .quality_schedule_before(
-            &parent,
-            &owner_node,
-            &schedule,
-            Instant::now() + Duration::from_secs(12),
-        )
+        .quality_schedule_before(&parent, &owner_node, &schedule, preparation_started + media_wait)
         .await
         .expect("owner prepares actual family");
-    assert_eq!(prepared.ledger.transactions[0].state, QualityState::Ready);
+    assert_eq!(
+        prepared.ledger.transactions[0].state,
+        QualityState::Ready,
+        "owner preparation took {:?}",
+        preparation_started.elapsed()
+    );
     let replay = serve
         .quality_schedule_before(
             &parent,
@@ -1774,7 +1779,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &window,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + media_wait,
         )
         .await
         .expect("next append window");
