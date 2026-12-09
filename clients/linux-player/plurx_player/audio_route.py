@@ -19,20 +19,25 @@ CODECS = {
     "MPEG": "mp3",
 }
 SPDIF_ORDER = ("ac3", "eac3", "dts", "dts-hd", "truehd", "aac", "mp3")
+ROG_SPEAKER_SINK = "rog_audio_speaker_sink"
 
 
 class Route:
     """The default sink's abilities: PCM channels and encoded formats."""
 
-    def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=()):
+    def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=(), speaker_atmos_sink=None):
         self.sink = sink
+        self.speaker_atmos_sink = speaker_atmos_sink or (sink if sink == ROG_SPEAKER_SINK else None)
         self.pcm_channels = pcm_channels
         self.encoded = tuple(c for c in encoded if c in CODECS)
         self.encoded_rates = tuple(sorted(set(encoded_rates)))
 
     def __eq__(self, other):
-        return isinstance(other, Route) and (self.sink, self.pcm_channels, self.encoded, self.encoded_rates) == \
-            (other.sink, other.pcm_channels, other.encoded, other.encoded_rates)
+        return isinstance(other, Route) and (
+            self.sink, self.pcm_channels, self.encoded, self.encoded_rates, self.speaker_atmos_sink
+        ) == (
+            other.sink, other.pcm_channels, other.encoded, other.encoded_rates, other.speaker_atmos_sink
+        )
 
     def __repr__(self):
         return f"Route({self.sink!r}, {self.pcm_channels!r}, {self.encoded!r})"
@@ -79,6 +84,29 @@ def default_sink_name(objects):
     return None
 
 
+def tuned_speaker_sink_for_default(objects, props):
+    """Recognize the onboard speaker port while the protected virtual sink is available."""
+    device, profile_device = props.get("device.id"), props.get("card.profile.device")
+    if type(device) is not int or type(profile_device) is not int:
+        return None
+    tuned = any(
+        node.get("type") == "PipeWire:Interface:Node"
+        and _props(node).get("media.class") == "Audio/Sink"
+        and _props(node).get("node.name") == ROG_SPEAKER_SINK
+        for node in objects
+    )
+    if not tuned:
+        return None
+    for obj in objects:
+        if obj.get("type") != "PipeWire:Interface:Device" or obj.get("id") != device:
+            continue
+        routes = ((obj.get("info") or {}).get("params") or {}).get("Route") or []
+        if any(route.get("device") == profile_device and route.get("direction") == "Output"
+               and route.get("name") == "analog-output-speaker" for route in routes):
+            return ROG_SPEAKER_SINK
+    return None
+
+
 def route_from_dump(objects):
     """The current default sink's Route from a list of pw-dump objects."""
     name = default_sink_name(objects)
@@ -101,7 +129,7 @@ def route_from_dump(objects):
                 rates = [rate for rate in _choices(fmt.get("rate"))
                          if type(rate) is int and rate > 0]
                 encoded_rates.extend((CODECS[codec], rate) for codec in formats for rate in rates)
-        return Route(name, channels, encoded, encoded_rates)
+        return Route(name, channels, encoded, encoded_rates, tuned_speaker_sink_for_default(objects, props))
     return NO_ROUTE
 
 

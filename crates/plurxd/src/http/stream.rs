@@ -266,7 +266,7 @@ fn push_pacing(args: &mut Vec<String>, caps: PacingCaps, rate: f64) {
     }
 }
 
-async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
+pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
     state
         .store
         .get_file(id)
@@ -4482,10 +4482,9 @@ async fn serve_original_file_range(
     Ok(response)
 }
 
-/// Legacy raw-file range serving on unsupported platforms, and the range
-/// parser's fixture reference on Linux. Production Linux handlers use the
-/// registered admitted owner above.
-#[cfg(any(test, not(target_os = "linux")))]
+/// Range serving for completed derived assets. Original Linux playback uses
+/// the admitted source owner above. Other platforms also use this helper
+/// for original playback.
 pub(crate) async fn serve_file_range(
     path: &Path,
     headers: &HeaderMap,

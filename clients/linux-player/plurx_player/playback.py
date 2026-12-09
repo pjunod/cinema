@@ -19,6 +19,7 @@ from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
 from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
+from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
 from .cinema import context as cinema_context, display_title, quality_choices
 
@@ -169,6 +170,7 @@ class Playback:
         self.timing = timing or Timing()
         self.log = log or (lambda message: None)
         self.file_id = handoff["file_id"]
+        self.speaker_atmos = SpeakerAtmos(mpv, http, self.file_id, self.log)
         self.item_id = _track(handoff.get("item_id"))
         self.start_ms = max(0, _track(handoff.get("start_ms")) or 0)
         self.audio = _track(handoff.get("audio"))
@@ -260,6 +262,8 @@ class Playback:
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)
+        if self.mode == "direct":
+            self.speaker_atmos.follow(current, self.decision, self.audio)
 
     def follow_route_claim(self):
         """Replace the session once a settled route changes this player's claim."""
@@ -460,6 +464,12 @@ class Playback:
             self.reset_renderer_facts()
 
     def load(self, url, start_local_s):
+        if self.speaker_atmos.external is not None:
+            try:
+                self.speaker_atmos.detach()
+            except MpvError as error:
+                self.log(f"speaker Atmos release: {error}")
+        self.speaker_atmos.reset()
         self.reset_renderer_facts()
         self.split_audio_probe = None
         self.split_audio_group = None
@@ -566,6 +576,8 @@ class Playback:
                 indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
                 if self.audio in indices:
                     self.mpv.set("aid", indices.index(self.audio) + 1)
+            if self.mode == "direct" and self.routes is not None:
+                self.speaker_atmos.follow(self.routes.current, self.decision, self.audio)
             self.observe_split_audio()
         except MpvError as error:
             self.log(f"track selection failed: {error}")
