@@ -476,6 +476,258 @@ def listing(**suites):
                             for binary, cases in suites.items()}}
 
 
+class DevelopmentCheckReceiptTests(unittest.TestCase):
+    """Receipts a development check (compile.yml `--units`) publishes, read by the lane's select."""
+
+    COMPILE_ID = "20261209T160734Z-bbbbbbb-e5b04f"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repo = workspace_repo(self.temporary.name)
+        self.repo.write(ru.COMPILE_PATH, "name: Compile\n")
+        self.repo.write("validation/rust-unit-inputs.toml", CONFIG.replace(
+            'harness = ["validation/rust-unit-inputs.toml"]',
+            f'harness = ["validation/rust-unit-inputs.toml", "{ru.COMPILE_PATH}"]'))
+        self.main = self.repo.commit("main")
+        # The agent's snapshot: its own change to an unrelated crate, the same app inputs.
+        self.repo.write("crates/leaf/src/lib.rs", "pub fn leaf() { /* work in progress */ }\n")
+        self.snapshot = self.repo.commit("snapshot")
+        self.config = ru.Config.load((self.repo.root / "validation/rust-unit-inputs.toml").read_text())
+        self.key = ru.Keys(ru.Tree(self.snapshot, self.repo.root), self.config).key("app")
+        self.passes = ["app aa::first", "app aa::second"]
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def forge(self, receipt=None, log=None, inputs=None, status="success", run_commit=None, event="workflow_dispatch",
+              prettyref="main", workflow=ru.COMPILE_WORKFLOW, job="compile", uploaded=True):
+        receipt = receipt or {
+            "schema": 1, "producer": "validation.rust_units", "crate": "app", "key": self.key,
+            "commit": self.snapshot, "run": 41, "publisher": ru.JOB_COMPILE, "evidence_jobs": [ru.JOB_COMPILE],
+            "listing": {"count": 2, "sha256": ru.digest_lines(sorted(self.passes))},
+            "passed": self.passes, "failed": []}
+        name = ru.receipt_name("app", receipt["key"])
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("receipt.json", json.dumps(receipt))
+        dispatched = {"id": self.COMPILE_ID, "source": "refs/compile/" + self.COMPILE_ID,
+                      "commit": self.snapshot, "units": "app leaf", "units_filter": ""}
+        dispatched.update(inputs or {})
+        if log is None:
+            log = evidence_log(dict.fromkeys(self.passes, "PASS"), 0)
+        upload = f"Artifact {name} has been successfully uploaded! Final size is 300 bytes.\n" if uploaded else ""
+        responses = {
+            "/actions/artifacts": [{"id": 7, "name": name, "run_id": 41, "expired": False,
+                                    "size_in_bytes": len(buffer.getvalue())}],
+            "/actions/runs/41": {"id": 41, "commit_sha": run_commit or self.main, "workflow_id": workflow,
+                                 "trigger_event": event, "prettyref": prettyref,
+                                 "event_payload": json.dumps({"inputs": dispatched, "ref": "refs/heads/" + prettyref})},
+            "/actions/runs/41/jobs": [{"id": 601, "name": "compile", "status": status}],
+            "/actions/artifacts/7/zip": buffer.getvalue(),
+            "/actions/jobs/601/logs": (ReceiptAuthenticationTests.task(job, event) + log + upload).encode(),
+        }
+
+        class Forge:
+            budget = 100
+
+            def bytes(self, path, query=None, limit=0):
+                value = responses[path]
+                return value if isinstance(value, bytes) else json.dumps(value).encode()
+
+            def get(self, path, query=None):
+                return json.loads(self.bytes(path, query))
+
+        return Forge()
+
+    def history(self, forge, key=None):
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root))
+        return ru.history(forge, authenticator, "app", key or self.key)
+
+    def adopted(self, forge):
+        return self.history(forge)["passed"]
+
+    def test_a_development_checks_passes_are_adopted_on_the_exact_key(self):
+        found = self.history(self.forge())
+        self.assertEqual(found["passed"], set(self.passes))
+        # Its listing is the whole crate's, so the lane can skip the crate outright.
+        self.assertTrue(ru.fully_passed(found["listings"], found["passed"]))
+
+    def test_adoption_prints_that_the_pass_came_from_a_development_check(self):
+        with mock.patch("builtins.print") as printed:
+            self.history(self.forge())
+        said = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("adopted 2 passes from development check (compile) run 41 at " + self.snapshot[:12], said)
+
+    def test_a_one_byte_input_change_makes_the_tests_run_again(self):
+        self.repo.write("crates/core/src/lib.rs", "pub fn core() {}\n\n")
+        changed = self.repo.commit("one byte")
+        head_key = ru.Keys(ru.Tree(changed, self.repo.root), self.config).key("app")
+        self.assertNotEqual(head_key, self.key)
+        # The lane looks the head key up, under which the check published
+        # nothing; a receipt that claims the new key for the checked snapshot
+        # is refused by the key recomputed from that snapshot.
+        forge = self.forge(receipt={
+            "schema": 1, "producer": "validation.rust_units", "crate": "app", "key": head_key,
+            "commit": self.snapshot, "run": 41, "publisher": ru.JOB_COMPILE, "evidence_jobs": [ru.JOB_COMPILE],
+            "listing": None, "passed": self.passes, "failed": []})
+        self.assertEqual(self.history(forge, key=head_key)["passed"], set())
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root))
+        with self.assertRaisesRegex(ru.NotAdopted, "key recomputed"):
+            authenticator.authenticate(forge.get("/actions/artifacts")[0], "app", head_key)
+
+    def test_a_receipt_for_a_commit_the_check_was_not_dispatched_on_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(inputs={"commit": self.main})), set())
+
+    def test_a_compile_request_that_ran_a_command_is_refused(self):
+        # A command could print any evidence line; only the trusted test steps may.
+        self.assertEqual(self.adopted(self.forge(inputs={"command": "echo forged"})), set())
+
+    def test_a_crate_the_check_did_not_name_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(inputs={"units": "leaf"})), set())
+
+    def test_a_check_dispatched_from_another_branch_is_refused(self):
+        # A branch's own compile.yml is not main's reviewed one.
+        self.assertEqual(self.adopted(self.forge(prettyref="agent-branch")), set())
+        self.assertEqual(self.adopted(self.forge(event="push")), set())
+
+    def test_a_compile_workflow_other_than_the_snapshots_is_refused(self):
+        self.repo.git("checkout", "-q", self.main)
+        self.repo.write(ru.COMPILE_PATH, "name: Compile\n# changed on main after the snapshot\n")
+        later_main = self.repo.commit("main moved compile.yml")
+        self.assertEqual(self.adopted(self.forge(run_commit=later_main)), set())
+        # main moving elsewhere does not matter.
+        self.repo.write("manual/guide.md", "moved\n")
+        self.assertEqual(self.adopted(self.forge(run_commit=self.repo.commit("doc"))), set())
+        self.repo.git("checkout", "-q", self.main)
+        self.repo.write("manual/guide.md", "moved\n")
+        self.assertEqual(self.adopted(self.forge(run_commit=self.repo.commit("doc"))), set(self.passes))
+
+    def test_a_cancelled_check_is_not_adopted(self):
+        self.assertEqual(self.adopted(self.forge(status="cancelled")), set())
+        self.assertEqual(self.adopted(self.forge(status="failure")), set(self.passes))
+
+    def test_a_check_whose_log_shows_no_upload_or_whose_job_is_another_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(uploaded=False)), set())
+        self.assertEqual(self.adopted(self.forge(job="impostor")), set())
+
+    def test_a_receipt_naming_lane_jobs_is_refused(self):
+        forged = {"schema": 1, "producer": "validation.rust_units", "crate": "app", "key": self.key,
+                  "commit": self.snapshot, "run": 41, "publisher": ru.JOB_VERDICT,
+                  "evidence_jobs": [ru.JOB_SHARD.format(index=1)], "listing": None,
+                  "passed": self.passes, "failed": []}
+        self.assertEqual(self.adopted(self.forge(receipt=forged)), set())
+
+    def test_only_complete_frames_count_not_an_unfinished_invocations_checkpoints(self):
+        checkpoint = "2026-11-12T10:00:00.2Z " + ru.EVIDENCE_PASS + json.dumps([self.passes[1]]) + "\n"
+        log = evidence_log({self.passes[0]: "PASS"}, 0) + checkpoint
+        self.assertEqual(self.adopted(self.forge(log=log)), {self.passes[0]})
+
+    def test_a_forged_log_line_cannot_authenticate(self):
+        forged = "nextest: " + json.dumps(evidence_log(dict.fromkeys(self.passes, "PASS"), 0)) + "\n"
+        self.assertEqual(self.adopted(self.forge(log=forged)), set())
+
+
+class DevelopmentCheckPlanTests(unittest.TestCase):
+    def setUp(self):
+        self.config = ru.Config.load(CONFIG + '\n[[serial_ignored]]\ncrate = "app"\ntests = ["slow::one"]\n')
+        self.listing = listing(**{"app": [("t::a", False), ("t::b", False), ("slow::one", True)],
+                                  "app::bin/app": [("m::c", False)]})
+        self.keys = mock.Mock(units=["app", "core"], key=lambda crate: crate[0] * 64)
+
+    def test_a_check_without_a_filter_runs_the_whole_crate_like_the_lane(self):
+        plan = ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9)
+        lane = ru.make_plan({"head": "a" * 40, "base": "a" * 40},
+                            {"crates": {"app": {"key": "a" * 64, "passed": []}}}, self.listing, self.config, run=9)
+        self.assertEqual(plan["crates"], lane["crates"])
+        self.assertEqual((plan["shards"], plan["executor"]), (1, "shards"))
+
+    def test_a_filtered_check_runs_only_what_it_named_and_keeps_the_crate_listing(self):
+        matching = ru.filter_matches({"rust-suites": {"app": {"testcases": {
+            "t::a": {"ignored": False, "filter-match": {"status": "matches"}},
+            "t::b": {"ignored": False, "filter-match": {"status": "mismatch", "reason": "expression"}},
+            "slow::one": {"ignored": True, "filter-match": {"status": "mismatch", "reason": "expression"}}}}}})
+        self.assertEqual(matching, {"app t::a"})
+        plan = ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=matching)
+        self.assertEqual(plan["crates"]["app"]["remaining"], ["app t::a"])
+        self.assertEqual(plan["crates"]["app"]["serial"], [])
+        self.assertEqual(plan["crates"]["app"]["listing"]["count"], 4)
+        receipt = {"schema": 1, "run": 9, "head": "a" * 40, "shards": 1, "index": 1,
+                   "results": {"app": {"passed": ["app t::a"], "failed": [], "skipped": []}}}
+        outcome, problems = ru.collect(plan, [receipt])
+        made = ru.crate_receipt(plan, "app", outcome, 9, ru.JOB_COMPILE, [ru.JOB_COMPILE])
+        self.assertEqual((made["passed"], made["publisher"], made["evidence_jobs"], problems),
+                         (["app t::a"], "compile", ["compile"], []))
+
+    def test_a_check_must_name_unit_crates_and_select_a_test(self):
+        for text in ("", "nope", "app app"):
+            with self.subTest(text=text), self.assertRaises(ru.UnitsError):
+                ru.devcheck_crates(text, self.keys)
+        with self.assertRaisesRegex(ru.UnitsError, "selects no test"):
+            ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
+
+
+class CompileWorkflowContractTests(unittest.TestCase):
+    """compile.yml's development check runs the lane shard's harness and nothing the request supplies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.compile = (ROOT / ru.COMPILE_PATH).read_text()
+        cls.lane = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        cls.config = ru.Config.load((ROOT / ru.CONFIG).read_text())
+        cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
+
+    def test_the_compile_workflow_and_what_its_job_runs_before_the_tests_are_key_inputs(self):
+        for path in (ru.COMPILE_PATH, ".github/actions/cargo-cache/action.yml", "scripts/ci-cargo-jobs",
+                     ".github/actions/rust-native-deps/action.yml", ".github/actions/ffmpeg/action.yml"):
+            self.assertTrue(ru.matches(path, tuple(self.config.harness)), path)
+        cache = (ROOT / ".github/actions/cargo-cache/action.yml").read_text()
+        for script in set(re.findall(r"scripts/[A-Za-z0-9_.-]+", cache)):
+            self.assertTrue(ru.matches(script, tuple(self.config.harness)), script)
+
+    def test_the_job_policy_and_profile_still_match(self):
+        self.assertIn("\n  compile:\n    name: compile\n", self.compile)
+        self.assertIn("runs-on: [ci-fleet-plurx-compile-v1]", self.compile)
+        self.assertEqual(ru.JOB_COMPILE, "compile")
+
+    def test_the_check_uses_the_lane_shards_image_nextest_and_harness(self):
+        image = re.search(r"noirr/plurx-ci@sha256:[0-9a-f]{64}", self.lane).group(0)
+        self.assertIn(image, self.compile)
+        for pin in (f'NEXTEST_VERSION: "{ru.NEXTEST_VERSION}"',
+                    re.search(r"NEXTEST_SHA256: [0-9a-f]{64}", self.lane).group(0),
+                    'RUST_MIN_STACK: "8388608"', "PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe",
+                    "python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst "
+                    "--index 1 --threads 2",
+                    "--workspace-remap . --profile ci --run-ignored all --message-format json"):
+            self.assertIn(pin, self.compile)
+
+    def test_a_check_never_runs_the_requested_command(self):
+        command = self.compile.split("      - name: Run the command\n", 1)[1].split("      - ", 1)[0]
+        self.assertIn("if: ${{ inputs.command != '' }}", command)
+        self.assertIn('[ -z "$COMMAND" ]', self.compile)
+
+    def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
+        published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
+        self.assertEqual(sorted(published), self.keys.units)
+        # Upload only after the run step finished: a cancelled or killed check publishes nothing.
+        self.assertIn("steps.units-run.outcome == 'success'", self.compile)
+
+    def test_the_docs_describe_the_rules_the_code_enforces(self):
+        guide = (ROOT / "docs/ci/RUST-UNIT-DEV-CHECKS.md").read_text()
+        fanout = (ROOT / "docs/ci/RUST-UNIT-FANOUT.md").read_text()
+        self.assertIn("## 4a. Development checks count", fanout)
+        self.assertIn("RUST-UNIT-DEV-CHECKS.md", fanout)
+        self.assertIn("`compile.yml` (§4a)", fanout)
+        # The phrase a lane's select log prints, so a reader can find the evidence.
+        self.assertIn("adopted N passes from development check\n(compile) run R", guide)
+        self.assertIn('"development check (compile) run"', (ROOT / "validation/rust_units.py").read_text())
+        for script in ("ci-cargo-jobs", "ci-require-disk", "ci-runner-cache-audit", "ci-cache-prune",
+                       "ci-cargo-cache-prepare"):
+            self.assertIn(script, guide)
+            self.assertIn(f"scripts/{script}", self.config.harness)
+        self.assertIn("retention-days: 14", self.compile)
+        self.assertIn("14-day retention", guide)
+
+
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.config = ru.Config.load(CONFIG + '\n[[serial_ignored]]\ncrate = "app"\ntests = ["slow::one"]\n')
