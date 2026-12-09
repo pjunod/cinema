@@ -394,6 +394,14 @@ fn bounded_reason(reason: &str) -> bool {
         && !reason.chars().any(char::is_control)
 }
 
+/// A skip reason that is a refusal naming a Dolby Vision fallback, as its
+/// code and the sentence a viewer reads.
+fn declined_refusal(reason: &str) -> Option<(&str, &str)> {
+    crate::transcode::vod_refusal(reason).filter(|(code, _)| {
+        plurx_core::transcode::dv_processing::DvFallbackReason::from_refusal_code(code).is_some()
+    })
+}
+
 fn wire_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -479,9 +487,12 @@ pub(in crate::http) fn enhancement_status(
                 )),
             }),
         ),
-        Entry::Skipped { report, .. } => {
-            status("declined", Some("declined"), Some(&report.reason), None)
-        }
+        Entry::Skipped { report, .. } => match declined_refusal(&report.reason) {
+            // A classified refusal names its own code (an EL pairing refusal:
+            // the layers did not pair, so nothing was FEL-composed).
+            Some((code, message)) => status("declined", Some(code), Some(message), None),
+            None => status("declined", Some("declined"), Some(&report.reason), None),
+        },
     })
 }
 

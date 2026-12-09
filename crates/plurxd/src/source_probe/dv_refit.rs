@@ -34,8 +34,9 @@ pub(crate) const MAX_SPOOL_BYTES: u64 = 384 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// The helper's exit status for a refusal of the title's content
 /// (`REFIT_EXIT_CONTENT` in `refit_mode.h`): not FEL, a full-resolution
-/// EL, an unsupported active area, and the like. Every other refusal (I/O,
-/// allocation, a decoder error, bad arguments) exits 1.
+/// EL, an unsupported active area, and the like. A pairing refusal exits
+/// `DV_HELPER_EXIT_EL_PAIRING` (4). Every other refusal (I/O, allocation, a
+/// decoder error, bad arguments) exits 1.
 pub(super) const EXIT_CONTENT_REFUSAL: i32 = 3;
 /// Frame threads per layer the helper decodes with (`--threads`). Measured
 /// over the 311-frame Michael5400 window on lab3 with other work running:
@@ -85,7 +86,9 @@ impl std::fmt::Display for RunError {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Exit {
     Success,
-    /// Exit 3: the helper refused the title's content, for this reason.
+    /// Exit 3: the helper refused the title's content, for this reason. Exit
+    /// 4 (an EL pairing refusal) is content too; its reason carries
+    /// `EL_PAIRING_REFUSAL_CODE`, so the recorded verdict stays typed.
     Refused(String),
     /// Anything else: retried.
     Failed(String),
@@ -121,6 +124,18 @@ pub(super) fn classify(
         (Some(EXIT_CONTENT_REFUSAL), _) => Exit::Refused(
             why.unwrap_or_else(|| "the helper refused the title without a reason".into()),
         ),
+        // The layers do not pair one to one: the same bits refuse the same
+        // way every time, so it is recorded like any content refusal, never
+        // retried, and stays recognisable as a pairing refusal.
+        (Some(plurx_core::transcode::dv_processing::DV_HELPER_EXIT_EL_PAIRING), _) => {
+            let mut reason = plurx_core::transcode::dv_processing::el_pairing_refusal(
+                why.as_deref().unwrap_or("base and enhancement layers do not pair"),
+            );
+            while reason.len() > 1024 {
+                reason.pop();
+            }
+            Exit::Refused(reason)
+        }
         (_, Some(signal)) => Exit::Failed(format!("F+ helper ended by signal {signal}")),
         (code, None) => Exit::Failed(format!(
             "F+ helper failed (exit {}){}",
@@ -838,6 +853,36 @@ mod tests {
         assert!(matches!(
             classify(&output(3 << 8, &"x".repeat(5000))),
             Exit::Refused(reason) if reason.len() == 1024
+        ));
+    }
+
+    /// Exit 4 is a pairing refusal: recorded like any content refusal (never
+    /// retried), and its reason stays recognisable as a pairing refusal.
+    #[test]
+    fn a_pairing_refusal_is_recorded_typed() {
+        use plurx_core::transcode::dv_processing::el_pairing_refusal_message;
+        let Exit::Refused(reason) = classify(&output(
+            4 << 8,
+            "Segment refused: unmatched or ambiguous BL/EL PTS/duration\n",
+        )) else {
+            panic!("a pairing refusal is a content refusal");
+        };
+        assert_eq!(
+            el_pairing_refusal_message(&reason),
+            Some("unmatched or ambiguous BL/EL PTS/duration")
+        );
+        assert!(matches!(
+            classify(&output(4 << 8, "")),
+            Exit::Refused(reason) if el_pairing_refusal_message(&reason).is_some()
+        ));
+        assert!(matches!(
+            classify(&output(4 << 8, &"x".repeat(5000))),
+            Exit::Refused(reason) if reason.len() == 1024
+                && el_pairing_refusal_message(&reason).is_some()
+        ));
+        assert!(matches!(
+            classify(&output(3 << 8, "Segment refused: not FEL\n")),
+            Exit::Refused(reason) if el_pairing_refusal_message(&reason).is_none()
         ));
     }
 

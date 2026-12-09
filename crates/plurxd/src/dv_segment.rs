@@ -1868,6 +1868,21 @@ async fn stage<R: Send + Sync + 'static>(
     )
     .await
 }
+/// The error a helper's unsuccessful exit becomes. An EL pairing refusal
+/// (exit 4) is a classified refusal, `dv_el_pairing_refused: …`, so it stays
+/// recognisable across the String seams up to the upgrade's decline and the
+/// viewer's status; exit 1 is any other refused segment; anything else failed.
+fn helper_exit_error(name: &str, code: Option<i32>, stderr: &str) -> String {
+    use plurx_core::transcode::dv_processing::{DV_HELPER_EXIT_EL_PAIRING, EL_PAIRING_REFUSAL_CODE};
+    match code {
+        Some(DV_HELPER_EXIT_EL_PAIRING) => crate::transcode::vod_refusal_error(
+            EL_PAIRING_REFUSAL_CODE,
+            format!("{name} could not pair the base and enhancement layers frame for frame: {}", stderr.trim()),
+        ),
+        Some(1) => format!("{name} refused segment: {stderr}"),
+        _ => format!("{name} failed: {stderr}"),
+    }
+}
 /// [`stage`], also handing out the child's registration once it is attached,
 /// so an owner can settle on that exact process's reap.
 async fn stage_with<R: Send + Sync + 'static>(
@@ -1915,7 +1930,8 @@ async fn stage_with<R: Send + Sync + 'static>(
         tokio::select! {
             result = completed => result.and_then(|(status,(stdout,stderr))| {
                 if status.success() { Ok(stdout) } else {
-                    Err(format!("{name} {}: {}",if status.code()==Some(1) {"refused segment"} else {"failed"},crate::scratch_put::redact(&String::from_utf8_lossy(&stderr))))
+                    let stderr = crate::scratch_put::redact(&String::from_utf8_lossy(&stderr));
+                    Err(helper_exit_error(name, status.code(), &stderr))
                 }
             }),
             _ = cancel.cancelled() => Err(format!("{name} cancelled")),
@@ -2495,6 +2511,24 @@ pub(crate) async fn physical_probe() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Only the exit status classifies: 4 is a typed EL pairing refusal that
+    /// survives the String seams, 1 any other refused segment.
+    #[test]
+    fn a_pairing_exit_is_a_classified_refusal() {
+        let error = helper_exit_error(
+            "renderer",
+            Some(4),
+            "Segment refused: unmatched or ambiguous BL/EL PTS/duration\n",
+        );
+        let (code, message) = crate::transcode::vod_refusal(&error).expect("classified");
+        assert_eq!(code, plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE);
+        assert!(message.contains("unmatched or ambiguous BL/EL PTS/duration"), "{message}");
+        let refused = helper_exit_error("renderer", Some(1), "Segment refused: x");
+        assert_eq!(refused, "renderer refused segment: Segment refused: x");
+        assert!(crate::transcode::vod_refusal(&refused).is_none());
+        assert_eq!(helper_exit_error("renderer", None, "y"), "renderer failed: y");
+    }
 
     #[tokio::test]
     async fn window_observations_allow_exact_bound_and_refuse_overflow() {

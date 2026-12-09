@@ -4987,9 +4987,12 @@ impl TranscodeManager {
                         // Waiting answers stay recognisable to the upgrade:
                         // a pending measurement, another play's slot, or an
                         // adaptive capacity refusal a peer may still take.
+                        // An EL pairing refusal keeps its classification for
+                        // the viewer's status.
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
-                            || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity") { return Err(reason); }
+                            || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
                 }
