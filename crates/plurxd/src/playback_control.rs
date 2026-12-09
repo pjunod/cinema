@@ -1466,6 +1466,8 @@ pub(crate) struct EffectiveSelection {
     pub audio_track: Option<i64>,
     /// A split copy presentation carries every soundtrack of its source as an
     /// alternate on the one attachment: choosing another is not a new recipe.
+    /// A rolling split copy carries only its selected soundtrack, so choosing
+    /// another there is a new recipe like any muxed one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_alternates: bool,
     pub subtitle_burn: Option<i64>,
@@ -1544,7 +1546,8 @@ impl EffectiveSelection {
             height: delivered_height,
             audio_track: request.audio_index,
             audio_alternates: request.split_audio
-                && matches!(request.kind, SessionKind::Copy { .. }),
+                && matches!(request.kind, SessionKind::Copy { .. })
+                && request.delivery_presentation() != crate::transcode::Presentation::Live,
             subtitle_burn: request.subtitle_burn,
             audio_offset_ms: request.audio_offset_ms,
             codec: codec.to_owned(),
@@ -3473,6 +3476,16 @@ pub(crate) enum PreparedSuccessorObservation {
     Unavailable,
     Absent,
     Ready(Box<PreparedSuccessorAction>),
+    /// The read succeeded and named a staged successor that can never be
+    /// offered: its durable route or payload failed the identity and authority
+    /// checks. Durable route contents are immutable, so every later exchange
+    /// would read the same thing. Answering `Unavailable` here held the client
+    /// on 503s until its offer bound ran out (about 11.5 s) before it
+    /// reopened; this is a definite answer instead. The actor aborts the slot
+    /// if it holds this successor, and the exchange declines the preparation.
+    Invalid {
+        staged_incarnation_id: String,
+    },
 }
 
 /// The bounded client facts accepted with one control sequence.
@@ -4517,7 +4530,7 @@ impl ControlState {
             }
             self.desired_digest = Some(desired_digest);
         }
-        let terminal_directive = rollover_preparation.or_else(|| {
+        let mut terminal_directive = rollover_preparation.or_else(|| {
             self.record_terminal_preparation_acknowledgement(acknowledgement.as_ref(), now_unix_ms)
         });
         let (action, suppressed) = if terminal_directive.is_some() {
@@ -4563,6 +4576,23 @@ impl ControlState {
                 PreparedSuccessorObservation::Absent => (ControlAction::None, false),
                 PreparedSuccessorObservation::Unavailable => {
                     return Err(ControlStateError::Unavailable)
+                }
+                // Accepted, not refused: the read established authority and
+                // what it found is final. A slot this actor holds for that
+                // successor is torn down through the same directive a client
+                // `Failed` takes; a successor it does not hold (another
+                // predecessor's, or one already settling) is only declined.
+                PreparedSuccessorObservation::Invalid {
+                    staged_incarnation_id,
+                } => {
+                    if self.preparation.may_abort(staged_incarnation_id) {
+                        self.abort_preparation(staged_incarnation_id);
+                        terminal_directive = Some(PreparationDirective::Abort {
+                            staged_incarnation_id: staged_incarnation_id.clone(),
+                            acknowledgement_rejected: false,
+                        });
+                    }
+                    (ControlAction::None, false)
                 }
                 PreparedSuccessorObservation::Inactive => (ControlAction::None, false),
                 PreparedSuccessorObservation::NotRequested => (

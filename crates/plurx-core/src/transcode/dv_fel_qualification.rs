@@ -263,10 +263,14 @@ pub struct FelVerdict {
     pub windows: Vec<WindowScore>,
     /// Set when this answer was not measured for `identity` itself: the
     /// identity of the stored measurement that covers it (see
-    /// [`verdict_for`]), or `legacy-v3:<identity>` for a verdict carried
-    /// over from the v3 key by exact identity.
+    /// [`verdict_for`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from: Option<String>,
+    /// Set when the FEL renderer refused this title's Dolby Vision content
+    /// (its own refusal message): a stored refusal with no windows, so the
+    /// title is not rendered again until its reconstruction identity changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// Admit reconstruction only if the served picture's mean Delta E ITP is at
@@ -312,6 +316,7 @@ impl FelVerdict {
             measured_at_ms,
             windows,
             derived_from: None,
+            refused: None,
         })
     }
 
@@ -338,11 +343,36 @@ impl FelVerdict {
             measured_at_ms,
             windows: Vec::new(),
             derived_from: None,
+            refused: None,
+        }
+    }
+
+    /// A title whose Dolby Vision content the FEL renderer refuses
+    /// (`reason` is the renderer's own refusal): a stored refusal, so it is
+    /// not rendered again until its source, recipe, encoder class or
+    /// reconstruction version changes (the version is bumped whenever what
+    /// the renderer refuses changes).
+    pub fn renderer_refused(
+        identity: String,
+        source_size: i64,
+        source_mtime: i64,
+        measured_at_ms: i64,
+        reason: &str,
+    ) -> Self {
+        Self {
+            refused: Some(reason.to_owned()),
+            ..Self::unmeasurable(identity, source_size, source_mtime, measured_at_ms)
         }
     }
 
     /// Why a refused title plays the plain conversion, for its FEL row.
     pub fn refusal(&self) -> String {
+        if let Some(reason) = &self.refused {
+            return format!(
+                "the FEL renderer refuses this title's Dolby Vision metadata ({reason}), \
+                 so its enhancement layer cannot be reconstructed"
+            );
+        }
         if self.windows.len() < MIN_WINDOWS {
             return format!(
                 "too little of this title is lit to measure whether its enhancement layer \
@@ -440,32 +470,6 @@ pub fn identity(reconstruction: &str, recipe: &str, encoder: &EncoderClass) -> S
             encoder,
         ))
         .expect("bounded identity"),
-    ))
-}
-
-/// The v3 identity: the whole helper bundle, recipe and a per-machine encoder
-/// identity. Kept only to carry v3 verdicts over by exact identity: a node
-/// whose current v3 identity equals a stored verdict's is the configuration
-/// that measured it.
-pub fn legacy_v3_identity(renderer_identity: &str, recipe: &str, encoder_identity: &str) -> String {
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&(
-            "plurx-dv-fel-qualification-v3",
-            renderer_identity,
-            recipe,
-            encoder_identity,
-        ))
-        .expect("bounded identity"),
-    ))
-}
-
-/// The encoder half of [`legacy_v3_identity`]: the FFmpeg executable's
-/// digest, the VA driver's own description, and the render device with its
-/// PCI identity.
-pub fn legacy_v3_encoder_identity(ffmpeg_digest: &str, va_driver: &str, device: &str) -> String {
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&("plurx-dv-fel-encoder-v1", ffmpeg_digest, va_driver, device))
-            .expect("bounded identity"),
     ))
 }
 
@@ -668,39 +672,6 @@ pub fn verdict_for(probe_json: Option<&str>, request: &FelRecipeRequest) -> Verd
                 ..row.verdict
             })
         })
-}
-
-/// A v3 verdict carried over to `current`: the same measurement under the
-/// node's v4 request for the same source, output and envelope. Only for a
-/// row whose v3 backend identity equals this node's current v3 identity,
-/// which is the exact configuration that measured it.
-pub fn carried_from_v3(
-    legacy: &FelRecipeVerdict,
-    backend_identity: String,
-    encoder: EncoderClass,
-) -> Option<FelRecipeVerdict> {
-    let request = FelRecipeRequest::new(
-        backend_identity,
-        legacy.request.source_size,
-        legacy.request.source_mtime,
-        legacy.request.envelope,
-        legacy.request.output,
-    );
-    (legacy.encoder.is_none()
-        && legacy.verdict.schema == SCHEMA
-        && legacy.verdict.identity == legacy.request.identity
-        && legacy.verdict.source_size == legacy.request.source_size
-        && legacy.verdict.source_mtime == legacy.request.source_mtime
-        && request.valid())
-    .then(|| FelRecipeVerdict {
-        verdict: FelVerdict {
-            identity: request.identity.clone(),
-            derived_from: Some(format!("legacy-v3:{}", legacy.request.identity)),
-            ..legacy.verdict.clone()
-        },
-        request,
-        encoder: Some(encoder),
-    })
 }
 
 pub fn pending_recipes(document: &str, size: i64, mtime: i64) -> Vec<FelRecipeRequest> {
@@ -918,6 +889,27 @@ mod tests {
     }
 
     #[test]
+    fn a_renderer_refusal_answers_every_rate_and_says_why() {
+        let (low, high) = (recipe("a", 40_000), recipe("a", 90_000));
+        let mut refused = stored(&low, false, 0);
+        refused.verdict =
+            FelVerdict::renderer_refused(low.identity.clone(), 100, 1, 5, "fresh P7 FEL profile");
+        assert!(covers(&refused, &low));
+        assert!(covers(&refused, &high), "no rate changes the metadata");
+        let text = refused.verdict.refusal();
+        assert!(
+            text.contains("refuses this title's Dolby Vision metadata (fresh P7 FEL profile)"),
+            "{text}"
+        );
+        let json = serde_json::to_string(&refused.verdict).expect("serialize");
+        let back: FelVerdict = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.refused.as_deref(), Some("fresh P7 FEL profile"));
+        let plain = serde_json::to_string(&FelVerdict::unmeasurable("i".into(), 1, 2, 3))
+            .expect("serialize");
+        assert!(!plain.contains("refused"), "{plain}");
+    }
+
+    #[test]
     fn a_measurement_answers_the_rates_on_its_side_of_it() {
         let (low, mid, high) = (
             recipe("a", 40_000),
@@ -947,25 +939,6 @@ mod tests {
             VerdictState::Missing => panic!("an admission at a lower rate covers"),
         }
         assert_eq!(verdict_for(Some(&document), &low), VerdictState::Missing);
-    }
-
-    #[test]
-    fn only_an_exact_v3_verdict_is_carried_over() {
-        let legacy = FelRecipeVerdict {
-            encoder: None,
-            ..stored(&recipe("c", 60_000), true, MIN_WINDOWS)
-        };
-        let carried =
-            carried_from_v3(&legacy, "a".repeat(64), class("Mesa 26.0")).expect("carried");
-        assert_eq!(carried.request.identity, recipe("a", 60_000).identity);
-        assert_eq!(carried.verdict.identity, carried.request.identity);
-        assert!(carried.verdict.admitted);
-        assert_eq!(
-            carried.verdict.derived_from,
-            Some(format!("legacy-v3:{}", legacy.request.identity))
-        );
-        // A row that already is v4 is not carried again.
-        assert!(carried_from_v3(&carried, "a".repeat(64), class("Mesa 26.0")).is_none());
     }
 
     #[test]

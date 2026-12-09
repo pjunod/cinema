@@ -20,8 +20,15 @@ use std::time::Duration;
 
 mod finite_profile;
 mod linux;
+mod pipes;
 mod sandbox;
-pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile};
+pub(super) use finite_profile::interpreter_path;
+pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use finite_profile::{
+    FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
+};
+pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;
 // Ordinary two-input AVC/AAC VOD uses 88 argv entries plus the fixed
@@ -43,11 +50,12 @@ pub(super) struct SealedLaunchSpec {
     environment: Vec<CString>,
     sandbox: Option<sandbox::PreparedSandbox>,
     finite_inputs: Vec<File>,
+    inherit_executable: bool,
 }
 
 impl SealedLaunchSpec {
     #[cfg(test)]
-    fn test_executable(
+    pub(super) fn test_executable(
         executable: File,
         input: File,
         arguments: Vec<CString>,
@@ -77,6 +85,7 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: Vec::new(),
         };
         spec.validate()?;
@@ -84,7 +93,7 @@ impl SealedLaunchSpec {
     }
 
     #[cfg(test)]
-    fn test_finite_executable(
+    pub(super) fn test_finite_executable(
         executable: File,
         inputs: Vec<File>,
         arguments: Vec<CString>,
@@ -114,10 +123,27 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: inputs,
         };
         spec.validate()?;
         Ok(spec)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_restrict_engine_objects(
+        &mut self,
+        interpreter: &[File],
+        libraries: &[File],
+    ) -> io::Result<()> {
+        let read_only: Vec<_> = libraries.iter().chain(&self.finite_inputs).collect();
+        sandbox::PreparedSandbox::prepare_in_place(
+            &mut self.sandbox,
+            &self.executable,
+            &self.input,
+            interpreter,
+            &read_only,
+        )
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -354,22 +380,24 @@ fn reaper() -> io::Result<&'static Arc<Reaper>> {
             std::thread::Builder::new()
                 .name("contained-native-reaper".into())
                 .stack_size(REAPER_STACK_BYTES)
-                .spawn(move || loop {
-                    let mut pending = worker
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if pending.is_empty() {
-                        (pending, _) = worker
-                            .changed
-                            .wait_timeout(pending, Duration::from_millis(20))
+                .spawn(move || {
+                    loop {
+                        let mut pending = worker
+                            .pending
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if pending.is_empty() {
+                            (pending, _) = worker
+                                .changed
+                                .wait_timeout(pending, Duration::from_millis(20))
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        // Every queued or retained custodian still owns one of
+                        // MAX_ROOTS slots. Appending cannot grow this allocation.
+                        retained.append(&mut pending);
+                        drop(pending);
+                        retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                     }
-                    // Every queued or retained custodian still owns one of
-                    // MAX_ROOTS slots. Appending cannot grow this allocation.
-                    retained.append(&mut pending);
-                    drop(pending);
-                    retained.retain_mut(|custody| !matches!(custody.try_close(), Ok(true)));
                 })
                 .ok()
                 .map(|_| original)
@@ -707,27 +735,103 @@ pub(super) fn launch(
     launch_borrowed(domain, &spec, None)
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fixed_version_domain_projection() -> (u64, u64) {
+    let requested_bytes = crate::process::containment::NativeDomainRoot::domain_projection()
+        + std::mem::size_of::<LaunchScratch>()
+        + std::mem::size_of::<linux::PreparedChild<'static>>();
+    // Sixteen retained interfaces, three transient verification readers,
+    // the entry seed, original and reader pidfds, two pipe pairs, and the
+    // child's high copies of null, stdout and the exec report writer.
+    let handles = 16 + 3 + 1 + 2 + 2 * 2 + 3;
+    (requested_bytes as u64, handles)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(
+    clippy::result_large_err,
+    reason = "Keep the original domain inline on launch refusal."
+)]
+pub(super) fn launch_fixed_probe(
+    domain: OwnedNativeDomain,
+    probe: &super::fixed_probe::NativeFixedProbe,
+) -> Result<OwnedContainedChild, LaunchFailure> {
+    if let Err(error) = prepare_reaper() {
+        return Err(LaunchFailure {
+            domain,
+            reason: LaunchRefusal::Unavailable(error),
+            setup_close_uncertain: false,
+        });
+    }
+    launch_prepared(domain, EntryProgram::FixedProbe(probe))
+}
+
+enum EntryProgram<'a> {
+    Finite(&'a SealedLaunchSpec, Option<super::priority::ChildClass>),
+    #[cfg(target_arch = "x86_64")]
+    FixedProbe(&'a super::fixed_probe::NativeFixedProbe),
+}
+
+impl EntryProgram<'_> {
+    fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::Finite(spec, _) => spec.validate(),
+            #[cfg(target_arch = "x86_64")]
+            Self::FixedProbe(_) => Ok(()),
+        }
+    }
+
+    fn has_stderr_pipe(&self) -> bool {
+        match self {
+            Self::Finite(_, _) => true,
+            #[cfg(target_arch = "x86_64")]
+            Self::FixedProbe(probe) => probe.has_stderr_pipe(),
+        }
+    }
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "Failures return their exact original domain without a new allocation after entry."
 )]
 fn launch_borrowed(
-    mut domain: OwnedNativeDomain,
+    domain: OwnedNativeDomain,
     spec: &SealedLaunchSpec,
     class: Option<super::priority::ChildClass>,
 ) -> Result<OwnedContainedChild, LaunchFailure> {
+    launch_prepared(domain, EntryProgram::Finite(spec, class))
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "The original inline domain remains owned if any preparation fails."
+)]
+fn launch_prepared(
+    mut domain: OwnedNativeDomain,
+    program: EntryProgram<'_>,
+) -> Result<OwnedContainedChild, LaunchFailure> {
     let mut scratch = LaunchScratch::new();
     let prepared = (|| {
-        spec.validate()?;
+        program.validate()?;
         let reaper = REAPER
             .get()
             .and_then(Option::as_ref)
             .ok_or_else(reaper_unavailable)?;
         let slot = Slot::acquire()?;
         scratch.pipe(0)?;
-        scratch.pipe(2)?;
+        if program.has_stderr_pipe() {
+            scratch.pipe(2)?;
+        }
         scratch.pipe(4)?;
-        let child = linux::PreparedChild::new(spec, &mut scratch, class)?;
+        let child = match program {
+            EntryProgram::Finite(spec, class) => {
+                linux::PreparedChild::new(spec, &mut scratch, class)?
+            }
+            #[cfg(target_arch = "x86_64")]
+            EntryProgram::FixedProbe(probe) => {
+                linux::PreparedChild::new_fixed_probe(probe, &mut scratch)?
+            }
+        };
         Ok::<_, io::Error>((slot, child, Arc::clone(reaper)))
     })();
     let (slot, child, reaper) = match prepared {

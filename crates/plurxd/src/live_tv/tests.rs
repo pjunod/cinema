@@ -423,6 +423,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
             source_serving_generation: 0,
             playback: None,
             split_ingress: true,
+            client: None,
         },
         channel: LiveTvChannel {
             id: "7.1".into(),
@@ -3600,13 +3601,43 @@ async fn a_full_recovery_history_refuses_a_start_until_its_tombstones_expire() {
             );
         }
     }
-    match manager.start_local(fixture_request(1)).await {
+    let refused = fixture_request(1);
+    match manager.start_local(refused.clone()).await {
         Err(LiveTvError::Capacity(message)) => assert!(
             message.contains("recovery history is full"),
             "refused for the wrong reason: {message}"
         ),
         other => panic!("a full recovery history must refuse the start: {other:?}"),
     }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use plurx_core::live_tv_resource::{Record, StartPhase};
+        loop {
+            let snapshot = manager
+                .resource_snapshot(refused.user_id, &refused.request_id)
+                .await
+                .expect("read the refused reservation");
+            let start = snapshot
+                .records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Start(start) if start.request_id == refused.request_id => Some(start),
+                    _ => None,
+                })
+                .expect("the refused start reached the replicated reservation");
+            if start.phase == StartPhase::Closed {
+                assert!(start.ingest_id.as_ref().is_some_and(|id| {
+                    !snapshot
+                        .records
+                        .iter()
+                        .any(|record| matches!(record, Record::Ingest(ingest) if &ingest.id == id))
+                }));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local history refusal settled the original viewer ingest before lease expiry");
     {
         let mut registry = manager.registry.lock().expect("registry");
         let lapsed = tokio::time::Instant::now() - Duration::from_millis(1);
@@ -4053,10 +4084,12 @@ async fn live_tv_shutdown_fences_a_real_start_paused_before_insertion() {
             .expect("lineup arrival");
         assert_eq!(manager.shutdown().await.expect("empty shutdown"), 0);
         release_tx.send(()).expect("release lineup");
-        assert!(matches!(
-            starting.await.expect("start task"),
-            Err(LiveTvError::Conflict(_))
-        ));
+        let started = starting.await.expect("start task");
+        assert!(
+            matches!(started, Err(LiveTvError::Conflict(_))),
+            "a start fenced by shutdown is a conflict: {:?}",
+            started.as_ref().err()
+        );
         assert!(manager.activities().is_empty());
         assert_eq!(manager.metrics.starts_created.load(Ordering::Acquire), 0);
         fixture.await.expect("fixture task");
@@ -4470,6 +4503,40 @@ Output #0, hls, to 'index.m3u8':
     assert_eq!(observed.scan.as_deref(), Some("progressive"));
     assert_eq!(observed.audio_channels, Some(6));
     assert_eq!(observed.audio_layout.as_deref(), Some("5.1"));
+}
+
+#[test]
+fn live_tv_probe_and_banner_observations_publish_one_layout_name() {
+    // The tune-time probe reports FFmpeg's variant name; the live input banner
+    // is read through the same rule, so a client shows `5.1` from either.
+    let banner = br#"
+Input #0, mpegts, from 'pipe:0':
+  Stream #0:0[0x31]: Video: mpeg2video (Main), yuv420p(tv, top first), 1920x1080 [SAR 1:1 DAR 16:9], 29.97 fps
+  Stream #0:1[0x34]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s
+Output #0, hls, to 'index.m3u8':
+"#;
+    let from_banner = parse_live_source_format(banner, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
+    let mut delivery = test_encode_delivery(1080);
+    for (channels, probed, published) in [
+        (6, Some("5.1(side)"), Some("5.1")),
+        (8, Some("7.1(wide)"), Some("7.1")),
+        (8, Some("5.1.2"), Some("5.1.2")),
+        (2, Some("stereo"), Some("stereo")),
+        (6, Some("unknown"), None),
+        (6, None, None),
+    ] {
+        delivery.source.audio_channels = Some(channels);
+        delivery.source.audio_layout = probed.map(str::to_owned);
+        let from_probe = session_source_format(&delivery.source, &delivery);
+        assert_eq!(from_probe.audio_layout.as_deref(), published, "{probed:?}");
+        assert_eq!(from_probe.audio_channels, Some(channels), "{probed:?}");
+    }
+    delivery.source.audio_layout = Some("5.1(side)".into());
+    assert_eq!(
+        session_source_format(&delivery.source, &delivery).audio_layout,
+        from_banner.audio_layout
+    );
 }
 
 #[test]
@@ -8084,6 +8151,7 @@ fn start_request_with_id(request_id: &str) -> LiveTvStartRequest {
         source_serving_generation: 0,
         playback: None,
         split_ingress: true,
+        client: None,
     }
 }
 

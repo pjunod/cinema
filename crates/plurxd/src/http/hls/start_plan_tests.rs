@@ -59,6 +59,57 @@ fn reads(applied: &AppliedView, reason: &str) -> u64 {
         .sum()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[tokio::test]
+async fn bounded_create_capacity_fallback_keeps_the_ordinary_plan_out_of_adaptive_placement() {
+    let (store, file) = planned_source().await;
+    let applied = AppliedView::authority(Arc::clone(&store));
+    let plan = bounded_ingress_plan(&applied, file, None)
+        .await
+        .expect("bounded planning")
+        .expect("existing source");
+    assert_eq!(plan.snapshot.file.id, file);
+    assert!(plan.bounded_origin());
+    assert!(plan.allows_exact_fel());
+    assert!(bounded_ingress_plan(&applied, file + 1, None)
+        .await
+        .expect("bounded missing source")
+        .is_none());
+    store
+        .put_setting(
+            plurx_core::store::keys::VOD_BLOCK_BUDGET_SECS,
+            &"x".repeat(128 * 1024),
+        )
+        .await
+        .expect("persist input outside this planner projection");
+    let stale = confirm_unbound_remote(&applied, &plan)
+        .await
+        .expect_err("oversized Authority input cannot confirm the original view");
+    assert_eq!(stale.code(), Some("quality_catalog_unavailable"));
+    assert!(applied.floor_noted(AppliedTable::Files));
+    let fallback = bounded_ingress_plan(&applied, file, None)
+        .await
+        .expect("ordinary planning after bounded capacity refusal")
+        .expect("existing source");
+    let ordinary = ingress_plan(&applied, file)
+        .await
+        .expect("ordinary planning")
+        .expect("existing source");
+    assert_eq!(fallback.binding, ordinary.binding);
+    assert_eq!(fallback.snapshot.file.id, file);
+    assert!(!fallback.bounded_origin());
+    assert!(!fallback.allows_exact_fel());
+    assert!(ordinary.allows_exact_fel());
+
+    let unavailable_funding = ordinary_after_bounded_refusal(&applied, file)
+        .await
+        .expect("ordinary planning after origin funding refusal")
+        .expect("existing source");
+    assert_eq!(unavailable_funding.binding, ordinary.binding);
+    assert!(!unavailable_funding.bounded_origin());
+    assert!(!unavailable_funding.allows_exact_fel());
+}
+
 /// The ingress plans once from its view; an owner at the same revision
 /// plans at the same binding from its own view, with no authority read.
 #[tokio::test]
@@ -363,7 +414,16 @@ async fn a_legacy_remote_start_plans_from_authority() {
 // ---- D3d: the catalog reads the create's plan, a peer's reads its view ----
 
 /// A node on a store with one probed source; its applied view is that store's.
+///
+/// Every catalog reads process-wide FFmpeg captures: `has_dovi_rpu`, which a
+/// daemon measures at startup, the engine capture, which is made once, and
+/// the executable capture, which the cache keeps while it is in recent use.
+/// The node here has made them before a test opens a create's budget, so the
+/// budget bounds the catalog's own work, not whichever test in the process
+/// first pays for the cold FFmpeg probes and binary hash (lane run 12421:
+/// 8.1 s on a loaded runner, the plan's catalog past its deadline).
 async fn catalog_node() -> (crate::state::AppState, i64) {
+    crate::http::hls::tests::prepare_catalog_test_encoder().await;
     let (store, file) = planned_source().await;
     let root = crate::test_temp_path(format!("plurx-d3d-{}", uuid::Uuid::new_v4()));
     let state = crate::state::AppState::new(
@@ -416,7 +476,6 @@ fn soon() -> tokio::time::Instant {
 /// at the plan's binding (what it did before D3d) is refuted as stale.
 #[tokio::test]
 async fn the_create_catalog_answers_from_the_create_plan_and_reads_nothing() {
-    crate::http::hls::tests::prepare_catalog_test_encoder().await;
     let (state, file) = catalog_node().await;
     let plan = ingress_plan(&state.applied, file)
         .await
@@ -534,7 +593,11 @@ async fn a_captured_plan_does_not_outlive_its_attempt() {
             (during, in_worker, after)
         })
         .await;
-    assert!(during.complete, "inside the attempt: the plan's catalog");
+    assert!(
+        during.complete && during.causes.is_empty(),
+        "inside the attempt: the plan's catalog: {:?}",
+        during.causes
+    );
     assert_eq!(
         in_worker.causes,
         vec![crate::media_pool::CatalogCause::StaleSource],
@@ -635,6 +698,45 @@ async fn a_peers_catalog_reads_its_view_and_answers_a_stale_binding() {
     )
     .await;
     assert!(legacy.complete, "{:?}", legacy.causes);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        use crate::media_pool::{CatalogCause, CatalogSource};
+
+        state
+            .store
+            .put_setting(
+                plurx_core::store::keys::VOD_BLOCK_BUDGET_SECS,
+                &"x".repeat(128 * 1024),
+            )
+            .await
+            .expect("persist a setting outside the bounded catalog projection");
+        let ordinary = ingress_plan(&state.applied, file)
+            .await
+            .expect("ordinary plan")
+            .expect("existing source");
+
+        for source in [
+            CatalogSource::PeerView(&ordinary.binding),
+            CatalogSource::Quorum(Some(&ordinary.binding)),
+        ] {
+            let result =
+                crate::media_pool::local_quality_catalog(&state, &request, soon(), source).await;
+            assert!(
+                result.complete && result.causes.is_empty(),
+                "{:?}",
+                result.causes
+            );
+        }
+        for source in [
+            CatalogSource::PeerView(&ingress.binding),
+            CatalogSource::Quorum(Some(&ingress.binding)),
+        ] {
+            let result =
+                crate::media_pool::local_quality_catalog(&state, &request, soon(), source).await;
+            assert_eq!(result.causes, vec![CatalogCause::StaleSource]);
+        }
+    }
 }
 
 /// The two places that decide a catalog's source stay the only ones: the

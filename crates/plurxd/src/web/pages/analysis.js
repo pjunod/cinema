@@ -21,7 +21,7 @@ function analysisErrorInfo(code){
     queue_full_or_busy:["Analysis queue is busy","The shared index queue could not accept another handoff yet.","No action is needed; this request retries automatically.","warn"],
     job_terminal:["The index job for this file already failed","A worker job for exactly this source and pipeline is already terminal, so this request cannot hand off to it. Repeating would retry forever without ever getting further.","Read the attempt history on that job for what it hit, fix that, then reopen the failed work in bulk from the Attention filter.","bad"],
     lease_expired:["The claim lapsed","The node that claimed this work stopped renewing its lease before it finished.","Another node reclaims it automatically; repeated lapses mean the owner is overloaded, restarting, or losing the store.","warn"],
-    queue_expired:["Waited too long for a slot","The job sat queued past its eligibility window without any node claiming it.","Check that the target node is up and indexing is enabled there, then retry.","warn"],
+    queue_expired:["Waited too long for a slot","The job sat queued past its eligibility window without any node claiming it.","Check that the target node is up and analysis is not paused in Activity › Work, then retry.","warn"],
     node_local_refusal:["Returned by the node that held it","This node could not reach the source, so it handed the claim back without spending a retry.","No action: another node with the mount will take it. Persisting means no node can read the file.","warn"],
     attempt_limit:["Retry limit reached","Repeated source or store failures exhausted the automatic retry budget.","Every attempt is listed below; resolve what those codes name, then retry manually.","bad"],
     index_budget_exceeded:["Index build timed out","The selected-video index pass exceeded its per-file budget.","The bounded retry cycle will try again at the time shown below.","warn"],
@@ -103,12 +103,12 @@ function analysisQueueBreakdown(health){
 function analysisSummaryCard(value,context="activity"){
   const s=analysisCounts(value), attention=s.attention||0, active=s.active||0, expected=s.expected||0;
   const headline=s.available===false?"Analysis status is unavailable"
-    :!s.enabled?"Analysis is paused"
+    :s.paused?"Analysis is paused"
     :attention?`${attention} recent result${attention===1?' needs':'s need'} attention`
     :active?`${active} unfinished analysis job${active===1?'':'s'}`
     :s.ready?"Recent analysis results look healthy":"No recent analysis results";
   const detail=s.available===false?"Activity is still available. Refresh to retry analysis health separately."
-    :!s.enabled?"Existing indexes still serve, but new VOD HLS indexes will not be built."
+    :s.paused?"Existing indexes still serve and a viewer waiting on a title still gets its index; background analysis waits until you press Run in Activity › Work."
     :attention?"Activity › Work › Analysis groups every failure by cause, with a retry per cause."
     :active?"Source verification and index builds yield to foreground playback automatically."
     :s.ready?`${s.ready} recent file${s.ready===1?' is':'s are'} ready for VOD HLS. Activity › Work › Analysis keeps the full searchable history.`
@@ -124,7 +124,7 @@ function analysisSummaryCard(value,context="activity"){
       <span class="analysis-state failed">${attention} recent attention</span>
       <span class="analysis-state cancelled">${expected} recent expected</span>
       <span class="analysis-state ready">${s.ready||0} recent ready</span>
-      <span class="analysis-state ${s.enabled?'ready':'cancelled'}">Queue ${s.enabled?'enabled':'paused'}</span>
+      <span class="analysis-state ${s.paused?'cancelled':'ready'}">Queue ${s.paused?'paused':'running'}</span>
     </div>${latest&&attention?`<div class="analysis-sub">Latest problem: <b>${esc(latest.title)}</b></div>`:""}${analysisSourceHolders(value)}</div>`;
 }
 function analysisSourceResourceLabel(resourceKey,roots){

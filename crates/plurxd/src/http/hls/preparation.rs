@@ -1396,7 +1396,7 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioRoute};
     // Preserve the negotiated transport across a finite VOD successor.
     candidate.split_audio = predecessor.split_audio;
     candidate.prepare_vod_copy_layout();
@@ -1432,7 +1432,8 @@ pub(super) fn preserve_prepared_audio(
                     .find(|track| track.index == index)
             })
             .or_else(|| source.audio_streams.first());
-        candidate.audio_delivery = Some(resolve_audio(
+        candidate.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+            &source.audio_streams,
             selected,
             &claim.profile(),
             if full_encode {
@@ -1641,7 +1642,10 @@ pub(super) async fn replan_qualified_upgrade(
         || fresh.kind.copy_contract() != recipe.request.kind.copy_contract()
         || fresh.audio_index != recipe.request.audio_index
         || fresh.audio_offset_ms != recipe.request.audio_offset_ms
-        || fresh.audio_delivery != recipe.request.audio_delivery
+        || !plurx_core::playback::audio::AudioDelivery::same_bytes_opt(
+            fresh.audio_delivery.as_ref(),
+            recipe.request.audio_delivery.as_ref(),
+        )
         || fresh.subtitle_burn != recipe.request.subtitle_burn
         || fresh.hdr10 != recipe.request.hdr10
         || target != Some(previous_target_height)
@@ -1713,7 +1717,9 @@ async fn plan_preparation_with_candidate(
     // Candidate recipe identity includes its delivery presentation. The
     // ordinary catalog resolves VOD; never bind that context and then rename
     // the bytes as the predecessor's rolling presentation.
-    if bootstrap && predecessor.request.presentation != crate::transcode::Presentation::Vod {
+    if bootstrap
+        && predecessor.request.delivery_presentation() != crate::transcode::Presentation::Vod
+    {
         return Err(ApiError::typed(
             StatusCode::UNPROCESSABLE_ENTITY,
             "prepared_output_unsupported",
@@ -2143,7 +2149,19 @@ async fn plan_preparation_with_candidate(
     // a retained rolling fallback into VOD: the source prerequisite that made
     // the incumbent use rolling has not changed merely because its quality or
     // tracks did. VOD stays VOD and rolling stays rolling.
-    resolved.presentation = predecessor.request.presentation;
+    //
+    // A recovery incumbent is a VOD request sealed onto the rolling engine,
+    // so the request's own presentation says Vod; its delivery says rolling.
+    // Copying the request primed the successor as VOD, which met the same
+    // refused prerequisite and ended the staging silently.
+    resolved.presentation = predecessor.request.delivery_presentation();
+    // The successor's rolling layout is the engine's to choose for the
+    // selection it now carries. A sealed layout would pin the incumbent's
+    // soundtrack over the requested one.
+    resolved.rolling_hls_layout = None;
+    if resolved.presentation == crate::transcode::Presentation::Live {
+        rolling_successor_admitted(state, &resolved).await?;
+    }
     preserve_prepared_audio(&predecessor.request, &mut resolved, source)?;
     if resolved.quality_catalog.is_none()
         && predecessor.decoder_caps.is_some()
@@ -2171,6 +2189,39 @@ async fn plan_preparation_with_candidate(
         resolved.quality_catalog = Some(Arc::new(catalog));
     }
     Ok((resolved, selected_candidate))
+}
+
+/// Whether a rolling successor may be started at all.
+///
+/// A `Presentation::Live` start skips the VOD attempt, and with it the
+/// operator's live-recovery switch that the incumbent's own fallback answered
+/// to. Takeover consults that switch itself for the same reason; a prepared
+/// successor must too, or it would put a new session on the rolling engine
+/// the cluster was told not to use. A failed read is not an answer of "on".
+async fn rolling_successor_admitted(
+    state: &AppState,
+    successor: &crate::transcode::SessionRequest,
+) -> Result<(), ApiError> {
+    if successor.vod_only {
+        return Err(ApiError::typed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "prepared_output_unsupported",
+            "VOD-only service policy forbids a rolling successor",
+        ));
+    }
+    match state.transcode.live_hls_recovery_enabled().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::typed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "prepared_output_unsupported",
+            "live HLS fallback is disabled cluster-wide, so a rolling incumbent cannot prepare a successor",
+        )),
+        Err(error) => Err(ApiError::typed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared_output_unavailable",
+            format!("could not read the live HLS fallback setting: {error}"),
+        )),
+    }
 }
 
 async fn prepared_relocation_owner(
@@ -2865,6 +2916,7 @@ pub(super) enum PreparationStageRefusal {
     SourceUnavailable,
     RefitUnavailable,
     PrincipalUnsupported,
+    RollingRemoteOwner,
     RecipeSerialization,
     ResponseSerialization,
     PlanningCapsSerialization,
@@ -3190,6 +3242,18 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         ..candidate.clone()
     };
     staged_request.prepare_vod_copy_layout();
+    // A rolling successor starts on the rolling engine of the node that primes
+    // it: worker ingress admits only immutable VOD, so a peer would refuse it
+    // at prime time. Refuse it here, typed, rather than as a failed prime.
+    if staged_request.presentation == crate::transcode::Presentation::Live
+        && deferred_fel.is_none()
+        && successor_owner != state.node_id
+    {
+        return PreparationStageOutcome::refused(
+            session_id,
+            PreparationStageRefusal::RollingRemoteOwner,
+        );
+    }
     let Some(local_user_id) = route.principal.local_user_id() else {
         return PreparationStageOutcome::refused(
             session_id,

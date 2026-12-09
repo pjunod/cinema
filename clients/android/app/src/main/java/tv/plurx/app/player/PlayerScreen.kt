@@ -1804,6 +1804,9 @@ private fun PlayerContent(
                 enhancementStatus = controller.enhancementStatus,
                 onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 onTransportHeight = { transportHeightPx = it },
+                marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee,
+                playbackMethod = tv.plurx.app.ui.playbackMethod(controller.deliveryMode),
+                playbackReasons = plan.reasons,
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
                 // drawn in. `closeSteps` closes what is open, then exits.
@@ -2059,6 +2062,14 @@ internal fun Controls(
     onInfo: () -> Unit,
     onPip: (() -> Unit)?,
     onTransportHeight: (Int) -> Unit = {},
+    /**
+     * Marquee layout: title, quality pills and the playback-method badge sit
+     * top-leading on their own scrim and show and hide with these controls.
+     * Placement only — every value comes from state the player already holds.
+     */
+    marquee: Boolean = false,
+    playbackMethod: tv.plurx.app.ui.PlaybackMethod? = null,
+    playbackReasons: List<String> = emptyList(),
 ) {
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
@@ -2131,17 +2142,30 @@ internal fun Controls(
     }
 
     Box(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TvIconButton(
-                onClick = onClose,
-                modifier = Modifier.focusProperties {
-                    canFocus = formFactor != FormFactor.Television
-                },
+        if (marquee) {
+            MarqueePlayerHeading(
+                title = title,
+                subtitle = subtitle,
+                mediaFacts = mediaFacts,
+                method = playbackMethod,
+                reasons = playbackReasons,
+                television = formFactor == FormFactor.Television,
+                compact = formFactor == FormFactor.Compact,
+                onClose = onClose,
+            )
+        } else {
+            Row(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                TvIconButton(
+                    onClick = onClose,
+                    modifier = Modifier.focusProperties {
+                        canFocus = formFactor != FormFactor.Television
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                }
             }
         }
 
@@ -2161,7 +2185,7 @@ internal fun Controls(
                 .padding(top = 72.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
+            if (!marquee) Text(
                 playerHeading(title, subtitle),
                 color = Color.White,
                 style = MaterialTheme.typography.headlineSmall,
@@ -2169,7 +2193,11 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty() || enhancementStatus != null) {
+            // Under Marquee the facts move up beside the title; the pending
+            // enhancement chip (an action) stays here with the controls.
+            if (marquee && enhancementStatus != null) {
+                tv.plurx.app.ui.components.EnhancementPendingChip(enhancementStatus, onViewJob = onViewJob)
+            } else if (!marquee && (mediaFacts.isNotEmpty() || enhancementStatus != null)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2539,6 +2567,8 @@ private fun PlayerInfo(
                 ?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
                 ?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
             playingAudio = selectedAudio,
+            deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
+            deliveredAudio = controller.deliveredAudio,
             dynamicRange = dynamicRangeSummary(
                 source = sourceDynamicRange(plan.source),
                 delivered = controller.deliveredRange,
@@ -2648,6 +2678,9 @@ internal data class PlaybackInfoDetails(
     val streamFrame: String? = null,
     val streamPixelAspect: String? = null,
     val playingAudio: String? = null,
+    /** The snapshotted output route as "HDMI · 8 ch"; null when no route is known. */
+    val deviceAudio: String? = null,
+    val deliveredAudio: tv.plurx.app.data.DeliveredAudio? = null,
     val dynamicRange: String? = null,
     /** Active enhancement badges ("FEL · RPU"), or "None active"; null hides the row. */
     val enhancementSummary: String? = null,
@@ -2826,7 +2859,16 @@ internal fun playbackInfoRows(
         InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
         InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Not verified"),
         InfoRow("stream_format", "Stream format", "NOW DECODING", StandardAndDebug, details.playingVideo ?: "Not reported"),
-        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, "Not reported"),
+        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, details.deviceAudio ?: "Not reported"),
+        InfoRow(
+            "delivered_audio",
+            "Delivered audio",
+            "NOW DECODING",
+            StandardAndDebug,
+            details.deliveredAudio?.summary ?: "Unavailable",
+            note = details.deliveredAudio?.reason,
+            placement = "notes",
+        ),
         InfoRow(
             "dynamic_range",
             "Dynamic range",

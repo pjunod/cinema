@@ -345,18 +345,9 @@ impl VodServe {
                 Some(result)
             }
             Some(VodCopyLayout::PendingV1)
-                if request.audio_offset_ms == 0
-                    && request.audio_claim.as_ref().is_some_and(|claim| {
-                        claim.hls_truehd_sample_entry.as_deref() == Some("mlpa")
-                            && stream.channels.is_some_and(|channels| {
-                                claim.sinks.iter().any(|sink| {
-                                    sink.codec == "truehd"
-                                        && sink.passthrough
-                                        && sink.sample_rates_hz.contains(&48_000)
-                                        && (1..=i64::from(sink.max_channels)).contains(&channels)
-                                })
-                            })
-                    }) =>
+                if request.audio_claim.as_ref().is_some_and(|claim| {
+                    claim.admits_split_truehd(stream, request.audio_offset_ms)
+                }) =>
             {
                 None
             }

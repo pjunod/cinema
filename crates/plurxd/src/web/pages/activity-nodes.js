@@ -93,7 +93,7 @@ function activityNodeDetailHtml(f,local){
   for(const h of rd.mine){const k=h.resource_key;if(!byRoot.has(k))byRoot.set(k,{bg:0,live:0});const e=byRoot.get(k);if(h.priority==="foreground"||h.priority==="viewer")e.live++;else e.bg++;}
   const unread=(per.scans||[]).filter(sc=>sc.status&&sc.status.phase==="queued"&&sc.status.error);
   const readers=rd.roots.map(r=>{const e=byRoot.get(`source_io:root/${r.root_id}`)||{bg:0,live:0},bad=unread.find(sc=>activityMentionsPath(String(sc.status.error),r.root_path));
-    return bad?[`<span class="warn">${esc(r.library_name||"Library")}</span>`,esc(r.root_path||""),`<span class="warn">Unreadable from this node</span>`,"—",admin?'<a class="ghost sm" href="#/settings/libraries">Review locations</a>':""]
+    return bad?[`<span class="warn">${esc(r.library_name||"Library")}</span>`,esc(r.root_path||""),`<span class="warn">Unreadable from this node</span>`,"—",admin?'<a class="act-btn" href="#/settings/libraries">Review locations</a>':""]
       :[esc(r.library_name||"Library"),esc(r.root_path||""),activityMini(e.bg,Number(r.readers)||0),esc(String(e.live)),""];});
   const w=f.w,taking=!w?"capacity unknown":!w.accepting_work?"not taking new work":w.heavy_available?"taking work":"taking work, heavy slots full so new heavy jobs wait";
   const status=ACTIVITY_CLUSTER.status&&(ACTIVITY_CLUSTER.status.nodes||[]).find(n=>n.membership&&n.membership.node_id===id);

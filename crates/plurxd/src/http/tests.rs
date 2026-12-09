@@ -9194,6 +9194,56 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     assert_eq!(status, StatusCode::OK, "{admin_view}");
     assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
     assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    // Starting the title takes it off the front. Asking again while it runs
+    // is already met: a 200 that says so, and the job is not put back.
+    use plurx_core::store::background_jobs::{ClaimJob, ClaimOutcome, JobKind};
+    let queued = state
+        .store
+        .background_job(&job_id)
+        .await
+        .expect("title job read")
+        .expect("title job");
+    let claimed = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: queued.revision,
+            node_id: "title-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::DvTitleScan,
+            payload_version: 1,
+            now_ms: crate::state::clock_ms(),
+            dispatched_at_ms: crate::state::clock_ms(),
+        })
+        .await
+        .expect("claim title");
+    assert!(
+        matches!(claimed, ClaimOutcome::Claimed { .. }),
+        "{claimed:?}"
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
+    let (status, running) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    assert_eq!(
+        running,
+        json!({"id": job_id, "prioritized": false, "running": true})
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
     for missing in [
         format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
         "/api/v1/enhancement-work/not-a-job".to_owned(),
@@ -9302,51 +9352,46 @@ async fn user_management_lifecycle_and_lockout_guards() {
     assert_eq!(users.as_array().expect("array").len(), 1);
 }
 
-/// One stored content-analysis switch, read one way by Settings, the
-/// Developer card and the serving path. Missing is off for all three: the
-/// card used to report it on while creates answered "shared preparation
-/// is disabled", and Settings reported a hand-written `true` as off while
-/// the queue and the serving path treated it as on.
+/// The shared index cache is always on: Settings and Developer no longer
+/// offer its switch, and the analysis summary reports the one analysis
+/// control there is, Activity's pause of the analysis group (or of all
+/// background work).
 #[tokio::test]
-async fn content_analysis_switch_reads_the_same_in_settings_and_developer() {
+async fn retired_index_cache_switch_leaves_activity_pause_as_the_analysis_control() {
     let (app, state) = test_app_with_state();
     let admin = setup_admin(&app).await;
-    for (stored, expected) in [
-        (None, false),
-        (Some("true"), true),
-        (Some(" On "), true),
-        (Some("1"), true),
-        (Some("off"), false),
-        (Some("0"), false),
-    ] {
-        if let Some(value) = stored {
-            state
-                .store
-                .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, value)
-                .await
-                .expect("store the switch");
-        }
-        let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            settings["vod_index_cluster_cache"],
-            json!(expected),
-            "Settings read {stored:?}"
-        );
-        let (status, readiness) =
-            call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        let card = readiness["items"]
+    let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        settings.get("vod_index_cluster_cache").is_none(),
+        "Settings no longer reports the retired switch"
+    );
+    let (status, readiness) = call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !readiness["items"]
             .as_array()
             .expect("items")
             .iter()
-            .find(|item| item["id"] == "content_analysis_repair")
-            .expect("content analysis card");
-        assert_eq!(
-            card["enabled"],
-            json!(expected),
-            "Developer read {stored:?}"
-        );
+            .any(|item| item["id"] == "content_analysis_repair"),
+        "Developer no longer offers the retired switch"
+    );
+    let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["paused"], json!(false));
+    for (key, value, paused) in [
+        ("jobs.paused.analysis", "true", true),
+        ("jobs.paused.analysis", "false", false),
+        ("jobs.paused.all", "true", true),
+    ] {
+        state
+            .store
+            .put_setting(key, value)
+            .await
+            .expect("pause switch");
+        let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["paused"], json!(paused), "{key}={value}");
     }
 }
 
@@ -9433,7 +9478,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "cluster_transport_recovery",
             "playback_control_protocol_v1",
             "prepared_quality_handoff",
-            "content_analysis_repair",
             "live_hls_recovery",
             "pgs_overlay",
             "subtitle_stored_sources",
@@ -9679,7 +9723,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "create_plan_peer_catalogs",
             "create_plan_refusals",
             "create_plan_replans",
-            "durable_queue",
             "durable_role",
             "dv_target_cache",
             // Output preparation reports its default budget, current jobs,
@@ -9702,7 +9745,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "serving_domain_readers",
             "serving_live_waiters",
             "serving_slots_in_use",
-            "source_fencing",
             "stored_source_producer",
             "tuner_reserve",
             "watch_floor"
@@ -11022,6 +11064,61 @@ async fn tone_map_census_routes_are_admin_only_and_report_idle() {
 }
 
 #[tokio::test]
+async fn activity_names_when_this_node_next_looks_for_new_files() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let discovery = |detail: &Value| detail["analysis"]["discovery"].clone();
+
+    let before = crate::state::clock_ms() / 1000 * 1000;
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let after = crate::state::clock_ms();
+    let fresh = discovery(&detail);
+    assert_eq!(
+        fresh["every_mins"], 15,
+        "an absent cadence is the 15 min default: {fresh}"
+    );
+    assert!(
+        fresh["last_ms"].is_null(),
+        "this node has not looked yet: {fresh}"
+    );
+    let next = fresh["next_ms"]
+        .as_i64()
+        .expect("a pass that never ran is due now");
+    assert!(
+        (before..=after).contains(&next),
+        "due now, not later: {next} in {before}..={after}"
+    );
+
+    // A stored 0 is no longer a stop: the cadence reads as its floor.
+    state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .await
+        .expect("store a retired zero cadence");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let floored = discovery(&detail);
+    assert_eq!(floored["every_mins"], 15, "{floored}");
+    assert!(floored["next_ms"].is_i64(), "{floored}");
+
+    // Activity's pause is the stop, and a paused group names no next look.
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("pause analysis");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let paused = discovery(&detail);
+    assert_eq!(paused["every_mins"], 15);
+    assert!(
+        paused["next_ms"].is_null(),
+        "a paused group names no next time: {paused}"
+    );
+}
+
+#[tokio::test]
 async fn activity_requires_auth_and_reports_idle() {
     let app = test_app();
     let (status, _) = call(&app, get("/api/v1/activity", None)).await;
@@ -11083,7 +11180,7 @@ async fn activity_requires_auth_and_reports_idle() {
         detail["clustered"], false,
         "SQLite reports its standalone role"
     );
-    assert_eq!(detail["analysis"]["enabled"], false);
+    assert_eq!(detail["analysis"]["paused"], false);
     assert_eq!(detail["analysis"]["total"], 0);
     assert!(
         detail["sessions"].as_array().is_some_and(Vec::is_empty),
@@ -17727,6 +17824,129 @@ async fn seeded_read_surface() {
 }
 
 #[tokio::test]
+async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .expect("source generation")
+                .as_bytes()
+        )
+    );
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    let discovery = format!("/api/v1/files/{id}/speaker-atmos/0");
+    assert_eq!(
+        status_of(&app, get(&discovery, Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, b"RIFF012345")
+        .await
+        .expect("derived data fixture");
+    assert_eq!(
+        status_of(&app, get(&discovery, None)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, discovered) = call(&app, get(&discovery, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], key);
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{discovery}/{key}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("range", "bytes=4-6")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await
+        .expect("range response");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
+    assert_eq!(
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
+        b"012"
+    );
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/other"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("/api/v1/files/{id}/speaker-atmos/1"), Some(&admin)),
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/{key}"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     use plurx_core::domain::{AudioStream, ItemKind, NewItem, ProbeResult};
 
@@ -18498,11 +18718,6 @@ async fn configure_chapter_worker(state: &AppState) {
     use plurx_core::store::keys;
     state
         .store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("put setting");
-    state
-        .store
         .put_setting(keys::ANALYSIS_LEASE_SECS, "15")
         .await
         .expect("put setting");
@@ -18730,7 +18945,7 @@ async fn playback_chapter_probe_fences_replacements_and_confirms_chapterless_sou
 
 #[tokio::test]
 async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
-    let (app, state) = test_state();
+    let (app, _state) = test_state();
     let admin = setup_admin(&app).await;
     let url = "/api/v1/analysis/reconcile";
     assert_eq!(
@@ -18757,25 +18972,6 @@ async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
             .await
             .0,
         StatusCode::UNPROCESSABLE_ENTITY
-    );
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("disable analysis queue");
-    assert_eq!(
-        call(
-            &app,
-            post(
-                url,
-                Some(&admin),
-                json!({"dry_run":false,
-            "candidates":[{"request_id":"x","candidate_id":"a".repeat(64)}]})
-            )
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
     );
 }
 
@@ -18874,11 +19070,6 @@ async fn seeded_write_surface() {
     // synchronous ffprobe repair endpoint below. Keep the media worker
     // preempted so this request remains visibly queued for the status API.
     let _waiting_viewer = state.transcode.test_mark_live_waiting();
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     assert_eq!(
         call(
             &app,
@@ -18917,7 +19108,7 @@ async fn seeded_write_surface() {
     assert!(analysis["next_cursor"].is_null());
     let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
-    assert_eq!(summary["enabled"], true);
+    assert_eq!(summary["paused"], false);
     assert_eq!(summary["queued"], 1);
     assert_eq!(summary["active"], 1);
     assert_eq!(summary["total"], 1);
@@ -18942,7 +19133,7 @@ async fn seeded_write_surface() {
         StatusCode::BAD_REQUEST
     );
     let (_, activity) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
-    assert_eq!(activity["analysis"]["enabled"], true);
+    assert_eq!(activity["analysis"]["paused"], false);
     assert_eq!(activity["analysis"]["queued"], 1);
     assert_eq!(activity["analysis"]["active"], 1);
     assert_eq!(activity["analysis"]["total"], 1);
@@ -19633,11 +19824,6 @@ async fn analysis_job_retry_refuses_a_changed_source_revision() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     let (status, requested) = call(
         &app,
         post(
@@ -22689,6 +22875,10 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 hdr_format: Some("Dolby Vision · Profile 7 (HDR10-compatible)".into()),
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "truehd".into(),
                     channels: Some(8),
@@ -22718,6 +22908,10 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 height: Some(720),
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "aac".into(),
                     channels: Some(2),
@@ -22926,6 +23120,10 @@ async fn facts_skip_photos_and_folders() {
                 height: Some(1080),
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "aac".into(),
                     channels: Some(2),

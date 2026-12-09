@@ -2684,12 +2684,9 @@ pub struct SettingsDto {
     /// response open and a retention pin, so this is what bounds the parked
     /// work a seek storm can create. Blank means the built-in default.
     pub vod_blocked_get_cap: String,
-    /// Node-local fragment-index pass interval. Defaults to 15 minutes; 0 is
-    /// an explicit pause, in which case an unindexed title is refused.
+    /// How often fragment-index discovery looks for new files, in minutes.
+    /// Defaults to 15. Pausing analysis is Activity's group pause.
     pub vod_index_mins: i64,
-    /// Default-off content-addressed cluster queue and peer hydration for VOD
-    /// indexes. The cadence above remains the operator's I/O budget.
-    pub vod_index_cluster_cache: bool,
     pub bounded_replica_reads: bool,
     pub sharing_enabled: bool,
     /// Durable analysis claim/retry policy. These remain operator-visible and
@@ -3215,11 +3212,9 @@ async fn settings_dto(
         vod_block_budget_secs: setting(keys::VOD_BLOCK_BUDGET_SECS).unwrap_or_default(),
         vod_materialize_budget_secs: setting(keys::VOD_MATERIALIZE_BUDGET_SECS).unwrap_or_default(),
         vod_blocked_get_cap: setting(keys::VOD_BLOCKED_GET_CAP).unwrap_or_default(),
-        vod_index_mins: setting(keys::VOD_INDEX_MINS).map_or(15, |value| mins(Some(value))),
-        vod_index_cluster_cache: plurx_core::store::stored_switch(
-            setting(keys::VOD_INDEX_CLUSTER_CACHE).as_deref(),
-            false,
-        ),
+        // The floor the scheduler reads, so a page never offers back a value
+        // this endpoint refuses (an older node may still have stored 0).
+        vod_index_mins: setting(keys::VOD_INDEX_MINS).map_or(15, |value| mins(Some(value)).max(15)),
         bounded_replica_reads: plurx_core::store::stored_switch(
             setting(keys::BOUNDED_REPLICA_READS).as_deref(),
             state.catalogue.bounded_reads_default(),
@@ -3545,7 +3540,6 @@ pub struct UpdateSettings {
     pub vod_materialize_budget_secs: Option<String>,
     pub vod_blocked_get_cap: Option<String>,
     pub vod_index_mins: Option<i64>,
-    pub vod_index_cluster_cache: Option<bool>,
     pub bounded_replica_reads: Option<bool>,
     pub sharing_enabled: Option<bool>,
     pub analysis_max_attempts: Option<i64>,
@@ -3724,7 +3718,6 @@ impl UpdateSettings {
             || self.vod_block_budget_secs.is_some()
             || self.vod_materialize_budget_secs.is_some()
             || self.vod_index_mins.is_some()
-            || self.vod_index_cluster_cache.is_some()
             || self.bounded_replica_reads.is_some()
             || self.sharing_enabled.is_some()
             || self.analysis_max_attempts.is_some()
@@ -4385,6 +4378,13 @@ pub async fn update_settings(
             )));
         }
     }
+    // Analysis has one stop: Activity's pause of the analysis group. The
+    // discovery cadence is only how often to look for new files.
+    if req.vod_index_mins.is_some_and(|mins| mins < 15) {
+        return Err(ApiError::BadRequest(
+            "vod_index_mins must be at least 15 minutes; pause analysis in Activity".into(),
+        ));
+    }
     if req.vod_output_preparation.as_deref().is_some_and(|mode| {
         ![
             crate::vodserve::OutputPreparation::OFF,
@@ -4866,12 +4866,6 @@ pub async fn update_settings(
         state
             .store
             .put_setting(keys::BOUNDED_REPLICA_READS, if on { "1" } else { "0" })
-            .await?;
-    }
-    if let Some(on) = req.vod_index_cluster_cache {
-        state
-            .store
-            .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, if on { "1" } else { "0" })
             .await?;
     }
     if let Some(value) = vod_working_set_bytes {
@@ -5403,6 +5397,13 @@ fn clustered_deliveries(
             &delivery.node_id,
             &placements,
         );
+        super::internal_activity::join_stream_client(
+            &mut delivery.viewer,
+            &delivery.route,
+            delivery.session_id.as_deref(),
+            &delivery.node_id,
+            &placements,
+        );
     }
     out.sort_by(|left, right| {
         right
@@ -5529,13 +5530,18 @@ fn clustered_live_tv(
     mut local: Vec<crate::live_tv::LiveTvActivity>,
     peers: &PeerActivityRead,
 ) -> Vec<crate::live_tv::LiveTvActivity> {
+    // The owner reports a relayed viewer; the node that relayed the start
+    // holds the device. Join them here, where both are in hand.
+    let mut notes = super::internal_activity::recent_live_clients();
     if let PeerActivityRead::Peers(outcomes) = peers {
         for (_, outcome) in outcomes.iter() {
             if let PeerActivityOutcome::Answered(snapshot) = outcome {
                 local.extend(snapshot.live_tv.iter().cloned());
+                notes.extend(snapshot.live_clients.iter().cloned());
             }
         }
     }
+    super::internal_activity::join_live_clients(&mut local, &notes);
     local.sort_by(|left, right| {
         left.owner_node_id
             .cmp(&right.owner_node_id)
@@ -6492,7 +6498,7 @@ pub async fn activity_detail(
                 tracing::warn!(?error, "analysis summary unavailable for activity");
                 serde_json::json!({
                     "available": false,
-                    "enabled": state.jobs.analysis_queue_enabled().await,
+                    "paused": state.jobs.analysis_paused().await,
                 })
             }
         };

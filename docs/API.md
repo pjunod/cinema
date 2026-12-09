@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-05, plurx has 483 routes declared by the ordinary listener's
+As of 2026-12-08, plurx has 485 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 483 routes across the registered routers.
+plurx has 485 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -2052,9 +2052,13 @@ qualification; the design is
   `intent.selection.quality = {"mode":"auto","candidate_id":…}`. A typed
   recovery names its
   predecessor with `previous_session_id` and `reopen_reason`, one of `stall`,
-  `link`, `encode`, `decode`, `hold` or `authority` (`ReopenReason`,
+  `link`, `encode`, `decode`, `hold`, `authority` or `route` (`ReopenReason`,
   `crates/plurxd/src/transcode/session_request.rs`; an unknown value is
-  refused). `stall` is the legacy untyped reopen. For the other five the
+  refused). `stall` is the legacy untyped reopen. `route` replaces the session
+  because the client's audio output route changed: its `caps` carry the new
+  audio claim, it keeps position and track, it is not a failure cause, and
+  like every activation it takes the playback pointer only from the exact
+  predecessor it names, so a stale route reopen is refused. For the other five the
   server tries to authenticate the cause against the incumbent candidate
   (`authenticate_cause`, `crates/plurxd/src/http/hls/candidate_recovery.rs`):
   `link` needs a fresh negative link proof for that incumbent, `encode` live
@@ -2110,7 +2114,9 @@ qualification; the design is
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/files/{id}/direct` | bearer | Original file bytes, full HTTP range support |
+| GET | `/files/{id}/direct` | bearer | Original file bytes with HTTP range support. The optional `speaker_source` query pins the original to a speaker-render source generation. |
+| GET | `/files/{id}/speaker-atmos/{track}` | bearer or file-scoped handoff | Return the version of a prepared speaker render for the current source and zero-based audio track. Return 404 when unavailable. |
+| GET, HEAD | `/files/{id}/speaker-atmos/{track}/{version}` | bearer or file-scoped handoff | Seekable stereo WAVE for that source version, with HTTP range support. A stale version returns 404. |
 | GET | `/files/{id}/download` | bearer or query token | Original file attachment, full HTTP range support; does not register playback |
 | GET | `/files/{id}/stream.mp4` | bearer | Progressive fragmented-MP4 remux from a live ffmpeg pipe |
 | GET | `/stream/{id}/status` | bearer, owner-checked | Progress of one progressive remux |
@@ -4249,7 +4255,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
 | GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, groups:[{id, running, queued, blocked, failed_24h, paused, completed_window, pace_window_ms, pace_per_min, eta_ms, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, code, count, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?}], oldest_queued_ms:{all, <group>}, overdue_manual}`. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count at that pace (`null` at zero pace). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`. Causes: failed jobs updated in the last 24 hours by group and last error code. `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
-| POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized}` on success, 404 for other work and 409 when the job cannot be prioritized |
+| POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized: true}` on success. A job that is already running answers `{id, prioritized: false, running: true}`: its claim took it off the front and nothing is kept for a later retry. 404 for other work, 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
 | POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Optional `node_id` (a member that takes that kind of work) pins the job the retry creates to that node; a retry that joins existing work pins nothing, and a replay of the same `request_id` returns its original job without pinning again. A refusal names its cause (source changed, queue full, quota). Preserve the UUID across transport retries; active work returns conflict |
 | POST | `/api/v1/cluster/jobs/{id}/front` | admin | Empty body. Moves any queued job to the front of every node's claim order, so the next eligible node to take work of its kind claims it. Returns `{id, front}`; 409 with a plain message when the job is not queued |

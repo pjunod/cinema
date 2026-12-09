@@ -1118,6 +1118,8 @@ data class HlsStart(
     /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
     val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `delivered_audio` report, read through [DeliveredAudio.fromJson]. */
+    val delivered_audio: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,
     /**
@@ -1267,6 +1269,8 @@ enum class ReopenReason {
     @kotlinx.serialization.SerialName("decode") Decode,
     @kotlinx.serialization.SerialName("hold") Hold,
     @kotlinx.serialization.SerialName("authority") Authority,
+    /** The audio output route changed and its canonical claim no longer matches the session's. Not a failure. */
+    @kotlinx.serialization.SerialName("route") Route,
 }
 
 /**

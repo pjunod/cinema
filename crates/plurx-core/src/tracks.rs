@@ -479,6 +479,10 @@ mod tests {
 
     fn audio(index: i64, lang: &str, default: bool) -> AudioStream {
         AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index,
             codec: "aac".into(),
             channels: Some(2),

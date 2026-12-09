@@ -18,9 +18,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::AsyncReadExt;
-#[cfg(any(test, not(target_os = "linux")))]
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::error::ApiError;
 use super::extract::AuthUser;
@@ -266,7 +264,7 @@ fn push_pacing(args: &mut Vec<String>, caps: PacingCaps, rate: f64) {
     }
 }
 
-async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
+pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
     state
         .store
         .get_file(id)
@@ -2918,7 +2916,8 @@ async fn decision_for_file(
             .as_ref()
             .filter(|claim| claim.muxed_copy.is_some())
         {
-            decision.delivered_audio = playback::audio::resolve_audio(
+            decision.delivered_audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected_audio
                     .and_then(|index| {
                         file.audio_streams
@@ -3461,6 +3460,8 @@ pub struct DirectQuery {
     /// plays of one title by one person into one row. Merging is the safe
     /// error; the other direction puts phantom viewers on the activity page.
     pub stream: Option<String>,
+    /// Digest of the native source generation paired with a speaker render.
+    pub speaker_source: Option<String>,
 }
 
 /// GET /api/v1/files/:id/download — download the original file without treating the transfer as playback.
@@ -3517,7 +3518,19 @@ pub async fn direct(
     if method == Method::GET && !state.direct_plays.admits(&player) {
         return Err(playback_stopped_error());
     }
-    let served = serve_authorized_file_range(&state, user.id, &file, &headers, &method).await;
+    let served = serve_bound_file_range(
+        &state,
+        DirectRangeAuthority {
+            user_id: user.id,
+            file_id: file.id,
+            grant_id: None,
+        },
+        &file,
+        &headers,
+        &method,
+        q.speaker_source.as_deref(),
+    )
+    .await;
     let mut body_stop = None;
     match &served {
         // Bytes are going out: this is the moment playback is real. Every
@@ -3680,7 +3693,8 @@ async fn serve_bound_book_content(
     if item.kind != ItemKind::Book {
         return Err(ApiError::NotFound("book content"));
     }
-    let mut response = serve_bound_file_range(state, authority, &file, headers, method).await?;
+    let mut response =
+        serve_bound_file_range(state, authority, &file, headers, method, None).await?;
     if response.status().is_success() {
         let name = file
             .path
@@ -4273,6 +4287,7 @@ pub(crate) async fn serve_authorized_file_range(
         file,
         headers,
         method,
+        None,
     )
     .await
 }
@@ -4283,10 +4298,16 @@ async fn serve_bound_file_range(
     file: &MediaFile,
     headers: &HeaderMap,
     method: &Method,
+    speaker_source: Option<&str>,
 ) -> Result<Response, ApiError> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = authority;
+        if speaker_source.is_some() {
+            return Err(ApiError::Conflict(
+                "speaker Atmos source pin unavailable".into(),
+            ));
+        }
         return serve_original_file_range(state, file, headers, method).await;
     }
     #[cfg(target_os = "linux")]
@@ -4324,6 +4345,14 @@ async fn serve_bound_file_range(
             guard,
             length,
         } = opened;
+        if let Some(expected) = speaker_source {
+            let current = owner
+                .object_version()
+                .map_err(|_| ApiError::Conflict("speaker Atmos source changed".into()))?;
+            if super::playback_handoffs::speaker_atmos_source_key(&current) != expected {
+                return Err(ApiError::Conflict("speaker Atmos source changed".into()));
+            }
+        }
         let plan = plan_file_range(headers, method, length);
         let region = match plan {
             FileRangePlan::Partial { start, end } if *method == Method::GET => {
@@ -4485,10 +4514,9 @@ async fn serve_original_file_range(
     Ok(response)
 }
 
-/// Legacy raw-file range serving on unsupported platforms, and the range
-/// parser's fixture reference on Linux. Production Linux handlers use the
-/// registered admitted owner above.
-#[cfg(any(test, not(target_os = "linux")))]
+/// Range serving for completed derived assets. Original Linux playback uses
+/// the admitted source owner above. Other platforms also use this helper
+/// for original playback.
 pub(crate) async fn serve_file_range(
     path: &Path,
     headers: &HeaderMap,
@@ -5143,7 +5171,12 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         "-map".to_owned(),
         "0:V:0?".to_owned(),
         "-map".to_owned(),
-        format!("{audio_input}:a:{audio_index}?"),
+        format!(
+            "{audio_input}:a:{}?",
+            audio_delivery
+                .and_then(|audio| audio.source_index)
+                .unwrap_or(audio_index)
+        ),
         "-sn".to_owned(),
     ]);
     args.extend(["-c:v".to_owned(), "copy".to_owned()]);

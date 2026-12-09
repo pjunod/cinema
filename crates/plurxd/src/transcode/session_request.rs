@@ -1135,6 +1135,12 @@ pub enum ReopenReason {
     Decode,
     Hold,
     Authority,
+    /// The client's audio output route changed and its canonical audio claim
+    /// no longer matches the incumbent's. Not a failure: the successor carries
+    /// the new claim, keeps position and track, and the incumbent retires only
+    /// after it starts. Staleness is fenced by the predecessor CAS every
+    /// activation and every prepared commit already performs.
+    Route,
 }
 
 impl ReopenReason {
@@ -1146,6 +1152,7 @@ impl ReopenReason {
             Self::Decode => "decode",
             Self::Hold => "hold",
             Self::Authority => "authority",
+            Self::Route => "route",
         }
     }
 }
@@ -1204,6 +1211,38 @@ impl SessionRequest {
                 })
     }
 
+    /// The browser's HLS decoder and display capabilities for a PQ video
+    /// replacement. The caller checks the requested or issued split layout.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hlsjs_hdr10_split_capable(&self) -> bool {
+        use plurx_core::playback::Transfer;
+
+        let caps = self
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .or_else(|| {
+                self.accepted_processed_ask
+                    .as_ref()
+                    .and_then(|ask| ask.canonical_caps.as_ref())
+            });
+        self.transport.as_deref() == Some("hlsjs")
+            && caps.is_some_and(|caps| {
+                caps.plays_split_av()
+                    && caps.display.as_ref().is_some_and(|display| display.hdr)
+                    && caps.audio.iter().any(|codec| codec == "aac")
+                    && caps
+                        .hls_hevc_sample_entries
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+                    && caps.video.iter().any(|video| {
+                        video.codec == "hevc"
+                            && video.profiles.iter().any(|profile| profile == "main10")
+                            && video.present.contains(&Transfer::Pq)
+                    })
+            })
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio
@@ -1237,6 +1276,21 @@ impl SessionRequest {
         self.audio_delivery = audio;
         if matches!(kind, SessionKind::Transcode { .. }) {
             self.discard_muxed_audio();
+        }
+    }
+
+    /// The presentation this session actually delivers.
+    ///
+    /// A VOD request whose prerequisite was refused falls back to the rolling
+    /// engine and keeps `presentation = Vod`; `seal_rolling_delivery` marks it
+    /// with its `rolling_hls_layout`. Anything that must keep a session on the
+    /// engine it is playing from (a prepared successor, a takeover) reads the
+    /// delivery here, where a sealed layout is rolling, not the request.
+    pub(crate) fn delivery_presentation(&self) -> Presentation {
+        if self.rolling_hls_layout.is_some() {
+            Presentation::Live
+        } else {
+            self.presentation
         }
     }
 
@@ -2646,5 +2700,24 @@ mod requested_heap_tests {
             playback_id: String::with_capacity(40),
         };
         assert_eq!(viewer.requested_heap_bytes(), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod reopen_reason_tests {
+    use super::ReopenReason;
+
+    /// A route change is its own typed reopen on the wire, spelled the way
+    /// clients send it, and unknown causes are still refused.
+    #[test]
+    fn a_route_reopen_is_a_closed_typed_cause() {
+        let route: ReopenReason = serde_json::from_str("\"route\"").expect("route is a cause");
+        assert_eq!(route, ReopenReason::Route);
+        assert_eq!(route.as_str(), "route");
+        assert_eq!(
+            serde_json::to_string(&route).expect("serialize"),
+            "\"route\""
+        );
+        assert!(serde_json::from_str::<ReopenReason>("\"hdmi\"").is_err());
     }
 }

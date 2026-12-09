@@ -270,10 +270,28 @@ impl TranscodeManager {
                 peak = Some(peak.map_or(u64::from(limit), |current| current.min(u64::from(limit))));
             }
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
+            // Without a committed native split, a Profile 8.1 window prefers the
+            // level the source signals: the split copies that stream, so a
+            // session with or without one asks for the same envelope (and one
+            // FEL verdict). Other destinations keep their envelopes unchanged.
+            let source_hevc_level_idc = || {
+                if !profile81 {
+                    return None;
+                }
+                let document = snapshot
+                    .probe_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())?;
+                transcode::source_hevc_level_idc(&document, facts.as_ref()?.input_video_stream())
+            };
             transcode::EnhancementRateLimits {
                 video_peak_bps: video_peak,
                 preferred_hevc_level: incumbent_hevc_level_idc
-                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name),
+                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    .or_else(|| {
+                        source_hevc_level_idc()
+                            .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    }),
                 ..Default::default()
             }
         };
@@ -538,7 +556,7 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<crate::media_pool::QualityCatalogRequest> {
-        use plurx_core::playback::audio::{resolve_audio, AudioClaim, AudioRoute};
+        use plurx_core::playback::audio::{AudioClaim, AudioRoute};
         Self::processed_catalog_destination(snapshot, query)?;
         let claim = AudioClaim::from_caps(&query.caps).ok()??;
         if !claim.valid_snapshot()
@@ -566,7 +584,8 @@ impl TranscodeManager {
                     .find(|stream| stream.index == index)
             },
         );
-        let mut audio = resolve_audio(
+        let mut audio = plurx_core::playback::audio::resolve_program_audio(
+            &snapshot.file.audio_streams,
             selected,
             &claim.profile(),
             AudioRoute::EncodedVod,
@@ -875,7 +894,8 @@ impl TranscodeManager {
                 CandidateRoute::Encode => plurx_core::playback::audio::AudioRoute::EncodedVod,
                 CandidateRoute::Original => return None,
             };
-            resolved.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
+            resolved.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected,
                 &claim.profile(),
                 route,
@@ -1133,7 +1153,8 @@ impl TranscodeManager {
                                 .find(|stream| stream.index == index)
                         },
                     );
-                    plurx_core::playback::audio::resolve_audio(
+                    plurx_core::playback::audio::resolve_program_audio(
+                        &file.audio_streams,
                         selected,
                         &claim.profile(),
                         claim.muxed_copy_route(),
@@ -1635,7 +1656,8 @@ impl TranscodeManager {
                             CandidateRoute::Remux => claim.muxed_copy_route(),
                             _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
                         };
-                        plurx_core::playback::audio::resolve_audio(
+                        plurx_core::playback::audio::resolve_program_audio(
+                            &file.audio_streams,
                             selected,
                             &claim.profile(),
                             route,
@@ -2658,7 +2680,7 @@ fn candidate_heights(source_height: Option<i64>) -> Vec<i64> {
 /// some of them as unset. Capacity's four raw keys and verified installation
 /// also participate in the versioned admission binding, without normalizing
 /// this map or changing recipe-content identities.
-pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
+pub(crate) const QUALITY_PLANNING_KEYS: [&str; 33] = [
     keys::HWACCEL,
     keys::DV_CONVERT,
     keys::DV_HDR_PROCESSING,
@@ -2692,7 +2714,6 @@ pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
     keys::VOD_BLOCK_BUDGET_SECS,
     keys::VOD_MATERIALIZE_BUDGET_SECS,
     keys::VOD_BLOCKED_GET_CAP,
-    keys::VOD_INDEX_CLUSTER_CACHE,
     keys::HEVC_UNVERIFIED_COPY,
     keys::VOD_LIVE_RECOVERY,
     // the recorded playlist shape (`cluster_playlist_is_typeless`):
@@ -2899,6 +2920,10 @@ mod snapshot_catalog_regression {
         file.dolby_vision.el_present = Some(true);
         file.dolby_vision.rpu_present = Some(true);
         file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 1,
             codec: "aac".into(),
             channels: Some(2),
@@ -2996,12 +3021,39 @@ mod snapshot_catalog_regression {
                 .expect("probe JSON");
         probe["streams"][0]["avg_frame_rate"] = serde_json::json!("24000/1001");
         probe["streams"][0]["r_frame_rate"] = serde_json::json!("24000/1001");
+        // First the source signals no level: only a committed split binds one.
+        probe["streams"][0]
+            .as_object_mut()
+            .expect("video stream")
+            .remove("level");
         snapshot.probe_json = Some(probe.to_string());
+        let mut signalled = snapshot.clone();
+        probe["streams"][0]["level"] = serde_json::json!(153);
+        signalled.probe_json = Some(probe.to_string());
         request.dv_processing_destination = Some(DvDestination::Profile81);
         let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
         ask.canonical_caps.as_mut().expect("device caps").video[0]
             .dv_profiles
             .push(8);
+        let envelope_for = |snapshot: &plurx_core::store::PlaybackPlanningSnapshot, level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Profile81,
+                Some(85_237_164),
+                &ask,
+                level,
+            )
+        };
+        // A source that signals level 5.1 asks for the same envelope whether or
+        // not a native split is already committed, so one verdict serves both.
+        assert_eq!(
+            envelope_for(&signalled, None).expect("source-level preference"),
+            envelope_for(&signalled, Some(153)).expect("committed level 5.1"),
+        );
         let envelope_at_level = |level| {
             TranscodeManager::processed_enhancement_envelope_with_ask(
                 &snapshot,
@@ -3466,6 +3518,7 @@ mod snapshot_catalog_regression {
             Pipeline::Cpu,
         );
         let audio = AudioDelivery {
+            source_index: None,
             action: AudioAction::None,
             downmix: None,
             reason: "no audio".into(),
@@ -3829,6 +3882,10 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 2,
             codec: "eac3".into(),
             channels: Some(6),
@@ -3851,6 +3908,7 @@ mod snapshot_catalog_regression {
             audio_claim: AudioClaim::from_caps(&caps).expect("claim"),
             caps,
             audio_delivery: Some(AudioDelivery {
+                source_index: None,
                 action: AudioAction::Copy {
                     codec: "eac3".into(),
                     channels: 6,
@@ -4003,6 +4061,10 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 0,
             codec: "ac3".into(),
             channels: Some(6),
@@ -5210,9 +5272,9 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             .await
             .expect("snapshot")
             .expect("source");
-        // 32 settings plus the two limit-provenance keys the frozen
+        // 31 settings plus the two limit-provenance keys the frozen
         // capacity authority reads (8ddae0e39).
-        assert_eq!(QUALITY_PLANNING_KEYS.len(), 34);
+        assert_eq!(QUALITY_PLANNING_KEYS.len(), 33);
         assert!(QUALITY_PLANNING_KEYS.contains(&keys::DV_DISPLAY_TARGET));
         assert!(
             QUALITY_PLANNING_KEYS.len() <= plurx_core::store::PLANNING_SNAPSHOT_KEYS_MAX,
@@ -5635,6 +5697,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                         sinks: vec![],
                     }),
                     audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                        source_index: None,
                         action: plurx_core::playback::audio::AudioAction::None,
                         downmix: None,
                         reason: "no_audio".into(),
@@ -5994,6 +6057,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 audio_offset_ms: queued.audio_offset_ms,
                 audio_claim: queued.audio_claim.clone().expect("actual claim"),
                 audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                    source_index: None,
                     action: plurx_core::playback::audio::AudioAction::None,
                     downmix: None,
                     reason: "metadata has no audio stream".into(),
@@ -6112,6 +6176,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         });
         let mut wrong_delivery = queued.clone();
         wrong_delivery.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "x".repeat(257),

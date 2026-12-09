@@ -312,11 +312,10 @@ const TERMINAL_ROUTE_CONFIRM_BATCH: usize = TERMINAL_ROUTE_CONFIRM_FANOUT;
 /// because ffmpeg never emits its muxer head. Termination and confirmed reap
 /// are owned separately, so cancellation cannot orphan the child.
 const HEAD_REGENERATION_TIMEOUT: Duration = Duration::from_secs(15);
-/// Missing-init recovery is exceptional and process-heavy. Bound both the
-/// number of ffmpeg heads alive node-wide and the bytes accepted before the
-/// init atom; neither random cache damage nor a malformed muxer may create an
-/// unbounded process or memory fan-out.
+/// Missing-init recovery is exceptional and process-heavy. Bound the
+/// number of recovery heads alive node-wide.
 const HEAD_REGENERATION_CAPACITY: usize = 4;
+/// Maximum prefix retained before the same muxer init in generation or recovery.
 const HEAD_REGENERATION_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// `Retry-After` on a deadline-expired blocking GET (plan §2.3's typed
@@ -378,9 +377,6 @@ pub struct VodSettings {
     /// Node-wide ceiling on blocked segment GETs, from
     /// `playback.vod_blocked_get_cap`.
     pub blocked_get_cap: usize,
-    /// `playback.vod_index_cluster_cache`: whether a copy rendition may use a
-    /// peer's fragment index. Absent means off.
-    pub index_cluster_cache: bool,
     /// `playback.hevc_unverified_copy`: whether an HEVC copy that drops its
     /// in-band parameter sets may skip the per-node configuration proof.
     /// Absent means off; a failed read fails the whole snapshot, so this
@@ -1457,9 +1453,16 @@ impl VodServingAdmission {
     }
 
     async fn commit_guard_before(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.commit_guard_or_refusal_before().await.ok()
+    }
+
+    async fn commit_guard_or_refusal_before(
+        &self,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, crate::serving_fence::CommitGuardRefusal>
+    {
         self.hooks.before_commit().await;
         self.authority
-            .commit_guard_before(self.generation, self.deadline)
+            .commit_guard_or_refusal_before(self.generation, self.deadline)
             .await
     }
 }
@@ -1606,11 +1609,6 @@ struct Shared {
     ordinary_collector_required: AtomicBool,
     #[cfg(target_os = "linux")]
     ordinary_collector_draining: AtomicBool,
-    /// Files a start was refused `vod_index_pending` for, newest first, for
-    /// the node-local fragment-index pass to examine before its round-robin
-    /// backlog ([`VodServe::local_index_demand`]). Bounded: it is a priority
-    /// hint, and a refused start asks again.
-    local_index_demand: StdMutex<VecDeque<i64>>,
     resume_predictions: vod_startup_prediction::ResumePredictions,
     /// Startup-discovered obsolete encoded generations. The directory remains
     /// present until its exact plan row is deleted, so cancellation or Store
@@ -1964,27 +1962,6 @@ impl VodServe {
             #[cfg(target_os = "linux")]
             ordinary_finalizer: None,
         }
-    }
-
-    /// Files whose start was refused `vod_index_pending`, newest first.
-    pub(crate) fn local_index_demand(&self) -> Vec<i64> {
-        self.shared
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    /// The local index pass has examined `file_id`; it no longer jumps the
-    /// queue unless another start is refused for it.
-    pub(crate) fn settle_local_index_demand(&self, file_id: i64) {
-        self.shared
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|demanded| *demanded != file_id);
     }
 }
 

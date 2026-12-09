@@ -12,7 +12,7 @@ from support import FILE_ID, LauncherCase, transcode_decision
 from plurx_player.audio_route import NO_ROUTE, Route, RouteMonitor, read_route, route_from_dump
 from plurx_player.caps import device_caps
 from plurx_player.mpv import Mpv, MpvError
-from plurx_player.playback import Playback as SessionPlayback
+from plurx_player.playback import Playback as SessionPlayback, claim_key, route_reopen_action
 
 RAW_2 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 2, "position": ["FL", "FR"]}
 RAW_8 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 8}
@@ -34,6 +34,9 @@ def sink(node_id, name, formats):
 
 
 RECEIVER = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD", "DTS-HD"])
+# The same receiver with the IEC carrier rates that let scoped Cinema claim passthrough.
+PROVED = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD"],
+               [("ac3", 48000), ("eac3", 48000), ("dts", 48000), ("truehd", 192000)])
 SPEAKERS = Route("speakers", 2, [])
 
 
@@ -51,6 +54,20 @@ class RouteReading(unittest.TestCase):
         route = route_from_dump([metadata("hdmi"), sink(5, "speakers", [RAW_2]), sink(6, "hdmi", [RAW_8, IEC])])
         self.assertEqual(route, RECEIVER)
         self.assertEqual(route.mpv_audio_spdif, "ac3,eac3,dts,dts-hd,truehd")
+
+    def test_iec958_ranges_select_only_supported_muxed_carriers(self):
+        for rate, expected in (
+            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "min": 32000, "max": 96000}, {"dts"}),
+            ({"default": 48000, "min": 48000, "max": 192000, "step": 32000}, {"dts"}),
+            ({"default": 48000, "alt1": 96000}, {"dts"}),
+            ({"default": 48000, "alt1": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+        ):
+            with self.subTest(rate=rate):
+                objects = [metadata("receiver"), sink(6, "receiver", [RAW_8, dict(IEC, rate=rate)])]
+                route = route_from_dump(objects)
+                caps = device_caps("test", split_truehd=True, route=route)
+                self.assertEqual({entry["codec"] for entry in caps["hls_audio_sinks"]}, expected)
 
     def test_speakers_pass_nothing(self):
         route = route_from_dump([metadata("speakers"), sink(5, "speakers", [RAW_2]),
@@ -153,6 +170,45 @@ class Claims(unittest.TestCase):
         pcm = device_caps("t", split_truehd=True, route=Route("pcm", 8))
         self.assertEqual(pcm["hls_audio_sample_entries"], caps["hls_audio_sample_entries"])
         self.assertEqual(pcm["hls_audio_sinks"], [])
+
+
+class RouteReopenDecision(unittest.TestCase):
+    INSTALLED = device_caps("t", split_truehd=True, route=SPEAKERS)
+    NEW = device_caps("t", split_truehd=True, route=PROVED)
+
+    def action(self, **overrides):
+        args = dict(installed_caps=self.INSTALLED, route_caps=self.NEW, session_id="s1", mode="transcode",
+                    ready=True, in_flight=False, refused=None)
+        args.update(overrides)
+        return route_reopen_action(**args)
+
+    def test_a_changed_claim_on_a_steady_server_session_reopens(self):
+        self.assertEqual(self.action(), f"s1|{claim_key(self.NEW)}")
+        self.assertEqual(self.action(mode="remux"), f"s1|{claim_key(self.NEW)}")
+
+    def test_nothing_to_renegotiate(self):
+        same = device_caps("t", split_truehd=True, route=SPEAKERS)
+        for label, overrides in [
+            ("claim unchanged", {"route_caps": same}),
+            ("route-independent claim", {"route_caps": None}),
+            ("direct play", {"mode": "direct", "session_id": None}),
+            ("no session", {"session_id": None}),
+            ("still opening", {"ready": False}),
+            ("replacement in flight", {"in_flight": True}),
+            ("refused for this session and claim", {"refused": f"s1|{claim_key(self.NEW)}"}),
+        ]:
+            with self.subTest(label):
+                self.assertIsNone(self.action(**overrides))
+
+    def test_a_refusal_binds_only_its_session_and_claim(self):
+        refused = f"s1|{claim_key(self.NEW)}"
+        self.assertEqual(self.action(session_id="s2", refused=refused), f"s2|{claim_key(self.NEW)}")
+        other = device_caps("t", split_truehd=True, route=Route("pcm", 6))
+        self.assertEqual(self.action(route_caps=other, refused=refused), f"s1|{claim_key(other)}")
+
+    def test_key_order_does_not_count_as_a_change(self):
+        reordered = dict(reversed(list(self.INSTALLED.items())))
+        self.assertIsNone(self.action(route_caps=reordered))
 
 
 class MuxedSession(unittest.TestCase):
@@ -329,6 +385,64 @@ class Playback(LauncherCase):
         commands = [c for c in self.mpv.commands() if c[0] != "get_property"]
         change = commands.index(["set_property", "audio-spdif", RECEIVER.mpv_audio_spdif])
         self.assertFalse(any(c[:2] == ["set_property", "aid"] for c in commands[change + 1:]))
+
+
+
+class RouteRenegotiation(LauncherCase):
+    """Scoped Cinema replaces its session once when a settled route changes its claim."""
+
+    def run_scoped(self, routes):
+        with patch("plurx_player.launcher.scoped_cinema", return_value=True):
+            return self.run_launcher(routes=routes)
+
+    def burst_to(self, routes, when, final):
+        # A receiver handshake: several updates before the route settles.
+        for offset, route in ((0, RECEIVER), (0.3, Route("hdmi", 2)), (0.6, final)):
+            self.clock.at(when + offset, lambda r=route: setattr(routes, "current", r))
+
+    def test_route_change_replaces_the_session_once_with_the_new_claim(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        self.assertEqual(self.run_scoped(routes), 0)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual(len(creates), 2)
+        first, second = (c["body"] for c in creates)
+        build, dovi = first["caps"]["client"]["build"], first["caps"]["display"]["dolby_vision"]
+        self.assertEqual(first["caps"], device_caps(build, native_dovi=dovi, split_truehd=True, route=SPEAKERS))
+        self.assertEqual(second["caps"], device_caps(build, native_dovi=dovi, split_truehd=True, route=PROVED))
+        self.assertTrue(next(s for s in second["caps"]["audio_sinks"] if s["codec"] == "truehd")["passthrough"])
+        # The provisional replacement cannot name its predecessor: the server
+        # binds a typed reopen to the predecessor's playback_id.
+        self.assertNotEqual(first["playback_id"], second["playback_id"])
+        self.assertNotIn("previous_session_id", second)
+        self.assertNotIn("reopen_reason", second)
+        self.assertEqual(second["start"], 65)
+        decisions = self.server.calls("POST", pattern=r"/decision$")
+        self.assertEqual(decisions[-1]["body"]["caps"], second["caps"])
+        incumbent = self.server.sessions[0]["session_id"]
+        self.assertEqual(self.server.calls("DELETE", pattern=r"/hls/[^/]+$")[0]["path"].rsplit("/", 1)[-1],
+                         incumbent)
+        self.assertEqual(sum(1 for c in self.mpv.commands() if c[0] == "loadfile"), 2)
+
+    def test_a_refused_replacement_keeps_the_incumbent_and_is_not_retried(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.server.create_status = [200, 503]
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 2)
+        self.assertEqual(len(self.server.sessions), 1)
+        self.assertEqual(sum(1 for c in self.mpv.commands() if c[0] == "loadfile"), 1)
+
+    def test_an_unscoped_player_only_follows_the_route_locally(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 1)
+        writes = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "audio-spdif"]]
+        self.assertEqual(writes[-1], PROVED.mpv_audio_spdif)
 
 
 if __name__ == "__main__":

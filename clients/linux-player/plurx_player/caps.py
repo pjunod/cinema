@@ -11,7 +11,14 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
 * Audio decoders describe mpv. Scoped Cinema also snapshots the active
-  PipeWire output route when it requests a playback session.
+  PipeWire output route when it requests a playback session, and replaces
+  the session when a new route changes this document (playback.py
+  ``route_reopen_action``).
+* ``audio_sinks`` is the versioned (``audio_sink_version`` 2) claim: mpv
+  decodes every listed codec, nothing is offloaded, passthrough is the IEC
+  carrier decision, and objects are never claimed because a PipeWire IEC
+  carrier says nothing about whether the receiver renders them.
+  ``hls_audio_sinks`` keeps its unversioned shape, which caps.rs requires.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
 
@@ -23,6 +30,8 @@ MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
 # These are source rates, qualified by the matching PipeWire IEC carrier.
 MUXED_AUDIO_CARRIERS = (("truehd", "truehd", 192000), ("dts", "dts", 48000),
                         ("dts-hd-ma", "dts-hd", 192000))
+# caps.rs `DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION`.
+AUDIO_SINK_VERSION = 2
 CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aac",
               "flac", "ogg", "opus", "wav"]
 
@@ -76,9 +85,12 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         "audio_sinks": [
             {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
              "passthrough": codec in encoded_48k,
-             "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ)}
+             "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ),
+             "evidence": {"decode": True, "offload": False, "passthrough": codec in encoded_48k,
+                          "objects": False}}
             for codec in AUDIO_CODECS
         ],
+        "audio_sink_version": AUDIO_SINK_VERSION,
         "containers": list(CONTAINERS),
         "transports": transports,
         "progressive_hevc_sample_entries": ["hvc1"],

@@ -2350,7 +2350,7 @@ pub(crate) struct IndexBuild {
     /// the pass's first built output.
     pub(crate) dv_title: Option<PendingDvTitle>,
     /// Whether the held source was still the object the pass read when the
-    /// pass ended, as far as this function could tell: [`build_riding`]
+    /// pass ended, as far as this function could tell: [`build_shared_fenced`]
     /// reads its fence; the attested paths leave it to their caller, who
     /// holds the observation, and say `true`.
     pub(crate) source_unchanged: bool,
@@ -2907,9 +2907,9 @@ pub(crate) fn start_source_index(
 /// that has gone pathological should give the slot back rather than hold it
 /// until the process restarts.
 ///
-/// Never rides along: production indexes through [`build_riding`], and this
-/// is the entry point fixtures and tests use to build an index and nothing
-/// else.
+/// Never rides along: production indexes through the cluster analysis
+/// worker, and this is the entry point fixtures and tests use to build an
+/// index and nothing else.
 #[allow(dead_code)]
 pub async fn build(
     file: &MediaFile,
@@ -2917,87 +2917,17 @@ pub async fn build(
     runtime_cache: &Path,
     budget: Duration,
 ) -> IndexOutcome {
-    build_riding(file, video, runtime_cache, budget, None, None)
-        .await
+    first_build(build_shared_fenced(file, &[video], runtime_cache, budget, None, None, None).await)
         .outcome
 }
 
-/// [`build`], also keeping the file's PGS tracks when `ride_along` allows.
-///
-/// The non-cluster path's caller. `source_unchanged` reports whether the
-/// held source is still the object the pass read — the same `fstat` identity
-/// the cluster worker's `source_still_matches` compares — and the caller
-/// publishes only when it is (`JobManager::settle_ride_along`).
-pub(crate) async fn build_riding(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-) -> IndexBuild {
-    build_riding_with_store(
-        file,
-        video,
-        runtime_cache,
-        budget,
-        ride_along,
-        progress,
-        None,
-    )
-    .await
-}
-
+/// [`build`] for several identities from one read of a source this function
+/// holds and fences itself, in `videos` order, also keeping the file's PGS
+/// tracks when `ride_along` allows. Every build carries the same
+/// `source_unchanged`: one held source, one fence, the same `fstat` identity
+/// the cluster worker's `source_still_matches` compares.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_riding_with_store(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-    store: Option<&dyn plurx_core::store::Store>,
-) -> IndexBuild {
-    first_build(
-        build_riding_shared_with_store(
-            file,
-            &[video],
-            runtime_cache,
-            budget,
-            ride_along,
-            progress,
-            store,
-        )
-        .await,
-    )
-}
-
-/// [`build_riding`] for several identities from one read of the held source,
-/// in `videos` order. Every build carries the same `source_unchanged`: one
-/// held source, one fence.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) async fn build_riding_shared(
-    file: &MediaFile,
-    videos: &[transcode::CopyVideoOptions],
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-) -> Vec<IndexBuild> {
-    build_riding_shared_with_store(
-        file,
-        videos,
-        runtime_cache,
-        budget,
-        ride_along,
-        progress,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_riding_shared_with_store(
+pub(crate) async fn build_shared_fenced(
     file: &MediaFile,
     videos: &[transcode::CopyVideoOptions],
     runtime_cache: &Path,

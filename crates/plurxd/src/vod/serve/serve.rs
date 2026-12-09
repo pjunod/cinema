@@ -400,6 +400,7 @@ impl VodServe {
                     .verified_soundtrack(prepared.reader.init(), &soundtrack.key)
                     .ok()?;
                 Some(AudioDelivery {
+                    source_index: None,
                     action: AudioAction::Copy {
                         codec: "truehd".into(),
                         channels: u8::try_from(verified.facts().channels).ok()?,
