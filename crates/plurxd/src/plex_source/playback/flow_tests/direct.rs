@@ -1,10 +1,14 @@
-//! T3b-3a: a Plex direct play, end to end through the public router. Plex's
-//! decision names the part; `{file_base}/direct` proxies its bytes in Local's
-//! exact range shape, read from Plex as bounded closed sub-ranges.
+//! T3b-3a and T6 slice C: a Plex direct play, end to end through the public
+//! router. Plex's decision names the part; `{file_base}/direct` proxies its
+//! bytes in Local's exact range shape, read from Plex as bounded closed
+//! sub-ranges. The fake answers as the T6 D3 captures show (F29-F40): a
+//! direct session is listed from its first timeline, by `Session.id`, and
+//! leaves the list at `stopped`; a part read refused to a remote viewer
+//! carries Plex's remote-pass body.
 //!
-//! Every direct Start is refused until captures T0-D1/T0-D2 are measured
-//! (A-A6BC6BCF). Each test below except the first lifts that one gate for
-//! its own thread through the `cfg(test)` seam.
+//! Every direct Start is refused in production until the native clients'
+//! re-decide release (owner decision 2). Each test below except the first
+//! lifts that one gate for its own thread through the `cfg(test)` seam.
 
 use std::sync::atomic::Ordering;
 
@@ -79,7 +83,7 @@ fn part_reads(h: &Harness) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_direct_start_is_refused_until_captures_are_measured() {
+async fn a_direct_start_is_refused_until_the_native_release() {
     let h = harness_with(true).await;
     h.pms.direct_play.store(true, Ordering::SeqCst);
     let (status, answer, code) = h.start(VIEWER, &direct_request("tv-gate")).await;
@@ -119,6 +123,15 @@ async fn a_direct_start_answers_cinemas_direct_shape_and_its_bytes_are_locals() 
     );
     assert!(asked[0].contains("maxVideoBitrate=1000000"), "{}", asked[0]);
     assert!(part_reads(&h).is_empty());
+    // Its first timeline went with the Start, at 0 and before any byte
+    // (F37: Plex lists it from then; F39: a timeline at 0 records nothing).
+    let timelines = h.pms.asked("/:/timeline");
+    assert_eq!(timelines.len(), 1, "{timelines:?}");
+    assert!(
+        timelines[0].contains("state=playing") && timelines[0].contains("time=0&"),
+        "{}",
+        timelines[0]
+    );
     // A Plex token never reaches the viewer.
     assert!(!answer.to_string().contains(SERVER_TOKEN));
 
@@ -152,6 +165,8 @@ async fn a_direct_start_answers_cinemas_direct_shape_and_its_bytes_are_locals() 
             got.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
             Some(&b"no-store"[..])
         );
+        // Never offered as a saved copy (A-84BF9C50).
+        assert!(got.get(header::CONTENT_DISPOSITION).is_none());
         // No Plex header is relayed.
         assert!(got.get("x-plex-protocol").is_none());
         let reads = part_reads(&h).len() - before;
@@ -197,7 +212,14 @@ async fn a_direct_start_answers_cinemas_direct_shape_and_its_bytes_are_locals() 
     }
     assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
     h.settled().await;
-    // A direct play is never scrobbled.
+    // Its End is the stopped timeline alone: there is no transcode to stop
+    // (F32). Nothing was watched, so nothing is marked.
+    assert!(h.pms.asked(STOP).is_empty());
+    assert!(h
+        .pms
+        .asked("/:/timeline")
+        .last()
+        .is_some_and(|t| t.contains("state=stopped")));
     assert!(h.pms.asked("/:/scrobble").is_empty());
 }
 
@@ -235,6 +257,12 @@ async fn plex_answering_a_direct_ask_with_a_transcode_is_direct_unavailable() {
     let (status, answer, code) = h.start(VIEWER, &direct_request("tv-1001")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
     assert_eq!(code, Some("sharing_plex_direct_unavailable"));
+    assert_eq!(
+        answer["message"],
+        json!(crate::http::shared_receiver_ingress::viewer_sentence(
+            "sharing_plex_direct_unavailable"
+        ))
+    );
     // Abandoned: no transcode started, no byte read, the row settles.
     assert!(h.pms.asked(START).is_empty());
     assert!(part_reads(&h).is_empty());
@@ -242,15 +270,62 @@ async fn plex_answering_a_direct_ask_with_a_transcode_is_direct_unavailable() {
 }
 
 #[tokio::test]
+async fn plex_declining_direct_play_for_a_bound_or_bandwidth_is_direct_unavailable() {
+    // F35's captures: 3000 for a width the file exceeds, 3001 for
+    // bandwidth. Both are the client's to decide again; Plex is never asked
+    // to stop anything (a direct ask starts nothing).
+    for (n, fixture) in [
+        "pms-playback/decision-direct-width-Bs.json",
+        "pms-playback/decision-direct-bandwidth-Bs.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let h = direct_harness().await;
+        *h.pms.direct_decision.lock().expect("direct decision") = Some(fixture);
+        let (status, answer, code) = h.start(VIEWER, &direct_request(&format!("tv-3{n}"))).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{fixture} {answer}"
+        );
+        assert_eq!(code, Some("sharing_plex_direct_unavailable"), "{fixture}");
+        assert_eq!(h.pms.asked(DECISION).len(), 1);
+        assert!(h.pms.asked(START).is_empty());
+        assert!(h.pms.asked(STOP).is_empty(), "{fixture}");
+        assert!(part_reads(&h).is_empty());
+        h.settled().await;
+    }
+}
+
+#[tokio::test]
+async fn a_capped_quality_a_subtitle_or_uncovered_caps_never_ask_plex_direct() {
+    let h = direct_harness().await;
+    let mut capped = direct_request("tv-capped");
+    capped["height"] = json!(1080);
+    let mut subtitled = direct_request("tv-subtitled");
+    subtitled["subtitle"] = json!(2);
+    let mut uncovered = direct_request("tv-uncovered");
+    uncovered["caps"]["video"][0]["max_height"] = json!(1080);
+    let mut slow = direct_request("tv-slow");
+    slow["caps"]["video"][0]["max_bitrate_bps"] = json!(1_000_000);
+    for request in [capped, subtitled, uncovered, slow] {
+        let (status, answer, code) = h.start(VIEWER, &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(code, Some("sharing_plex_direct_unavailable"), "{request}");
+    }
+    // Refused before Plex was asked anything about playback.
+    assert!(h.pms.asked(DECISION).is_empty());
+    assert_eq!(h.unsettled().await, 0);
+}
+
+#[tokio::test]
 async fn plex_refusing_the_bytes_ends_the_session_and_is_never_a_401_or_403() {
-    // 403: remote streaming not allowed for this viewer (F7).
+    // Plex's remote-pass 403: remote streaming not allowed for this viewer
+    // (F7, F31).
     let h = direct_harness().await;
     let (_, url) = started(&h, "tv-403").await;
-    h.pms.refused_at.lock().expect("refused at").push((
-        "/library/parts",
-        SERVER_TOKEN.into(),
-        StatusCode::FORBIDDEN,
-    ));
+    h.pms.pass_refused.store(true, Ordering::SeqCst);
     let (status, _, _, code) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-99")]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code, Some("sharing_plex_remote_not_allowed"));
@@ -291,13 +366,44 @@ async fn plex_refusing_the_bytes_ends_the_session_and_is_never_a_401_or_403() {
         );
     }
 
-    // 503 from Plex: retry later, the session goes on.
+    // Any other 403, and a 503 (a session Plex decided to transcode, F36):
+    // direct play is unavailable, final and never retried; the client
+    // decides again for a transcode.
+    for (case, refusal) in [
+        ("bare-403", StatusCode::FORBIDDEN),
+        ("503", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let h = direct_harness().await;
+        let (_, url) = started(&h, &format!("tv-{case}")).await;
+        h.pms.refused_at.lock().expect("refused at").push((
+            "/library/parts",
+            SERVER_TOKEN.into(),
+            refusal,
+        ));
+        let (status, _, _, code) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-99")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+        assert_eq!(code, Some("sharing_plex_direct_unavailable"), "{case}");
+        // Final: the session ended, Plex is asked nothing more, and its
+        // later requests answer the same reason.
+        h.pms.refused_at.lock().expect("refused at").clear();
+        h.settled().await;
+        let reads = part_reads(&h).len();
+        for method in [Method::GET, Method::HEAD] {
+            let (status, _, _, code) = bytes(&h, method, &url, &[("range", "bytes=0-99")]).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+            assert_eq!(code, Some("sharing_plex_direct_unavailable"), "{case}");
+        }
+        assert_eq!(part_reads(&h).len(), reads, "{case}: never retried");
+        assert!(h.pms.asked(STOP).is_empty(), "{case}");
+    }
+
+    // 429 from Plex: retry later, the session goes on.
     let h = direct_harness().await;
-    let (_, url) = started(&h, "tv-503").await;
+    let (_, url) = started(&h, "tv-429").await;
     h.pms.refused_at.lock().expect("refused at").push((
         "/library/parts",
         SERVER_TOKEN.into(),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
     ));
     let (status, headers, _, _) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-99")]).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -479,11 +585,7 @@ async fn a_plex_403_cuts_a_body_in_flight_and_its_reason_answers_after() {
     let (_, url) = started(&h, "tv-cut").await;
     let max = plurx_plex::playback::MAX_PART_RANGE_BYTES;
     let (read, cut, reads) = interrupted(&h, &url, || async {
-        h.pms.refused_at.lock().expect("refused at").push((
-            "/library/parts",
-            SERVER_TOKEN.into(),
-            StatusCode::FORBIDDEN,
-        ));
+        h.pms.pass_refused.store(true, Ordering::SeqCst);
     })
     .await;
     assert!(cut, "the body was cut, not ended");
@@ -574,6 +676,16 @@ async fn an_idle_direct_session_ends_and_an_open_body_keeps_it() {
     assert_eq!(code, Some("sharing_delivery_unavailable"));
     assert_eq!(part_reads(&h).len(), reads);
     assert!(h.pms.asked("/:/scrobble").is_empty());
+    // Ended by its stopped timeline (at 0: no position was reported), never
+    // a transcode stop (F32).
+    assert!(h.pms.asked(STOP).is_empty());
+    let stopped = h
+        .pms
+        .asked("/:/timeline")
+        .into_iter()
+        .rfind(|t| t.contains("state=stopped"))
+        .expect("a stopped timeline");
+    assert!(stopped.contains("time=0&"), "{stopped}");
 }
 
 #[tokio::test]
@@ -636,7 +748,7 @@ async fn a_locator_for_another_file_is_forbidden() {
 }
 
 #[tokio::test]
-async fn a_direct_timeline_follows_byte_activity_and_never_scrobbles() {
+async fn a_direct_timeline_follows_byte_activity_and_reports_the_real_position() {
     let h = direct_harness().await;
     let (answer, url) = started(&h, "tv-timeline").await;
     let held = h
@@ -645,8 +757,8 @@ async fn a_direct_timeline_follows_byte_activity_and_never_scrobbles() {
         .plex_sessions
         .get(session_of(&answer))
         .expect("registered");
-    // Bytes alone make up no position: Plex is told nothing, not `paused`
-    // at 0, until the viewer's own position arrives.
+    // Bytes alone make up no position: past the Start's own timeline at 0,
+    // Plex is told nothing until the viewer's own position arrives.
     let (status, _, _, _) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-9")]).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     let now = std::time::Instant::now();
@@ -682,27 +794,129 @@ async fn a_direct_timeline_follows_byte_activity_and_never_scrobbles() {
         sent[1]
     );
 
-    // A position past the watched threshold is held below it.
+    // The real position, also past Plex's threshold: no 89 % clamp (F38
+    // shows Plex records a direct play's position as a transcode's), held
+    // only to the duration.
     let duration = held.served().expect("served").duration_ms;
-    held.report_position(duration, None, now);
-    let (_, position) = held.plex_position(now).expect("a position");
-    assert!(position < duration * 9 / 10, "{position} of {duration}");
+    held.report_position(duration + 5_000, None, now);
+    assert_eq!(
+        held.plex_position(now),
+        Some((TimelineState::Playing, duration))
+    );
+}
 
-    // Even a watched viewer's release never scrobbles a direct play, and
-    // its stopped timeline stays below the threshold.
-    held.live.lock().expect("plex session").watched = true;
-    let base = format!("/api/v1/hls/{}", session_of(&answer));
+/// A direct play's End marks through `scrobble::reconcile` like any
+/// playback (T6 slice C, item 9): a watched last beat scrobbles once, and a
+/// view Plex counted itself past its threshold is never counted again.
+#[tokio::test]
+async fn a_direct_play_marks_through_the_same_end_as_a_transcode() {
+    async fn watched_beat(h: &Harness, session: Uuid, position_ms: i64) {
+        let body = json!({"session_id": session, "sequence": 1,
+                          "position_ms": position_ms, "duration_ms": 90_015, "watched": true});
+        let (status, _, bytes, code) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/shared/imports/{}/items/1/progress", h.import),
+                VIEWER,
+                &[(header::CONTENT_TYPE.as_str(), "application/json")],
+                Some(&body),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{code:?} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    // Watched by the viewer's own measure, below Plex's: End scrobbles
+    // (count 0 -> 1). A direct play's timeline carries the part's own
+    // duration (90 015 ms), so the position must stay under Plex's 90 % of
+    // it, or the stopped timeline counts the view and End rightly sends
+    // nothing.
+    let h = direct_harness().await;
+    let (answer, _) = started(&h, "tv-mark").await;
+    let session = session_of(&answer);
+    watched_beat(&h, session, 75_000).await;
+    let base = format!("/api/v1/hls/{session}");
+    assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
+    h.settled().await;
+    assert!(h.pms.asked(STOP).is_empty());
+    assert_eq!(h.pms.asked("/:/scrobble").len(), 1);
+    assert_eq!(h.pms.view_count(SERVER_TOKEN), 1);
+
+    // Past it: Plex counted the view from the timeline (F38), so End sends
+    // nothing and the count stays 1.
+    let h = direct_harness().await;
+    let (answer, _) = started(&h, "tv-counted").await;
+    let session = session_of(&answer);
+    let held = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session)
+        .expect("registered");
+    watched_beat(&h, session, 350_000).await;
+    held.report_at(std::time::Instant::now())
+        .await
+        .expect("timeline");
+    assert_eq!(h.pms.view_count(SERVER_TOKEN), 1);
+    let base = format!("/api/v1/hls/{session}");
     assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
     h.settled().await;
     assert!(h.pms.asked("/:/scrobble").is_empty());
-    assert!(h.pms.asked("/:/unscrobble").is_empty());
-    let stopped = h
-        .pms
-        .asked("/:/timeline")
-        .into_iter()
-        .rfind(|t| t.contains("state=stopped"))
-        .expect("a stopped timeline");
-    assert!(stopped.contains(&format!("time={position}&")), "{stopped}");
+    assert_eq!(h.pms.view_count(SERVER_TOKEN), 1);
+}
+
+/// The owned-server check (D2) on a direct play: Plex lists it by
+/// `Session.id` from the Start's timeline (F29, F37); `wan` lets it play,
+/// `lan` ends it, and a session Plex never lists ends after three checks
+/// (fail closed, amendment 8), counted from the first timeline.
+#[tokio::test]
+async fn the_owned_server_check_finds_a_direct_play_by_its_session_id() {
+    // Listed `wan` (F29): it plays on.
+    let h = direct_harness().await;
+    let (answer, url) = started(&h, "tv-d2-wan").await;
+    let held = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_of(&answer))
+        .expect("registered");
+    assert_eq!(held.classified_local().await, Some(false));
+    let mut attempts = 0;
+    assert!(!held.d2_check(h.state(), &mut attempts).await);
+    assert!(held.serving(clock_ms()));
+    let (status, _, _, _) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-9")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    // Never listed: three checks, then it ends.
+    let h = direct_harness().await;
+    h.pms.unlisted.store(true, Ordering::SeqCst);
+    let (answer, _) = started(&h, "tv-d2-unlisted").await;
+    let held = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_of(&answer))
+        .expect("registered");
+    let mut attempts = 0;
+    assert!(!held.d2_check(h.state(), &mut attempts).await);
+    assert!(!held.d2_check(h.state(), &mut attempts).await);
+    assert!(held.d2_check(h.state(), &mut attempts).await);
+    h.settled().await;
+    assert!(h.pms.asked(STOP).is_empty());
+
+    // Classified `lan`: the actor's first check, right after the Start,
+    // ends it before any byte was read.
+    let h = direct_harness().await;
+    h.pms.listed_lan.store(true, Ordering::SeqCst);
+    let (_, url) = started(&h, "tv-d2-lan").await;
+    h.settled().await;
+    let (status, _, _, _) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-9")]).await;
+    assert_ne!(status, StatusCode::PARTIAL_CONTENT);
+    assert!(part_reads(&h).is_empty());
+    assert!(h.pms.asked(STOP).is_empty());
 }
 
 #[tokio::test]
@@ -748,4 +962,160 @@ async fn concurrent_open_bodies_are_bounded_per_session() {
     assert_eq!(body.to_vec(), (0..10).map(part_byte).collect::<Vec<_>>());
     let (status, _, _, _) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-9")]).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+}
+
+/// Review fix 1: a Start whose first timeline Plex did not take never
+/// leaves bytes flowing unchecked. Each D2 check sends the timeline at 0
+/// again; after three without one taken, the direct play ends (fail
+/// closed), with no beat ever reported.
+#[tokio::test]
+async fn a_direct_play_whose_timeline_plex_never_takes_ends_after_three_checks() {
+    let h = direct_harness().await;
+    h.pms.refused_at.lock().expect("refused at").push((
+        "/:/timeline",
+        SERVER_TOKEN.into(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ));
+    let (answer, _) = started(&h, "tv-d2-untold").await;
+    let held = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_of(&answer))
+        .expect("registered");
+    let asked = h.pms.asked("/:/timeline").len();
+    let mut attempts = 0;
+    assert!(!held.d2_check(h.state(), &mut attempts).await);
+    assert!(!held.d2_check(h.state(), &mut attempts).await);
+    assert!(held.d2_check(h.state(), &mut attempts).await);
+    // Each check sent the timeline at 0 again.
+    let sent = h.pms.asked("/:/timeline")[asked..].to_vec();
+    assert!(sent.len() >= 3, "{sent:?}");
+    assert!(sent
+        .iter()
+        .all(|t| t.contains("state=playing") && t.contains("time=0&")));
+    // Its End's stopped timeline goes through once Plex answers again.
+    h.pms.refused_at.lock().expect("refused at").clear();
+    h.settled().await;
+    assert!(h.pms.asked(STOP).is_empty());
+}
+
+/// Review nit: Plex refusing the account on the Start's own timeline is
+/// the Start's answer (the token refusal), never a 200 for a session that
+/// is already ending.
+#[tokio::test]
+async fn a_start_timeline_plex_refuses_the_account_for_is_the_starts_answer() {
+    let h = direct_harness().await;
+    h.pms.refused_at.lock().expect("refused at").push((
+        "/:/timeline",
+        SERVER_TOKEN.into(),
+        StatusCode::UNAUTHORIZED,
+    ));
+    let (status, answer, code) = h.start(VIEWER, &direct_request("tv-timeline-401")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(code, Some("sharing_plex_token_rejected"));
+    assert!(part_reads(&h).is_empty());
+    h.settled().await;
+}
+
+/// Review fix 2: a byte-path `direct_unavailable` (a part 503, F36) is
+/// remembered by player and part, so the client's Start recovery (a fresh
+/// direct Start) answers `direct_unavailable` without asking Plex, and the
+/// client decides again for a transcode. Another player is not affected.
+#[tokio::test]
+async fn a_refused_read_makes_the_players_next_direct_start_direct_unavailable() {
+    let h = direct_harness().await;
+    let (_, url) = started(&h, "tv-recover").await;
+    h.pms.refused_at.lock().expect("refused at").push((
+        "/library/parts",
+        SERVER_TOKEN.into(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    ));
+    let (status, _, _, code) = bytes(&h, Method::GET, &url, &[("range", "bytes=0-99")]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, Some("sharing_plex_direct_unavailable"));
+    h.pms.refused_at.lock().expect("refused at").clear();
+    h.settled().await;
+    let decisions = h.pms.asked(DECISION).len();
+    let (status, answer, code) = h.start(VIEWER, &direct_request("tv-recover")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(code, Some("sharing_plex_direct_unavailable"));
+    assert_eq!(h.pms.asked(DECISION).len(), decisions, "Plex is not asked");
+    // The same player's transcode Start is untouched by the memo.
+    let (status, answer, code) = h.start(VIEWER, &start_request("tv-recover")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+    // Another player still plays the part directly.
+    let (status, answer, code) = h.start(VIEWER, &direct_request("tv-other")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+}
+
+/// Review test (item 8): a cluster with a member that lacks
+/// `plex_direct_v1` (an older binary) answers a direct Start
+/// `direct_unavailable` before Plex is asked anything.
+#[tokio::test]
+async fn a_member_without_plex_direct_makes_a_direct_start_direct_unavailable() {
+    let h = direct_harness().await;
+    super::super::direct_members_unready_for_test();
+    let (status, answer, code) = h.start(VIEWER, &direct_request("tv-older")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(code, Some("sharing_plex_direct_unavailable"));
+    assert!(h.pms.asked(DECISION).is_empty());
+    assert_eq!(h.unsettled().await, 0);
+}
+
+/// Review test (item 4): the sweep ends a direct row whose owner lapsed by
+/// its `stopped` timeline at 0 under the row's own token (harmless, F39;
+/// Plex delists it at once, F37), never a transcode stop, and settles it
+/// `absent`.
+#[tokio::test]
+async fn the_sweep_tells_plex_a_lapsed_direct_play_stopped_and_settles_it() {
+    let h = direct_harness().await;
+    let (answer, _) = started(&h, "tv-direct-orphan").await;
+    let session_id = session_of(&answer);
+    let session = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_id)
+        .expect("registered");
+    let incarnation = session.incarnation.to_string();
+    // The owner is gone and its lease lapsed.
+    h.state().sharing.plex_sessions.remove(session_id);
+    rusqlite::Connection::open(h.receiver.path())
+        .expect("writer")
+        .execute(
+            "UPDATE media_sessions SET lease_expires_at_ms=?1 WHERE incarnation_id=?2",
+            rusqlite::params![clock_ms() - 1, incarnation],
+        )
+        .expect("lapse");
+    let from = h.pms.asked("/:/timeline").len();
+    let mut attempts = super::super::super::sweep::Attempts::new();
+    super::super::super::sweep::sweep_once(h.state(), &mut attempts).await;
+    assert_eq!(h.unsettled().await, 0);
+    assert!(h.pms.asked(STOP).is_empty());
+    let told: Vec<_> = h.pms.asked("/:/timeline")[from..]
+        .iter()
+        .filter(|t| t.contains(&incarnation))
+        .cloned()
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("state=stopped") && told[0].contains("time=0&"),
+        "{}",
+        told[0]
+    );
+    assert!(h
+        .pms
+        .tokens("/:/timeline")
+        .iter()
+        .all(|token| token == SERVER_TOKEN));
+    let settled: String = rusqlite::Connection::open(h.receiver.path())
+        .expect("reader")
+        .query_row(
+            "SELECT end_settled FROM sharing_plex_sessions WHERE incarnation_id=?1",
+            [&incarnation],
+            |row| row.get(0),
+        )
+        .expect("settled");
+    assert_eq!(settled, "absent");
 }

@@ -434,6 +434,37 @@ struct SharedPlaybackPlan {
     }
 }
 
+/// A Plex server that will not play a file directly for this viewer (its own
+/// decision said transcode, a capped quality, a subtitle, a coverage failure
+/// or a cluster member that cannot serve it) answers a direct Start 422
+/// `sharing_plex_direct_unavailable`. It is not final: the player decides once
+/// more with `force=transcode` and starts that plan. Never twice: a forced
+/// decision that still offers direct play ends with the refusal, and a refusal
+/// of the re-decided Start is the viewer's answer (its message).
+/// `sharing_plex_remote_not_allowed` stays final.
+enum SharedPlexDirectRedecide {
+    static let code = "sharing_plex_direct_unavailable"
+    static func applies(_ error: Error, to plan: SharedPlaybackPlan) -> Bool {
+        guard plan.request.presentation == "direct", case .refused(_, let refused, _, _)? = error as? APIError else { return false }
+        return refused == code
+    }
+    /// The one re-decide's plan, at the refused plan's position and playback id.
+    /// `selection` is the viewer's audio and subtitle ask that produced the
+    /// refused plan: the re-decide asks it again, and its Start carries it,
+    /// so only the force changes. (A direct plan's request has no audio or
+    /// subtitle field, so the plan alone cannot say whether subtitles were Off.)
+    static func plan(after refusal: Error, replacing plan: SharedPlaybackPlan, selection: PrePlaySelection,
+                     decide: (_ force: String, _ selection: PrePlaySelection) async throws -> (decision: SharedDecision, caps: DeviceCaps)) async throws -> SharedPlaybackPlan {
+        let decided = try await decide("transcode", selection)
+        guard decided.decision.method != "direct_play" else { throw refusal }
+        let next = try SharedPlaybackPlan.make(subject: plan.subject, decision: decided.decision, caps: decided.caps,
+            quality: .auto, audioIndex: selection.audioIndex, subtitleIndex: selection.subtitleIndex,
+            playbackId: plan.request.playbackId)
+        guard next.request.presentation != "direct" else { throw refusal }
+        return next
+    }
+}
+
 /// Current-rendition control selection comes from the original ask, never the
 /// delivered encoder height. Kept separate from Local auto-candidate enums.
 extension SharedPlaybackPlan {

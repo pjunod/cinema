@@ -32,13 +32,14 @@ pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Ceiling on one streamed request, whatever the client's default deadline.
 const STREAM_CEILING: Duration = Duration::from_secs(3600);
+/// The highest `maxVideoBitrate` a Start may send: what a direct ask
+/// names, so Plex never compares the file with a bitrate cap below it (F35:
+/// 1000000 answers 1000, a cap below the file answers 3001).
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
+
 /// Largest closed byte range one direct-play read asks Plex for: a viewer's
 /// range is read as sequential sub-requests of at most this many bytes
 /// (playback §5.3, §5.5; provisional, revisited at T6).
-/// The highest `maxVideoBitrate` a Start may send: what a direct ask
-/// names, so it never reads as a request for a small transcode.
-pub const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
-
 pub const MAX_PART_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One Plex playback session as it appears on the wire.
@@ -251,6 +252,11 @@ pub enum DecisionOutcome {
     /// Watch Pass (F4, F6, F15). Final for this start: never retried with
     /// other parameters.
     RemoteNotAllowed,
+    /// A direct-play ask Plex will not play directly (`directPlayDecisionCode`
+    /// 3000 "cannot direct play", a bound such as the width, or 3001 "not
+    /// enough bandwidth", F35): the client decides again for a transcode.
+    /// Plex's own code, for the log.
+    DirectUnavailable { code: i64 },
     /// Any other refusal, with Plex's own code and text for the log.
     Refused { code: i64, text: String },
 }
@@ -326,6 +332,8 @@ struct DecisionContainer {
     general_decision_text: Option<String>,
     #[serde(default)]
     transcode_decision_code: Option<i64>,
+    #[serde(default)]
+    direct_play_decision_code: Option<i64>,
     #[serde(default, rename = "Metadata")]
     metadata: Vec<DecisionMetadata>,
 }
@@ -381,11 +389,22 @@ fn classify(c: DecisionContainer, params: &PlaybackParams) -> Result<DecisionOut
     if code == 2013 {
         return Ok(DecisionOutcome::RemoteNotAllowed);
     }
+    // Any other general refusal is Plex's answer to the whole ask, direct
+    // or not, and is classified first.
     if !matches!(code, 1000 | 1001) || c.size < 1 {
         return Ok(DecisionOutcome::Refused {
             code,
             text: c.general_decision_text.unwrap_or_default(),
         });
+    }
+    // A direct ask Plex declined to play directly (3000, 3001; F35) is that,
+    // whatever else it would convert: Cinema never turns a direct ask into
+    // a transcode itself.
+    if let Some(direct) = c
+        .direct_play_decision_code
+        .filter(|d| asked_direct_play && (3000..4000).contains(d))
+    {
+        return Ok(DecisionOutcome::DirectUnavailable { code: direct });
     }
     let media = c
         .metadata
@@ -519,6 +538,8 @@ struct StatusMetadata {
 #[derive(Deserialize)]
 struct StatusSession {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     location: Option<String>,
 }
 
@@ -559,6 +580,41 @@ pub enum StopOutcome {
     Stopped,
     /// Plex no longer has it (404, F9).
     Absent,
+}
+
+/// The largest part-read refusal body read to tell its kind (F31's is 91
+/// bytes).
+const MAX_REFUSAL_BYTES: u64 = 4096;
+
+/// The words of Plex's own refusal of part bytes to a remote viewer without
+/// a pass (F31, F40): `text/plain` "Downloading requires a Remote Watch Pass
+/// or Plex Pass. …".
+const REMOTE_WATCH_PASS: &str = "Remote Watch Pass";
+
+/// Whether a part read's 403 body is Plex's remote-pass refusal.
+pub fn is_remote_watch_pass_refusal(body: &[u8]) -> bool {
+    std::str::from_utf8(body).is_ok_and(|text| text.contains(REMOTE_WATCH_PASS))
+}
+
+/// A part read's 403, by its body: Plex's remote-pass refusal is
+/// [`PmsError::Forbidden`] (a final remote refusal); any other 403 is
+/// `Status(403)`, which refuses this direct play but says nothing about the
+/// viewer's entitlement. A body that cannot be read, or runs past
+/// [`MAX_REFUSAL_BYTES`], is the latter; no more than that is ever read.
+async fn part_refusal(body: &mut PlexBody) -> PmsError {
+    body.limit = MAX_REFUSAL_BYTES;
+    let mut read = Vec::new();
+    while let Ok(Some(chunk)) = body.next_chunk().await {
+        read.extend_from_slice(&chunk);
+        if read.len() as u64 >= MAX_REFUSAL_BYTES {
+            break;
+        }
+    }
+    if is_remote_watch_pass_refusal(&read) {
+        PmsError::Forbidden
+    } else {
+        PmsError::Status(403)
+    }
 }
 
 /// A part path as Plex writes it: `/library/parts/{id}/{stamp}/file.{ext}`.
@@ -798,9 +854,11 @@ impl PmsClient {
     /// under an accepted direct-play session (playback §5.3). Plex must
     /// answer exactly 206 with `Content-Range: bytes {start}-{end}/{length}`
     /// and exactly that many bytes, at most [`MAX_PART_RANGE_BYTES`]; any
-    /// other answer is an error here and nothing of it is relayed. A 403 is
-    /// Plex's entitlement refusal for a remote viewer (F7), kept apart from a
-    /// 401; a redirect is never followed (`Status(3xx)`).
+    /// other answer is an error here and nothing of it is relayed. A 403
+    /// whose body is the remote-pass refusal (F31) is
+    /// [`PmsError::Forbidden`]; any other 403 is `Status(403)`; a 503 (a
+    /// session Plex decided to transcode, F36) is `Status(503)`. A redirect
+    /// is never followed (`Status(3xx)`).
     pub async fn part_range(
         &self,
         token: &PlexToken,
@@ -823,7 +881,13 @@ impl PmsClient {
             .header("Accept", "*/*")
             .header("Range", format!("bytes={start}-{end}"));
         let wanted = end - start + 1;
-        let mut body = Self::stream(req, wanted, &[206]).await?;
+        // A 403's short body says which refusal it is (F31): it is read,
+        // bounded, before anything else.
+        let mut body = Self::stream(req, wanted.max(MAX_REFUSAL_BYTES), &[206, 403]).await?;
+        if body.status() == 403 {
+            return Err(part_refusal(&mut body).await);
+        }
+        body.limit = wanted;
         let range = format!("bytes {start}-{end}/{length}");
         if body.header("content-range") != Some(range.as_str())
             || body
@@ -837,7 +901,8 @@ impl PmsClient {
         Ok(body)
     }
 
-    /// Stop the session's transcode. 2xx and 404 both settle it (F9).
+    /// Stop the session's transcode. 2xx and 404 both settle it (F9). A
+    /// direct play has nothing to stop (F32: 404) and is never sent one.
     pub async fn stop(
         &self,
         token: &PlexToken,
@@ -888,9 +953,15 @@ impl PmsClient {
         let c: StatusContainer =
             Self::json(self.request("/status/sessions", Some(owner_token))).await?;
         let key = format!("/transcode/sessions/{}", wire.session);
+        // A transcode is listed by its transcode key; a direct play has none
+        // and is listed by `Session.id`, our session identifier, once its
+        // first timeline arrived (F29, F37).
         Ok(c.metadata
             .into_iter()
-            .find(|m| m.transcode.as_ref().and_then(|t| t.key.as_deref()) == Some(key.as_str()))
+            .find(|m| {
+                m.transcode.as_ref().and_then(|t| t.key.as_deref()) == Some(key.as_str())
+                    || m.session.as_ref().and_then(|s| s.id.as_deref()) == Some(wire.session())
+            })
             .map(|m| SessionLocation {
                 location: m.session.and_then(|s| s.location),
                 local: m.player.and_then(|p| p.local),
@@ -949,6 +1020,17 @@ mod tests {
         let mut open = body(false);
         assert!(open.next_chunk().await.expect("chunk").is_some());
         assert!(open.next_chunk().await.expect("end").is_none());
+    }
+
+    #[test]
+    fn only_the_remote_pass_body_is_a_remote_refusal() {
+        // F31's body, as captured (d3d-read-public).
+        assert!(is_remote_watch_pass_refusal(
+            b"Downloading requires a Remote Watch Pass or Plex Pass. Visit plex.tv/plans to purchase one."
+        ));
+        assert!(!is_remote_watch_pass_refusal(b""));
+        assert!(!is_remote_watch_pass_refusal(b"<html>403 Forbidden</html>"));
+        assert!(!is_remote_watch_pass_refusal(&[0xff, 0xfe]));
     }
 
     #[test]

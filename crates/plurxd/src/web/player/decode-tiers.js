@@ -1049,7 +1049,10 @@ function capturePlayInputs(fileId,meta,retryIntent){
   // waiting actually experiences, and it includes every server round trip
   // this function is about to make.
   const clickedAt=performance.now();
+  // Set only on the one re-decide after a Plex refusal of a direct play.
+  const forceDecision=retryIntent?.forceDecision||null,plexDirectRedecided=!!retryIntent?.plexDirectRedecided;
   return Object.freeze({requestedAttemptReason,skipDefaultSub,sessionAudioOffset,replacementBandwidthSeed,peakIncumbent,
+    forceDecision,plexDirectRedecided,
     replacementControlSeek,replacementControlSequenceFloor,replacementControlIntentGeneration,
     selection,modal,video,playerWasOpen,playerOpener,playerOpenerClick,playerLastFocused,
     watchTicket,clickedAt});
@@ -1065,9 +1068,14 @@ async function decideForPlay(attempt){
   // play. Asking for the policy default and correcting afterwards is what used
   // to force a remux over a perfectly decodable audio choice.
   let decision;
-  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
+  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, attempt.forceDecision||qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
   catch(e){failPreparation(e,attempt);return null;}
   if(!openIsCurrent()) return null;
+  // The one re-decide after Plex refused a direct play: a forced decision that
+  // still offers direct play would only meet the same refusal, so it stops.
+  if(attempt.plexDirectRedecided&&decision&&decision.method==='direct_play'){
+    failPreparation(SHARED_DECISION.plexDirectUnavailable(),attempt);return null;
+  }
   let retestDecodeLimit=false;
   let learnedLimitView=null;
   // A device that measured this exact media load as unstable routes straight
@@ -1406,7 +1414,12 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
     let info; try{info=await preparation.run(
       signal=>openSession(attempt.fileContext,{presentation:"direct",start:startSec,audio:initialAudio},signal),
       late=>releaseSession(late&&late.session_id));}catch(e){
-      if(openIsAttached())failPreparation(e,attempt);
+      if(openIsAttached()&&!redecidePlexDirect(e,attempt.fileId,attempt.title,attempt.resumeMs,attempt.knownDurMs,attempt.meta,
+        {wantsPlayback:attempt.fullIntent.wantsPlayback,selection:attempt.selection,
+          audioOffsetMs:attempt.sessionAudioOffset,peakIncumbent:attempt.peakIncumbent,
+          plexDirectRedecided:attempt.plexDirectRedecided})){
+        failPreparation(e,attempt);
+      }
       return false;
     }
     if(!PLAY_OPEN_GATE.acceptResource(openAttempt,info&&info.session_id,releaseSession)) return false;
@@ -1512,6 +1525,17 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
   fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
+}
+// A Plex server will not play this file directly for this viewer (its own
+// decision said transcode, a capped quality, a subtitle, a coverage failure or
+// a member that cannot serve it): decide again, once, with force=transcode and
+// start what that decision says. A re-decided open never re-decides, so a
+// second refusal surfaces its sentence. Every other refusal is the caller's.
+function redecidePlexDirect(error,fileId,title,resumeMs,knownDurMs,meta,intent){
+  if(error?.code!=="sharing_plex_direct_unavailable"||intent.plexDirectRedecided) return false;
+  PENDING_ATTEMPT_REASON="retry";
+  void play(fileId,title,resumeMs,knownDurMs,meta,null,{...intent,forceDecision:"transcode",plexDirectRedecided:true});
+  return true;
 }
 // Audio correction needs server muxing even if the file itself is directly
 // playable. Re-reading /decision must not undo that delivery requirement.
@@ -1643,6 +1667,13 @@ async function executePlaybackMediaChange(p,change){
     return true;
   }catch(e){
     if(!live()) return false;
+    // A fresh direct Start Plex refused (an expired direct play, a seek):
+    // the reopen decides again with force=transcode instead of failing.
+    if(change.sharedDirect&&redecidePlexDirect(e,p.fileId,p.title||"",Math.round(pos*1000),p.knownDur||0,p.meta,
+      {wantsPlayback:p.wantsPlayback,selection:playbackSelection(p,playbackFileContextForPlayer(p)),
+        audioOffsetMs:p.aoffset||0,controlSeek:p.controlSeek})){
+      p.pendingMediaChange=null;return false;
+    }
     if(change.naturalBoundary){
       if(p.abr) p.abr.switching=false;
       return false;

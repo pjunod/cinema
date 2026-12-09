@@ -40,8 +40,10 @@ struct SharedDecisionClient {
         return data
     }
 
+    /// `force` replaces the quality's own force for one ask: the re-decide
+    /// after a Plex server refused a direct play asks `transcode`.
     func decision(context: PlaybackFileContext, selection: PrePlaySelection = .none,
-                  quality: PlaybackQuality = .auto, audioOffsetMs: Int = 0,
+                  quality: PlaybackQuality = .auto, force: String? = nil, audioOffsetMs: Int = 0,
                   presentationTarget: PresentationTarget? = nil,
                   displayPeak: HDRDisplayPeak,
                   admittedDisplay: DisplayCaps? = nil) async throws -> (decision: SharedDecision, caps: DeviceCaps) {
@@ -50,7 +52,8 @@ struct SharedDecisionClient {
         // A reopen of the same playback keeps the peak its first decision admitted.
         document.display = document.display.withPeak(from: admittedDisplay)
         return try await execute(context: context, caps: document,
-            query: quality.decisionQueryItems + selection.queryItems + [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))])
+            query: (force.map { [URLQueryItem(name: "force", value: $0)] } ?? quality.decisionQueryItems)
+                + selection.queryItems + [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))])
     }
     /// Authenticated initial Start only. Local recovery/control fields are never
     /// erased or forwarded to Source as a guessed predecessor identity.
@@ -344,6 +347,9 @@ enum SharedRefusal {
 /// the web's shared retry class (`shared-decision.js` `refusal`), which is
 /// narrower than Local's because B relays no other "not yet" code.
 enum SharedStartRetry {
+    /// The clock the ladder runs on by default (ms of system uptime).
+    static func uptimeMs() -> Int { Int(ProcessInfo.processInfo.systemUptime * 1_000) }
+
     static let codes: Set<String> = ["startup_timeout", "media_session_overloaded"]
 
     static func isNotYet(_ error: Error) -> Bool {
@@ -354,11 +360,15 @@ enum SharedStartRetry {
     /// Run `attempt` until it answers, fails with anything but a "not yet",
     /// or the ladder is spent. Every attempt carries the remaining clock. The
     /// backoff is the fixed rungs, never B's `Retry-After`, so no answer can
-    /// stretch or tighten the sequence.
-    static func run<T>(now: () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) },
+    /// stretch or tighten the sequence. `began` is when the viewer's Start
+    /// began on `now`'s clock, when an earlier attempt already spent part of
+    /// it (a Plex direct Start re-decided for a transcode keeps its clock);
+    /// `nil` starts the clock now.
+    static func run<T>(now: () -> Int = SharedStartRetry.uptimeMs,
+                       began: Int? = nil,
                        sleep: (Int) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0) * 1_000_000) },
                        _ attempt: () async throws -> T) async throws -> T {
-        let began = now()
+        let began = began ?? now()
         var retries = 0
         while true {
             try Task.checkCancellation()

@@ -27,6 +27,9 @@ const SHARED_DECISION=(()=>{
       // A Plex server's own refusals. None is 401/403: those retire this
       // viewer's authorization, and a Plex refusal leaves it intact.
       sharing_plex_remote_not_allowed:"This Plex server does not allow playback away from its home network.",
+      // Not final: the player decides once more with force=transcode, so this
+      // shows only when that re-decide is refused too.
+      sharing_plex_direct_unavailable:"This Plex server will not play this file directly.",
       // A Plex server shared with the administrator who imported it plays
       // under each viewer's own linked Plex account (T4c).
       sharing_plex_viewer_link_required:"To watch from this Plex server, link a Plex account it is shared with under Settings → Account.",
@@ -229,6 +232,9 @@ const SHARED_DECISION=(()=>{
     if((bound?accepted.get(context):contexts.get(context))!==c||!valid())fail();const result=validate(raw,base);
     Object.defineProperty(result,"_capsSnapshot",{value:snapshot,enumerable:false});return result;
   }
-  return Object.freeze({details,decision,start,successor,progress,retire});
+  // A forced re-decide that still offers direct play ends the open with the
+  // same typed refusal a second direct Start would answer.
+  function plexDirectUnavailable(){try{refusal(422,{code:"sharing_plex_direct_unavailable"},"start");}catch(error){return error;}}
+  return Object.freeze({details,decision,start,successor,progress,retire,plexDirectUnavailable});
 })();
 function sharedDecisionRetire(){SHARED_DECISION.retire();}

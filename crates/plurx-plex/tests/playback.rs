@@ -21,6 +21,8 @@ const FIXTURE_SESSION: &str = "00000000-0000-4000-8000-000000000002";
 /// The scrubbed session the owner's status fixture lists.
 const STATUS_SESSION: &str = "00000000-0000-4000-8000-000000000009";
 const SESSION: &str = "5b0e6a0e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+/// The scrubbed direct session the T6 D3 listing fixture names.
+const DIRECT_STATUS_SESSION: &str = "00000000-0000-4000-8000-0000000000d1";
 const PUBLIC: &str = "203.0.113.9";
 
 fn fixture(name: &str) -> String {
@@ -66,8 +68,18 @@ async fn decision(
     }
     let path = q.get("path").map(String::as_str);
     let subtitles = q.get("subtitles").map(String::as_str);
+    let direct = q.get("directPlay").map(String::as_str) == Some("1");
     json(fixture(
-        if q.get("directPlay").map(String::as_str) == Some("1") {
+        // D3 (F35): a direct ask Plex will not play directly, for a bound
+        // (the width, 3000) or for bandwidth (3001).
+        if direct && path == Some("/library/metadata/5") {
+            "decision-direct-width-Bs.json"
+        } else if direct && path == Some("/library/metadata/6") {
+            "decision-direct-bandwidth-Bs.json"
+        } else if direct && path == Some("/library/metadata/7") {
+            // The top bitrate bound at the file's own frame: direct play.
+            "decision-direct-max-Bs.json"
+        } else if direct {
             "decision-direct-play.json"
         } else if path == Some("/library/metadata/4") {
             // Plex's own default: the account's subtitle as a separate stream.
@@ -144,8 +156,28 @@ async fn part(
     h: HeaderMap,
 ) -> Response {
     f.record(&uri, &h);
+    // A remote viewer without a pass: Plex's own refusal body (F31).
     if remote(&h) {
-        return StatusCode::FORBIDDEN.into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            [("content-type", "text/plain")],
+            fixture("part-remote-pass-refused-Bs.txt"),
+        )
+            .into_response();
+    }
+    // 7 refuses with a bare 403; 8 answers as a session Plex decided to
+    // transcode does (F36).
+    match id.as_str() {
+        "7" => return StatusCode::FORBIDDEN.into_response(),
+        "8" => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("content-type", "text/html")],
+                fixture("part-transcode-session-Bs.html"),
+            )
+                .into_response()
+        }
+        _ => {}
     }
     let body: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
     let closed = h
@@ -685,11 +717,100 @@ async fn a_part_range_is_exactly_the_range_asked_or_an_error() {
         .await
         .expect_err("short");
     assert!(matches!(err, PmsError::Protocol(_)), "{err:?}");
-    // A remote viewer's part is refused with Plex's entitlement answer.
+    // A remote viewer's part is refused with Plex's remote-pass answer
+    // (F31): only that body is the entitlement refusal.
     let remote = SessionWire::new(SESSION, Some(PUBLIC.parse().expect("addr"))).expect("wire");
     let err = pms
         .part_range(&token(), &remote, &part(2), 0, 99, 4096)
         .await
         .expect_err("refused");
     assert!(matches!(err, PmsError::Forbidden), "{err:?}");
+    // Even for a one-byte range, the refusal's body is read whole.
+    let err = pms
+        .part_range(&token(), &remote, &part(2), 0, 0, 4096)
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, PmsError::Forbidden), "{err:?}");
+    // Any other 403 is no remote refusal; a 503 (F36) is a status.
+    let err = pms
+        .part_range(&token(), &wire, &part(7), 0, 99, 4096)
+        .await
+        .expect_err("bare 403");
+    assert!(matches!(err, PmsError::Status(403)), "{err:?}");
+    let err = pms
+        .part_range(&token(), &wire, &part(8), 0, 99, 4096)
+        .await
+        .expect_err("503");
+    assert!(matches!(err, PmsError::Status(503)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_direct_ask_plex_will_not_play_directly_is_direct_unavailable() {
+    let (base, _) = serve().await;
+    let pms = client(&base);
+    let wire = SessionWire::new(SESSION, None).expect("wire");
+    let mut p = params();
+    p.direct_play = Some(DirectPlayProfile {
+        container: "mkv".into(),
+        video_codecs: vec!["h264".into()],
+        audio_codecs: vec!["aac".into()],
+    });
+    for (item, code) in [("5", 3000), ("6", 3001)] {
+        p.rating_key = item.into();
+        assert_eq!(
+            pms.decision(&token(), &wire, &p).await.expect("decision"),
+            DecisionOutcome::DirectUnavailable { code },
+            "item {item}"
+        );
+    }
+    // No bitrate cap below the file, the file's own frame: 1000 (F35).
+    p.rating_key = "7".into();
+    let DecisionOutcome::Accepted(direct) =
+        pms.decision(&token(), &wire, &p).await.expect("decision")
+    else {
+        panic!("direct play accepted");
+    };
+    assert_eq!(direct.delivery, Delivery::DirectPlay);
+    // The same answers to an HLS ask are Plex's transcode: only a direct
+    // ask reads the direct-play code (the no-profile decision carries 3000).
+    let DecisionOutcome::Accepted(hls) = pms
+        .decision(&token(), &wire, &params())
+        .await
+        .expect("decision")
+    else {
+        panic!("transcode accepted");
+    };
+    assert_ne!(hls.delivery, Delivery::DirectPlay);
+}
+
+#[tokio::test]
+async fn a_direct_play_is_listed_by_its_session_id() {
+    async fn listed() -> Response {
+        json(fixture("status-sessions-direct.json").replace(DIRECT_STATUS_SESSION, SESSION))
+    }
+    let app = Router::new()
+        .without_v07_checks()
+        .route("/status/sessions", get(listed));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let pms = client(&format!("http://{addr}"));
+    let wire = SessionWire::new(SESSION, None).expect("wire");
+    // F29, F37: listed with no transcode, by `Session.id`; `wan` even for a
+    // LAN player.
+    let found = pms
+        .session_location(&token(), &wire)
+        .await
+        .expect("status")
+        .expect("listed");
+    assert_eq!(found.location.as_deref(), Some("wan"));
+    assert_eq!(found.local, Some(false));
+    let other = SessionWire::new("11111111-2222-4333-8444-555555555555", None).expect("wire");
+    assert!(pms
+        .session_location(&token(), &other)
+        .await
+        .expect("status")
+        .is_none());
 }

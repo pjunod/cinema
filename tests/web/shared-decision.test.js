@@ -14,7 +14,7 @@ function harness(handler=null,diagnosticConsole=console,cryptoApi=undefined,page
  let BROWSER_OUTPUT_CHANNELS=null;
  function decodeLimits(){return [];}function measuredPresentationTarget(){return null;}
  const PLAYBACK_ID="http-browser-fixture";function vodClientContract(){return {session:{}};}function capsDocumentIsUsable(caps){return caps?.v===2;}
- `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},admin(value){globalThis.ME={is_admin:value};},};`,ctx);return {...ctx.h,requests};}
+ `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,plexDirectUnavailable:SHARED_DECISION.plexDirectUnavailable,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},admin(value){globalThis.ME={is_admin:value};},};`,ctx);return {...ctx.h,requests};}
 test("actual v2 builder preserves complete engine fields and exact Source identities",async()=>{
  for(const id of ['0','9007199254740993','9223372036854775807']){
   const h=harness((url,o)=>response(o.method==='GET'?detail(id):wire(id),url)),r=await h.details(ref),c=r.files[0].context,d=await h.decision(c,{force:'original',audio:4095,subtitle:-1,audio_offset_ms:-15000});
@@ -525,6 +525,57 @@ test("signed bounded origins preserve preroll and prepared replacement title clo
  assert.equal(policy.seekRoute({...window,targetMs:0}).route,'local');
  assert.equal(policy.seekRoute({...window,targetMs:6000}).route,'reopen');
 });
+// A Plex server that will not play a file directly answers a direct Start
+// with a 422 that is not final: the player decides once more with
+// force=transcode and starts that plan, and never a second time.
+test("a Plex direct refusal keeps its typed sentence and the viewer's authorization",async()=>{
+ const sentence="This Plex server will not play this file directly.";
+ const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code:"sharing_plex_direct_unavailable",message:"untrusted peer detail"}),u,o.method==='GET'?200:422),{warn(){}});
+ const c=(await h.details(ref)).files[0].context;
+ await assert.rejects(h.start(c,startBody(h)),e=>e.status===422&&e.code==="sharing_plex_direct_unavailable"&&e.message===sentence&&!e.streamFailure);
+ const before=h.requests.length;await assert.rejects(h.start(c,startBody(h)),e=>e.code==="sharing_plex_direct_unavailable");assert.equal(h.requests.length,before+1);
+ const made=h.plexDirectUnavailable();assert.equal(made.status,422);assert.equal(made.code,"sharing_plex_direct_unavailable");assert.equal(made.message,sentence);
+});
+test("a Plex direct refusal re-decides once with force=transcode and a re-decided open never re-decides",async()=>{
+ const plays=[],forces=[],failed=[],refused=Object.assign(new Error("refused"),{code:"sharing_plex_direct_unavailable"});
+ const ctx=vm.createContext({console:{warn(){}},qualityForce:()=>"auto"});
+ vm.runInContext(`let PENDING_ATTEMPT_REASON=null,METHOD="direct_play";
+  function play(...args){plays.push(args);}
+  async function askDecision(file,force){forces.push(force);return {method:METHOD};}
+  const SHARED_DECISION={plexDirectUnavailable:()=>Object.assign(new Error("again"),{code:"sharing_plex_direct_unavailable"})};
+  `+fn("player/decode-tiers.js","redecidePlexDirect")+"\n"+fn("player/decode-tiers.js","decideForPlay")+
+  `\nthis.t={redecide:redecidePlexDirect,decide:decideForPlay,reason:()=>PENDING_ATTEMPT_REASON,method:m=>{METHOD=m;}};`,Object.assign(ctx,{plays,forces}));
+ const t=ctx.t,meta={fileContext:"ctx"},intent={wantsPlayback:true,selection:{audio:2},audioOffsetMs:0,peakIncumbent:null};
+ // The first refusal reopens the same title, at the same place, forced.
+ assert.equal(t.redecide(refused,"7","Title",5000,9000,meta,intent),true);
+ assert.equal(plays.length,1);const [fileId,title,resumeMs,knownDurMs,m,reserved,retry]=plays[0];
+ assert.deepEqual([fileId,title,resumeMs,knownDurMs,m,reserved],["7","Title",5000,9000,meta,null]);
+ assert.equal(retry.forceDecision,"transcode");assert.equal(retry.plexDirectRedecided,true);assert.equal(retry.selection,intent.selection);assert.equal(t.reason(),"retry");
+ // Never twice, and never for any other refusal (remote-not-allowed stays final).
+ assert.equal(t.redecide(refused,"7","Title",5000,9000,meta,{...intent,plexDirectRedecided:true}),false);
+ for(const code of ["sharing_plex_remote_not_allowed","sharing_start_unsupported",undefined])assert.equal(t.redecide(Object.assign(new Error("x"),{code}),"7","Title",0,0,meta,intent),false);
+ assert.equal(t.redecide(null,"7","Title",0,0,meta,intent),false);
+ assert.equal(plays.length,1);
+ const attempt=extra=>({fileId:"7",selection:{},preparation:{run:f=>f(null)},openIsCurrent:()=>true,failPreparation:e=>failed.push(e),...extra});
+ // The re-decided open asks with force=transcode and starts what it answers.
+ t.method("transcode");
+ assert.equal((await t.decide(attempt({forceDecision:"transcode",plexDirectRedecided:true}))).decision.method,"transcode");
+ assert.deepEqual(forces,["transcode"]);assert.equal(failed.length,0);
+ // A forced decision that still offers direct play surfaces the refusal.
+ t.method("direct_play");
+ assert.equal(await t.decide(attempt({forceDecision:"transcode",plexDirectRedecided:true})),null);
+ assert.equal(failed.length,1);assert.equal(failed[0].code,"sharing_plex_direct_unavailable");assert.equal(plays.length,1);
+ // An ordinary open keeps the viewer's quality force.
+ t.method("transcode");await t.decide(attempt({}));assert.deepEqual(forces,["transcode","transcode","auto"]);
+});
+test("both shared direct Starts hand a Plex direct refusal to the one re-decide",()=>{
+ const tiers=fs.readFileSync(WEB+"player/decode-tiers.js","utf8");
+ const initial=tiers.slice(tiers.indexOf("if(initialRoute==='shared_direct')"),tiers.indexOf("if(initialRoute==='copy_hls')"));
+ assert.match(initial,/if\(openIsAttached\(\)&&!redecidePlexDirect\(e,/);assert.match(initial,/plexDirectRedecided:attempt\.plexDirectRedecided/);
+ const change=fn("player/decode-tiers.js","executePlaybackMediaChange");
+ assert.match(change,/if\(change\.sharedDirect&&redecidePlexDirect\(e,/);
+});
+
 test("every refusal that offers Convert says so, and a refused source declaration is one of them",()=>{
  const tiers=fs.readFileSync(WEB+"player/decode-tiers.js","utf8"),line=tiers.split("\n").find(l=>l.includes("const copyRefused="));
  assert.ok(line);

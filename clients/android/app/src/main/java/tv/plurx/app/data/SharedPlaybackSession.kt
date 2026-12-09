@@ -153,6 +153,33 @@ internal fun sharedPlaybackPlan(
 }
 
 /**
+ * A Plex server that will not play a file directly for this viewer (its own
+ * decision said transcode, a capped quality, a subtitle, a coverage failure or
+ * a cluster member that cannot serve it) answers a direct Start 422 with this
+ * code. It is not final: the player decides once more with `force=transcode`
+ * and starts that plan. Never twice: a forced decision that still offers
+ * direct play ends with the refusal, and a refusal of the re-decided Start is
+ * the viewer's answer. `sharing_plex_remote_not_allowed` stays final.
+ */
+internal const val SHARING_PLEX_DIRECT_UNAVAILABLE = "sharing_plex_direct_unavailable"
+
+/** The plan of the one re-decide after [refusal] of the direct plan [refused]:
+ *  the same place, playback id and audio/subtitle ask, never direct play.
+ *  Only the force changes: the re-decided ask is the refused plan's own
+ *  selection query with `force=transcode`. */
+internal suspend fun plexDirectRedecidedPlan(
+    refusal: RefusalException, refused: SharedPlaybackPlan,
+    decide: suspend (query: Map<String, String>) -> SharedDecisionClient.Result,
+): SharedPlaybackPlan {
+    require(refused.direct && refusal.code == SHARING_PLEX_DIRECT_UNAVAILABLE)
+    val selection = refused.selection.copy(quality = PlaybackQuality.Auto)
+    val result = decide(selection.decisionQuery() + ("force" to "transcode"))
+    if (result.decision.method == "direct_play") throw refusal
+    return sharedPlaybackPlan(refused.subject, result, selection,
+        refused.request.playback_id, java.util.UUID.randomUUID().toString(), allowDirect = false)
+}
+
+/**
  * The name a client declares beside `prepare_replacement` to be offered a
  * Shared successor. The Local promise alone is not enough: B answers a client
  * that has not also declared this one `none`, because such a client would keep

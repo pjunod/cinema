@@ -404,6 +404,161 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertEqual(deleted, "/api/v1/hls/\(session)")
     }
 
+    /// A Plex server's refusal of a direct Start is not final: the one
+    /// re-decide asks `force=transcode` and starts that plan at the refused
+    /// plan's place. A forced decision that still offers direct play, a
+    /// refused HLS Start, and `sharing_plex_remote_not_allowed` never re-decide.
+    func testPlexDirectRefusalReDecidesOnceWithForceTranscode() async throws {
+        let context = try await context(), caps = Caps.snapshot(displayPeak: .auto).document
+        let subject = SharedPlaybackSubject(context: context, title: "Shared", resumeMs: 61_500, watchSequence: 7)
+        let direct = try SharedPlaybackPlan.make(subject: subject, decision: try directDecision(), caps: caps, quality: .auto, playbackId: "player-1")
+        let refused = APIError.refused(status: 422, code: "sharing_plex_direct_unavailable",
+            message: "This Plex server will not play this file directly.", positionMs: nil)
+        XCTAssertTrue(SharedPlexDirectRedecide.applies(refused, to: direct))
+        XCTAssertFalse(SharedPlexDirectRedecide.applies(APIError.refused(status: 422, code: "sharing_plex_remote_not_allowed", message: "x", positionMs: nil), to: direct))
+        XCTAssertFalse(SharedPlexDirectRedecide.applies(APIError.http(422), to: direct))
+        let transcode = try decision(method: "transcode"), offered = try directDecision()
+        var forces: [String] = [], asked: [PrePlaySelection] = []
+        let next = try await SharedPlexDirectRedecide.plan(after: refused, replacing: direct, selection: PrePlaySelection(subtitleIndex: PrePlaySelection.subtitleOff)) { force, selection in
+            forces.append(force); asked.append(selection); return (transcode, caps)
+        }
+        XCTAssertEqual(forces, ["transcode"])
+        XCTAssertEqual(asked, [PrePlaySelection(subtitleIndex: PrePlaySelection.subtitleOff)], "the re-decide repeats the viewer's Off")
+        XCTAssertNil(next.request.subtitle); XCTAssertNil(next.request.subtitleBurn); XCTAssertNil(next.request.nativeSubtitles)
+        XCTAssertEqual(next.request.presentation, "vod"); XCTAssertEqual(next.request.copy, false)
+        XCTAssertEqual(next.request.start, 61.5); XCTAssertEqual(next.request.playbackId, "player-1")
+        XCTAssertNotEqual(next.request.requestId, direct.request.requestId)
+        XCTAssertFalse(SharedPlexDirectRedecide.applies(refused, to: next), "the re-decided Start's refusal surfaces as it is")
+        do {
+            _ = try await SharedPlexDirectRedecide.plan(after: refused, replacing: direct, selection: .none) { _, _ in (offered, caps) }
+            XCTFail("a forced decision that still offers direct play started")
+        } catch let error as APIError {
+            guard case .refused(let status, let code, let message, _) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(status, 422); XCTAssertEqual(code, "sharing_plex_direct_unavailable")
+            XCTAssertEqual(message, "This Plex server will not play this file directly.")
+        }
+    }
+
+    /// The re-decided ask and its Start carry the viewer's audio and subtitle
+    /// choice exactly as the refused ask did; only the force changes.
+    func testPlexDirectReDecideCarriesTheOriginalAudioAndSubtitleChoice() async throws {
+        let context = try await context(), caps = Caps.snapshot(displayPeak: .auto).document
+        let subject = SharedPlaybackSubject(context: context, title: "Shared", resumeMs: 0, watchSequence: 7)
+        let direct = try SharedPlaybackPlan.make(subject: subject, decision: try directDecision(), caps: caps, quality: .auto, playbackId: "player-1")
+        let refused = APIError.refused(status: 422, code: "sharing_plex_direct_unavailable",
+            message: "This Plex server will not play this file directly.", positionMs: nil)
+        let chosen = PrePlaySelection(audioIndex: 2, subtitleIndex: 3)
+        var asked: [PrePlaySelection] = []
+        let next = try await SharedPlexDirectRedecide.plan(after: refused, replacing: direct, selection: chosen) { force, selection in
+            XCTAssertEqual(force, "transcode"); asked.append(selection); return (try self.decision(method: "transcode"), caps)
+        }
+        XCTAssertEqual(asked, [chosen])
+        XCTAssertEqual(next.request.audio, 2); XCTAssertEqual(next.rawAudioIndex, 2)
+        XCTAssertEqual(next.request.nativeSubtitles, true); XCTAssertEqual(next.request.subtitle, 3); XCTAssertEqual(next.rawSubtitleIndex, 3)
+        XCTAssertEqual(next.request.playbackId, "player-1"); XCTAssertEqual(next.request.presentation, "vod")
+        let burned = try await SharedPlexDirectRedecide.plan(after: refused, replacing: direct, selection: PrePlaySelection(audioIndex: 1, subtitleIndex: 4)) { _, _ in
+            (try self.decision(method: "transcode"), caps)
+        }
+        XCTAssertEqual(burned.request.audio, 1); XCTAssertEqual(burned.request.subtitleBurn, 4)
+
+        // On the wire: the forced ask repeats the selection's query items.
+        let wire = try JSONSerialization.data(withJSONObject: ["file_id": "5", "reference": try binding(), "method": "transcode",
+            "play_url": base + "/hls/sessions", "delivery": ["mode": "transcode", "sessions_url": base + "/hls/sessions"],
+            "source": ["container": "mp4", "hdr": "sdr"], "audio": [["index": 1, "codec": "aac", "default": true]],
+            "subtitles": [[String: Any]](), "delivered_dynamic_range": "sdr"])
+        var queries: [String] = []
+        ControlHTTP.answer = { request in queries.append(request.url?.query ?? ""); return (200, wire) }
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        _ = try await client.decision(context: context, selection: chosen, quality: .auto, force: "transcode", displayPeak: .auto)
+        let query = try XCTUnwrap(queries.first)
+        XCTAssertTrue(query.contains("force=transcode") && query.contains("audio=2") && query.contains("subtitle=3"), query)
+    }
+
+    /// The controller re-decides a refused direct Start exactly once: one
+    /// `force=transcode` decision and one HLS Start. If that Start is refused
+    /// too (the same code or any other), nothing more is posted and the
+    /// refusal is the viewer's answer.
+    /// A Plex direct Start re-decided for a transcode keeps the first
+    /// Start's clock: the re-decided Start carries what is left of it, and a
+    /// clock the first spent posts nothing.
+    func testAReDecidedStartKeepsTheFirstStartsClock() async throws {
+        let context = try await context()
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        let notYet = try refusal("startup_timeout")
+        var clocks: [String?] = []
+        ControlHTTP.answer = { request in
+            clocks.append(request.value(forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms"))
+            return (503, notYet)
+        }
+        // The first Start began 7 s before the re-decided one's first post.
+        var clock = 7_000
+        _ = try? await SharedStartRetry.run(now: { clock }, began: 0, sleep: { clock += $0 }) {
+            try await client.start(context: context, request: self.startRequest())
+        }
+        XCTAssertEqual(clocks.first ?? nil, String(PlaybackCreateRetry.deadlineMs - 7_000))
+        // A clock the first Start spent: nothing is posted.
+        clocks = []
+        do {
+            _ = try await SharedStartRetry.run(now: { PlaybackCreateRetry.deadlineMs }, began: 0, sleep: { _ in XCTFail("slept") }) {
+                try await client.start(context: context, request: self.startRequest())
+            }
+            XCTFail("a spent clock started")
+        } catch let error as SharedStartRetryError {
+            XCTAssertEqual(error, .exhausted(reason: "deadline"))
+        }
+        XCTAssertTrue(clocks.isEmpty)
+    }
+
+    func testControllerReDecidesARefusedPlexDirectStartExactlyOnce() async throws {
+        let context = try await context(), caps = Caps.snapshot(displayPeak: .auto).document
+        let subject = SharedPlaybackSubject(context: context, title: "Shared", resumeMs: 0, watchSequence: 7)
+        let directRefusal = try refusal("sharing_plex_direct_unavailable"), unsupported = try refusal("sharing_start_unsupported")
+        let transcode = try JSONSerialization.data(withJSONObject: ["file_id": "5", "reference": try binding(), "method": "transcode",
+            "play_url": base + "/hls/sessions", "delivery": ["mode": "transcode", "sessions_url": base + "/hls/sessions"],
+            "source": ["container": "mp4", "hdr": "sdr"], "audio": [["index": 1, "codec": "aac", "default": true]],
+            "subtitles": [[String: Any]](), "delivered_dynamic_range": "sdr"])
+        for (second, sentence) in [(directRefusal, "This Plex server will not play this file directly."),
+                                   (unsupported, "This shared playback change is not available yet.")] {
+            let plan = try SharedPlaybackPlan.make(subject: subject, decision: try directDecision(), caps: caps, quality: .auto, playbackId: "player-1")
+            XCTAssertEqual(plan.request.presentation, "direct")
+            var starts: [String] = [], decisions: [String] = []
+            ControlHTTP.answer = { request in
+                let path = request.url?.path ?? ""
+                if path.hasSuffix("/decision") { decisions.append(request.url?.query ?? ""); return (200, transcode) }
+                XCTAssertEqual(path, self.base + "/hls/sessions")
+                let sent = try JSONSerialization.jsonObject(with: self.body(request)) as! [String: Any]
+                starts.append(sent["presentation"] as? String ?? "")
+                return (422, starts.count == 1 ? directRefusal : second)
+            }
+            let controller = SharedPlayerController(testConfiguration: configuration)
+            await controller.start(plan)
+            XCTAssertEqual(starts, ["direct", "vod"], "one direct Start, one re-decided Start, never a third")
+            XCTAssertEqual(decisions.count, 1)
+            XCTAssertTrue(decisions.first?.contains("force=transcode") == true, decisions.first ?? "")
+            XCTAssertNil(controller.playback)
+            XCTAssertEqual(controller.failure, sentence)
+            await controller.beginStop().value
+        }
+    }
+
+    /// The re-decide's ask carries `force=transcode` in place of the
+    /// quality's own force, and nothing else changes on the wire.
+    func testSharedDecisionForceReplacesTheQualityForceForOneAsk() async throws {
+        let context = try await context()
+        let wire = try JSONSerialization.data(withJSONObject: ["file_id": "5", "reference": try binding(), "method": "transcode",
+            "play_url": base + "/hls/sessions", "delivery": ["mode": "transcode", "sessions_url": base + "/hls/sessions"],
+            "source": ["container": "mp4", "hdr": "sdr"], "audio": [["index": 1, "codec": "aac", "default": true]],
+            "subtitles": [[String: Any]](), "delivered_dynamic_range": "sdr"])
+        var queries: [String] = []
+        ControlHTTP.answer = { request in queries.append(request.url?.query ?? ""); return (200, wire) }
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        _ = try await client.decision(context: context, quality: .original, force: "transcode", displayPeak: .auto)
+        _ = try await client.decision(context: context, quality: .original, displayPeak: .auto)
+        XCTAssertEqual(queries.count, 2)
+        XCTAssertTrue(queries[0].contains("force=transcode") && !queries[0].contains("force=original"), queries[0])
+        XCTAssertTrue(queries[1].contains("force=original"), queries[1])
+    }
+
     private func startRefusals() throws -> [String: Any] {
         let url = try XCTUnwrap(Bundle(for: SharedPlaybackControlTests.self).url(forResource: "protocol-cases", withExtension: "json"))
         let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])

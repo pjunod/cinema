@@ -240,7 +240,8 @@
       "copy_sync_unverified": "The sharing host could not line up this file's audio and video at that position.",
       "sharing_invalid_request": "This shared playback request is no longer valid. Reopen the item and try again.",
       "startup_timeout": "The sharing host is still preparing this stream.",
-      "media_session_overloaded": "The sharing host is busy starting other streams. Retrying shortly."
+      "media_session_overloaded": "The sharing host is busy starting other streams. Retrying shortly.",
+      "sharing_plex_direct_unavailable": "This Plex server will not play this file directly."
     },
     "rows": [
       {"id":"dolby-vision-unsupported","layer":"client","route":"start","status":422,"body":{"code":"sharing_start_dolby_vision_unsupported","message":"The sharing host cannot prepare this Dolby Vision title yet."},"code":"sharing_start_dolby_vision_unsupported","retry":false},
@@ -253,6 +254,7 @@
       {"id":"local-only-not-yet","layer":"client","route":"start","status":503,"body":{"code":"vod_index_pending","message":"Shared playback could not prepare."},"code":"vod_index_pending","retry":false},
       {"id":"decision-busy","layer":"client","route":"decision","status":503,"body":{"code":"sharing_decision_busy","message":"The sharing host is busy. Try again shortly."},"code":"sharing_decision_busy","retry":false},
       {"id":"decision-unavailable","layer":"client","route":"decision","status":503,"body":{"code":"sharing_decision_unavailable","message":"The sharing host could not determine how to play this file."},"code":"sharing_decision_unavailable","retry":false},
+      {"id":"plex-direct-unavailable","layer":"client","route":"start","status":422,"body":{"code":"sharing_plex_direct_unavailable","message":"This Plex server will not play this file directly."},"code":"sharing_plex_direct_unavailable","retry":false},
       {"id":"start-invalid-request","layer":"client","route":"start","status":400,"body":{"code":"sharing_invalid_request","message":"This shared playback request is no longer valid. Reopen the item and try again."},"code":"sharing_invalid_request","retry":false},
       {"id":"decision-invalid-request","layer":"client","route":"decision","status":400,"body":{"code":"sharing_invalid_request","message":"This shared playback request is no longer valid. Reopen the item and try again."},"code":"sharing_invalid_request","retry":false},
       {"id":"bodiless","layer":"client","route":"start","status":503,"body":null,"code":null,"retry":false},

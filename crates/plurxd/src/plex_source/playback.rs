@@ -83,18 +83,6 @@ const SUPERSEDE_WAIT: Duration = Duration::from_secs(10);
 /// paused timeline still keeps the transcode alive (F14).
 pub(crate) const REPORT_STALE: Duration = Duration::from_secs(30);
 
-/// A direct play's reported position stays below this share of the
-/// duration until T0-D1 measures how Plex records one (A-A6BC6BCF): Plex
-/// counts a view from 90 %, and a direct play never scrobbles.
-pub(crate) const DIRECT_POSITION_CEILING_PERCENT: i64 = 89;
-
-/// `position_ms` held below [`DIRECT_POSITION_CEILING_PERCENT`] of
-/// `duration_ms`, never negative.
-pub(crate) fn direct_position_ceiling(position_ms: i64, duration_ms: i64) -> i64 {
-    let ceiling = duration_ms.max(0) / 100 * DIRECT_POSITION_CEILING_PERCENT;
-    position_ms.clamp(0, ceiling)
-}
-
 fn refusal(status: StatusCode, code: &'static str, message: &'static str) -> ApiError {
     ApiError::typed(status, code, message)
 }
@@ -192,14 +180,19 @@ fn reader_failure(error: PeerError, viewer_admin: bool) -> ApiError {
     }
 }
 
-/// A direct ask Plex answered with a transcode (1001): the client decides
-/// again, with `force=transcode` (playback §5.3, amendment 7). Cinema never
-/// moves a direct ask to HLS itself.
-fn direct_unavailable() -> ApiError {
+/// A direct ask that will not play directly (playback §5.3, T6 slice C):
+/// the client's capabilities do not cover the part, the viewer capped the
+/// quality or chose a subtitle or another audio track, a cluster member
+/// cannot serve direct play, Plex answered with a transcode (1001, 3000,
+/// 3001), or Plex refused a part read with anything but its remote-pass
+/// refusal or a 503 (F36). The client decides again, once, with
+/// `force=transcode`. Cinema never moves a direct ask to HLS itself.
+pub(crate) fn direct_unavailable() -> ApiError {
+    const CODE: &str = "sharing_plex_direct_unavailable";
     refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
-        "sharing_plex_direct_unavailable",
-        "This Plex server will not play this file directly; play it transcoded instead",
+        CODE,
+        crate::http::shared_receiver_ingress::viewer_sentence(CODE),
     )
 }
 
@@ -226,13 +219,17 @@ pub(crate) struct DirectPart {
     pub(crate) duration_ms: i64,
 }
 
-/// A-A6BC6BCF: every direct Start is refused until captures T0-D1 (how
-/// `/status/sessions` lists a direct session) and T0-D2 (Plex's part range,
-/// stop and idle behaviour) are measured. This is the one point that
-/// refuses them, with the Start's typed refusal, after the request is
-/// proposed and before anything is claimed or asked of Plex; the capture
-/// follow-up removes it. Tests drive the direct path below it through the
-/// `cfg(test)` seam [`direct_starts_measured_for_test`].
+/// Owner decision 2 (T6 design consult): native clients ship their handling
+/// of `sharing_plex_direct_unavailable` (re-decide once with
+/// `force=transcode`) one release before any direct Start is allowed, so a
+/// client of the release before never meets a direct answer it cannot
+/// recover from. That is the only reason left: the captures this gate once
+/// waited for (T0-D1/D2, D3; F28-F43) are measured and built in. This is the
+/// one point that refuses direct Starts, with the Start's typed refusal,
+/// after the request is proposed and before anything is claimed or asked of
+/// Plex; the release after the native one removes it. Tests drive the
+/// direct path below it through the `cfg(test)` seam
+/// [`direct_starts_measured_for_test`].
 fn direct_start_awaiting_captures() -> Result<(), ApiError> {
     #[cfg(test)]
     if DIRECT_STARTS_MEASURED.with(std::cell::Cell::get) {
@@ -247,11 +244,44 @@ thread_local! {
 }
 
 /// Lift [`direct_start_awaiting_captures`] for the current test thread
-/// (a `#[tokio::test]` runs its tasks on it), as the capture follow-up
-/// will for everyone.
+/// (a `#[tokio::test]` runs its tasks on it), as the release after the
+/// native clients' will for everyone.
 #[cfg(test)]
 pub(crate) fn direct_starts_measured_for_test() {
     DIRECT_STARTS_MEASURED.with(|measured| measured.set(true));
+}
+
+/// Whether every cluster member serves a Plex direct play
+/// ([`plurx_core::cluster::membership::PLEX_DIRECT_CAPABILITY`]). A test
+/// thread can stand in a member that lacks it
+/// ([`direct_members_unready_for_test`]), as the validation harness does
+/// with a process emulating the older binary.
+async fn direct_members_ready(state: &AppState) -> bool {
+    #[cfg(test)]
+    if DIRECT_MEMBERS_UNREADY.with(std::cell::Cell::get) {
+        return false;
+    }
+    state.cluster.permits_plex_direct().await.unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_MEMBERS_UNREADY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Stand in a cluster member without `plex_direct_v1` for the current
+/// test thread.
+#[cfg(test)]
+pub(crate) fn direct_members_unready_for_test() {
+    DIRECT_MEMBERS_UNREADY.with(|unready| unready.set(true));
+}
+
+/// What a direct play's byte-path refusal is remembered by: the viewer's
+/// player and the part. Its next direct Start for that part answers
+/// `direct_unavailable` at once, so the client's Start recovery decides
+/// again for a transcode instead of asking Plex for the same refusal.
+fn direct_refusal_key(player_key: &str, part_key: &str) -> String {
+    format!("{player_key}\0{part_key}")
 }
 
 /// Plex's container name and the part file extensions it is written with:
@@ -265,84 +295,53 @@ fn container_extension_agrees(container: &str, extension: &str) -> bool {
     }
 }
 
-/// The direct-play proposal (playback §5.3): the file's own container,
-/// video codec and default audio codec, offered only when the client's
-/// capabilities cover all three, its height and SDR picture. A direct play
-/// plays the default audio and no subtitle (the whole-track subtitle route
-/// waits on T0-S1): anything else is refused here, before Plex is asked.
+/// The direct-play proposal (playback §5.3, T6 slice C): the file's own
+/// container, video codec and default audio codec, offered only when Cinema's
+/// engine finds the client's capabilities cover the part
+/// ([`super::coverage::covers`]), with the client's own bounds and no bitrate
+/// cap below the file (F35). A direct play plays the default audio and no
+/// subtitle (subtitles are burned, A-C6661321), at the source's own quality:
+/// a capped quality, a subtitle, another audio track or anything coverage
+/// cannot judge answers `sharing_plex_direct_unavailable` before Plex is
+/// asked, and the client decides again for a transcode.
 fn propose_direct(request: &CreateSession, part: &PlayablePart) -> Result<Proposal, ApiError> {
-    if request.subtitle_burn.is_some_and(|s| s >= 0)
+    if request.height.is_some()
+        || request.subtitle_burn.is_some_and(|s| s >= 0)
         || request.subtitle.is_some_and(|s| s >= 0)
         || request.native_subtitles == Some(true)
     {
-        return Err(unsupported());
+        return Err(direct_unavailable());
     }
-    let (default_index, audio_codec) = part.default_audio.clone().ok_or_else(unsupported)?;
+    let (default_index, audio_codec) = part.default_audio.clone().ok_or_else(direct_unavailable)?;
     if request.audio.is_some_and(|a| a >= 0 && a != default_index) {
-        return Err(unsupported());
+        return Err(direct_unavailable());
     }
-    let container = part.container.clone().ok_or_else(unsupported)?;
+    let container = part.container.clone().ok_or_else(direct_unavailable)?;
     let video_codec = part
         .video_codec
         .as_deref()
         .map(str::to_ascii_lowercase)
-        .ok_or_else(unsupported)?;
+        .ok_or_else(direct_unavailable)?;
     let extension = part
         .part_key
         .rsplit_once("/file.")
         .map(|(_, ext)| ext)
-        .ok_or_else(unsupported)?;
+        .ok_or_else(direct_unavailable)?;
     if !container_extension_agrees(&container, extension) {
-        return Err(unsupported());
+        return Err(direct_unavailable());
     }
     let mime = crate::http::stream::file_content_type(std::path::Path::new(&part.part_key));
     if !crate::http::sharing_direct_wire::DIRECT_MIMES.contains(&mime) {
-        return Err(unsupported());
+        return Err(direct_unavailable());
     }
-    let caps = request
-        .caps
-        .as_ref()
-        .filter(|caps| !caps.is_empty())
-        .ok_or_else(unsupported)?;
-    let profile = plurx_core::playback::DeviceProfile::from_caps_v2(caps);
-    let named = |list: &[String], name: &str| list.iter().any(|x| x.eq_ignore_ascii_case(name));
-    // Plex writes DTS as `dca`; the capabilities name it `dts`.
-    let caps_audio = if audio_codec == "dca" {
-        "dts"
-    } else {
-        audio_codec.as_str()
-    };
-    // The narrowest ceiling the client gave for this codec, unless it
-    // named one for the source's own profile: Cinema's own rule.
-    let ceiling = profile.codec_height_ceiling(&video_codec, part.video_profile.as_deref());
-    let covered = named(&profile.containers, &container)
-        && named(&profile.video_codecs, &video_codec)
-        && named(&profile.audio_codecs, caps_audio)
-        && part.sdr
-        && part
-            .source_height
-            .zip(ceiling)
-            .is_some_and(|(height, ceiling)| height <= ceiling);
-    if !covered {
-        return Err(unsupported());
-    }
+    let caps = request.caps.as_ref().ok_or_else(direct_unavailable)?;
+    let bounds = super::coverage::covers(caps, part).ok_or_else(direct_unavailable)?;
     let length = part
         .size
         .and_then(|size| u64::try_from(size).ok())
         .filter(|size| *size > 0)
-        .ok_or_else(unsupported)?;
-    let duration_ms = part.duration_ms.ok_or_else(unsupported)?;
-    // A direct ask must not read as a request for a small transcode: it
-    // names the source's own frame and the highest bitrate bound a Start
-    // may send. Which bounds Plex honours for a direct play is T0-D1's.
-    let dimension = |value: Option<i64>| {
-        value
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|v| (1..=16_384).contains(v))
-            .ok_or_else(unsupported)
-    };
-    let max_width = dimension(part.source_width)?;
-    let max_height = dimension(part.source_height)?;
+        .ok_or_else(direct_unavailable)?;
+    let duration_ms = part.duration_ms.ok_or_else(direct_unavailable)?;
     let rung = crate::transcode::ladder(None)
         .pop()
         .ok_or_else(unsupported)?;
@@ -357,8 +356,11 @@ fn propose_direct(request: &CreateSession, part: &PlayablePart) -> Result<Propos
                 audio_codecs: vec![audio_codec],
             }),
             direct_stream: false,
-            max_width,
-            max_height,
+            // The client's own display and decoder bounds, never inflated,
+            // and no bitrate cap below the file: Plex compares the file with
+            // both (F35: 3000 for a width, 3001 for bandwidth).
+            max_width: bounds.max_width,
+            max_height: bounds.max_height,
             max_video_bitrate_kbps: plurx_plex::playback::MAX_VIDEO_BITRATE_KBPS,
             audio_stream_id: None,
             subtitles: SubtitleChoice::None,
@@ -599,6 +601,12 @@ pub(super) async fn launch(
         kind,
     } = launch;
     let typed: CreateSession = serde_json::from_value(request.clone()).map_err(|_| invalid())?;
+    // The one gate (owner decision 2), ahead of every other direct answer:
+    // until the native release, a direct ask answers only this.
+    if typed.presentation.as_deref() == Some(crate::http::sharing_direct_wire::DIRECT_PRESENTATION)
+    {
+        direct_start_awaiting_captures()?;
+    }
     let part = reader
         .playable_part(
             state,
@@ -612,7 +620,24 @@ pub(super) async fn launch(
     // A direct play's answer names the viewer's own file alias.
     let file_base = match &proposal.direct {
         Some(_) => {
-            direct_start_awaiting_captures()?;
+            // A mixed-version cluster plays nothing directly until every
+            // member can serve, forward and end a direct play.
+            if !direct_members_ready(state).await {
+                return Err(direct_unavailable());
+            }
+            // Plex already refused this player this part's bytes (a part
+            // 503 or a 403 other than the remote pass): its Start recovery
+            // lands here and is answered for a transcode (§5.3 rule 3).
+            if state
+                .sharing
+                .plex_sessions
+                .direct_refused(&direct_refusal_key(
+                    &plex_player_key(user_id, &player_playback),
+                    &part.part_key,
+                ))
+            {
+                return Err(direct_unavailable());
+            }
             crate::http::shared_artwork::receiver_key(state)
                 .await
                 .ok()
@@ -652,6 +677,7 @@ pub(super) async fn launch(
     let principal = PlaybackPrincipal::LocalUser { user_id };
     let playback_id = plex_playback_id(user_id, &player_playback, &request_id);
     let player_key = plex_player_key(user_id, &player_playback);
+    let player_key_for_session = player_key.clone();
     let fingerprint = intent.recipe.request_fingerprint().map_err(|_| invalid())?;
     let incarnation = plex_session.to_string();
     let now = clock_ms();
@@ -871,6 +897,7 @@ pub(super) async fn launch(
         rating_key: part.rating_key.clone(),
         file_base,
         direct: proposal.direct.clone(),
+        player_key: player_key_for_session,
         live: Mutex::new(Live {
             lease_expires_at_ms: route.lease_expires_at_ms,
             refused: false,
@@ -887,6 +914,7 @@ pub(super) async fn launch(
             handed_over: false,
             bytes_moved_at: None,
             recorded_end: None,
+            timeline_sent: false,
         }),
         handoff: Mutex::new(match &kind {
             Kind::Fresh => successor::Handoff::default(),
@@ -1020,6 +1048,9 @@ struct Live {
     /// Why a direct play ended, when its later requests answer a reason
     /// rather than a bare 404 (amendment 10).
     recorded_end: Option<super::direct::DirectEnd>,
+    /// Plex took a timeline of this session (T6 slice C): the owned-server
+    /// check counts its attempts only from then.
+    timeline_sent: bool,
 }
 
 /// A session started as a prepared successor. Until the client commits it
@@ -1059,6 +1090,9 @@ pub(crate) struct PlexSession {
     file_base: String,
     /// The part a direct play serves, as proposed; `None` on a transcode.
     direct: Option<DirectPart>,
+    /// The viewer's player (the row's player key): a byte-path refusal is
+    /// remembered by it and the part.
+    player_key: String,
     live: Mutex<Live>,
     /// The make-before-break bookkeeping of the session the viewer watches.
     handoff: Mutex<successor::Handoff>,
@@ -1128,11 +1162,18 @@ impl PlexSession {
                     DecisionOutcome::RemoteNotAllowed => super::metrics::Decision::RemoteNotAllowed,
                     _ => super::metrics::Decision::Refused,
                 });
+                let direct_ask = proposal.direct.is_some();
                 let error = match &refused {
                     DecisionOutcome::RemoteNotAllowed => {
                         tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
                             reason = "plex_remote_not_allowed", "Plex refused remote playback");
                         remote_not_allowed()
+                    }
+                    DecisionOutcome::DirectUnavailable { code } => {
+                        tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
+                            plex_code = code, reason = "plex_direct_unavailable",
+                            "Plex will not play a direct ask directly");
+                        direct_unavailable()
                     }
                     DecisionOutcome::Refused { code, text } => {
                         tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
@@ -1141,7 +1182,7 @@ impl PlexSession {
                     }
                     DecisionOutcome::Accepted(_) => unavailable(),
                 };
-                self.refused_start(state, members).await;
+                self.refused_start(state, members, direct_ask).await;
                 return Err(error);
             }
             Err(error) => {
@@ -1188,7 +1229,72 @@ impl PlexSession {
         }
         // Set once, here, before the session is registered.
         let _ = self.served.set(served);
+        // A direct play's first timeline, at 0 and before the answer: Plex
+        // lists a direct session only once a timeline arrived (F37), so the
+        // owned-server check can find it before any meaningful byte moves.
+        // A timeline at 0 records nothing (F34, F39).
+        // Plex refusing the account here (T4b) is the Start's own answer:
+        // the viewer-token refusal, never a 200 for a session that ends. Any
+        // other failure is retried by the owned-server check's ticks.
+        if self.is_direct() {
+            if let Err(error) = self.start_timeline().await {
+                if matches!(error, PmsError::Unauthorized | PmsError::Forbidden) {
+                    let answer = self.start_failure(state, "timeline", &error);
+                    self.abandon(state);
+                    return Err(answer);
+                }
+            }
+        }
         Ok(answer)
+    }
+
+    /// A direct play's first timeline (`playing` at 0, harmless per F34
+    /// and F39), sent until Plex takes one: Plex lists the session only
+    /// from then (F37).
+    async fn start_timeline(&self) -> Result<(), PmsError> {
+        let Some(served) = self.served() else {
+            return Ok(());
+        };
+        let sent = self
+            .client
+            .timeline(
+                &self.token,
+                &self.wire,
+                &self.rating_key,
+                TimelineState::Playing,
+                0,
+                served.duration_ms,
+            )
+            .await;
+        match &sent {
+            Ok(()) => self.timeline_sent(),
+            Err(error) => {
+                tracing::debug!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
+                    "Plex direct start timeline failed");
+            }
+        }
+        sent
+    }
+
+    /// Remember that Plex refused this player this part's bytes (§5.3
+    /// rule 3): its next direct Start answers `direct_unavailable`.
+    pub(crate) fn refuse_direct_part(&self, state: &AppState) {
+        if let Some(part) = &self.direct {
+            state
+                .sharing
+                .plex_sessions
+                .refuse_direct(direct_refusal_key(&self.player_key, &part.part_key));
+        }
+    }
+
+    /// Plex took a timeline of this session: it lists the session from now
+    /// on (F37), and the owned-server check counts its attempts from here.
+    fn timeline_sent(&self) {
+        self.live.lock().expect("plex session").timeline_sent = true;
+    }
+
+    fn has_sent_timeline(&self) -> bool {
+        self.live.lock().expect("plex session").timeline_sent
     }
 
     /// A transcode Plex accepted: the transcode starts, its index is read
@@ -1418,16 +1524,20 @@ impl PlexSession {
     }
 
     /// A refused decision: Plex holds no transcode. The route ends, Plex is
-    /// told anyway, and the row is settled `absent`.
+    /// told anyway (a direct ask has nothing to stop, F32), and the row is
+    /// settled `absent`.
     async fn refused_start(
         &self,
         state: &AppState,
         members: Option<&plurx_core::plex_source::PlexSourceMembers>,
+        direct_ask: bool,
     ) {
         let reason = self.start_failure_reason();
         self.request_end(reason);
         self.retire(state, reason).await;
-        let _ = self.client.stop(&self.token, &self.wire).await;
+        if !direct_ask {
+            let _ = self.client.stop(&self.token, &self.wire).await;
+        }
         settle(state, self.incarnation, Settlement::Absent, members).await;
         // Gone from the registry before it reads as settled.
         state.sharing.plex_sessions.remove(self.session_id);
@@ -1491,16 +1601,17 @@ impl PlexSession {
             .active(Instant::now());
     }
 
-    /// Plex refused a direct play's part bytes to this viewer (403, F7):
-    /// the session ends, and its later requests answer that reason.
-    pub(crate) fn end_remote_not_allowed(&self) {
+    /// Plex refused a direct play's part bytes (its remote-pass 403, F31;
+    /// any other 403 or a 503, F36): the session ends, and its later
+    /// requests answer that reason. The first reason is kept.
+    pub(crate) fn end_direct(&self, reason: super::direct::DirectEnd) {
         tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
-            reason = "plex_remote_not_allowed", "Plex refused the part's bytes; ending the session");
+            reason = reason.as_str(), "Plex refused the part's bytes; ending the session");
         self.live
             .lock()
             .expect("plex session")
             .recorded_end
-            .get_or_insert(super::direct::DirectEnd::RemoteNotAllowed);
+            .get_or_insert(reason);
         self.request_end("revoked");
     }
 
@@ -1656,11 +1767,12 @@ impl PlexSession {
 
     /// A direct play's timeline (playback §5.3, amendment 4): nothing until
     /// the viewer's own position arrived in a beat (T4a), so Plex is never
-    /// told a made-up position, `paused` at 0 included. Then `playing` while
-    /// bytes moved in the last [`REPORT_STALE`], otherwise `paused`, at the
-    /// beat's position held below [`DIRECT_POSITION_CEILING_PERCENT`] of
-    /// the duration so no report can reach Plex's watched threshold until
-    /// T0-D1 measures how Plex records a direct play's `viewOffset`.
+    /// told a made-up position (the Start's own timeline at 0 aside, which
+    /// records nothing, F39). Then `playing` while bytes moved in the last
+    /// [`REPORT_STALE`], otherwise `paused`, at the beat's position. Plex
+    /// records it as it records a transcode's (F38: a resume point from
+    /// mid-title, one view past its threshold, once per Plex session), and
+    /// End reads Plex's own count before it marks (T4d).
     fn direct_position(&self, now: Instant, duration: i64) -> Option<(TimelineState, i64)> {
         let live = self.live.lock().expect("plex session");
         let reported = live.reported.filter(|r| !r.seeded)?;
@@ -1672,10 +1784,7 @@ impl PlexSession {
         } else {
             TimelineState::Paused
         };
-        Some((
-            state,
-            direct_position_ceiling(reported.position_ms, duration),
-        ))
+        Some((state, reported.position_ms.clamp(0, duration.max(0))))
     }
 
     /// Bytes a direct play moved to the viewer: activity, the status's
@@ -1916,11 +2025,15 @@ impl PlexSession {
                 "Plex timeline report failed");
             return Err(error);
         }
+        self.timeline_sent();
         Ok(())
     }
 
     /// D2 on an owned server: a forwarded viewer that Plex classified `lan`
-    /// would be playing as local. `None` while Plex has not listed it yet.
+    /// would be playing as local. `None` while Plex has not listed it yet (or
+    /// its list could not be read). A direct play is found by `Session.id`;
+    /// Plex says `wan` for it even for a LAN player (F29), so only a `lan`
+    /// answer acts: the check is negative only.
     async fn classified_local(&self) -> Option<bool> {
         let location = self
             .client
@@ -1954,19 +2067,45 @@ impl PlexSession {
             })
         });
         let lease = self.lease_expires_at_ms();
+        // A direct play has no transcode (F32): its End is the stopped
+        // timeline alone, at 0 when the viewer never reported a position.
+        let direct_position = self.served().map(|served| LastPosition {
+            rating_key: self.rating_key.clone(),
+            time_ms: position.as_ref().map_or(0, |p| p.time_ms),
+            duration_ms: served.duration_ms,
+        });
         let mut attempt = 0;
         let settlement = loop {
-            match end_once(
-                &self.client,
-                &self.token,
-                &self.wire,
-                position.as_ref(),
-                attempt,
-                clock_ms(),
-                lease,
-            )
-            .await
-            {
+            let ended = match (&self.direct, &direct_position) {
+                (Some(_), Some(direct_position)) => {
+                    super::end::end_direct_once(
+                        &self.client,
+                        &self.token,
+                        &self.wire,
+                        direct_position,
+                        attempt,
+                        clock_ms(),
+                        lease,
+                    )
+                    .await
+                }
+                // A direct Start that was never published asked Plex for
+                // nothing but its decision.
+                (Some(_), None) => EndAttempt::Settled(Settlement::Absent),
+                (None, _) => {
+                    end_once(
+                        &self.client,
+                        &self.token,
+                        &self.wire,
+                        position.as_ref(),
+                        attempt,
+                        clock_ms(),
+                        lease,
+                    )
+                    .await
+                }
+            };
+            match ended {
                 EndAttempt::Settled(settlement) => break settlement,
                 EndAttempt::Retry(after) => {
                     attempt = attempt.saturating_add(1);
@@ -1981,12 +2120,11 @@ impl PlexSession {
         // End the viewer drove (their release, or a playback that replaced
         // this one) whose stop Plex settled; never an idle expiry, a
         // revocation (an unlink, a deleted user, a refused token) or a
-        // withdrawn successor.
-        // A direct play never scrobbles until T0-D1 measures how Plex
-        // records one (A-A6BC6BCF).
+        // withdrawn successor. A direct play marks through the same path
+        // (T6 slice C): End reads Plex's own count first, so a view Plex
+        // counted itself (F38) is never counted again.
         if matches!(settlement, Settlement::Stopped | Settlement::Absent)
             && matches!(reason, "deleted" | "superseded")
-            && !self.is_direct()
         {
             self.scrobble_if_watched(state).await;
         }
@@ -2192,46 +2330,86 @@ pub(crate) async fn settle(
     }
 }
 
-/// The session's actor: renew and report until it ends, then End.
+/// The session's actor: renew and report until it ends, then End. A direct
+/// play's first owned-server check runs at once: its Start already sent
+/// the timeline that lists it (F37).
 async fn run(state: AppState, session: Arc<PlexSession>) {
     let check_d2 = session.owned_server && session.viewer.forwarded().is_some();
     let mut d2_attempts = 0;
-    loop {
-        tokio::select! {
-            () = session.ending.cancelled() => break,
-            () = tokio::time::sleep(RENEW_EVERY) => {}
-        }
-        if session.tick(&state, Instant::now()).await.is_err() {
-            break;
-        }
-        session.report(&state).await;
-        if check_d2 && d2_attempts < D2_ATTEMPTS {
-            d2_attempts += 1;
-            match session.classified_local().await {
-                Some(true) => {
-                    tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
-                        reason = "plex_forwarded_viewer_classified_lan",
-                        "Plex classified a forwarded viewer as local; stopping the session");
-                    session.request_end("revoked");
-                    break;
-                }
-                Some(false) => d2_attempts = D2_ATTEMPTS,
-                // Plex lists a transcode by its transcode key; how it lists
-                // a direct play is capture T0-D1. Until then an owned
-                // server's direct session it never lists is ended: fail
-                // closed (amendment 8).
-                None if session.is_direct() && d2_attempts == D2_ATTEMPTS => {
-                    tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
-                        reason = "plex_direct_session_unlisted",
-                        "Plex never listed a forwarded viewer's direct play; stopping the session");
-                    session.request_end("revoked");
-                    break;
-                }
-                None => {}
+    let ended_at_start =
+        check_d2 && session.is_direct() && session.d2_check(&state, &mut d2_attempts).await;
+    if !ended_at_start {
+        loop {
+            tokio::select! {
+                () = session.ending.cancelled() => break,
+                () = tokio::time::sleep(RENEW_EVERY) => {}
+            }
+            if session.tick(&state, Instant::now()).await.is_err() {
+                break;
+            }
+            session.report(&state).await;
+            if check_d2 && session.d2_check(&state, &mut d2_attempts).await {
+                break;
             }
         }
     }
     session.finish(&state).await;
+}
+
+impl PlexSession {
+    /// One owned-server classification check (D2). A transcode's attempts
+    /// count only once Plex took a timeline of it (before that it lists
+    /// nothing, F37). A direct play's count from its Start: each check
+    /// first sends its `playing` timeline at 0 again until Plex takes one,
+    /// so a Start timeline that failed never leaves bytes flowing
+    /// unchecked. `true` when the session must end: Plex classified the
+    /// forwarded viewer `lan`, refused the account, or (direct) never took
+    /// a timeline or never listed it after [`D2_ATTEMPTS`] checks, listing
+    /// read errors included (fail closed, amendment 8). A `wan` answer
+    /// ends the checks.
+    pub(crate) async fn d2_check(&self, state: &AppState, attempts: &mut u32) -> bool {
+        if *attempts >= D2_ATTEMPTS {
+            return false;
+        }
+        if self.is_direct() {
+            if !self.has_sent_timeline() {
+                if let Err(error) = self.start_timeline().await {
+                    if self.access_refused(state, &error) {
+                        return true;
+                    }
+                }
+            }
+        } else if !self.has_sent_timeline() {
+            return false;
+        }
+        *attempts += 1;
+        let listed = if self.has_sent_timeline() {
+            self.classified_local().await
+        } else {
+            None
+        };
+        match listed {
+            Some(true) => {
+                tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                    reason = "plex_forwarded_viewer_classified_lan",
+                    "Plex classified a forwarded viewer as local; stopping the session");
+                self.request_end("revoked");
+                true
+            }
+            Some(false) => {
+                *attempts = D2_ATTEMPTS;
+                false
+            }
+            None if self.is_direct() && *attempts == D2_ATTEMPTS => {
+                tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                    reason = "plex_direct_session_unlisted",
+                    "Plex never listed a forwarded viewer's direct play; stopping the session");
+                self.request_end("revoked");
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// The Plex sessions this node owns, keyed by their bearer session id.
@@ -2246,10 +2424,18 @@ pub(crate) struct PlexSessions {
     /// their later byte requests answer that reason (amendment 10).
     /// Bounded, oldest first out.
     ended_reasons: Mutex<std::collections::VecDeque<(Uuid, super::direct::DirectEnd)>>,
+    /// Players and parts whose bytes Plex refused for direct play, until
+    /// when (§5.3 rule 3). Bounded, oldest first out.
+    direct_refusals: Mutex<std::collections::VecDeque<(String, Instant)>>,
 }
 
 /// How many ended sessions' acknowledgement answers are kept.
 const SETTLED_REPLIES: usize = 64;
+/// How many byte-path direct refusals are remembered, and for how long:
+/// a lease plus Plex's idle reap (F33), past any Start recovery.
+const DIRECT_REFUSALS: usize = 256;
+const DIRECT_REFUSAL_TTL: Duration =
+    Duration::from_millis((LEASE_MS + super::end::DIRECT_REAP_MS) as u64);
 /// Recorded ends of direct plays this node owned, kept so an ended
 /// route answers its reason (amendment 10); the oldest is forgotten first.
 const ENDED_REASONS: usize = 256;
@@ -2295,6 +2481,27 @@ impl PlexSessions {
             settled.pop_front();
         }
         settled.push_back((session_id, replies));
+    }
+
+    /// Remember a byte-path direct refusal under `key` (§5.3 rule 3).
+    fn refuse_direct(&self, key: String) {
+        let now = Instant::now();
+        let mut refused = self.direct_refusals.lock().expect("plex direct refusals");
+        refused.retain(|(known, until)| *until > now && *known != key);
+        if refused.len() >= DIRECT_REFUSALS {
+            refused.pop_front();
+        }
+        refused.push_back((key, now + DIRECT_REFUSAL_TTL));
+    }
+
+    /// Whether Plex refused `key`'s bytes for direct play recently.
+    fn direct_refused(&self, key: &str) -> bool {
+        let now = Instant::now();
+        self.direct_refusals
+            .lock()
+            .expect("plex direct refusals")
+            .iter()
+            .any(|(known, until)| known == key && *until > now)
     }
 
     /// The reason a direct play that ended here recorded, live or gone.
@@ -2463,6 +2670,8 @@ mod tests {
             video_profile: Some("main 10".into()),
             sdr: true,
             default_audio: Some((1, "eac3".into())),
+            default_audio_channels: Some(6),
+            bitrate_kbps: Some(40_000),
             view_count: 0,
         }
     }
@@ -2502,8 +2711,9 @@ mod tests {
         assert_eq!(profile.container, "mkv");
         assert_eq!(profile.video_codecs, ["hevc"]);
         assert_eq!(profile.audio_codecs, ["eac3"]);
-        // A direct ask names the source's own frame and the highest
-        // bitrate bound, never a small transcode's.
+        // A direct ask names the client's own bounds (here its 2160 for
+        // HEVC Main 10, and the file's width, which it bounds nowhere) and
+        // the highest bitrate bound, never a small transcode's.
         assert_eq!((p.params.max_width, p.params.max_height), (3840, 2160));
         assert_eq!(
             p.params.max_video_bitrate_kbps,
@@ -2520,7 +2730,9 @@ mod tests {
         let refused = |request: &CreateSession, part: &PlayablePart| {
             propose(request, part).err().and_then(|e| e.code())
         };
-        let unsupported = Some("sharing_start_unsupported");
+        // Every refusal of a direct ask is one the client recovers from by
+        // deciding again for a transcode.
+        let unsupported = Some("sharing_plex_direct_unavailable");
         // Not covered: each axis on its own.
         let mut caps = covering();
         caps.containers = vec!["mp4".into()];
@@ -2554,7 +2766,7 @@ mod tests {
         assert_eq!(refused(&request, &unprofiled), unsupported);
         request.caps = None;
         assert_eq!(refused(&request, &part()), unsupported);
-        // HDR is never direct-played until a capture says how.
+        // HDR is never direct-played: how it presents is not measured.
         let mut hdr = part();
         hdr.sdr = false;
         assert_eq!(refused(&direct_request(), &hdr), unsupported);
@@ -2579,7 +2791,18 @@ mod tests {
         let mut sizeless = part();
         sizeless.size = None;
         assert_eq!(refused(&direct_request(), &sizeless), unsupported);
-        // Anything but the default audio, and any subtitle at all.
+        // A bitrate ceiling below the file (F35's 3001) is not covered.
+        let mut caps = covering();
+        caps.video[0].max_bitrate_bps = Some(20_000_000);
+        let mut request = direct_request();
+        request.caps = Some(caps);
+        assert_eq!(refused(&request, &part()), unsupported);
+        // A viewer-capped quality never asks direct.
+        let mut request = direct_request();
+        request.height = Some(1080);
+        assert_eq!(refused(&request, &part()), unsupported);
+        // Anything but the default audio, and any subtitle at all
+        // (subtitles are burned, A-C6661321).
         let mut request = direct_request();
         request.audio = Some(3);
         assert_eq!(refused(&request, &part()), unsupported);
@@ -2616,17 +2839,8 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_position_stays_below_the_watched_threshold() {
-        assert_eq!(direct_position_ceiling(41_000, 100_000), 41_000);
-        assert_eq!(direct_position_ceiling(95_000, 100_000), 89_000);
-        assert_eq!(direct_position_ceiling(-5, 100_000), 0);
-        assert_eq!(direct_position_ceiling(10, -1), 0);
-        assert!(direct_position_ceiling(i64::MAX, i64::MAX) < i64::MAX / 10 * 9);
-    }
-
-    #[test]
-    fn every_direct_start_is_refused_until_captures_are_measured() {
-        // A-A6BC6BCF: the one gate, refused outside the test seam.
+    fn every_direct_start_is_refused_until_the_native_release() {
+        // Owner decision 2: the one gate, refused outside the test seam.
         assert_eq!(
             direct_start_awaiting_captures()
                 .err()

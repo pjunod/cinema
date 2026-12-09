@@ -1,0 +1,135 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 8,
+                    "bitrate": 1297,
+                    "codec": "h264",
+                    "decision": "transcode",
+                    "displayTitle": "1080p",
+                    "extendedDisplayTitle": "1080p (H.264)",
+                    "frameRate": 24.0,
+                    "height": 404,
+                    "id": "3",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "requiredBandwidths": "5025,5025,5025,5025,5025,5025,5025,5025",
+                    "streamType": 1,
+                    "width": 720
+                  },
+                  {
+                    "audioChannelLayout": "stereo",
+                    "bitrate": 160,
+                    "bitrateMode": "cbr",
+                    "channels": 2,
+                    "codec": "aac",
+                    "decision": "copy",
+                    "displayTitle": "English (AAC Stereo)",
+                    "extendedDisplayTitle": "English (AAC Stereo)",
+                    "id": "4",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "profile": "lc",
+                    "requiredBandwidths": "159,159,159,159,159,159,159,159",
+                    "samplingRate": 48000,
+                    "selected": true,
+                    "streamType": 2
+                  },
+                  {
+                    "codec": "ass",
+                    "container": "ass",
+                    "decision": "transcode",
+                    "displayTitle": "English",
+                    "extendedDisplayTitle": "English (SRT)",
+                    "format": "ass",
+                    "id": "5",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-subs",
+                    "requiredBandwidths": "1,1,1,1,1,1,1,1",
+                    "selected": true,
+                    "streamType": 3
+                  }
+                ],
+                "audioProfile": "lc",
+                "bitrate": 1457,
+                "container": "mpegts",
+                "decision": "transcode",
+                "deepAnalysisVersion": "6",
+                "duration": 360021,
+                "height": 404,
+                "id": "2",
+                "protocol": "hls",
+                "requiredBandwidths": "5183,5183,5183,5183,5183,5183,5183,5183",
+                "selected": true,
+                "videoProfile": "high",
+                "width": 720
+              }
+            ],
+            "audioChannels": 2,
+            "audioCodec": "aac",
+            "audioProfile": "lc",
+            "bitrate": 1457,
+            "container": "mpegts",
+            "duration": 360021,
+            "height": 404,
+            "id": "2",
+            "protocol": "hls",
+            "selected": true,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "SD",
+            "width": 720
+          }
+        ],
+        "UltraBlurColors": [
+          {
+            "bottomLeft": "b20101",
+            "bottomRight": "0406f7",
+            "topLeft": "4a0707",
+            "topRight": "23229b"
+          }
+        ],
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "key": "/library/metadata/2",
+        "librarySectionID": "1",
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "2",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Fixture Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      }
+    ],
+    "allowSync": "1",
+    "directPlayDecisionCode": 3001,
+    "directPlayDecisionText": "Not enough bandwidth for direct play of this item. Required bandwidth is 5443kbps and only 2000kbps is available.",
+    "generalDecisionCode": 1001,
+    "generalDecisionText": "Direct play not available; Conversion OK.",
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": "1",
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "resourceSession": "00000000-0000-4000-8000-000000000003",
+    "size": 1,
+    "transcodeDecisionCode": 1001,
+    "transcodeDecisionText": "Direct play not available; Conversion OK."
+  }
+}
