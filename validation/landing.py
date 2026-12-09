@@ -18,7 +18,10 @@ Two entry points share one definition of a landing message:
   It never asks the head to contain current `main`: the gate qualifies the head,
   a clean merge of it lands, and a moved `main` is only reported, never a reason
   to re-merge or rerun (AGENTS.md "Landing on main"). Only the exact-tree
-  `--source-gate-run` binds the current `main`.
+  proofs bind the current `main`: `--source-gate-run` for an ordinary pull
+  request, and `--qualification-run`, which an `effort/` or
+  `integration/*-into-main` promotion must name (its `ci.yml`
+  `effort-qualification-<pr>` receipt, `validation.effort_qualification_landing`).
 * `python3 -m validation.landing check` runs on every push to `main`
   (`.forgejo/workflows/landing-check.yml`) and fails, naming the pull request,
   when a landing lacks the lines its description carries. It is the same
@@ -192,6 +195,15 @@ class Forge:
             return source_gate_landing.verify(api, number, head, main, root, run_id)
         except receipts.ReceiptError as error:
             raise LandRefused('Manual ci source gate refused: ' + str(error)) from error
+
+    def effort_qualification(self, number, head, main, root, run_id):
+        from validation import effort_qualification_landing
+        from validation import python_unit_receipts as receipts
+        api = receipts.API(self.url + '/api/v1', self.repo, self._token)
+        try:
+            return effort_qualification_landing.verify(api, number, head, main, root, run_id)
+        except receipts.ReceiptError as error:
+            raise LandRefused('Effort qualification receipt refused: ' + str(error)) from error
 
     def merge(self, number: int, head: str, title: str, message: str) -> None:
         self._call("POST", f"/pulls/{number}/merge", {
@@ -519,6 +531,56 @@ def require_green(forge, number: int, head: str, untested: str | None,
     )
 
 
+def promotion_branch(pull: dict) -> str | None:
+    """The pull request's head branch when it is an effort promotion, else None."""
+
+    from validation.qualification import promotion_ref
+
+    branch = str((pull.get("head") or {}).get("ref") or "")
+    return branch if promotion_ref(branch) else None
+
+
+def require_qualified(forge, pull: dict, number: int, head: str, main: str, root: Path,
+                      qualification_run: int | None, untested: str | None,
+                      say: Callable[[str], None]) -> bool:
+    """Refuse an effort promotion with no exact-tree qualification receipt for `main`.
+
+    True when `untested` (the owner's order) is what let it through. An effort
+    or `integration/*-into-main` head merges only after its `ci.yml`
+    qualification wrote `effort-qualification-<pr>` for this head and this
+    `main` (AGENTS.md, effort rules; DEVELOPMENT_PIPELINE.md §5); the fast
+    lane's gate alone is not enough.
+    """
+
+    branch = promotion_branch(pull)
+    if branch is None:
+        if qualification_run is not None:
+            raise LandRefused(f"--qualification-run is for an effort promotion, and #{number} is from "
+                              f"{(pull.get('head') or {}).get('ref')!r}: only an effort/ or "
+                              f"integration/*-into-main head carries an effort qualification receipt")
+        return False
+    if qualification_run is not None:
+        proof = forge.effort_qualification(number, head, main, root, qualification_run)
+        say(f"Verified ci / effort qualification: run {proof['run']}, '{GATE_JOB}' job {proof['job']}, "
+            f"tree {proof['tree'][:12]} against {TARGET} {main[:9]}, {proof['url']}")
+        return False
+    missing = (f"#{number} is the effort promotion {branch} and names no qualification receipt: it lands "
+               f"only with the ci.yml effort-qualification-{number} receipt bound to head {head[:9]} and "
+               f"{TARGET} {main[:9]}")
+    if untested:
+        say(f"WARNING: LANDING AN UNQUALIFIED EFFORT PROMOTION. {missing}.")
+        say(f"WARNING: accepted with --accept-untested: {untested}")
+        say(f"WARNING: the reason goes into the landing commit as `{UNTESTED_TRAILER}:`, and "
+            f"publish-qualified-main and release evidence will refuse this landing.")
+        return True
+    raise LandRefused(
+        f"{missing}. Dispatch ci.yml on {branch} with promotion_pr={number}, promotion_head_sha={head} and "
+        f"promotion_base_sha={main} (docs/DEVELOPMENT_PIPELINE.md §5), then run again with "
+        f"--qualification-run <run>; when the owner has ordered a direct merge, say so with "
+        f"--accept-untested '<reason>'"
+    )
+
+
 # -- landing -------------------------------------------------------------------------
 
 
@@ -544,18 +606,31 @@ def _ready(pull: dict, number: int, head: str) -> None:
 
 def prepare(forge, pull: dict, number: int, head: str, root: Path,
             fetch: Callable[[int], tuple[str, str]], untested: str | None = None,
-            say: Callable[[str], None] = print, *, source_gate_run=None) -> tuple[str, str, tuple[str, ...], str]:
+            say: Callable[[str], None] = print, *, source_gate_run=None,
+            qualification_run=None) -> tuple[str, str, tuple[str, ...], str]:
     """Every refusal that can be made before the merge.
 
     Returns (subject, message, the lines the landing must carry, the main the
     lines were resolved against). An `untested` reason is recorded only when
-    the gate was in fact not green.
+    the gate was in fact not green, or an effort promotion in fact had no
+    qualification receipt.
     """
 
     _ready(pull, number, head)
-    prefetched = fetch(number) if source_gate_run is not None else None
-    if not require_green(forge, number, head, untested, say, source_gate_run=source_gate_run,
-                         root=root, main=prefetched[0] if prefetched else None):
+    if source_gate_run is not None and qualification_run is not None:
+        raise LandRefused("--source-gate-run and --qualification-run are two different exact-tree proofs; "
+                          "name the one that fits the pull request")
+    promotion = promotion_branch(pull) is not None
+    exact = source_gate_run is not None or qualification_run is not None or promotion
+    prefetched = fetch(number) if exact else None
+    if prefetched is not None and prefetched[1] != head:
+        raise LandRefused(f"#{number} fetched as {prefetched[1]}, not the --head {head}; it was pushed to "
+                          f"while landing")
+    gate_untested = require_green(forge, number, head, untested, say, source_gate_run=source_gate_run,
+                                  root=root, main=prefetched[0] if prefetched else None)
+    receipt_untested = require_qualified(forge, pull, number, head, prefetched[0] if prefetched else "",
+                                         root, qualification_run, untested, say)
+    if not (gate_untested or receipt_untested):
         untested = None
     main_sha, fetched_head = prefetched or fetch(number)
     if fetched_head != head:
@@ -662,7 +737,8 @@ def land(forge, number: int, head: str, root: Path = REPO_ROOT, *,
          fetch: Callable[[int], tuple[str, str]] | None = None,
          fetch_commit: Callable[[str], None] | None = None,
          untested: str | None = None,
-         dry_run: bool = False, source_gate_run: int | None = None, retries: int = MERGE_RETRIES, wait: float = MERGE_WAIT,
+         dry_run: bool = False, source_gate_run: int | None = None, qualification_run: int | None = None,
+         retries: int = MERGE_RETRIES, wait: float = MERGE_WAIT,
          sleep: Callable[[float], None] = time.sleep,
          say: Callable[[str], None] = print) -> str | None:
     """Land `number` at `head`; the landing commit's SHA (None for a dry run)."""
@@ -670,7 +746,9 @@ def land(forge, number: int, head: str, root: Path = REPO_ROOT, *,
     fetch = fetch or (lambda pr: forge.fetch(root, pr))
     fetch_commit = fetch_commit or (lambda sha: forge.fetch_commit(root, sha))
     pull = forge.pull(number)
-    subject, message, trailers, main_sha = prepare(forge, pull, number, head, root, fetch, untested, say, source_gate_run=source_gate_run)
+    subject, message, trailers, main_sha = prepare(forge, pull, number, head, root, fetch, untested, say,
+                                                   source_gate_run=source_gate_run,
+                                                   qualification_run=qualification_run)
     moved = main_moved_note(root, number, main_sha, head)
     if moved:
         say(moved)
@@ -735,6 +813,13 @@ def land(forge, number: int, head: str, root: Path = REPO_ROOT, *,
     # that question of the commit that actually landed.
     try:
         fetch_commit(sha)
+        if source_gate_run is not None or qualification_run is not None:
+            # An exact-tree proof binds both parents; main moving in the instant
+            # after `_unchanged` would make this a merge nobody qualified.
+            parents = _git(root, "show", "-s", "--format=%P", sha).split()
+            if parents != [main_sha, head]:
+                wrong.append(f"its parents are {' '.join(parents) or 'unreadable'}, not the qualified "
+                             f"{TARGET} {main_sha} and head {head}")
         read = git_tree_reader(root, sha)
         wrong.extend(
             problem
@@ -901,6 +986,10 @@ def main_land(argv: list[str] | None = None) -> int:
                              "recorded in the landing commit. For a direct merge the owner ordered.")
     parser.add_argument('--source-gate-run', type=int,
                         help='explicit authenticated ci.yml ordinary-PR source gate; never a status alias')
+    parser.add_argument("--qualification-run", type=int, metavar="RUN",
+                        help="the ci.yml effort qualification run whose effort-qualification-<pr> receipt "
+                             "binds this effort/ or integration/*-into-main head and current main; "
+                             "required for such a head")
     parser.add_argument("--dry-run", action="store_true",
                         help="make every check and print the landing message; merge nothing")
     parser.add_argument("--forge-url", default=os.environ.get("FORGEJO_URL"),
@@ -929,6 +1018,11 @@ def main_land(argv: list[str] | None = None) -> int:
     if args.source_gate_run is not None and (args.source_gate_run <= 0 or untested):
         print('land: --source-gate-run requires a positive actual run and forbids --accept-untested', file=sys.stderr)
         return 2
+    if args.qualification_run is not None and (args.qualification_run <= 0 or untested
+                                               or args.source_gate_run is not None):
+        print("land: --qualification-run requires a positive actual run and forbids --accept-untested "
+              "and --source-gate-run", file=sys.stderr)
+        return 2
     origin = _origin(args.root)
     url = args.forge_url or (origin[0] if origin else None)
     repo = args.repo or (origin[1] if origin else None)
@@ -946,7 +1040,8 @@ def main_land(argv: list[str] | None = None) -> int:
         return 2
     try:
         land(Forge(url, repo, token), args.pr, args.head, args.root, untested=untested,
-             dry_run=args.dry_run, source_gate_run=args.source_gate_run, retries=args.retries, wait=args.wait)
+             dry_run=args.dry_run, source_gate_run=args.source_gate_run,
+             qualification_run=args.qualification_run, retries=args.retries, wait=args.wait)
     except LandConflict as conflict:
         print(f"land: CONFLICT, nothing merged: {conflict}", file=sys.stderr)
         return 1

@@ -360,8 +360,11 @@ When the project is complete:
    A moved effort head or `main` base
    leaves the completed run available for diagnosis but prevents a success
    receipt. Merge current `main` into the effort and qualify the new tree.
-   This receipt is an exact-tree proof. Together with `scripts/land
-   --source-gate-run` and `publish-qualified-main`, which bind the same kind
+   This receipt is an exact-tree proof. `scripts/land --qualification-run
+   <run>` verifies it before an effort promotion merges, and refuses an
+   `effort/` or `integration/*-into-main` head without it. Together with
+   `scripts/land --source-gate-run` and `publish-qualified-main`, which bind
+   the same kind
    of receipt, it is one of the only paths where a moved `main` means
    merging and qualifying again. Everywhere else the requested lane's
    `Main promotion gate` qualifies the PR head. That head lands without
@@ -380,13 +383,23 @@ gh pr checks <number> --watch            # wait for Main promotion gate
 gh run download <run-id> \
   -n effort-qualification-<number>       # inspect the exact-tree record
 jq . qualification-receipt.json         # every recorded job must be success
-gh pr merge <number> --merge             # merge only the still-current candidate
+scripts/land <number> --head <sha> --qualification-run <run-id>
+                                         # merge only the still-current candidate
 ```
 
-The receipt is evidence, not access control. GitHub does not currently expose
-branch protection or rulesets for this private repository's account plan. Paul
-therefore owns the final invariant: no effort PR merges while its promotion
-gate is pending, red, or stale. If repository protections become available,
+The receipt is evidence, and `scripts/land`, the only landing path for
+`main`, enforces it: an effort promotion lands only with
+`--qualification-run` naming a run whose receipt binds the head being landed
+and the current `main`, and the landing commit is read back to check that its
+parents are exactly those two (docs/ci/REQUESTED-LANE.md, "Effort
+promotions"). The owner's `--accept-untested '<reason>'` is the one override,
+recorded in the landing commit, and `publish-qualified-main` cannot publish
+such a landing. The forge itself has no branch protection or rulesets on this
+account plan, so a raw merge could still bypass it; that is why every merge
+goes through `scripts/land`. Keep non-CI blockers ahead of the lane: request
+the lane and dispatch the qualification together once only CI is left.
+
+If repository protections become available,
 configure `Main promotion gate` on `main` and `Effort development gate` on the
 `effort/**` branch pattern; the conditional jobs remain implementation details
 behind those two aggregates.
