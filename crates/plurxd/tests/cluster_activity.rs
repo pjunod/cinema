@@ -585,6 +585,16 @@ async fn wait_for_remote_file(
     }
 }
 
+fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+    history["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["file_id"] == file_id
+                && row["component"] == "fragment_index"
+                && row["state"] == "ready"
+        })
+    })
+}
+
 async fn wait_for_fragment_index(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -692,13 +702,30 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 #[test]
+fn fragment_index_readiness_requires_the_exact_published_file() {
+    let mut history = json!({"rows": [
+        {"file_id":"11", "component":"fragment_index", "state":"ready"},
+        {"file_id":"1", "component":"skip_markers", "state":"ready"},
+        {"file_id":"1", "component":"fragment_index", "state":"running"},
+    ]});
+    assert!(!analysis_history_has_ready_index(&history, "1"));
+    history["rows"][2]["state"] = json!("ready");
+    assert!(analysis_history_has_ready_index(&history, "1"));
+}
+
+#[test]
 fn stripping_terminal_color_preserves_diagnostic_fields() {
     let line = "store operation \x1b[3mreads\x1b[0m\x1b[2m=\x1b[0m1";
     assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
 fn write_av_fixture(path: &Path) {
-    write_av_fixture_secs(path, 30);
+    write_av_fixture_sized(
+        path,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
@@ -3029,6 +3056,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         .as_str()
         .expect("analysis request ID");
     let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
+    let item_url = format!("{b_base}/api/v1/items/{indexed_item}");
+    let history_url = format!("{b_base}/api/v1/analysis/jobs");
+    let indexed_file_id = indexed_file.to_string();
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         node_b.assert_running("waiting for the follower's local fragment index");
@@ -3043,8 +3073,39 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["preparation"]["local_available"] == true {
-            break;
+        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+            let item = client
+                .get(&item_url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("read the indexed item on the follower")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            let indexed = item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(indexed_file)
+                        && file["vod_index_status"] == "indexed"
+                })
+            });
+            let history = client
+                .get(&history_url)
+                .bearer_auth(&token)
+                .query(&[("q", indexed_file_id.as_str()), ("state", "published")])
+                .send()
+                .await
+                .expect("read the follower's durable analysis history")
+                .error_for_status()
+                .expect("analysis history status")
+                .json::<Value>()
+                .await
+                .expect("analysis history JSON");
+            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id) {
+                break;
+            }
         }
         assert!(
             Instant::now() < deadline
@@ -3139,7 +3200,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         ),
     )
     .await;
-    assert_eq!(first["vod"], true, "first play is a VOD session: {first}");
+    assert_eq!(
+        first["vod"],
+        true,
+        "first play is a VOD session: {first}\nStore operations: {line:?}\n{}",
+        node_b.diagnostics()
+    );
     measured.push(("first play, VOD index", line));
     let (reopen, line) = create_and_measure(
         &client,
@@ -3280,11 +3346,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     };
     // Reopen's session maintenance asks the committed catalogue for the
     // adaptive attempt tables only until this store has seen them: they are
-    // permanent once installed, so the probe is cached (32 -> 31, and
-    // `maintain_media_sessions` 2 -> 1 below).
-    // The published V2 index adds an attestation read, artifact lookup,
-    // and location publication on indexed Copy starts. A missing Copy
-    // index enrolls preparation and viewer interest before rolling starts.
+    // permanent once installed, so the probe is cached
+    // (`maintain_media_sessions` 2 -> 1 below).
+    // The clustered copy path reads the exact legacy artifact after the v3
+    // lookup misses, then records its verified location on the serving voter.
+    // An index miss instead submits an exact analysis request and joins its
+    // viewer interest before continuing with rolling copy.
     let expected = [
         ("first play, VOD index", (23, 1, 7)),
         ("reopen, new position", (33, 1, 9)),
