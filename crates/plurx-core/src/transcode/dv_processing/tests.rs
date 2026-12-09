@@ -2246,20 +2246,22 @@ fn completed_profile81_signalling_uses_authored_level_instead_of_source_geometry
 #[test]
 fn a_settled_mel_title_runs_as_base_plus_rpu() {
     use crate::scan::dv_title::TitleElKind;
+    let mode = DvProcessingMode::for_source;
     let p7 = p7_fel_catalog();
-    assert_eq!(
-        DvProcessingMode::for_source(&p7, Some(TitleElKind::Mel)),
-        DvProcessingMode::BaseRpu
-    );
-    assert_eq!(
-        DvProcessingMode::for_source(&p7, Some(TitleElKind::Fel)),
-        DvProcessingMode::Fel
-    );
-    assert_eq!(DvProcessingMode::for_source(&p7, None), DvProcessingMode::Fel);
-    let no_el = DolbyVisionFacts { el_present: Some(false), ..p7 };
-    assert_eq!(DvProcessingMode::for_source(&no_el, None), DvProcessingMode::BaseRpu);
-    let p8 = DolbyVisionFacts { profile: Some(8), el_present: None, ..p7 };
-    assert_eq!(DvProcessingMode::for_source(&p8, None), DvProcessingMode::BaseRpu);
+    assert_eq!(mode(&p7, Some(TitleElKind::Mel)), DvProcessingMode::BaseRpu);
+    assert_eq!(mode(&p7, Some(TitleElKind::Fel)), DvProcessingMode::Fel);
+    assert_eq!(mode(&p7, None), DvProcessingMode::Fel);
+    let no_el = DolbyVisionFacts {
+        el_present: Some(false),
+        ..p7
+    };
+    assert_eq!(mode(&no_el, None), DvProcessingMode::BaseRpu);
+    let p8 = DolbyVisionFacts {
+        profile: Some(8),
+        el_present: None,
+        ..p7
+    };
+    assert_eq!(mode(&p8, None), DvProcessingMode::BaseRpu);
 }
 
 #[test]
@@ -2270,12 +2272,18 @@ fn an_el_pairing_refusal_round_trips_its_code() {
         Some("unmatched or ambiguous BL/EL PTS/duration")
     );
     assert_eq!(el_pairing_refusal_message("not FEL"), None);
-    assert_eq!(el_pairing_refusal_message(&format!("{EL_PAIRING_REFUSAL_CODE}: ")), None);
+    assert_eq!(
+        el_pairing_refusal_message(&format!("{EL_PAIRING_REFUSAL_CODE}: ")),
+        None
+    );
     assert_eq!(
         DvFallbackReason::from_refusal_code(EL_PAIRING_REFUSAL_CODE),
         Some(DvFallbackReason::MissingOrMisalignedEl)
     );
-    assert_eq!(DvFallbackReason::from_refusal_code("processed_worker_capacity"), None);
+    assert_eq!(
+        DvFallbackReason::from_refusal_code("processed_worker_capacity"),
+        None
+    );
 }
 
 fn p7_fel_catalog() -> DolbyVisionFacts {

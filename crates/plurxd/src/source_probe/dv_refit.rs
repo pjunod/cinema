@@ -129,7 +129,8 @@ pub(super) fn classify(
         // retried, and stays recognisable as a pairing refusal.
         (Some(plurx_core::transcode::dv_processing::DV_HELPER_EXIT_EL_PAIRING), _) => {
             let mut reason = plurx_core::transcode::dv_processing::el_pairing_refusal(
-                why.as_deref().unwrap_or("base and enhancement layers do not pair"),
+                why.as_deref()
+                    .unwrap_or("base and enhancement layers do not pair"),
             );
             while reason.len() > 1024 {
                 reason.pop();

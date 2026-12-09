@@ -1873,11 +1873,16 @@ async fn stage<R: Send + Sync + 'static>(
 /// recognisable across the String seams up to the upgrade's decline and the
 /// viewer's status; exit 1 is any other refused segment; anything else failed.
 fn helper_exit_error(name: &str, code: Option<i32>, stderr: &str) -> String {
-    use plurx_core::transcode::dv_processing::{DV_HELPER_EXIT_EL_PAIRING, EL_PAIRING_REFUSAL_CODE};
+    use plurx_core::transcode::dv_processing::{
+        DV_HELPER_EXIT_EL_PAIRING, EL_PAIRING_REFUSAL_CODE,
+    };
     match code {
         Some(DV_HELPER_EXIT_EL_PAIRING) => crate::transcode::vod_refusal_error(
             EL_PAIRING_REFUSAL_CODE,
-            format!("{name} could not pair the base and enhancement layers frame for frame: {}", stderr.trim()),
+            format!(
+                "{name} could not pair the base and enhancement layers frame for frame: {}",
+                stderr.trim()
+            ),
         ),
         Some(1) => format!("{name} refused segment: {stderr}"),
         _ => format!("{name} failed: {stderr}"),
@@ -2522,12 +2527,21 @@ mod tests {
             "Segment refused: unmatched or ambiguous BL/EL PTS/duration\n",
         );
         let (code, message) = crate::transcode::vod_refusal(&error).expect("classified");
-        assert_eq!(code, plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE);
-        assert!(message.contains("unmatched or ambiguous BL/EL PTS/duration"), "{message}");
+        assert_eq!(
+            code,
+            plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE
+        );
+        assert!(
+            message.contains("unmatched or ambiguous BL/EL PTS/duration"),
+            "{message}"
+        );
         let refused = helper_exit_error("renderer", Some(1), "Segment refused: x");
         assert_eq!(refused, "renderer refused segment: Segment refused: x");
         assert!(crate::transcode::vod_refusal(&refused).is_none());
-        assert_eq!(helper_exit_error("renderer", None, "y"), "renderer failed: y");
+        assert_eq!(
+            helper_exit_error("renderer", None, "y"),
+            "renderer failed: y"
+        );
     }
 
     #[tokio::test]
