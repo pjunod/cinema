@@ -4,6 +4,8 @@
 
 The [programme ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md) records the
 reviewed candidate, its original acceptance, and the platform gates.
+The dated entries below keep their original wording. Commits they call
+local or candidates landed later through PR #2280, except the socket cap.
 
 ## Matched Linux observer control
 
@@ -366,8 +368,8 @@ charge for the total remains open.
 
 ## Source connection count
 
-Candidate `a8435f82a` (carried to main in PR #2370) caps accepted
-sockets at 32 per physical Source input. The exact Mac daemon passed the connection
+Candidate `a8435f82a` caps accepted sockets at 32 per physical Source
+input. It is not on main yet: PR #2370 carries it as `ba234220b`. The exact Mac daemon passed the connection
 lifetime and saturation tests. A queued Range request resumed after
 one slot opened, and retirement closed idle, partial-header, and
 queued clients. Real encoded H1/H2 and split finite FFmpeg delivery
