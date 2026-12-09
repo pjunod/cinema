@@ -108,7 +108,7 @@ internal fun PlaybackInfoPanel(
                     }
                     InfoPair(wide,
                         { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            InfoSummary("Stream audio track", value("decode_audio"), "Track metadata; device output is not reported.", tv)
+                            InfoSummary("Stream audio track", value("decode_audio"), "Track metadata; device output is the route Android reports, not a measurement.", tv)
                             if (facts.none { it.id == "decode_audio" }) facts.firstOrNull { it.id == "source_audio" }?.let {
                                 InfoSummary("Original audio track", it.value, tv = tv)
                             }

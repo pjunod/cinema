@@ -15,9 +15,26 @@ rather than written down a second time:
   the 20 GiB compiler container to one Cargo job;
 - jobs = max(1, min(CPUs, memory jobs)).
 
-Usage: ``scripts/ci-cargo-jobs [--cgroup DIR] >> "$GITHUB_ENV"`` prints
-``CARGO_BUILD_JOBS=<n>`` on stdout and how it was derived on stderr. Without
+``--profile archive`` is the Rust unit archive build (`cargo nextest archive`
+of the whole test workspace). Its memory does not grow with the job count the
+way Clippy's does: 16 jobs on 16 CPUs peaked at 23.0 to 25.4 GiB of anonymous
+memory over four builds (2026-12-03, m7a.4xlarge), because the widest part of
+the graph is small crates and the large ones (plurxd's own targets) compile
+almost alone at the end. Two points are measured, 1 job in 20 GiB and 16 jobs
+in 56 GiB, so the profile does not interpolate: with ``ARCHIVE_MEMORY_GIB`` (the
+measured 56) or more it uses every CPU up to the measured 16, and in anything
+smaller it is one job. The default rule would give a 24 GiB container two,
+and two were OOM-killed in 20 GiB on 2026-12-04 (effort E-8982542C21).
+
+Usage: ``scripts/ci-cargo-jobs [--profile archive] [--cgroup DIR] >> "$GITHUB_ENV"``
+prints ``CARGO_BUILD_JOBS=<n>`` on stdout and how it was derived on stderr. Without
 ``--cgroup`` it reads the unified cgroup of this process from /proc/self/cgroup.
+
+``scripts/ci-cargo-jobs --report SECONDS`` prints one line after a build: how
+long it took, with how many jobs, and the container's peak memory (the
+kernel's ``memory.peak``, page cache included). Every build so re-measures the
+rule that sized it. It is the last command of a finished build, so it prints
+``unknown`` for what it cannot read and always exits 0.
 """
 
 from __future__ import annotations
@@ -29,6 +46,11 @@ from pathlib import Path
 
 MEMORY_PER_JOB_GIB = 12
 MEMORY_PER_JOB = MEMORY_PER_JOB_GIB * 1024**3
+# The archive profile: the container that was measured, and the most jobs measured in it.
+# Anonymous memory peaked at 25.4 GiB there; with page cache the container peaked at 38.5 GiB.
+ARCHIVE_MEMORY_GIB = 56
+ARCHIVE_MEMORY = ARCHIVE_MEMORY_GIB * 1024**3
+ARCHIVE_MAX_JOBS = 16
 
 
 def own_cgroup(membership: str = "/proc/self/cgroup", mount: str = "/sys/fs/cgroup") -> Path:
@@ -61,11 +83,55 @@ def jobs(root: Path) -> tuple[int, str]:
     return count, f"{cpus} CPUs, {shown} memory ({by_memory} jobs at {MEMORY_PER_JOB_GIB} GiB each) -> {count} jobs"
 
 
+def archive_jobs(root: Path) -> tuple[int, str]:
+    cpus = cpu_limit(root)
+    memory = memory_limit(root)
+    if memory is not None and memory < ARCHIVE_MEMORY:
+        return 1, (f"archive profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory "
+                   f"(under the measured {ARCHIVE_MEMORY_GIB} GiB) -> 1 job")
+    count = max(1, min(cpus, ARCHIVE_MAX_JOBS))
+    shown = "unlimited" if memory is None else f"{memory / 1024**3:.1f} GiB"
+    return count, (f"archive profile: {cpus} CPUs, {shown} memory (at least {ARCHIVE_MEMORY_GIB} GiB, "
+                   f"so every CPU up to {ARCHIVE_MAX_JOBS}) -> {count} jobs")
+
+
+PROFILES = {"default": jobs, "archive": archive_jobs}
+
+
+def report(root: Path | None, seconds: int) -> str:
+    """One line a build prints about itself: its time, its jobs and the container's peak memory.
+
+    `root` is None when this process's cgroup could not be found. Nothing here may fail the build.
+    """
+    def gib(name: str) -> str:
+        try:
+            value = (root / name).read_text(encoding="utf-8").strip()
+            return "unlimited" if value == "max" else f"{int(value) / 1024**3:.1f} GiB"
+        except (OSError, ValueError, TypeError):
+            return "unknown"
+
+    peak, limit = gib("memory.peak"), gib("memory.max")
+    return (f"ci-cargo-jobs: build took {seconds} s with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
+            f"container memory peak {peak} of {limit}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--cgroup", type=Path, help="cgroup directory to read (default: this process's)")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="default",
+                        help="the build being sized (default: one job per 12 GiB)")
+    parser.add_argument("--report", type=int, metavar="SECONDS",
+                        help="print the finished build's time, jobs and peak memory instead")
     args = parser.parse_args(argv)
-    count, why = jobs(args.cgroup or own_cgroup())
+    if args.report is not None:
+        try:
+            root = args.cgroup or own_cgroup()
+        except (OSError, SystemExit):
+            root = None
+        print(report(root, args.report))
+        return 0
+    root = args.cgroup or own_cgroup()
+    count, why = PROFILES[args.profile](root)
     print(f"ci-cargo-jobs: {why}", file=sys.stderr)
     print(f"CARGO_BUILD_JOBS={count}")
     return 0

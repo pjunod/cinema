@@ -1819,18 +1819,34 @@ mod tests {
             // v152 adds the access token extension; the source-tail rewind
             // removes it while it is empty.
             "CREATE TABLE IF NOT EXISTS access_tokens_schema",
-            // v153–v155: the Plex accounts and the Plex import/session
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158–v160: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v156: Plex server epochs, also dropped while empty.
+            // v161: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v157: the Plex session player key, dropped with its table.
+            // v162: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v158: the Plex session predecessor, dropped with its table.
+            // v163: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v159: the Plex session's playing account, dropped with its table.
+            // v164: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

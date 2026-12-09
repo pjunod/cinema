@@ -2,6 +2,8 @@
 use super::manager_publication::RollingHdr10PictureConstraints;
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
+#[cfg(target_os = "linux")]
+use plurx_core::transcode::dv_fel_qualification::VerdictState;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
@@ -74,9 +76,42 @@ fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
         && req
             .audio_delivery
             .as_ref()
-            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .and_then(crate::copyseg::selected_split_eac3_channels)
             .is_none()
         && may_start_native_fel(req)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum NativeFelStartPreference {
+    Qualified,
+    ProveResume,
+}
+
+#[cfg(target_os = "linux")]
+fn native_fel_start_preference(
+    req: &SessionRequest,
+    verdict: Option<VerdictState>,
+) -> Option<NativeFelStartPreference> {
+    match verdict {
+        Some(VerdictState::Current(verdict)) if verdict.admitted => {
+            Some(NativeFelStartPreference::Qualified)
+        }
+        // The ordinary split opening can prove its own clock while the
+        // independently qualified FEL renderer is still unavailable.
+        Some(VerdictState::Missing)
+            if req.start_seconds > 0.0
+                && req.split_audio
+                && req
+                    .candidate_context
+                    .as_deref()
+                    .and_then(|context| context.canonical_caps.as_ref())
+                    .is_some_and(|caps| caps.plays_split_av()) =>
+        {
+            Some(NativeFelStartPreference::ProveResume)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -107,7 +142,7 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
+                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
@@ -120,9 +155,79 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
 
 #[cfg(target_os = "linux")]
 fn native_fel_can_try_vod(error: &str, deadline: Option<tokio::time::Instant>) -> bool {
-    vod_refusal(error)
-        .is_some_and(|(code, _)| code == super::manager_start::NATIVE_FEL_START_UNAVAILABLE)
+    preferred_copy_can_try_vod(
+        error,
+        super::manager_start::NATIVE_FEL_START_UNAVAILABLE,
+        deadline,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn preferred_copy_can_try_vod(
+    error: &str,
+    unavailable: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    vod_refusal(error).is_some_and(|(code, _)| code == unavailable)
         && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+}
+
+/// Prefer the existing rolling HDR10 splice for a fresh browser remux
+/// that would use it. A finite HEVC copy cannot carry the split soundtrack.
+#[cfg(target_os = "linux")]
+fn may_prefer_browser_hdr10_split(
+    request: &SessionRequest,
+    snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+) -> bool {
+    use plurx_core::{
+        playback::candidate::CandidateRoute,
+        scan::dv_title::{title_el_kind_from_probe, TitleElKind},
+        transcode::dv_processing::DvDestination,
+    };
+
+    let file = &snapshot.file;
+    request.split_audio
+        && request.hlsjs_hdr10_split_capable()
+        && request.presentation == Presentation::Vod
+        && !request.vod_only
+        && !request.passive_vod
+        && request.rolling_hls_layout.is_none()
+        && request.start_seconds.is_finite()
+        && request.start_seconds >= 0.0
+        && request.audio_offset_ms == 0
+        && request.previous_session_id.is_none()
+        && request.reopen_reason.is_none()
+        && request.control_sequence.is_none()
+        && request.continuous_media.is_none()
+        && request.subtitle_burn.is_none()
+        && request.dv_processing_destination.is_none()
+        && matches!(
+            request.kind,
+            SessionKind::Copy {
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+                ..
+            }
+        )
+        && file.id == request.file_id
+        && file.dolby_vision.profile == Some(7)
+        && file.dolby_vision.el_present == Some(true)
+        && title_el_kind_from_probe(snapshot.probe_json.as_deref()) == Some(TitleElKind::Fel)
+        && request.processed_upgrade_ask().is_some_and(|ask| {
+            ask.route == CandidateRoute::Remux
+                && ask.grade == OutputGrade::Hdr10
+                && !ask.names_processed
+                && matches!(
+                    TranscodeManager::processed_upgrade_gates_with_ask(
+                        request,
+                        snapshot,
+                        false,
+                        Some(&ask),
+                    ),
+                    Ok(Some(DvDestination::Hdr10))
+                )
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -451,7 +556,8 @@ impl TranscodeManager {
                         .find(|stream| stream.index == index)
                 },
             );
-            options.set_audio_delivery(plurx_core::playback::audio::resolve_audio(
+            options.set_audio_delivery(plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected,
                 &claim.profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -939,8 +1045,9 @@ impl TranscodeManager {
     /// revision its catalog query was accepted for. The trial and the FEL
     /// qualification continuation both decide authority here.
     ///
-    /// `deadline` bounds the planning read, such as an original peer
-    /// preparation's cutoff; `None` takes the create-stage default.
+    /// `deadline` bounds the planning read, such as a processed trial's own
+    /// budget or an original peer preparation's cutoff; `None` takes the
+    /// create-stage default.
     pub(crate) async fn processed_planning_authority(
         &self,
         request: &SessionRequest,
@@ -1001,9 +1108,14 @@ impl TranscodeManager {
         Ok(Some(snapshot))
     }
 
-    /// The current planning snapshot for `file_id`, read under the bounded
-    /// create-stage deadline (2 s unless the caller holds one). Both planning
-    /// authorities revalidate against this one read.
+    /// The current planning snapshot for `file_id`, read under the caller's
+    /// deadline, else the bounded create-stage one (2 s). Both planning
+    /// authorities revalidate against this one read. A store that does not
+    /// answer in time is not a verdict on the source:
+    /// [`super::super::is_planning_store_deadline`] tells its owner to ask
+    /// again rather than treat the source as changed. A failed read stays a
+    /// refusal: the store cannot yet tell a transient failure from a lasting
+    /// one, and retrying a lasting one would never end.
     async fn revalidated_planning_snapshot(
         &self,
         file_id: i64,
@@ -1017,7 +1129,7 @@ impl TranscodeManager {
                 .playback_planning_snapshot(file_id, &super::QUALITY_PLANNING_KEYS),
         )
         .await
-        .map_err(|_| catalog_input_error("planning revalidation deadline"))?
+        .map_err(|_| planning_store_deadline_error())?
         .map_err(|error| catalog_input_error(error.to_string()))
     }
 
@@ -1173,7 +1285,10 @@ impl TranscodeManager {
                     && file.dolby_vision.el_present == Some(true)
                     && preferences.fel_reencode
                     && preferences.conversion_permitted
-                    && self.native_fel_start_verdict(source) != Some(false)
+                    && !matches!(
+                        self.native_fel_start_verdict(source),
+                        Some(VerdictState::Current(verdict)) if !verdict.admitted
+                    )
             });
         #[cfg(not(target_os = "linux"))]
         let initial_native_fel = false;
@@ -1201,6 +1316,7 @@ impl TranscodeManager {
                     plan,
                     initial_native_fel,
                     Some(prepared),
+                    None,
                 )
                 .await
             {
@@ -1225,6 +1341,75 @@ impl TranscodeManager {
         #[cfg(not(target_os = "linux"))]
         let prepared_start: Option<StartInfo> = None;
 
+        #[cfg(target_os = "linux")]
+        let prepared_start = if prepared_start.is_none()
+            && takeover.is_none()
+            && matches!(priority, Priority::Live)
+            && recovery.is_some_and(|identity| identity.principal.local_user_id().is_some())
+            && matches!(
+                retained_capture,
+                crate::vodserve::RetainedOutputCapture::New
+            )
+            && vod_policy
+                .as_ref()
+                .is_some_and(|(_, settings, live)| settings.is_some() && *live)
+            && planned_source.is_some_and(|snapshot| may_prefer_browser_hdr10_split(req, snapshot))
+        {
+            let maximum = Duration::from_secs(6);
+            let deadline = crate::media_pool::create_stage_deadline(maximum);
+            let cleanup_deadline = crate::media_pool::create_stage_deadline(maximum * 2);
+            let (deadline, cleanup_deadline) =
+                replacement_deadline.map_or((deadline, cleanup_deadline), |outer| {
+                    // Leave time for ordinary VOD even when the split uses
+                    // its startup share and the exact producer needs retiring.
+                    let cleanup =
+                        cleanup_deadline.min(crate::media_pool::advisory_share(outer, maximum * 2));
+                    (
+                        deadline.min(crate::media_pool::advisory_share(cleanup, maximum)),
+                        cleanup,
+                    )
+                });
+            match self
+                .start_live_recovery_session(
+                    req,
+                    user_name,
+                    supersession_user,
+                    recovery,
+                    Some(deadline),
+                    None,
+                    priority,
+                    plan,
+                    false,
+                    None,
+                    Some(super::manager_start::BrowserHdr10SplitStart { cleanup_deadline }),
+                )
+                .await
+            {
+                Ok(started) => {
+                    crate::media_pool::mark_create_phase("rolling");
+                    Some(started)
+                }
+                Err(error)
+                    if preferred_copy_can_try_vod(
+                        &error,
+                        super::manager_start::BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                        replacement_deadline,
+                    ) =>
+                {
+                    tracing::info!(
+                        target: "plurxd::transcode",
+                        file_id = req.file_id,
+                        %error,
+                        "preferred browser HDR10 split declined; trying ordinary VOD"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            prepared_start
+        };
+
         let info = if let Some(started) = prepared_start {
             started
         } else if req.presentation == Presentation::Live {
@@ -1239,6 +1424,8 @@ impl TranscodeManager {
                     priority,
                     plan,
                     initial_native_fel,
+                    #[cfg(target_os = "linux")]
+                    None,
                     #[cfg(target_os = "linux")]
                     None,
                 )
@@ -1370,6 +1557,8 @@ impl TranscodeManager {
                                     initial_native_fel,
                                     #[cfg(target_os = "linux")]
                                     None,
+                                    #[cfg(target_os = "linux")]
+                                    None,
                                 )
                                 .await?;
                             // Counted after the start succeeded. `?` above is
@@ -1441,7 +1630,8 @@ impl TranscodeManager {
                 )
                 .audio_index;
                 if audio_index == head.audio_index {
-                    if let Some(start) = self.reserve_prepared_native_fel_start(source, Some(head))
+                    if let Some(start) =
+                        self.reserve_prepared_native_fel_start(source, Some(head), false)
                     {
                         return Some(start);
                     }
@@ -1458,11 +1648,12 @@ impl TranscodeManager {
         {
             return None;
         }
-        if self.native_fel_start_verdict(source) == Some(true) {
-            self.reserve_prepared_native_fel_start(source, None)
-        } else {
-            None
-        }
+        let preference = native_fel_start_preference(req, self.native_fel_start_verdict(source))?;
+        self.reserve_prepared_native_fel_start(
+            source,
+            None,
+            preference == NativeFelStartPreference::ProveResume,
+        )
     }
 
     /// Whether a typed VOD prerequisite refusal may fall back to the retained
@@ -1513,6 +1704,9 @@ impl TranscodeManager {
         initial_native_fel: bool,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<
             super::manager_start::PreparedNativeFelStart,
+        >,
+        #[cfg(target_os = "linux")] browser_split: Option<
+            super::manager_start::BrowserHdr10SplitStart,
         >,
     ) -> Result<StartInfo, String> {
         // The rolling engine has no processing graph: a processed candidate
@@ -1597,6 +1791,14 @@ impl TranscodeManager {
                 dual_layer_as_copied,
             } => {
                 let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
+                let linux_hdr10_in_band = cfg!(target_os = "linux")
+                    && crate::http::hls::processed_upgrade::linux_picture_splice_admitted(
+                        req.presentation,
+                        req.transport.as_deref(),
+                        req.processed_upgrade_ask()
+                            .as_ref()
+                            .and_then(|ask| ask.canonical_caps.as_ref()),
+                    );
                 let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
                     self.start_copy_with_audio_offset(
                         req.file_id,
@@ -1622,10 +1824,13 @@ impl TranscodeManager {
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
                         req.split_audio,
+                        linux_hdr10_in_band,
                         req.rolling_hls_layout.as_ref(),
                         plan,
                         #[cfg(target_os = "linux")]
                         prepared,
+                        #[cfg(target_os = "linux")]
+                        browser_split,
                     )
                 };
                 let started = open_copy(
@@ -1760,18 +1965,58 @@ impl TranscodeManager {
         reorder_frames: bool,
         context: &CandidateExecutionContext,
     ) -> Result<[u8; 32], String> {
-        if context.selected_candidate.processed_dv {
+        Self::validate_prepared_candidate_recipe_for_build(
+            self.recipe_cache_build(),
+            plan,
+            presentation,
+            reorder_frames,
+            context,
+        )
+    }
+
+    pub(super) fn validate_prepared_candidate_recipe_for_build(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        context: &CandidateExecutionContext,
+    ) -> Result<[u8; 32], String> {
+        Self::validate_candidate_recipe_identity(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+            context.selected_candidate.processed_dv,
+            context.recipe_digest,
+            context.candidate_id,
+        )
+    }
+
+    pub(super) fn validate_candidate_recipe_identity(
+        cache_build: Option<&str>,
+        plan: &ResolvedTranscode,
+        presentation: super::Presentation,
+        reorder_frames: bool,
+        processed_dv: bool,
+        recipe_digest: [u8; 32],
+        candidate_id: plurx_core::playback::candidate::CandidateId,
+    ) -> Result<[u8; 32], String> {
+        if processed_dv {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
                 "processed HDR10 requires its admitted executable, not ordinary plan equality",
             ));
         }
-        let actual = self
-            .candidate_recipe_digest(plan, presentation, reorder_frames)
-            .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
-        if actual != context.recipe_digest
+        let actual = Self::candidate_recipe_digest_for_build(
+            cache_build,
+            plan,
+            presentation,
+            reorder_frames,
+        )
+        .map_err(|error| vod_refusal_error("candidate_recipe_unavailable", error))?;
+        if actual != recipe_digest
             || plurx_core::playback::candidate::CandidateId::for_recipe_digest(actual)
-                != context.candidate_id
+                != candidate_id
         {
             return Err(vod_refusal_error(
                 "candidate_recipe_changed",
@@ -1833,6 +2078,18 @@ impl TranscodeManager {
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         request: &SessionRequest,
     ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
+        Self::vod_dv_processing_with_preferences(
+            request,
+            Self::vod_dv_preferences_from_snapshot(snapshot),
+            &snapshot.file.dolby_vision,
+        )
+    }
+
+    pub(in crate::transcode) fn vod_dv_processing_with_preferences(
+        request: &SessionRequest,
+        preferences: plurx_core::transcode::dv_processing::DvPreferences,
+        dolby_vision: &plurx_core::domain::DolbyVisionFacts,
+    ) -> Result<plurx_core::transcode::dv_processing::DvSelection, String> {
         use plurx_core::transcode::dv_processing::{
             dv_processing_preflight, DvFallbackReason, DvSelection,
         };
@@ -1841,8 +2098,8 @@ impl TranscodeManager {
             existing,
             allowed && request.subtitle_burn.is_none() && request.continuous_media.is_none(),
             destination,
-            Self::vod_dv_preferences_from_snapshot(snapshot),
-            &snapshot.file.dolby_vision,
+            preferences,
+            dolby_vision,
         )
         .map_err(|error| vod_refusal_error("vod_dv_planning_invalid", error.to_string()))?
         // Preflight passed and the settings allow processing: preparation
@@ -2218,6 +2475,15 @@ impl TranscodeManager {
         if !self.fel_qualification_capable() {
             return Err(Self::fel_recipe_unqualified().into());
         }
+        if planning
+            .probe_json
+            .as_deref()
+            .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
+        {
+            return Err(
+                "the complete-title scan found no full enhancement layer to reconstruct".into(),
+            );
+        }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
             .ok_or("the processing helper is unavailable on this node")?;
@@ -2392,79 +2658,6 @@ impl TranscodeManager {
         })
     }
 
-    /// The v3 encoder identity (FFmpeg build, full driver text, render device
-    /// and slot). Only [`Self::fel_legacy_v3_identity`] uses it.
-    #[cfg(target_os = "linux")]
-    async fn fel_legacy_v3_encoder_identity(&self, encoder: Encoder) -> Result<String, String> {
-        let ffmpeg = crate::ffmpeg::EncodedExecutable::capture().await?;
-        if encoder == Encoder::Nvenc {
-            // NVENC currently uses the driver's default GPU. Do not let a
-            // receipt cross devices on a machine where that choice is ambiguous.
-            let devices: Vec<_> = self
-                .caps
-                .graphics_devices
-                .iter()
-                .filter(|device| device.vendor_id == "0x10de")
-                .collect();
-            if devices.len() != 1 {
-                return Err("NVIDIA FEL qualification requires one identified NVIDIA GPU; the default encoder device is ambiguous on a multi-GPU node".into());
-            }
-            let read_identity = read_fel_identity_file;
-            let device = devices[0];
-            let renderer_device = plurx_core::transcode::vaapi_device();
-            let renderer_binding = self
-                .caps
-                .graphics_devices
-                .iter()
-                .find(|device| device.render_node.as_deref() == Some(renderer_device.as_str()))
-                .map(|device| format!("{} {}:{}", device.id, device.vendor_id, device.device_id));
-            let driver = read_identity(std::path::Path::new("/proc/driver/nvidia/version")).await?;
-            let information = read_identity(
-                &std::path::Path::new("/proc/driver/nvidia/gpus")
-                    .join(&device.id)
-                    .join("information"),
-            )
-            .await?;
-            if !information
-                .lines()
-                .any(|line| line.starts_with("GPU UUID:") && line.contains("GPU-"))
-            {
-                return Err("NVIDIA qualification requires the physical GPU UUID".into());
-            }
-            return Ok(plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
-                &ffmpeg.digest, &format!("Nvenc:{driver}:renderer-vaapi-driver={:?}:renderer-device={renderer_device}:{renderer_binding:?}", self.caps.vaapi_driver),
-                &format!("{} {}:{} {information} CUDA_VISIBLE_DEVICES={:?} NVIDIA_VISIBLE_DEVICES={:?}", device.id, device.vendor_id, device.device_id,
-                    std::env::var_os("CUDA_VISIBLE_DEVICES"), std::env::var_os("NVIDIA_VISIBLE_DEVICES"))));
-        }
-        let driver = self
-            .caps
-            .vaapi_driver
-            .as_deref()
-            .ok_or("this node's VA driver was not identified by its startup probe")?;
-        let path = plurx_core::transcode::vaapi_device();
-        let device = self
-            .caps
-            .graphics_devices
-            .iter()
-            .find(|device| device.render_node.as_deref() == Some(path.as_str()))
-            .map_or_else(
-                || path.clone(),
-                |device| {
-                    format!(
-                        "{path} {} {}:{}",
-                        device.id, device.vendor_id, device.device_id
-                    )
-                },
-            );
-        Ok(
-            plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
-                &ffmpeg.digest,
-                driver,
-                &device,
-            ),
-        )
-    }
-
     /// The full key of this node's actual completed encoder for
     /// `reconstruction` (`ToolSet::fel_reconstruction_identity`). The AMD
     /// recipe keeps its plain recipe name; Intel and NVIDIA name theirs.
@@ -2472,25 +2665,6 @@ impl TranscodeManager {
     pub(crate) async fn fel_identity(&self, reconstruction: &str) -> Result<String, String> {
         self.fel_identity_for_encoder(reconstruction, self.fel_qualification_encoder().await?)
             .await
-    }
-
-    /// This node's v3 FEL identity under the whole-bundle `backend_digest`:
-    /// the key its own pre-v4 verdicts were stored under, if this exact
-    /// configuration measured them.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn fel_legacy_v3_identity(
-        &self,
-        backend_digest: &str,
-    ) -> Result<String, String> {
-        let encoder = self.fel_qualification_encoder().await?;
-        Self::require_fel_qualification_backend(encoder)?;
-        Ok(
-            plurx_core::transcode::dv_fel_qualification::legacy_v3_identity(
-                backend_digest,
-                &self.fel_recipe(encoder),
-                &self.fel_legacy_v3_encoder_identity(encoder).await?,
-            ),
-        )
     }
 
     #[cfg(target_os = "linux")]
@@ -2571,6 +2745,22 @@ impl TranscodeManager {
             return false;
         }
         requests.insert(file_id, now);
+        true
+    }
+
+    /// Whether this node's stale-FEL pass is due: at most once per
+    /// [`crate::transcode::FEL_STALE_PASS_INTERVAL`]. Claims the pass when due.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_stale_pass_due(&self) -> bool {
+        let mut at = self
+            .fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if at.is_some_and(|at| now.duration_since(at) < crate::transcode::FEL_STALE_PASS_INTERVAL) {
+            return false;
+        }
+        *at = Some(now);
         true
     }
 
@@ -3075,6 +3265,18 @@ impl TranscodeManager {
                 })
                 .transpose()
                 .map_err(|error| error.to_string())?;
+            // One budget for the whole trial, planning included: no viewer
+            // waits on this post-first-frame work, so its planning read is
+            // not held to the create stage's 2 s, and the window the trial
+            // verifies (the viewer's position plus this budget) stays the
+            // one deadline every phase shares. Planning takes at most half of
+            // it, so a slow store reports a deadline its owner retries, never
+            // a trial left too little time to finish.
+            let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
+            let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            let planning_deadline =
+                crate::media_pool::advisory_share(deadline, PROCESSED_UPGRADE_TRIAL_BUDGET);
             let planning = if source.is_some() {
                 self.store
                     .playback_planning_snapshot(request.file_id, &super::QUALITY_PLANNING_KEYS)
@@ -3082,7 +3284,9 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?
                     .ok_or("Source processed planning file missing")?
             } else {
-                let Some(planning) = self.processed_planning_authority(request, cutoff).await?
+                let Some(planning) = self
+                    .processed_planning_authority(request, Some(planning_deadline))
+                    .await?
                 else {
                     return Ok(None);
                 };
@@ -3144,9 +3348,6 @@ impl TranscodeManager {
                 let message = "another processed preparation already holds this node's slot";
                 return Err(vod_refusal_error("processed_worker_capacity", message));
             };
-            let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
-            let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
-            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
             let mut file = planning.file.clone();
             file.audio_offset_ms = if file.audio_streams.is_empty() {
                 0
@@ -4581,8 +4782,10 @@ impl TranscodeManager {
                             if processed_trial { vod_refusal_error("processed_worker_capacity", reason) } else { reason }
                         })?
                     };
-                    let preparation_budget = self.vod_settings(req).await?
-                        .ok_or("DV processing requires the VOD preparation budget")?.block_budget;
+                    let settings = self.vod_settings(req).await?
+                        .ok_or("DV processing requires the VOD preparation budget")?;
+                    let preparation_budget = settings.block_budget;
+                    let materialize_budget = settings.materialize_budget;
                     let mut processed_options = retained.1.clone();
                     processed_options.pipeline = self.live_lookup_options(self.rate_control_snapshot(),
                         Encoder::Software, file, target_height, 0.0, req.audio_index, None, Some(1),
@@ -4689,7 +4892,7 @@ impl TranscodeManager {
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
                             .tempdir_in(&self.runtime_cache).map_err(|e| e.to_string())?),
                         prepared: std::sync::Mutex::new(None), verified_output_grid: None,
-                        window_run: Default::default(), failure_episode, preparation_budget,
+                        window_run: Default::default(), failure_episode, preparation_budget, materialize_budget,
                         report_revision: std::sync::atomic::AtomicU64::new(0),
                         published_receipt: std::sync::Mutex::new(None) };
                     let helper_threads = crate::dv_segment::streaming_helper_cpu_threads(mode, renderer_decode);
@@ -4750,7 +4953,9 @@ impl TranscodeManager {
                         entry, &executable.path, admission,
                         processed_work.map_or_else(|| Arc::new(crate::prodrun::ProducerSlot::new()), |work| Arc::clone(&work.producer)),
                         processed_work.map_or_else(tokio_util::sync::CancellationToken::new, |work| work.cancel.clone()), None,
-                        input, if processed_work.is_some() { None } else { processing_deadline }, Some(source_open_started.elapsed()),
+                        input, crate::vodencode::dv_runtime::WindowDeadline::Preparation(
+                            if processed_work.is_some() { None } else { processing_deadline },
+                        ), Some(source_open_started.elapsed()),
                         processed_cutoff.map(|(_, pending)| pending), &[]).await {
                             // This awaited owner still holds the frozen graph's
                             // admission. Dropping it never reaches this branch;
@@ -5975,9 +6180,8 @@ impl TranscodeManager {
                 plurx_core::store::keys::CACHE_MAX_GB,
                 plurx_core::store::keys::VOD_BLOCKED_GET_CAP,
                 // Read on every VOD create too, and once one statement at a
-                // time (D4): the cluster index gate, the HEVC copy proof
-                // switch, and the live-recovery fallback switch.
-                plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE,
+                // time (D4): the HEVC copy proof switch and the live-recovery
+                // fallback switch.
                 plurx_core::store::keys::HEVC_UNVERIFIED_COPY,
                 plurx_core::store::keys::VOD_LIVE_RECOVERY,
                 plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
@@ -5990,7 +6194,7 @@ impl TranscodeManager {
     }
 
     /// The VOD admission policy from settings already read: a pure parse.
-    fn vod_settings_from(
+    pub(in crate::transcode) fn vod_settings_from(
         &self,
         req: &SessionRequest,
         settings: &std::collections::BTreeMap<String, String>,
@@ -6088,7 +6292,6 @@ impl TranscodeManager {
             block_budget: Duration::from_secs_f64(block_secs),
             materialize_budget: Duration::from_secs_f64(materialize_secs),
             blocked_get_cap,
-            index_cluster_cache: switch(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, false),
             hevc_unverified_copy: switch(plurx_core::store::keys::HEVC_UNVERIFIED_COPY, false),
             live_recovery: switch(plurx_core::store::keys::VOD_LIVE_RECOVERY, true),
             output_preparation: crate::vodserve::OutputPreparation::parse(
@@ -7218,7 +7421,18 @@ impl TranscodeManager {
                     );
                     true
                 }
-                _ => false,
+                Err(error) => {
+                    // A refused VOD prerequisite here ends a prepared prime
+                    // as PrimeFailed; without this line that refusal was
+                    // invisible in the daemon's log.
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        session = %session_log_id(session_id),
+                        error = ?error,
+                        "vod session could not be resurrected from its durable route"
+                    );
+                    false
+                }
             }
         })
         .await
@@ -7805,14 +8019,28 @@ pub(super) fn constrain_finite_vod_rate(
     file: &plurx_core::domain::MediaFile,
     options: &mut plurx_core::transcode::TranscodeOptions,
 ) -> Result<(), String> {
-    let Some(limit) = request.finite_bitrate_limit_bps else {
+    constrain_finite_vod_rate_policy(
+        request.finite_bitrate_limit_bps,
+        request.vod_only,
+        request.passive_vod,
+        request.candidate_context.is_some(),
+        file,
+        options,
+    )
+}
+
+pub(super) fn constrain_finite_vod_rate_policy(
+    limit: Option<u32>,
+    vod_only: bool,
+    passive_vod: bool,
+    has_candidate: bool,
+    file: &plurx_core::domain::MediaFile,
+    options: &mut plurx_core::transcode::TranscodeOptions,
+) -> Result<(), String> {
+    let Some(limit) = limit else {
         return Ok(());
     };
-    if !request.vod_only
-        || !request.passive_vod
-        || !(64_000..=1_000_000_000).contains(&limit)
-        || request.candidate_context.is_some()
-    {
+    if !vod_only || !passive_vod || !(64_000..=1_000_000_000).contains(&limit) || has_candidate {
         return Err(vod_refusal_error(
             "vod_output_budget_refused",
             "invalid finite bitrate policy",
@@ -7881,12 +8109,13 @@ fn split_soundtrack_should_copy(
     stream: &plurx_core::domain::AudioStream,
 ) -> bool {
     use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioRoute};
+    use plurx_core::playback::carrier::{carriage, Carriage, Packager};
     if req.audio_offset_ms != 0
         || !req
             .continuous_media
             .as_ref()
             .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-        || !matches!(stream.codec.as_str(), "aac" | "ac3" | "eac3")
+        || carriage(Packager::SplitAudioRendition, &stream.codec) != Carriage::Carried
     {
         return false;
     }
@@ -7896,7 +8125,7 @@ fn split_soundtrack_should_copy(
             .any(|track| track.source_index == stream.index && track.source_copy),
         Some(VodCopyLayout::PendingV1) => req.audio_claim.as_ref().is_some_and(|claim| {
             matches!(
-                resolve_audio(Some(stream), &claim.profile(), AudioRoute::RollingHls, 0).action,
+                resolve_audio(Some(stream), &claim.profile(), AudioRoute::SplitAudio, 0).action,
                 AudioAction::Copy { .. }
             )
         }),

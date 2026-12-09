@@ -230,6 +230,17 @@ impl UserStore for SqliteStore {
         .await
     }
 
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
         let username = username.to_owned();
         self.with_conn(move |conn| {

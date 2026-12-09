@@ -84,6 +84,31 @@ def _named_as_a_test(source: str, match: re.Match[str], name: str) -> bool:
     return True
 
 
+# The one way a declaration match can cross a line: `pub(` … `)` wrapped over
+# lines (`[^)]*` in the template). Where a file has that, it is scanned whole.
+_WRAPPED_VISIBILITY_RE = re.compile(r"pub\([^)]*\n")
+
+
+def _declarations(declaration: re.Pattern[str], source: str, name: str):
+    """`declaration.finditer(source)`, scanning only the lines that carry `name`.
+
+    Every other piece of the declaration template stays on one line, so a
+    match lies within the line its name is on; `^` matches at the start of
+    each such span because each starts the string or follows a newline.
+    """
+
+    if "\n" in name or _WRAPPED_VISIBILITY_RE.search(source):
+        yield from declaration.finditer(source)
+        return
+    position = 0
+    while (found := source.find(name, position)) != -1:
+        start = source.rfind("\n", 0, found) + 1
+        end = source.find("\n", found)
+        end = len(source) if end == -1 else end
+        yield from declaration.finditer(source, start, end)
+        position = end + 1
+
+
 def defines_test(source: str, name: str) -> bool:
     """Does `source` define a test called `name`?
 
@@ -93,14 +118,21 @@ def defines_test(source: str, name: str) -> bool:
     Python's `def test_…`).
     """
 
+    # Both forms contain the name literally. The history audit asks this of
+    # twelve thousand landing trees, so the scans run only where they can
+    # match; they find exactly what a scan of the whole file finds.
+    if name not in source:
+        return False
     escaped = re.escape(name)
-    if re.search(_NODE_TEMPLATE.format(name=escaped), source):
+    if any(f"{quote}{name}{quote}" in source for quote in "'\"`") and re.search(
+        _NODE_TEMPLATE.format(name=escaped), source
+    ):
         return True
     declaration = re.compile(
         _DECLARATION_TEMPLATE.format(name=escaped), re.MULTILINE
     )
     lines = source.splitlines()
-    for match in declaration.finditer(source):
+    for match in _declarations(declaration, source, name):
         if _named_as_a_test(source, match, name):
             return True
         if _TEST_MARKER_RE.search(match.group("attributes")):

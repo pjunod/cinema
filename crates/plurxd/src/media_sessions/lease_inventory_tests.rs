@@ -214,6 +214,36 @@ fn publication_phase_fixture(count: usize) -> Vec<OwnedMediaSessionLease> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn adaptive_adoption_excludes_only_its_original_owner_from_handoff_recovery() {
+    let mut routes = publication_phase_fixture(2);
+    let session_id = Uuid::new_v4();
+    routes[0].session_id = session_id.to_string();
+    let protection = AdaptiveSessionSettlementGuard::try_begin(session_id).expect("original Adopt");
+    let deadline = tokio::time::Instant::now() + LEASE_RENEWAL_DEADLINE;
+    let mut dispatched = Vec::new();
+
+    run_publication_reconciliation_phase(routes.clone(), deadline, |lease| {
+        dispatched.push(lease.session_id);
+        std::future::ready(())
+    })
+    .await;
+    assert_eq!(dispatched, [routes[1].session_id.clone()]);
+
+    drop(protection);
+    dispatched.clear();
+    run_publication_reconciliation_phase(routes.clone(), deadline, |lease| {
+        dispatched.push(lease.session_id);
+        std::future::ready(())
+    })
+    .await;
+    assert_eq!(
+        dispatched,
+        [routes[0].session_id.clone(), routes[1].session_id.clone()]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_publication_batches_cannot_spend_another_cycle_or_starve_renewal_decisions() {
     use std::sync::atomic::{AtomicUsize, Ordering};

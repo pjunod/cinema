@@ -905,10 +905,19 @@ impl DvrStore for HiqliteAuthStore {
         let Some(changes) = self.client().dvr_trial_watch() else {
             return unavailable("no DVR trial change watch");
         };
-        // authority: census recordings and rules together before native trial entry.
+        // Keep unresolved remote ownership when membership contracts to a
+        // singleton. The local writer guard alone cannot prove it closed.
+        use super::adaptive_resource_attempts::trial_domain;
+        let capture_obligations = super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL;
+        let physical_quiescence = trial_domain::dvr_trial_custody_quiescent_guard();
+        let no_trial = trial_domain::dvr_capture_unheld_guard();
+        let sql = format!(
+            "SELECT ({capture_obligations}) AND ({physical_quiescence}) AND ({no_trial}) AS count"
+        );
+        // authority: census capture, held trials, and native custody before entry.
         let snapshot = self.client().query_consistent_map::<CountRow, _>(
             "local_dvr_trial_exclusion",
-            super::DVR_TRIAL_OBLIGATIONS_CLEAR_SQL,
+            sql,
             params!(),
         );
         let started = tokio::time::Instant::now();
@@ -937,6 +946,20 @@ impl DvrStore for HiqliteAuthStore {
                 changes: std::sync::Arc::new(changes),
             },
         )))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cluster_dvr_trial_observer(&self) -> Option<super::DvrTrialExclusion> {
+        let membership = self.client().dvr_trial_membership()?;
+        let membership_log = membership.multi_voter_membership_log()?;
+        let watch = super::ClusterDvrTrialWatch {
+            membership,
+            membership_log,
+            changes: std::sync::Arc::new(self.client().dvr_trial_watch()?),
+        };
+        watch.is_current().then_some(super::DvrTrialExclusion(
+            super::DvrTrialExclusionKind::Cluster(watch),
+        ))
     }
 
     async fn list_dvr_rules(&self) -> Result<Vec<DvrRule>, StoreError> {

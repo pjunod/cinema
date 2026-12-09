@@ -16,6 +16,7 @@ pub mod fixed_probe;
 #[cfg(unix)]
 pub mod inherited_descriptors;
 mod job_control;
+pub mod lifetime;
 pub mod observation;
 pub mod priority;
 pub mod rlimit;
@@ -203,6 +204,19 @@ pub(crate) fn spawn_job_custodied(
         }));
     }
     source_lifetime::strip_descriptor_handoff(command.as_std_mut());
+    let permit = match lifetime::permit() {
+        Ok(permit) => permit,
+        Err(error) => {
+            if descriptor_handoff {
+                source_lifetime::restore_descriptor_handoff(command.as_std_mut());
+            }
+            return Err(Box::new(OwnedSpawnFailure {
+                error,
+                child: None,
+                job: None,
+            }));
+        }
+    };
     #[allow(clippy::disallowed_methods)] // the launcher itself
     let spawned = spawn_on_owner(
         command,
@@ -229,6 +243,8 @@ pub(crate) fn spawn_job_custodied(
             job: None,
         })
     })?;
+    permit.started(child.id());
+    drop(permit);
     let mut job = match ChildJob::attach(&child) {
         Ok(job) => job,
         Err(error) => {
@@ -377,6 +393,15 @@ pub fn output_job_owned_blocking(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     source_lifetime::strip_descriptor_handoff(command);
+    let permit = match lifetime::permit() {
+        Ok(permit) => permit,
+        Err(error) => {
+            if descriptor_handoff {
+                source_lifetime::restore_descriptor_handoff(command);
+            }
+            return Err(error);
+        }
+    };
     #[allow(clippy::disallowed_methods)] // the blocking launcher itself
     let spawned = spawn_on_owner(
         command,
@@ -387,6 +412,8 @@ pub fn output_job_owned_blocking(
         source_lifetime::restore_descriptor_handoff(command);
     }
     let mut child = spawned?;
+    permit.started(Some(child.id()));
+    drop(permit);
     let mut job = match ChildJob::attach_pid(child.id()) {
         Ok(job) => job,
         Err(error) => {

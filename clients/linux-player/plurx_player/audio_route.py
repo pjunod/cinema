@@ -19,20 +19,25 @@ CODECS = {
     "MPEG": "mp3",
 }
 SPDIF_ORDER = ("ac3", "eac3", "dts", "dts-hd", "truehd", "aac", "mp3")
+ROG_SPEAKER_SINK = "rog_audio_speaker_sink"
 
 
 class Route:
     """The default sink's abilities: PCM channels and encoded formats."""
 
-    def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=()):
+    def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=(), speaker_atmos_sink=None):
         self.sink = sink
+        self.speaker_atmos_sink = speaker_atmos_sink
         self.pcm_channels = pcm_channels
         self.encoded = tuple(c for c in encoded if c in CODECS)
         self.encoded_rates = tuple(sorted(set(encoded_rates)))
 
     def __eq__(self, other):
-        return isinstance(other, Route) and (self.sink, self.pcm_channels, self.encoded, self.encoded_rates) == \
-            (other.sink, other.pcm_channels, other.encoded, other.encoded_rates)
+        return isinstance(other, Route) and (
+            self.sink, self.pcm_channels, self.encoded, self.encoded_rates, self.speaker_atmos_sink
+        ) == (
+            other.sink, other.pcm_channels, other.encoded, other.encoded_rates, other.speaker_atmos_sink
+        )
 
     def __repr__(self):
         return f"Route({self.sink!r}, {self.pcm_channels!r}, {self.encoded!r})"
@@ -61,6 +66,18 @@ def _choices(value):
     return [value]
 
 
+def _carrier_rates(value):
+    rates = [rate for rate in _choices(value) if type(rate) is int and rate > 0]
+    if isinstance(value, dict):
+        minimum, maximum = value.get("min"), value.get("max")
+        step = value.get("step", 1)
+        if type(minimum) is int and type(maximum) is int and type(step) is int and minimum > 0 and step > 0:
+            # Cinema negotiates 48 kHz carriers and 192 kHz HBR carriers.
+            rates.extend(rate for rate in (48000, 192000)
+                         if minimum <= rate <= maximum and (rate - minimum) % step == 0)
+    return rates
+
+
 def default_sink_name(objects):
     for obj in objects:
         props = obj.get("props") or _props(obj)
@@ -77,6 +94,34 @@ def default_sink_name(objects):
                     return value
             return value.get("name") if isinstance(value, dict) else None
     return None
+
+
+def active_builtin_speakers(objects, props):
+    name = props.get("node.name")
+    if not isinstance(name, str) or not name.startswith("alsa_output.pci-") or not name.endswith(".analog-stereo"):
+        return False
+    device, profile_device = props.get("device.id"), props.get("card.profile.device")
+    if type(device) is not int or type(profile_device) is not int:
+        return False
+    for obj in objects:
+        if obj.get("type") != "PipeWire:Interface:Device" or obj.get("id") != device:
+            continue
+        routes = ((obj.get("info") or {}).get("params") or {}).get("Route") or []
+        return any(route.get("device") == profile_device and route.get("direction") == "Output"
+                   and route.get("name") == "analog-output-speaker" for route in routes)
+    return False
+
+
+def tuned_speaker_sink_for_default(objects, props):
+    """Recognize the onboard speaker port even when the virtual sink is default."""
+    sinks = [_props(node) for node in objects if node.get("type") == "PipeWire:Interface:Node"
+             and _props(node).get("media.class") == "Audio/Sink"]
+    if not any(sink.get("node.name") == ROG_SPEAKER_SINK for sink in sinks):
+        return None
+    if props.get("node.name") != ROG_SPEAKER_SINK:
+        return ROG_SPEAKER_SINK if active_builtin_speakers(objects, props) else None
+    physical = [sink for sink in sinks if active_builtin_speakers(objects, sink)]
+    return ROG_SPEAKER_SINK if len(physical) == 1 else None
 
 
 def route_from_dump(objects):
@@ -98,10 +143,9 @@ def route_from_dump(objects):
             elif fmt.get("mediaSubtype") == "iec958":
                 formats = [codec for codec in _choices(fmt.get("iec958Codec")) if codec in CODECS]
                 encoded += [codec for codec in formats if codec not in encoded]
-                rates = [rate for rate in _choices(fmt.get("rate"))
-                         if type(rate) is int and rate > 0]
+                rates = _carrier_rates(fmt.get("rate"))
                 encoded_rates.extend((CODECS[codec], rate) for codec in formats for rate in rates)
-        return Route(name, channels, encoded, encoded_rates)
+        return Route(name, channels, encoded, encoded_rates, tuned_speaker_sink_for_default(objects, props))
     return NO_ROUTE
 
 

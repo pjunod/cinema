@@ -167,7 +167,13 @@ struct PlaybackInfoPanel: View {
                 .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
             adaptiveFacts {
                 VStack(alignment: .leading, spacing: 12) {
-                    summary("Stream audio track", value("decode_audio"), note: "Track metadata; device output is not reported.")
+                    summary("Stream audio track", value("decode_audio"), note: "Track metadata, not the device output.")
+                    if let delivered = fact("delivered_audio") {
+                        summary("Delivered audio", delivered.value, note: delivered.note)
+                    }
+                    if let device = fact("device_audio") {
+                        summary("Device audio output", device.value, note: device.note)
+                    }
                     if fact("decode_audio") == nil, let original = fact("source_audio") {
                         summary("Original audio track", original.value)
                     }
@@ -259,6 +265,7 @@ func playbackInfoExplanation(_ id: String) -> String? {
     case "source_resolution": return "Source frame metadata or probe."
     case "stream_frame": return "Planned output or eligible stream sample; see provenance."
     case "decode_audio": return "Selected stream track; not the device's audio output."
+    case "device_audio": return "The platform's current audio route: port, channels, and Spatial only when the route reports it."
     case "client_loaded": return "Contiguous media loaded ahead on this device."
     case "server_ready": return "Complete media ahead on the server; separate from the device buffer."
     case "delivery_rate": return "Server-completed responses; not confirmed client receipt."

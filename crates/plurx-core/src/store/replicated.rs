@@ -1724,7 +1724,9 @@ mod tests {
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
-        assert_eq!(methods.len(), 124);
+        // The Plex source connector adds three: the user delete that settles
+        // the Plex switch, and the Plex link put and unlink that move it.
+        assert_eq!(methods.len(), 127);
     }
 
     mod source_inventory {

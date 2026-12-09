@@ -14,8 +14,20 @@ use crate::adaptive_resources::runtime::operations::source_files::SourceOpenSpec
 use crate::adaptive_resources::{
     FamilyDemand, FamilyRole, FamilyRoleDemand, MemoryClaim, ResourceVector, WorkloadDemand,
 };
+use crate::process::fixed_planning_engine::package::FixedEnginePackage;
 use crate::process::observation::Metric;
 use crate::resource_custody::{codec_v2 as v2, Adapter, MemberKind, PlannedMember, RecoveryMethod};
+#[cfg(target_arch = "x86_64")]
+use crate::{
+    adaptive_resources::ContainedProducerBound,
+    process::{
+        containment::NativeDomainLimits,
+        fixed_planning_engine::native::{
+            planner_worker_projection, RawProbePlanner, ENGINE_LEAF_MEMORY, ENGINE_LEAF_TASKS,
+            PLANNER_WORKER_LIMITS,
+        },
+    },
+};
 use std::time::Instant;
 
 // Report admission quota, enforced against actual report capacities at
@@ -26,7 +38,20 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     pub(in crate::adaptive_resources::runtime) source_member: Uuid,
     pub(in crate::adaptive_resources::runtime) source_spec: SourceOpenSpec,
     pub(in crate::adaptive_resources::runtime) probe_plan: v2::FixedProbeDiscoverTaskV1,
+    pub(in crate::adaptive_resources::runtime) refinement_arm:
+        Option<v2::FixedProbeRefinementArmV2>,
     pub(in crate::adaptive_resources::runtime) engine_plan: v2::FixedPlanningEngineTaskV1,
+    pub(in crate::adaptive_resources::runtime) sealed_engine_package:
+        Option<Arc<FixedEnginePackage>>,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) native_version:
+        Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) planner_worker:
+        Option<super::super::operations::planning_tasks::PlannedPlannerWorker>,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) raw_probe_planner:
+        Option<crate::process::fixed_planning_engine::native::RawProbePlanner>,
 }
 
 // All callers in this module precede the single initialized preparation
@@ -69,10 +94,117 @@ fn slot(member_id: v2::Id, owned_by: Option<v2::Id>, depends_on: Vec<v2::Id>) ->
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn contained_engine_bound(
+    runtime: &NodeResourceRuntime,
+    version: NativeDomainLimits,
+    document: NativeDomainLimits,
+    arm_hevc_configuration: bool,
+) -> Option<ContainedProducerBound> {
+    let source_roots = 1 + u32::from(arm_hevc_configuration);
+    let memory = document
+        .memory_bytes()
+        .checked_mul(u64::from(source_roots))?
+        .checked_add(version.memory_bytes())?
+        .checked_add(ENGINE_LEAF_MEMORY.checked_mul(2)?)?;
+    let tasks = document
+        .tasks()
+        .checked_mul(source_roots)?
+        .checked_add(version.tasks())?
+        .checked_add(ENGINE_LEAF_TASKS.checked_mul(2)?)?;
+    runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn extend_planning_bound(
+    runtime: &NodeResourceRuntime,
+    contained: ContainedProducerBound,
+    memory: u64,
+    tasks: u32,
+) -> Option<ContainedProducerBound> {
+    runtime.fixed_planning_native_bound(
+        NativeDomainLimits::new(
+            contained.memory_bytes().checked_add(memory)?,
+            u32::try_from(contained.tasks()).ok()?.max(tasks),
+        )
+        .ok()?,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+impl NodeResourceRuntime {
+    /// Whether startup supplied the native roots and installed engine inventory
+    /// needed by an ordinary whole-planner offer. The original worker still
+    /// checks live capacity and verifies the exact executables before entry.
+    pub fn whole_planner_capable(&self, arm_hevc_configuration: bool) -> bool {
+        let project = || {
+            self.mount_namespace_inode?;
+            self.fixed_planning_engine_package()?;
+            let contained = contained_engine_bound(
+                self,
+                self.adaptive_planning_version_limits()?,
+                self.adaptive_planning_document_limits()?,
+                arm_hevc_configuration,
+            )?;
+            planner_worker_projection(true)?;
+            let (memory, tasks) = PLANNER_WORKER_LIMITS;
+            self.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)?;
+            let contained = extend_planning_bound(self, contained, memory, tasks)?;
+            let (memory, _, _) = RawProbePlanner::projection(arm_hevc_configuration)?;
+            self.fixed_planning_native_bound(NativeDomainLimits::new(memory, 1).ok()?)?;
+            extend_planning_bound(self, contained, memory, 1)
+        };
+        project().is_some()
+    }
+}
+
 pub(in crate::adaptive_resources::runtime) fn prepare(
     runtime: &Arc<NodeResourceRuntime>,
     request: FixedPlanningProbeRequest,
     deadline: Instant,
+) -> Result<FixedPlanningProbeOwner, OperationError> {
+    prepare_selected(
+        runtime,
+        request,
+        deadline,
+        #[cfg(target_arch = "x86_64")]
+        None,
+        #[cfg(target_arch = "x86_64")]
+        PlannerWorkerSelection::Disabled,
+    )
+}
+
+pub(in crate::adaptive_resources::runtime) fn prepare_selected(
+    runtime: &Arc<NodeResourceRuntime>,
+    request: FixedPlanningProbeRequest,
+    deadline: Instant,
+    #[cfg(target_arch = "x86_64")] native_version: Option<
+        crate::process::fixed_probe::VersionNativeLaunch,
+    >,
+    #[cfg(target_arch = "x86_64")] worker_selection: PlannerWorkerSelection,
+) -> Result<FixedPlanningProbeOwner, OperationError> {
+    let arm_hevc_configuration = request.prearm_hevc_configuration;
+    prepare_with_refinement(
+        runtime,
+        request,
+        deadline,
+        arm_hevc_configuration,
+        #[cfg(target_arch = "x86_64")]
+        native_version,
+        #[cfg(target_arch = "x86_64")]
+        worker_selection,
+    )
+}
+
+fn prepare_with_refinement(
+    runtime: &Arc<NodeResourceRuntime>,
+    request: FixedPlanningProbeRequest,
+    deadline: Instant,
+    arm_hevc_configuration: bool,
+    #[cfg(target_arch = "x86_64")] native_version: Option<
+        crate::process::fixed_probe::VersionNativeLaunch,
+    >,
+    #[cfg(target_arch = "x86_64")] worker_selection: PlannerWorkerSelection,
 ) -> Result<FixedPlanningProbeOwner, OperationError> {
     if !cfg!(target_os = "linux")
         || Instant::now() >= deadline
@@ -99,7 +231,14 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     // This observation was captured at NodeResourceRuntime startup. A
     // per-request /proc stat here would itself be uncharged native planning.
     let mount_namespace = runtime.mount_namespace_inode.ok_or_else(invalid)?;
-    let profile = fixed_planning_native_profile();
+    let profile = fixed_planning_native_profile(arm_hevc_configuration);
+    #[cfg(target_arch = "x86_64")]
+    let select_sealed_engine = native_version.is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let select_sealed_engine = false;
+    let sealed_engine_package = select_sealed_engine
+        .then(|| runtime.fixed_planning_engine_package())
+        .flatten();
     let source_member = id()?;
     let probe_version_root = id()?;
     let probe_document_root = id()?;
@@ -109,7 +248,22 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     let source_child_copy = id()?;
     let source_acquisition = id()?;
     let document_root_acquisition = id()?;
-    let source = FixedProbeDiscoverPlan {
+    let refinement_arm = if arm_hevc_configuration {
+        Some(v2::FixedProbeRefinementArmV2 {
+            root_member_id: id()?,
+            root_close_operation_id: id()?,
+            source_child_owner_id: id()?,
+            source_child_close_operation_id: id()?,
+            stdout_owner_id: id()?,
+            stdout_close_operation_id: id()?,
+            diagnostic_owner_id: id()?,
+            diagnostic_close_operation_id: id()?,
+        })
+    } else {
+        None
+    };
+    let mut source = FixedProbeDiscoverPlan {
+        hevc_configuration: arm_hevc_configuration,
         holder_id: id()?,
         media_file_id: request.source.media_file_id.clone(),
         recipe_source_binding: request.recipe_source_binding.clone(),
@@ -142,6 +296,16 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             },
         ],
     };
+    if let Some(refinement) = &refinement_arm {
+        source.copies.push(SourceCopyPlan {
+            copy_id: id()?,
+            owner: SourceCopyOwner::LocalRoot {
+                root_member_id: refinement.root_member_id,
+            },
+            acquisition_operation_id: id()?,
+            parent_copy_id: Some(source_parent_copy),
+        });
+    }
     let source_spec = SourceOpenSpec {
         path: request.source.path.clone(),
         scanner_size: request.source.scanner_size,
@@ -155,7 +319,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     let version_stdout_owner = id()?;
     let document_stdout_owner = id()?;
     let document_stderr_owner = id()?;
-    let probe_plan = v2::FixedProbeDiscoverTaskV1 {
+    let mut probe_plan = v2::FixedProbeDiscoverTaskV1 {
         version: 1,
         member_id: probe_task_member,
         source_member_id: source_member,
@@ -192,6 +356,16 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             ],
         },
     };
+    if let Some(refinement) = &refinement_arm {
+        probe_plan
+            .inventory
+            .pending_io
+            .push(allocation(refinement.source_child_owner_id, 0, 1));
+        probe_plan.inventory.readers.extend([
+            allocation(refinement.stdout_owner_id, 0, 1),
+            allocation(refinement.diagnostic_owner_id, 0, 1),
+        ]);
+    }
     let engine_task_member = id()?;
     let engine_version_stdout = id()?;
     let engine_version_stderr = id()?;
@@ -214,7 +388,12 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         version_close_operation_id: id()?,
         dependency_close_operation_id: id()?,
         configured_ffmpeg_locator: request.ffmpeg_program.clone(),
-        dependency_tool_locator: "ldd".to_owned(),
+        dependency_tool_locator: sealed_engine_package
+            .as_ref()
+            .map(|package| package.interpreter().to_str().ok_or_else(invalid))
+            .transpose()?
+            .unwrap_or("ldd")
+            .to_owned(),
         file_slots,
         version_stdout_owner_id: engine_version_stdout,
         version_stdout_close_operation_id: id()?,
@@ -265,9 +444,154 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         retained_memory_bytes: metadata_bytes,
     };
 
+    #[cfg(target_arch = "x86_64")]
+    let (native_version_bytes, native_version_handles, native_version_extra_tasks) =
+        match native_version.as_ref() {
+            Some(version) => {
+                let (bytes, handles) =
+                    crate::process::fixed_probe::version_containment_projection(version.limits)
+                        .ok_or_else(invalid)?;
+                let tasks = u64::from(version.limits.tasks() - 1);
+                if let Some(document) = version.document_limits {
+                    let (source_bytes, source_handles) =
+                        crate::process::fixed_probe::document_containment_projection(document)
+                            .ok_or_else(invalid)?;
+                    let source_roots = 1 + u64::from(arm_hevc_configuration);
+                    (
+                        add([bytes, multiply(source_bytes, source_roots)?])?,
+                        add([handles, multiply(source_handles, source_roots)?])?,
+                        add([
+                            tasks,
+                            multiply(u64::from(document.tasks() - 1), source_roots)?,
+                        ])?,
+                    )
+                } else {
+                    (bytes, handles, tasks)
+                }
+            }
+            None => (0, 0, 0),
+        };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (native_version_bytes, native_version_handles, native_version_extra_tasks) = (0, 0, 0);
+    #[cfg(target_arch = "x86_64")]
+    let (sealed_engine_bytes, sealed_engine_handles, sealed_engine_extra_tasks) =
+        if sealed_engine_package.is_some() {
+            crate::process::fixed_planning_engine::native::planning_projection()
+        } else {
+            (0, 0, 0)
+        };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (sealed_engine_bytes, sealed_engine_handles, sealed_engine_extra_tasks) = (0, 0, 0);
+    #[cfg(target_arch = "x86_64")]
+    let contained_planning = if sealed_engine_package.is_some() {
+        native_version.as_ref().and_then(|selected| {
+            contained_engine_bound(
+                runtime,
+                selected.limits,
+                selected.document_limits?,
+                arm_hevc_configuration,
+            )
+        })
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let contained_planning = None;
+    #[cfg(target_arch = "x86_64")]
+    let (planner_worker, contained_planning, (worker_bytes, worker_handles, worker_tasks)) = {
+        let select = || {
+            if matches!(worker_selection, PlannerWorkerSelection::Disabled) {
+                return None;
+            }
+            let factory = &native_version.as_ref()?.factory;
+            let (profile_bytes, handles) = planner_worker_projection(worker_selection.required())?;
+            let (memory, tasks) = PLANNER_WORKER_LIMITS;
+            runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)?;
+            // Worker entry follows exact collector exit. Task peaks are
+            // disjoint, but deleted cgroups can retain their memory charges.
+            // Keep both native ceilings and charge parent-side IPC separately.
+            let (aggregate, newly_charged_memory) = match contained_planning {
+                Some(known) => {
+                    let aggregate = extend_planning_bound(runtime, known, memory, tasks)?;
+                    (Some(aggregate), memory)
+                }
+                // Preserve the unknown whole claim where the original
+                // source or FFmpeg did not meet the contained aggregate.
+                None => (None, memory),
+            };
+            let worker = super::super::operations::planning_tasks::PlannedPlannerWorker::new(
+                factory.clone(),
+                deadline,
+                worker_selection.required(),
+            );
+            Some((
+                Some(worker),
+                aggregate,
+                (
+                    profile_bytes.checked_add(newly_charged_memory)?,
+                    handles,
+                    u64::from(tasks),
+                ),
+            ))
+        };
+        select().unwrap_or((None, contained_planning, (0, 0, 0)))
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (raw_probe_planner, contained_planning, raw_worker_bytes, raw_worker_handles) = {
+        let select = || {
+            if matches!(worker_selection, PlannerWorkerSelection::Disabled) {
+                return None;
+            }
+            let selected = native_version.as_ref()?;
+            // Only the exact contained FFprobe output route can feed these
+            // parsers. Its original source-reading root has checked closure
+            // and offset restoration before the parser can enter.
+            selected.document_limits?;
+            let (memory, profile_bytes, handles) =
+                RawProbePlanner::projection(arm_hevc_configuration)?;
+            runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, 1).ok()?)?;
+            let aggregate = if let Some(known) = contained_planning {
+                // Raw workers can overlap the engine sibling. Their one
+                // task replaces a closed document/configuration task in the
+                // probe lineage, while memory stays additive across removal.
+                Some(extend_planning_bound(runtime, known, memory, 1)?)
+            } else {
+                // The parser cap cannot make unknown whole-P work bounded.
+                None
+            };
+            Some((
+                Some(RawProbePlanner::new(
+                    selected.factory.clone(),
+                    arm_hevc_configuration,
+                    deadline,
+                )),
+                aggregate,
+                memory.checked_add(profile_bytes)?,
+                handles,
+            ))
+        };
+        select().unwrap_or((None, contained_planning, 0, 0))
+    };
+    #[cfg(target_arch = "x86_64")]
+    let planner_worker_selected = planner_worker.is_some();
+    #[cfg(target_arch = "x86_64")]
+    let planner_recipe_selected = worker_selection.required();
+    #[cfg(target_arch = "x86_64")]
+    if planner_recipe_selected
+        && (!planner_worker_selected || raw_probe_planner.is_none() || contained_planning.is_none())
+    {
+        return Err(required_planner_unavailable());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let (planner_worker_selected, (worker_bytes, worker_handles, worker_tasks)) =
+        (false, (0, 0, 0));
+    #[cfg(not(target_arch = "x86_64"))]
+    let (raw_worker_bytes, raw_worker_handles) = (0, 0);
+    #[cfg(not(target_arch = "x86_64"))]
+    let planner_recipe_selected = false;
     // File handles are charged for all prearmed slots, including dependency
-    // slots that will later prove never entered. Kernel task peaks and native
-    // producer memory remain explicitly unknown under P's serialized claim.
+    // slots that will later prove never entered. Only the projected aggregate
+    // permits admission outside the unknown-peak serialized claim.
     let p_handles = add([
         profile.retained_parent_file_slots,
         profile.sealed_image_file_slots,
@@ -276,15 +600,24 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         profile.engine_inherited_child_file_slots,
         profile.pipe_reader_slots,
         multiply(profile.original_root_slots, 2)?,
+        native_version_handles,
+        sealed_engine_handles,
+        worker_handles,
+        raw_worker_handles,
     ])?;
     let p_memory = add([
         profile.max_probe_image_bytes,
         profile.max_probe_version_stdout_bytes,
         profile.max_probe_document_stdout_bytes,
         profile.max_probe_document_stderr_bytes,
+        profile.max_probe_refinement_output_bytes,
         multiply(profile.max_engine_command_output_bytes, 4)?,
         profile.engine_hash_buffer_bytes,
         profile.retained_custody_bytes,
+        native_version_bytes,
+        sealed_engine_bytes,
+        worker_bytes,
+        raw_worker_bytes,
         super::super::operations::planning_settlement::registered_planning_preflight_bytes()
             .ok_or_else(invalid)?,
         u64::try_from(request.requested_heap_bytes().ok_or_else(invalid)?)
@@ -307,7 +640,12 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
                     cpu_ns_per_second: 2_000_000_000,
                     peak_memory_bytes: p_memory,
                     handles: p_handles,
-                    processes: profile.original_root_slots,
+                    processes: add([
+                        profile.original_root_slots,
+                        native_version_extra_tasks,
+                        sealed_engine_extra_tasks,
+                    ])?
+                    .max(worker_tasks),
                     ..ResourceVector::default()
                 }),
                 limit_epoch: epoch,
@@ -345,14 +683,36 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             protected_paths: vec![],
         })
     };
-    let plans = vec![
+    let probe_slot = slot(
+        probe_task_member,
+        Some(
+            refinement_arm
+                .as_ref()
+                .map_or(probe_document_root, |arm| arm.root_member_id),
+        ),
+        vec![source_member, probe_version_root, probe_document_root],
+    );
+    let typed_probe_task = match &refinement_arm {
+        Some(arm) => TypedMemberPlan::FixedProbeDiscoverTaskV2 {
+            slot: probe_slot,
+            task: v2::FixedProbeDiscoverTaskV2 {
+                original: probe_plan.clone(),
+                hevc_configuration: arm.clone(),
+            },
+        },
+        None => TypedMemberPlan::FixedProbeDiscoverTask {
+            slot: probe_slot,
+            task: probe_plan.clone(),
+        },
+    };
+    let mut plans = vec![
         TypedGraphPlan {
             attempt_id: None,
             members: vec![
                 root(probe_version_root, &request.probe_program_locator),
                 root(probe_document_root, &request.probe_program_locator),
                 root(engine_version_root, &request.ffmpeg_program),
-                root(engine_dependency_root, "ldd"),
+                root(engine_dependency_root, &engine_plan.dependency_tool_locator),
                 TypedMemberPlan::FixedProbeDiscoverSource {
                     slot: v2::MemberSlot {
                         member_id: source_member,
@@ -362,14 +722,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
                     },
                     source,
                 },
-                TypedMemberPlan::FixedProbeDiscoverTask {
-                    slot: slot(
-                        probe_task_member,
-                        Some(probe_document_root),
-                        vec![source_member, probe_version_root, probe_document_root],
-                    ),
-                    task: probe_plan.clone(),
-                },
+                typed_probe_task,
                 TypedMemberPlan::FixedPlanningEngineTask {
                     slot: slot(
                         engine_task_member,
@@ -388,6 +741,11 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             }],
         },
     ];
+    if let Some(arm) = &refinement_arm {
+        plans[0]
+            .members
+            .push(root(arm.root_member_id, &request.probe_program_locator));
+    }
     // Build the ORIGINAL registration exactly once, before reservation. It
     // owns the existing request/catalog/spec, plans and observation IDs; no
     // native task, source/program lookup or replacement ID is created here.
@@ -397,12 +755,20 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             source_member: source_member.uuid(),
             source_spec,
             probe_plan,
+            refinement_arm,
             engine_plan,
+            sealed_engine_package,
+            #[cfg(target_arch = "x86_64")]
+            native_version,
+            #[cfg(target_arch = "x86_64")]
+            planner_worker,
+            #[cfg(target_arch = "x86_64")]
+            raw_probe_planner,
         },
         request,
     );
     let family = runtime.new_family().map_err(before_reservation_error)?;
-    match runtime.prepare_typed_families_claiming_initialized(
+    match runtime.prepare_typed_families_claiming_initialized_collected(
         &[FamilyDemand {
             identity: family,
             roles: &roles,
@@ -415,6 +781,12 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
         // P retains its own continuous condition after registration.
         None,
         deadline,
+        None,
+        false,
+        // Collector-only modes still parse or refine outside the complete
+        // worker boundary. Keep their whole peak on the unknown claim.
+        contained_planning.filter(|_| planner_recipe_selected),
+        None,
         |preparation| {
             let (release, cleanup_requested, known_closed) = runtime.initialize_private_planning(
                 preparation,
@@ -431,6 +803,8 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
                 release,
                 cleanup_requested,
                 known_closed,
+                planner_worker_selected,
+                planner_recipe_selected,
             }
         },
     ) {

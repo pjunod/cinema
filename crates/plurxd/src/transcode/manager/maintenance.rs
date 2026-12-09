@@ -147,10 +147,14 @@ impl TranscodeManager {
         let staged_publication_seconds = session
             .staged_publication_seconds(lease.delivery.producer_attempt)
             .await;
+        let needs_native_fel_return = session
+            .needs_native_fel_return(lease.delivery.producer_attempt)
+            .await;
         let evaluation = evaluate_flow(FlowInputs {
             physical_ahead: ahead,
             produced_end_ms,
             staged_publication_seconds,
+            needs_native_fel_return,
             startup_protected: lease.startup.protects_from_time_hold(),
             media_origin_ms: (session.media_origin_seconds * 1_000.0).round() as i64,
             lease_mode: lease.mode,

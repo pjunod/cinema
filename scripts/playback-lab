@@ -2058,16 +2058,15 @@ async function startServer(options, fixtureDirectory) {
     },
   };
   if (options.enable_vod) {
-    // VOD indexing is default-on. Pause it before publishing the fixture
-    // library so the startup scheduler cannot index the first scanned file,
-    // stamp the 15-minute cadence, and leave the suite's later file pending.
-    // An empty startup pass deliberately does not stamp, so re-enabling after
-    // the completed scan guarantees one fresh pass over the whole fixture.
-    process.stdout.write("INDEX   pause VOD until the fixture scan completes\n");
-    await api(baseUrl, "/settings", {
+    // VOD indexing is always on. Pause analysis (Activity's pause) before
+    // publishing the fixture library so the cluster queue cannot index the
+    // first scanned file and leave the suite's later file pending. The
+    // cadence cannot go below 15, so the pause is the only way to hold it.
+    process.stdout.write("INDEX   pause analysis until the fixture scan completes\n");
+    await api(baseUrl, "/cluster/jobs/pause", {
       token,
-      method: "PUT",
-      body: { vod_index_mins: 0 },
+      method: "POST",
+      body: { group: "analysis", paused: true },
     });
   }
   const library = await api(baseUrl, "/libraries", {
@@ -2105,10 +2104,15 @@ async function startServer(options, fixtureDirectory) {
       method: "PUT",
       body: {
         vod_presentation: true,
-        vod_index_mins: needsIndex ? 15 : 0,
+        vod_index_mins: 15,
         vod_block_budget_secs: "8",
         vod_materialize_budget_secs: "30",
       },
+    });
+    if (needsIndex) await api(baseUrl, "/cluster/jobs/pause", {
+      token,
+      method: "POST",
+      body: { group: "analysis", paused: false },
     });
     if (needsIndex) await waitFor(async () => {
       const logs = await api(baseUrl, "/system/logs?level=debug&limit=500", { token });
@@ -2722,6 +2726,9 @@ function playerSnapshotExpression() {
       decode:p.decodeInfo||null, health:p.health||null,
       source:p.source||null, audio_count:(p.audio||[]).length, subtitle_count:(p.subs||[]).length,
       current_audio:p.curAudio==null?null:p.curAudio, current_subtitle:p.curSub==null?null:p.curSub,
+      requested_audio_track:typeof selectedAudioIndex==='function'?selectedAudioIndex(p):null,
+      delivered_audio_track:p.deliveredSelection&&p.deliveredSelection.sessionId===p.sessionId
+        ?p.deliveredSelection.selection?.audio_track??null:null,
       auto_policy:p.abr?{
         current_candidate:p.qualityCandidateId||null,
         requested_candidate:p.abr.requestedCandidateId||null,
@@ -3083,12 +3090,18 @@ async function performOperation(driver, testCase, start) {
   if (testCase.operation === "audio-switch") {
     if (start.audio_count < 2) throw new Error("fixture has fewer than two audio tracks");
     await driver.exec("switchAudio(1); return true;");
-    await waitFor(async () => {
+    // The switch either reopens or commits a prepared successor; neither
+    // shape is the claim. The claim is that the server now delivers the
+    // chosen soundtrack on a new session while the picture plays on.
+    const switched = await waitFor(async () => {
       const state = await driver.eval(playerSnapshotExpression());
-      return state.video.error || (state.current_audio === 1 && state.attempt_reason === "audio" &&
+      return state.video.error || (state.current_audio === 1 && state.session_id !== start.session_id &&
+        state.requested_audio_track != null && state.delivered_audio_track === state.requested_audio_track &&
         state.started && state.video.ready_state >= 2 && state.video.current_time > 0.1) ? state : null;
     }, 30_000, "alternate audio playback");
-    return { audio_index: 1 };
+    if (switched.video?.error) throw new Error(`alternate audio playback failed: ${JSON.stringify(switched.video.error)}`);
+    return { audio_index: 1, delivered_audio_track: switched.delivered_audio_track,
+      attempt_reason: switched.attempt_reason, session_id: switched.session_id };
   }
   if (testCase.operation === "audio-alternation") {
     return require("./playback-audio-alternation").runAlternation(driver, testCase, start, { waitFor });
@@ -5911,7 +5924,9 @@ async function safariSeekServerCommand(options) {
     const file = server.files.get(path.basename(sourcePath));
     if (!file) throw new Error("isolated server did not scan Safari source");
     await api(server.baseUrl, "/settings", { token: server.token, method: "PUT",
-      body: { vod_presentation: false, vod_index_mins: 0 } });
+      body: { vod_presentation: false } });
+    await api(server.baseUrl, "/cluster/jobs/pause", { token: server.token, method: "POST",
+      body: { group: "analysis", paused: true } });
     driver = new SafariDriver(options, server.baseUrl, server.runtime);
     await driver.start();
     const browserInfo = await prepareBrowser(driver, server.token);

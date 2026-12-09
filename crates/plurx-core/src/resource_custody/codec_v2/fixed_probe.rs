@@ -61,6 +61,38 @@ pub(crate) struct FixedProbeDiscoverTaskObservedV1 {
     pub build_digest: String,
 }
 
+/// The refinement root is armed with the document root. It may only run
+/// after the original document has identified the absolute HEVC stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FixedProbeRefinementArmV2 {
+    pub root_member_id: Id,
+    pub root_close_operation_id: Id,
+    pub source_child_owner_id: Id,
+    pub source_child_close_operation_id: Id,
+    pub stdout_owner_id: Id,
+    pub stdout_close_operation_id: Id,
+    pub diagnostic_owner_id: Id,
+    pub diagnostic_close_operation_id: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FixedProbeDiscoverTaskV2 {
+    pub original: FixedProbeDiscoverTaskV1,
+    pub hevc_configuration: FixedProbeRefinementArmV2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FixedProbeDiscoverTaskObservedV2 {
+    pub member_id: Id,
+    pub plan_sha256: String,
+    pub executable_object_version: String,
+    pub executable_sha256: String,
+    pub build_digest: String,
+}
+
 /// One original File slot per possible FFmpeg image/dependency object. An
 /// unentered slot must be proved never acquired; used slots close their SAME
 /// File after a bounded hash. The fixed limit is admission policy, not a
@@ -304,6 +336,21 @@ pub(crate) fn validate_discover_task(
     task: &FixedProbeDiscoverTaskV1,
     manifest: &Manifest,
 ) -> Result<(), CustodyError> {
+    validate_discover_task_roots(task, None, manifest)
+}
+
+pub(crate) fn validate_discover_task_v2(
+    task: &FixedProbeDiscoverTaskV2,
+    manifest: &Manifest,
+) -> Result<(), CustodyError> {
+    validate_discover_task_roots(&task.original, Some(&task.hevc_configuration), manifest)
+}
+
+fn validate_discover_task_roots(
+    task: &FixedProbeDiscoverTaskV1,
+    refinement: Option<&FixedProbeRefinementArmV2>,
+    manifest: &Manifest,
+) -> Result<(), CustodyError> {
     if task.version != 1
         || task.version_root_member_id == task.document_root_member_id
         || task.version_close_operation_id == task.document_close_operation_id
@@ -321,7 +368,12 @@ pub(crate) fn validate_discover_task(
             return Err(codec::invalid());
         }
     }
-    for wanted in [task.version_root_member_id, task.document_root_member_id] {
+    let refinement_root = refinement.map(|arm| arm.root_member_id);
+    let roots = [task.version_root_member_id, task.document_root_member_id];
+    if refinement_root.is_some_and(|root| roots.contains(&root)) {
+        return Err(codec::invalid());
+    }
+    for wanted in roots.into_iter().chain(refinement_root) {
         if !manifest.members.iter().any(|member| {
             matches!(member,
             MemberPlan::LegacyV1 { planned }
@@ -333,14 +385,24 @@ pub(crate) fn validate_discover_task(
         }
     }
     let source = manifest.members.iter().any(|member| {
-        matches!(member,
-        MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }
-            if slot.member_id == task.source_member_id
-                && source.media_file_id == task.media_file_id
-                && source.recipe_source_binding == task.recipe_source_binding
-                && source.planned_copies.iter().any(|copy| matches!(copy.owner,
-                    CopyOwner::OwnedRoot { root_member_id, .. }
-                        if root_member_id == task.document_root_member_id)))
+        let (slot, source) = match (member, refinement_root) {
+            (MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }, None)
+            | (MemberPlan::FixedProbeDiscoverSourceV2 { slot, source }, Some(_)) => (slot, source),
+            _ => return false,
+        };
+        slot.member_id == task.source_member_id
+            && source.media_file_id == task.media_file_id
+            && source.recipe_source_binding == task.recipe_source_binding
+            && source
+                .planned_copies
+                .iter()
+                .skip(1)
+                .map(|copy| match copy.owner {
+                    CopyOwner::OwnedRoot { root_member_id, .. } => Some(root_member_id),
+                    _ => None,
+                })
+                .eq(std::iter::once(Some(task.document_root_member_id))
+                    .chain(refinement_root.map(Some)))
     });
     if !source {
         return Err(codec::invalid());
@@ -357,8 +419,16 @@ pub(crate) fn validate_discover_task(
         task.diagnostic_close_operation_id,
     ]
     .into_iter()
+    .chain(refinement.into_iter().flat_map(|arm| {
+        [
+            arm.root_close_operation_id,
+            arm.source_child_close_operation_id,
+            arm.stdout_close_operation_id,
+            arm.diagnostic_close_operation_id,
+        ]
+    }))
     .collect();
-    if close_ids.len() != 8 {
+    if close_ids.len() != 8 + 4 * usize::from(refinement.is_some()) {
         return Err(codec::invalid());
     }
     let actual: BTreeSet<_> = task
@@ -377,13 +447,33 @@ pub(crate) fn validate_discover_task(
         task.diagnostic_owner_id,
     ]
     .into_iter()
+    .chain(refinement.into_iter().flat_map(|arm| {
+        [
+            arm.source_child_owner_id,
+            arm.stdout_owner_id,
+            arm.diagnostic_owner_id,
+        ]
+    }))
     .collect();
-    if task.inventory.pending_io.len() != 3
+    if task.inventory.pending_io.len() != 3 + usize::from(refinement.is_some())
         || !task.inventory.buffers.is_empty()
-        || task.inventory.readers.len() != 3
+        || task.inventory.readers.len() != 3 + 2 * usize::from(refinement.is_some())
         || actual != required
     {
         return Err(codec::invalid());
+    }
+    if let Some(arm) = refinement {
+        let pending = task.inventory.pending_io.iter().map(|owner| owner.owner_id);
+        if pending.collect::<BTreeSet<_>>()
+            != BTreeSet::from([
+                task.image_owner_id,
+                task.snapshot_owner_id,
+                task.source_child_owner_id,
+                arm.source_child_owner_id,
+            ])
+        {
+            return Err(codec::invalid());
+        }
     }
     Ok(())
 }
@@ -392,11 +482,48 @@ pub(crate) fn validate_discover_task_observed(
     plan: &FixedProbeDiscoverTaskV1,
     observed: &FixedProbeDiscoverTaskObservedV1,
 ) -> Result<(), CustodyError> {
-    if observed.task != *plan || observed.executable_object_version.is_empty() {
+    if observed.task != *plan {
         return Err(codec::invalid());
     }
-    codec::long_text(&observed.executable_object_version)?;
-    for digest in [&observed.executable_sha256, &observed.build_digest] {
+    validate_probe_image_audit(
+        &observed.executable_object_version,
+        &observed.executable_sha256,
+        &observed.build_digest,
+    )
+}
+
+pub(crate) fn discover_task_plan_sha256(
+    task: &FixedProbeDiscoverTaskV2,
+) -> Result<String, CustodyError> {
+    bounded_audit_sha256(task)
+}
+
+pub(crate) fn validate_discover_task_observed_v2(
+    plan: &FixedProbeDiscoverTaskV2,
+    observed: &FixedProbeDiscoverTaskObservedV2,
+) -> Result<(), CustodyError> {
+    if observed.member_id != plan.original.member_id
+        || observed.plan_sha256 != discover_task_plan_sha256(plan)?
+    {
+        return Err(codec::invalid());
+    }
+    validate_probe_image_audit(
+        &observed.executable_object_version,
+        &observed.executable_sha256,
+        &observed.build_digest,
+    )
+}
+
+fn validate_probe_image_audit(
+    object_version: &str,
+    sha256: &str,
+    build_digest: &str,
+) -> Result<(), CustodyError> {
+    if object_version.is_empty() {
+        return Err(codec::invalid());
+    }
+    codec::long_text(object_version)?;
+    for digest in [sha256, build_digest] {
         if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(codec::invalid());
         }
@@ -504,9 +631,25 @@ pub(crate) fn validate_discover_source(
     source: &FixedProbeDiscoverSourceV1,
     manifest: &Manifest,
 ) -> Result<(), CustodyError> {
-    if source.version != 1
+    validate_discover_source_version(source, manifest, 1, 2)
+}
+
+pub(crate) fn validate_discover_source_v2(
+    source: &FixedProbeDiscoverSourceV1,
+    manifest: &Manifest,
+) -> Result<(), CustodyError> {
+    validate_discover_source_version(source, manifest, 2, 3)
+}
+
+fn validate_discover_source_version(
+    source: &FixedProbeDiscoverSourceV1,
+    manifest: &Manifest,
+    version: u32,
+    copies: usize,
+) -> Result<(), CustodyError> {
+    if source.version != version
         || source.scanner_size < 0
-        || source.planned_copies.len() != 2
+        || source.planned_copies.len() != copies
         || !std::path::Path::new(&source.absolute_path).is_absolute()
     {
         return Err(codec::invalid());
@@ -533,16 +676,17 @@ pub(crate) fn validate_discover_source(
         return Err(codec::invalid());
     }
     let parent = &source.planned_copies[0];
-    let child = &source.planned_copies[1];
     if !matches!(parent.owner, CopyOwner::DaemonSourceCell {
         owner_id: copy_owner,
         graph_id: copy_graph,
         member_id,
     } if copy_owner == *owner_id && copy_graph == *graph_id && member_id == source.member_id)
         || parent.parent_copy_id.is_some()
-        || child.parent_copy_id != Some(parent.copy_id)
-        || !matches!(child.owner, CopyOwner::OwnedRoot { graph_id: copy_graph, .. }
-            if copy_graph == *graph_id)
+        || source.planned_copies[1..].iter().any(|child| {
+            child.parent_copy_id != Some(parent.copy_id)
+                || !matches!(child.owner, CopyOwner::OwnedRoot { graph_id: copy_graph, .. }
+                    if copy_graph == *graph_id)
+        })
     {
         return Err(codec::invalid());
     }

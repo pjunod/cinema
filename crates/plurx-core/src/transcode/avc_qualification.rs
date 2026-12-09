@@ -5,13 +5,45 @@
 //! The table names experiments, never identities: the compatibility byte comes
 //! from the resulting bitstream. Missing cells retain the incumbent arguments.
 
-use super::{EffectiveRateControl, Encoder, Rational};
+use super::{EffectiveRateControl, Encoder, EncoderCaps, PlanError, Rational};
 use crate::fmp4::{FragmentReader, Unit};
 use std::collections::BTreeMap;
 
 const FRAMES: usize = 8;
 const MAX_MEDIA: usize = 8 * 1024 * 1024;
 const MAX_TRACE: usize = 1024 * 1024;
+
+// Keep the measurement matrix and the worker's slot meanings together. A
+// change in slot ordering requires a new worker projection version.
+const RASTERS: [(u32, u32, u32, u8); 6] = [
+    (640, 360, 1200, 31),
+    (852, 480, 2000, 31),
+    (854, 480, 2000, 31),
+    (1280, 720, 4000, 32),
+    (1920, 1080, 8000, 42),
+    (3840, 2160, 20000, 52),
+];
+const CADENCES: [(u32, u32); 4] = [(24000, 1001), (30000, 1001), (60000, 1001), (60, 1)];
+const ENCODERS: [Encoder; 5] = [
+    Encoder::Software,
+    Encoder::Nvenc,
+    Encoder::Qsv,
+    Encoder::Vaapi,
+    Encoder::VideoToolbox,
+];
+const RATE_MODES: usize = 2;
+const WORKER_HEADER: &[u8; 4] = b"AVC1";
+const WORKER_ROW_BYTES: usize = 3;
+const WORKER_MAX_ROWS: usize = RASTERS.len() * CADENCES.len() * RATE_MODES;
+
+fn rate_modes(encoder: Encoder) -> [EffectiveRateControl; RATE_MODES] {
+    [
+        EffectiveRateControl::Vbr,
+        EffectiveRateControl::Qvbr {
+            quality: encoder.default_quality(),
+        },
+    ]
+}
 
 /// An immutable result of this node's actual encoder experiment. Fields are
 /// private so an argv guess cannot masquerade as measured capability evidence.
@@ -85,6 +117,146 @@ impl Candidate {
             format!("{}.{}", self.level / 10, self.level % 10),
         ]
     }
+}
+
+impl EncoderCaps {
+    /// Maximum size of the software-only qualification projection. The
+    /// projection is for trusted local worker IPC and conveys no measurement
+    /// authority on its own.
+    #[doc(hidden)]
+    pub const FINITE_WORKER_AVC_MAX_BYTES: usize =
+        WORKER_HEADER.len() + 1 + WORKER_MAX_ROWS * WORKER_ROW_BYTES;
+
+    #[doc(hidden)]
+    pub fn encode_finite_worker_avc(&self) -> Result<Vec<u8>, PlanError> {
+        if self.sdr_avc.len() > WORKER_MAX_ROWS * ENCODERS.len() {
+            return Err(invalid_worker_cell());
+        }
+        let mut slots = [None; WORKER_MAX_ROWS];
+        let mut count = 0_u8;
+        for proof in self
+            .sdr_avc
+            .iter()
+            .filter(|proof| proof.family == Encoder::Software.label())
+        {
+            let (slot, compatibility) =
+                encode_worker_cell(proof).ok_or_else(invalid_worker_cell)?;
+            if slots[slot]
+                .replace([u8::from(proof.forced_idr), compatibility])
+                .is_some()
+            {
+                return Err(invalid_worker_cell());
+            }
+            count += 1;
+        }
+        let mut frame =
+            Vec::with_capacity(WORKER_HEADER.len() + 1 + usize::from(count) * WORKER_ROW_BYTES);
+        frame.extend_from_slice(WORKER_HEADER);
+        frame.push(count);
+        for (slot, details) in slots.into_iter().enumerate() {
+            if let Some(details) = details {
+                frame.push(u8::try_from(slot).map_err(|_| invalid_worker_cell())?);
+                frame.extend_from_slice(&details);
+            }
+        }
+        Ok(frame)
+    }
+
+    #[doc(hidden)]
+    pub fn decode_finite_worker_avc(frame: &[u8]) -> Result<Self, PlanError> {
+        if frame.len() > Self::FINITE_WORKER_AVC_MAX_BYTES {
+            return Err(invalid_worker_cell());
+        }
+        let (count, rows) = frame
+            .strip_prefix(WORKER_HEADER)
+            .and_then(<[u8]>::split_first)
+            .ok_or_else(invalid_worker_cell)?;
+        let count = usize::from(*count);
+        if count > WORKER_MAX_ROWS || rows.len() != count * WORKER_ROW_BYTES {
+            return Err(invalid_worker_cell());
+        }
+        let mut sdr_avc = Vec::with_capacity(count);
+        let mut previous = None;
+        for row in rows.chunks_exact(WORKER_ROW_BYTES) {
+            let [slot, forced_idr, compatibility] = row else {
+                return Err(invalid_worker_cell());
+            };
+            if previous.is_some_and(|previous| *slot <= previous) {
+                return Err(invalid_worker_cell());
+            }
+            let forced_idr = match forced_idr {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid_worker_cell()),
+            };
+            let candidate =
+                worker_candidate(usize::from(*slot), forced_idr).ok_or_else(invalid_worker_cell)?;
+            let proof =
+                qualified_cell(candidate, *compatibility).ok_or_else(invalid_worker_cell)?;
+            sdr_avc.push(proof);
+            previous = Some(*slot);
+        }
+        Ok(Self {
+            sdr_avc,
+            ..Self::default()
+        })
+    }
+}
+
+fn invalid_worker_cell() -> PlanError {
+    PlanError::InvalidFact("finite AVC worker measurement")
+}
+
+fn worker_candidate(slot: usize, forced_idr: bool) -> Option<Candidate> {
+    let (width, height, bitrate_kbps, level) =
+        *RASTERS.get(slot / (CADENCES.len() * RATE_MODES))?;
+    let (numerator, denominator) = CADENCES[(slot / RATE_MODES) % CADENCES.len()];
+    let encoder = Encoder::Software;
+    Some(Candidate {
+        encoder,
+        width,
+        height,
+        bitrate_kbps,
+        level,
+        forced_idr,
+        cadence: Rational::new(numerator, denominator)?,
+        rate_control: rate_modes(encoder)[slot % RATE_MODES],
+    })
+}
+
+fn encode_worker_cell(proof: &QualifiedSdrAvc) -> Option<(usize, u8)> {
+    let raster = RASTERS.iter().position(|raster| {
+        *raster == (proof.width, proof.height, proof.bitrate_kbps, proof.level)
+    })?;
+    let cadence = CADENCES
+        .iter()
+        .position(|cadence| *cadence == (proof.cadence.numerator(), proof.cadence.denominator()))?;
+    let rate = rate_modes(Encoder::Software)
+        .iter()
+        .position(|mode| mode.recipe_value() == proof.rate_control)?;
+    let slot = (raster * CADENCES.len() + cadence) * RATE_MODES + rate;
+    let compatibility = u8::from_str_radix(proof.codec.get(7..9)?, 16).ok()?;
+    let encoded = qualified_cell(worker_candidate(slot, proof.forced_idr)?, compatibility)?;
+    (encoded == *proof).then_some((slot, compatibility))
+}
+
+fn qualified_cell(candidate: Candidate, compatibility: u8) -> Option<QualifiedSdrAvc> {
+    // SPS constraint flags occupy bits 7..2. Its two reserved_zero bits were
+    // checked at measurement and must stay zero when that cell is transported.
+    if compatibility & 0b11 != 0 {
+        return None;
+    }
+    Some(QualifiedSdrAvc {
+        family: candidate.encoder.label().to_owned(),
+        width: candidate.width,
+        height: candidate.height,
+        cadence: candidate.cadence,
+        bitrate_kbps: candidate.bitrate_kbps,
+        rate_control: candidate.rate_control.recipe_value(),
+        forced_idr: candidate.forced_idr,
+        level: candidate.level,
+        codec: format!("avc1.64{compatibility:02X}{:02X}", candidate.level),
+    })
 }
 
 /// Parse only complete SPS sections emitted by the actual trace_headers
@@ -199,7 +371,7 @@ fn measured(candidate: Candidate, media: &[u8], trace: &[u8]) -> Option<Qualifie
     if (width, height, cadence) != (candidate.width, candidate.height, candidate.cadence) {
         return None;
     }
-    let codec = format!("avc1.64{compatibility:02X}{:02X}", candidate.level);
+    let proof = qualified_cell(candidate, compatibility)?;
     let mut reader = FragmentReader::new();
     reader.push(media);
     let mut init = None;
@@ -208,7 +380,7 @@ fn measured(candidate: Candidate, media: &[u8], trace: &[u8]) -> Option<Qualifie
     while let Some(unit) = reader.next_unit().ok()? {
         match unit {
             Unit::Init(value) if init.is_none() => {
-                if crate::fmp4::avc_rfc6381_codec(&value).ok()?.as_deref() != Some(&codec) {
+                if crate::fmp4::avc_rfc6381_codec(&value).ok()?.as_deref() != Some(proof.codec()) {
                     return None;
                 }
                 init = Some(value);
@@ -239,17 +411,7 @@ fn measured(candidate: Candidate, media: &[u8], trace: &[u8]) -> Option<Qualifie
     if reader.buffered() != 0 || samples != FRAMES {
         return None;
     }
-    Some(QualifiedSdrAvc {
-        family: candidate.encoder.label().to_owned(),
-        width,
-        height,
-        cadence,
-        bitrate_kbps: candidate.bitrate_kbps,
-        rate_control: candidate.rate_control.recipe_value(),
-        forced_idr: candidate.forced_idr,
-        level: candidate.level,
-        codec,
-    })
+    Some(proof)
 }
 
 async fn probe_output(ffmpeg: &str, candidate: Candidate) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -351,34 +513,16 @@ pub(super) async fn qualify(ffmpeg: &str, caps: &super::EncoderCaps) -> Vec<Qual
     let mut qualified = Vec::new();
     // 852 is the incumbent even-rounded 16:9 480p raster; 854 is the plan's
     // proposed raster. Neither observation qualifies the other.
-    for (width, height, bitrate_kbps, level) in [
-        (640, 360, 1200, 31),
-        (852, 480, 2000, 31),
-        (854, 480, 2000, 31),
-        (1280, 720, 4000, 32),
-        (1920, 1080, 8000, 42),
-        (3840, 2160, 20000, 52),
-    ] {
-        for (numerator, denominator) in [(24000, 1001), (30000, 1001), (60000, 1001), (60, 1)] {
+    for (width, height, bitrate_kbps, level) in RASTERS {
+        for (numerator, denominator) in CADENCES {
             let cadence = Rational::new(numerator, denominator).expect("nonzero fixed probe grid");
-            for encoder in [
-                Encoder::Software,
-                Encoder::Nvenc,
-                Encoder::Qsv,
-                Encoder::Vaapi,
-                Encoder::VideoToolbox,
-            ] {
+            for encoder in ENCODERS {
                 if !caps.available(encoder) {
                     continue;
                 }
                 // Probe VBR independently. Quality mode is a different cell,
                 // including its actual family-specific quality value.
-                for rate_control in [
-                    EffectiveRateControl::Vbr,
-                    EffectiveRateControl::Qvbr {
-                        quality: encoder.default_quality(),
-                    },
-                ] {
+                for rate_control in rate_modes(encoder) {
                     if tokio::time::Instant::now() + std::time::Duration::from_secs(4) > deadline {
                         return qualified;
                     }
@@ -407,6 +551,85 @@ pub(super) async fn qualify(ffmpeg: &str, caps: &super::EncoderCaps) -> Vec<Qual
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_worker_avc_preserves_the_bounded_software_measurements() {
+        let software: Vec<_> = (0..WORKER_MAX_ROWS)
+            .map(|slot| {
+                qualified_cell(
+                    worker_candidate(slot, true).expect("measured matrix slot"),
+                    if slot % 2 == 0 { 0 } else { 0b1000_0100 },
+                )
+                .expect("canonical measured cell")
+            })
+            .collect();
+        let mut inventory = software.clone();
+        inventory.reverse();
+        inventory.push(
+            qualified_cell(
+                Candidate {
+                    encoder: Encoder::Vaapi,
+                    ..worker_candidate(0, true).expect("matched raster")
+                },
+                0,
+            )
+            .expect("other encoder"),
+        );
+        let caps = EncoderCaps {
+            sdr_avc: inventory,
+            ..EncoderCaps::default()
+        };
+        let frame = caps
+            .encode_finite_worker_avc()
+            .expect("software projection");
+        assert_eq!(frame.len(), EncoderCaps::FINITE_WORKER_AVC_MAX_BYTES);
+        assert_eq!(frame.len(), 149);
+        let projected =
+            EncoderCaps::decode_finite_worker_avc(&frame).expect("checked reconstruction");
+        assert_eq!(projected.sdr_avc, software);
+        assert_eq!(
+            projected
+                .encode_finite_worker_avc()
+                .expect("canonical projection"),
+            frame
+        );
+    }
+
+    #[test]
+    fn finite_worker_avc_refuses_invalid_or_ambiguous_measurements() {
+        let proof = qualified_cell(worker_candidate(0, false).expect("matrix slot"), 0)
+            .expect("software cell");
+        let duplicate = EncoderCaps {
+            sdr_avc: vec![proof.clone(), proof.clone()],
+            ..EncoderCaps::default()
+        };
+        assert!(duplicate.encode_finite_worker_avc().is_err());
+        let mut wrong = proof.clone();
+        wrong.codec = "avc1.64001f".into();
+        let noncanonical = EncoderCaps {
+            sdr_avc: vec![wrong],
+            ..EncoderCaps::default()
+        };
+        assert!(noncanonical.encode_finite_worker_avc().is_err());
+        let good = EncoderCaps {
+            sdr_avc: vec![proof],
+            ..EncoderCaps::default()
+        };
+        let frame = good
+            .encode_finite_worker_avc()
+            .expect("single software cell");
+        for (index, value) in [(0, 0), (4, 2), (5, 48), (6, 2), (7, 1)] {
+            let mut corrupt = frame.clone();
+            corrupt[index] = value;
+            assert!(
+                EncoderCaps::decode_finite_worker_avc(&corrupt).is_err(),
+                "byte {index}"
+            );
+        }
+        let mut trailing = frame;
+        trailing.push(0);
+        assert!(EncoderCaps::decode_finite_worker_avc(&trailing).is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

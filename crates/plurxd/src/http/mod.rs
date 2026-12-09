@@ -597,6 +597,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
         | "/api/v1/files/{id}/direct"
+        | "/api/v1/files/{id}/speaker-atmos/{track}"
+        | "/api/v1/files/{id}/speaker-atmos/{track}/{version}"
         | "/api/v1/files/{id}/download"
         | "/api/v1/files/{id}/content"
         | "/api/v1/files/{id}/grants"
@@ -678,6 +680,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/maintenance"
+        | "/api/v1/maintenance/jobs/{job}/run"
         | "/api/v1/ai-subtitles/settings"
         | "/api/v1/ai-subtitles/preferences"
         | "/api/v1/files/{id}/subtitles/{index}/timing"
@@ -2434,6 +2438,14 @@ pub fn router(state: AppState) -> Router {
         .route("/offline/media/{token}/{segment}", get(offline::segment))
         // A playback handoff token may read its own file (direct play).
         .route("/files/{id}/direct", get(playback_handoffs::scoped_direct))
+        .route(
+            "/files/{id}/speaker-atmos/{track}",
+            get(playback_handoffs::scoped_speaker_atmos),
+        )
+        .route(
+            "/files/{id}/speaker-atmos/{track}/{version}",
+            get(playback_handoffs::scoped_speaker_atmos_media),
+        )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
         .route("/grants/{token}/content", get(file_grants::content))

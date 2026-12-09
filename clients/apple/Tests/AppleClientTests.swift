@@ -65,12 +65,22 @@ private final class PeakTestTokenStore: TokenStoring {
 
 /// Records each POSTed `/decision` body and answers with the smallest valid decision.
 private final class DecisionCaptureHTTP: URLProtocol {
+    static let progressReported = Notification.Name("DecisionCaptureHTTP.progressReported")
     static var bodies: [Data] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        guard request.httpMethod == "POST", request.url?.lastPathComponent == "decision" else {
+            let progress = request.httpMethod == "POST" && request.url?.path == "/api/v1/items/1/progress"
+            let response = HTTPURLResponse(url: request.url!, statusCode: progress ? 204 : 404,
+                                           httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            if progress { NotificationCenter.default.post(name: Self.progressReported, object: nil) }
+            return
+        }
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
             stream.open()
@@ -94,6 +104,20 @@ private final class DecisionCaptureHTTP: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class DecisionCaptureTransport {
+    let session: URLSession
+
+    init() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        session = URLSession(configuration: configuration)
+    }
+
+    // The model retains this fixture while the controller reports its final
+    // progress asynchronously. Do not invalidate it in the test's defer.
+    deinit { session.finishTasksAndInvalidate() }
 }
 
 private struct LayoutWidthPreferenceKey: PreferenceKey {
@@ -7735,7 +7759,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testNativeAppearanceChoicesMatchTheOtherNativeViewer() {
-        XCTAssertEqual(ViewerTheme.allCases.map(\.label), ["Classic", "Terminal", "noirr", "Meridian"])
+        XCTAssertEqual(ViewerTheme.allCases.map(\.label), ["Classic", "Terminal", "noirr", "Meridian", "Marquee"])
         XCTAssertEqual(
             ViewerAppearance.allCases.map(\.label),
             ["Auto (system)", "Light", "Dark"]
@@ -8615,13 +8639,11 @@ final class AppleClientTests: XCTestCase {
     func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [DecisionCaptureHTTP.self]
-        let transport = URLSession(configuration: configuration)
+        let transport = DecisionCaptureTransport()
         let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
         settings.hdrDisplayPeak = .nits1000
         let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
-            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport; return api
+            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport.session; return api
         })
         let controller = PlayerController()
         DecisionCaptureHTTP.bodies = []
@@ -8629,7 +8651,6 @@ final class AppleClientTests: XCTestCase {
             controller.stop()
             model.discovery.stop()
             defaults.removePersistentDomain(forName: suite)
-            transport.invalidateAndCancel()
             DecisionCaptureHTTP.bodies = []
         }
         controller.start(
@@ -8655,6 +8676,10 @@ final class AppleClientTests: XCTestCase {
             return try XCTUnwrap(display["max_nits"] as? Int)
         }
         XCTAssertEqual(peaks, [600, 600])
+
+        let finalProgress = expectation(forNotification: DecisionCaptureHTTP.progressReported, object: nil)
+        controller.stop()
+        await fulfillment(of: [finalProgress], timeout: 3)
     }
 
     /// One `playbackDecision` through a stubbed transport; returns the caps it
@@ -8690,52 +8715,93 @@ final class AppleClientTests: XCTestCase {
         return (result.caps, try XCTUnwrap(caps["display"] as? [String: Any]))
     }
 
-    func testAudioSinkClaimFollowsTheRouteAndPassesThroughOnlyToAMultichannelReceiver() throws {
-        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, hdmi: true))
+    func testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough() throws {
+        let hdmi = AVAudioSession.Port.HDMI.rawValue
+        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi))
         let byCodec = Dictionary(uniqueKeysWithValues: receiver.map { ($0.codec, $0) })
         XCTAssertEqual(byCodec["aac"]?.maxChannels, 8)
-        XCTAssertEqual(byCodec["aac"]?.passthrough, false)
         XCTAssertEqual(byCodec["eac3"]?.maxChannels, 8)
-        XCTAssertEqual(byCodec["eac3"]?.passthrough, true)
         XCTAssertEqual(byCodec["ac3"]?.maxChannels, 6)
-        XCTAssertEqual(byCodec["ac3"]?.passthrough, true)
+        XCTAssertEqual(byCodec["mp3"]?.maxChannels, 2)
         XCTAssertTrue(byCodec["aac"]?.sampleRatesHz.contains(48_000) == true)
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
+        // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
+        // even a multichannel HDMI receiver is never a passthrough claim.
+        for sink in receiver {
+            XCTAssertEqual(sink.evidence,
+                           AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: false),
+                           sink.codec)
+            XCTAssertFalse(sink.passthrough, sink.codec)
+            XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
+        }
 
-        // A television's own speakers over HDMI are a stereo route: no
-        // receiver to take a bitstream.
-        let speakers = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 2, hdmi: true))
-        XCTAssertTrue(speakers.allSatisfy { $0.maxChannels <= 2 && !$0.passthrough })
+        // Objects ride E-AC-3 only, and only when the route reports spatial
+        // rendering.
+        let spatial = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi, spatial: true))
+        XCTAssertEqual(spatial.filter { $0.evidence?.objects == true }.map(\.codec), ["eac3"])
 
         // Headphones, AirPlay and a phone speaker; an unreadable route floors
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
-            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels, hdmi: false))
+            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
-            Caps.audioSinks(route: AudioRouteFacts(outputChannels: 16, hdmi: true))
+            Caps.audioSinks(route: AudioRouteFacts(outputChannels: 16, port: hdmi))
                 .first { $0.codec == "aac" }?.maxChannels,
             8
         )
+    }
 
-        // The claim rides the v2 document as `audio_sinks`; no route means the
-        // legacy contract.
+    /// The versioned spelling the server validates (caps.rs
+    /// `validate_audio_sink_evidence`): `audio_sink_version: 2`, evidence on
+    /// every entry, at least one way to reproduce each codec, the legacy flag
+    /// equal to `evidence.passthrough`, objects only for truehd/eac3/dts.
+    func testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim() throws {
         let document = Caps.capsDocument(
             hevc: true, av1: false, displayHDR: false, dolbyVision: false,
-            audioRoute: AudioRouteFacts(outputChannels: 6, hdmi: true)
+            audioRoute: AudioRouteFacts(outputChannels: 6, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
         )
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let json = try XCTUnwrap(
             JSONSerialization.jsonObject(with: encoder.encode(document)) as? [String: Any]
         )
+        XCTAssertEqual(json["audio_sink_version"] as? Int, 2)
         let sinks = try XCTUnwrap(json["audio_sinks"] as? [[String: Any]])
-        XCTAssertEqual(sinks.count, 5)
+        XCTAssertEqual(sinks.map { $0["codec"] as? String }, ["aac", "ac3", "eac3", "alac", "mp3"])
         XCTAssertEqual(sinks.first?["max_channels"] as? Int, 6)
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
+        for sink in sinks {
+            let codec = try XCTUnwrap(sink["codec"] as? String)
+            let evidence = try XCTUnwrap(sink["evidence"] as? [String: Bool], codec)
+            XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
+            XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
+                          || evidence["passthrough"] == true, codec)
+            XCTAssertEqual(sink["passthrough"] as? Bool, evidence["passthrough"], codec)
+            if evidence["objects"] == true {
+                XCTAssertTrue(["truehd", "eac3", "dts"].contains(codec), codec)
+            }
+        }
+        XCTAssertEqual(sinks.first { $0["codec"] as? String == "eac3" }
+            .flatMap { ($0["evidence"] as? [String: Bool])?["objects"] }, true)
+
+        // No route means the legacy contract: no claim, no version, no bytes.
         let legacy = Caps.capsDocument(hevc: true, av1: false, displayHDR: false, dolbyVision: false)
         XCTAssertTrue(legacy.audioSinks.isEmpty)
+        XCTAssertNil(legacy.audioSinkVersion)
+        let legacyJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(legacy)) as? [String: Any]
+        )
+        XCTAssertNil(legacyJSON["audio_sink_version"])
+    }
+
+    func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported() {
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
+            .displayText, "HDMI · 8 ch · Spatial")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
+            .displayText, "Built-in speaker · 2 ch")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).displayText, "No output · 0 ch")
     }
 
     func testDeliveryRequiresHLSDecodesAndDefaultsForOldResponses() throws {

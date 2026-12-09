@@ -496,6 +496,11 @@ pub struct HiqliteAuthStore {
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
     enhancement_admin_priority_schema: Arc<AtomicBool>,
+    /// Set once this process has seen the committed adaptive attempt tables
+    /// (`media_resource_requests`). They are installed by an append-only
+    /// migration and never dropped, so a seen table stays installed and
+    /// session maintenance stops re-reading the catalogue for it.
+    pub(super) adaptive_attempt_tables_seen: Arc<AtomicBool>,
     /// Conformance observation slot for the chosen fenced insertion; shared
     /// by clones of this handle, private to it. Contract-test builds only.
     #[cfg(feature = "hiqlite-contract-tests")]
@@ -1609,6 +1614,15 @@ impl TimedClient {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
+        match &self.inner {
+            TimedClientInner::Connected(client) => client.local_db_raft_metrics().ok(),
+            #[cfg(test)]
+            TimedClientInner::Disconnected | TimedClientInner::InjectedConsistentRead(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_watch(&self) -> Option<hiqlite::AppliedWatch> {
         let applied = self.inner().local_db_applied_mark().ok()?;
         let [recordings, rules] = super::applied_view::DVR_TRIAL_WATCH_TABLES;
@@ -2540,12 +2554,16 @@ impl HiqliteAuthStore {
         store.install_offloaded_schema(None).await?;
         store.install_storage_domain_pending_schema(None).await?;
         store.install_adaptive_source_scope(None).await?;
+        store.install_adaptive_trial_domain(None).await?;
+        store.install_dvr_capture_custody(None).await?;
         store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
         store.install_dv_m7_attempt_schema(None).await?;
         store.install_dv_m7_outcome_schema(None).await?;
         store.install_dv_m7_supersession_schema(None).await?;
+        store.install_apply_indexes_schema(None).await?;
+        store.install_analysis_history_sweep_schema(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
@@ -2783,12 +2801,17 @@ impl HiqliteAuthStore {
                     self.install_storage_domain_pending_schema(admission)
                         .await?;
                     self.install_adaptive_source_scope(admission).await?;
+                    self.install_adaptive_trial_domain(admission).await?;
+                    self.install_dvr_capture_custody(admission).await?;
                     self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
                     self.install_analysis_source_scope_schema(admission).await?;
                     self.install_dv_m7_attempt_schema(admission).await?;
                     self.install_dv_m7_outcome_schema(admission).await?;
                     self.install_dv_m7_supersession_schema(admission).await?;
+                    self.install_apply_indexes_schema(admission).await?;
+                    self.install_analysis_history_sweep_schema(admission)
+                        .await?;
                     return self.install_source_leases_schema(admission, false).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
@@ -5105,10 +5128,11 @@ impl HiqliteAuthStore {
         admit_schema_migration(admission)?;
         let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(4) && bridge {
+        if current == Some(5) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
+        let provisional = super::subtitle_translation_schema::provisional_statements;
         let mut statements = if bridge {
             Vec::new()
         } else {
@@ -5120,29 +5144,38 @@ impl HiqliteAuthStore {
                 .chain(super::subtitle_translation_schema::continuity_statements())
                 .chain(super::subtitle_translation_schema::authority_statements())
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
             Some(1) => super::subtitle_translation_schema::continuity_statements()
                 .into_iter()
                 .chain(super::subtitle_translation_schema::authority_statements())
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
             Some(2) => super::subtitle_translation_schema::authority_statements()
                 .into_iter()
                 .chain(finish())
+                .chain(provisional())
                 .collect(),
-            Some(3) => finish().collect(),
-            Some(4) => Vec::new(),
+            Some(3) => finish().chain(provisional()).collect(),
+            // The finish shape already superseded the legacy jobs.
+            Some(4) => provisional().collect(),
+            Some(5) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
         };
         if !migration.is_empty() {
+            let finished = current == Some(4);
             statements.extend(migration);
-            statements.push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
+            if !finished {
+                statements
+                    .push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
+            }
         }
         admit_schema_migration(admission)?;
         let result = self
             .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
             .await;
-        if self.subtitle_translation_schema_version().await? == Some(4)
+        if self.subtitle_translation_schema_version().await? == Some(5)
             && self.ai_subtitle_compat_installed().await?
         {
             return Ok(());
@@ -5436,6 +5469,126 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn apply_indexes_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed apply-index shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "apply_indexes_schema_version",
+                super::apply_indexes::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::apply_indexes::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "apply_indexes_schema_version",
+                    super::apply_indexes::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "apply index schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Indexes for lookups replicated applies make on every node. They read
+    /// tables the frozen ladder already installed, so they come after every
+    /// other extension except the source-lease step.
+    async fn install_apply_indexes_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::apply_indexes::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.apply_indexes_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "apply index schema install did not settle".into(),
+        ))
+    }
+
+    async fn analysis_history_sweep_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed history-sweep shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::analysis_history_sweep::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker and cursor paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "analysis_history_sweep_schema_version",
+                    super::analysis_history_sweep::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "terminal history sweep marker or cursor missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Terminal analysis history swept behind a replicated cursor. It
+    /// replaces the trigger the frozen ladder's v47 step published, under
+    /// the same name.
+    async fn install_analysis_history_sweep_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::analysis_history_sweep::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "terminal history sweep schema install did not settle".into(),
+        ))
+    }
+
     async fn delegation_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -5553,21 +5706,26 @@ impl HiqliteAuthStore {
     }
 
     async fn dv_refit_schema_version(&self) -> Result<Option<i64>, StoreError> {
-        let rows = self
-            .client()
-            // authority: committed F+ shape fences extension migration and admission.
-            .query_consistent_map::<RemoteShapeRow, _>(
-                "dv_refit_schema_version",
-                super::dv_refit_jobs::SHAPE_SQL,
-                params!(),
-            )
-            .await?;
-        let shape = rows
-            .into_iter()
-            .map(|r| (r.name, r.sql))
-            .collect::<Vec<_>>();
-        let version = super::dv_refit_jobs::version(&shape)?;
-        if version == Some(1) {
+        // A concurrent upgrade can commit between the catalogue and the
+        // marker read; such a read sees an older shape with a newer marker,
+        // and reads both again once.
+        for _ in 0..2 {
+            let rows = self
+                .client()
+                // authority: committed F+ shape fences extension migration and admission.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "dv_refit_schema_version",
+                    super::dv_refit_jobs::SHAPE_SQL,
+                    params!(),
+                )
+                .await?;
+            let shape = rows
+                .into_iter()
+                .map(|r| (r.name, r.sql))
+                .collect::<Vec<_>>();
+            let Some(version) = super::dv_refit_jobs::version(&shape)? else {
+                return Ok(None);
+            };
             let rows = self
                 .client()
                 // authority: admission must observe the committed marker paired with the shape.
@@ -5577,32 +5735,36 @@ impl HiqliteAuthStore {
                     params!(),
                 )
                 .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == 1) {
-                return Err(StoreError::Migration(
-                    "F+ curve schema marker missing".into(),
-                ));
+            match rows.as_slice() {
+                [row] if row.count == version => return Ok(Some(version)),
+                [row] if row.count > version => continue,
+                _ => break,
             }
         }
-        Ok(version)
+        Err(StoreError::Migration(
+            "F+ curve schema marker does not match its catalogue".into(),
+        ))
     }
 
     /// F+ curve fits: an independently recognized, additive extension. Nodes
-    /// that predate it never read or write it.
+    /// that predate it never read or write it. A version-1 catalogue is
+    /// upgraded in place to the current generation.
     async fn install_dv_refit_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
-        if self.dv_refit_schema_version().await? == Some(1) {
+        let version = self.dv_refit_schema_version().await?;
+        if version == Some(super::dv_refit_jobs::VERSION) {
             return Ok(());
         }
-        let statements = super::dv_refit_jobs::statements()
+        let statements = super::dv_refit_jobs::migration_statements(version)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.dv_refit_schema_version().await? == Some(1) {
+        if self.dv_refit_schema_version().await? == Some(super::dv_refit_jobs::VERSION) {
             return Ok(());
         }
         result?;
@@ -6094,6 +6256,59 @@ impl HiqliteAuthStore {
         }
     }
 
+    /// Per-job required resources: replace only the required-resources view,
+    /// after the AI authority, on whichever lease generation is installed.
+    async fn install_source_lease_job_resources(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::source_leases;
+        let mut installed = self.source_leases_catalogue().await?;
+        loop {
+            if source_leases::job_resources_installed(&installed)? {
+                return Ok(());
+            }
+            let generation = match source_leases::version(&installed)? {
+                Some(generation @ (2 | 3))
+                    if source_leases::ai_authority_installed(&installed)? =>
+                {
+                    generation
+                }
+                _ => {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority is absent before per-job resources".into(),
+                    ));
+                }
+            };
+            let catalogue = source_leases::shape_sql();
+            let predecessor = serde_json::to_string(&installed).expect("schema pairs serialize");
+            let mut statements = vec![(
+                format!("SELECT CASE WHEN (SELECT json_group_array(json_array(name,sql)) FROM ({catalogue}))=$1 AND (SELECT version FROM source_lease_schema WHERE singleton=1)=$2 THEN 1 ELSE json('source lease per-job resources raced') END"),
+                params!(predecessor, generation),
+            )];
+            statements.extend(
+                source_leases::statements(source_leases::JOB_RESOURCES_MIGRATION)
+                    .into_iter()
+                    .map(|sql| (sql, params!())),
+            );
+            admit_schema_migration(admission)?;
+            let attempt = self.schema_migration_transaction(statements).await;
+            installed = self.source_leases_catalogue().await?;
+            if source_leases::job_resources_installed(&installed)? {
+                return Ok(());
+            }
+            // As for the AI authority: a concurrent contract may move v2 to v3
+            // once; offer the contracted predecessor on the next pass.
+            if generation == 2 && source_leases::version(&installed)? == Some(3) {
+                continue;
+            }
+            attempt?;
+            return Err(StoreError::Migration(
+                "source lease per-job resources installation did not settle".into(),
+            ));
+        }
+    }
+
     /// Source leases, installed last. The expand runs on the first start of a
     /// lease-aware binary; v1 objects stay so a node still on the old binary
     /// keeps serving playback. The contract drops them on the first start
@@ -6126,6 +6341,7 @@ impl HiqliteAuthStore {
             }
         }
         self.install_source_lease_ai_authority(admission).await?;
+        self.install_source_lease_job_resources(admission).await?;
         if version == Some(3) {
             return Ok(());
         }
@@ -6225,7 +6441,9 @@ impl HiqliteAuthStore {
         // The source catalogue depends on the attempt schema, which becomes
         // installable only after the owning membership initializer.
         self.install_adaptive_attempt_schema(admission).await?;
-        self.install_adaptive_source_scope(admission).await
+        self.install_adaptive_source_scope(admission).await?;
+        self.install_adaptive_trial_domain(admission).await?;
+        self.install_dvr_capture_custody(admission).await
     }
 
     pub(crate) async fn install_adaptive_attempt_schema(
@@ -6459,6 +6677,92 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "enhancement admin priority installation did not settle".into(),
+        ))
+    }
+
+    async fn install_adaptive_trial_domain(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::trial_domain;
+        // Capture admission also reads the sidecar when adaptive attempts are
+        // unavailable. The sidecar's DDL is independent of the attempt schema.
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle trial-domain installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_adaptive_trial_domain",
+                    trial_domain::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if trial_domain::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "adaptive trial domain catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = trial_domain::objects().map(|(_, sql)| (sql.to_owned(), params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if trial_domain::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive trial domain installation did not settle".into(),
+        ))
+    }
+
+    async fn install_dvr_capture_custody(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::dvr_capture_custody;
+        // The canonical Live TV ledger and the adaptive trial sidecar are
+        // installed first. Journal seeding and grant triggers commit together.
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle DVR custody installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_dvr_capture_custody",
+                    dvr_capture_custody::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if dvr_capture_custody::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "DVR capture custody catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = dvr_capture_custody::install_statements().map(|sql| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if dvr_capture_custody::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "DVR capture custody installation did not settle".into(),
         ))
     }
 
@@ -7792,6 +8096,7 @@ impl HiqliteAuthStore {
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),
         }
@@ -7928,18 +8233,21 @@ impl HiqliteAuthStore {
         self.client().execute_idempotent(method, sql, params).await
     }
 
-    async fn user_optional(
+    async fn user_optional<T>(
         &self,
         method: &'static str,
         sql: &'static str,
         params: hiqlite::Params,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut Row<'r>> + Send + 'static,
+    {
         validate_sql(sql)?;
         let mut rows = self
             .client()
-            .query_consistent_map::<UserRow, _>(method, sql, params)
+            .query_consistent_map::<T, _>(method, sql, params)
             .await?;
-        Ok(rows.pop().map(Into::into))
+        Ok(rows.pop())
     }
 
     async fn key_optional(
@@ -8800,23 +9108,35 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE id = $1",
             params!(id),
         )
         .await
+        .map(|row| row.map(Into::into))
+    }
+
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError> {
+        self.user_optional::<IdRow>(
+            "user_exists",
+            "SELECT id FROM users WHERE id = $1",
+            params!(id),
+        )
+        .await
+        .map(|row| row.is_some())
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
-        self.user_optional(
+        self.user_optional::<UserRow>(
             "get_user_by_username",
-            "SELECT id, username, password_hash, is_admin, created_at \
+            "SELECT id, username, password_hash, is_admin, created_at
              FROM users WHERE username = $1",
             params!(username),
         )
         .await
+        .map(|row| row.map(Into::into))
     }
 
     async fn list_users(&self) -> Result<Vec<User>, StoreError> {

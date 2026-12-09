@@ -9,6 +9,28 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
+    use std::ffi::OsStr;
+
+    assert!(has_glibc_arena_override(true, None));
+    assert!(!has_glibc_arena_override(false, None));
+    for settings in [
+        "glibc.malloc.arena_max=8",
+        "glibc.malloc.trim_threshold=4096:glibc.malloc.arena_test=2",
+    ] {
+        assert!(has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+    for settings in [
+        "",
+        "glibc.malloc.trim_threshold=4096",
+        "unrelated.glibc.malloc.arena_max=8",
+    ] {
+        assert!(!has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+}
+
 #[test]
 fn owned_cluster_config_keeps_its_ports_bound_for_every_voter_start() {
     // A fixture that read a port and dropped its listener lost the port to
@@ -3237,6 +3259,13 @@ fn split_children_log_under_their_parent_target() {
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
                         ("plurxd::auto_prepare", "http/hls/preparation.rs"),
+                        // Finite trial startup, kept under the VOD-serve
+                        // filter prefix that the two-node trial enables.
+                        (
+                            "plurxd::vodserve::finite_startup",
+                            "transcode/adaptive_attempts.rs",
+                        ),
+                        ("plurxd::vodserve::finite_startup", "vod/finite_software.rs"),
                     ]
                     .iter()
                     .any(|(channel, owner)| {
@@ -3807,6 +3836,136 @@ async fn an_unconfigured_node_does_not_claim_the_conversion_key() {
              and on a cluster lets a node that was never configured answer first"
     );
     std::env::remove_var("PLURX_DV_CONVERT");
+}
+
+async fn retirement_store(
+    switch: Option<&str>,
+    cadence: Option<&str>,
+    library: bool,
+) -> Arc<dyn plurx_core::store::Store> {
+    let store: Arc<dyn plurx_core::store::Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    if let Some(value) = switch {
+        store
+            .put_setting(RETIRED_INDEX_CLUSTER_CACHE, value)
+            .await
+            .expect("the old switch");
+    }
+    if let Some(value) = cadence {
+        store
+            .put_setting(keys::VOD_INDEX_MINS, value)
+            .await
+            .expect("the old cadence");
+    }
+    if library {
+        store
+            .create_library(&plurx_core::domain::NewLibrary {
+                name: "Movies".into(),
+                kind: plurx_core::domain::LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+    }
+    store
+}
+
+async fn analysis_pause(store: &Arc<dyn plurx_core::store::Store>) -> Option<String> {
+    store
+        .get_setting("jobs.paused.analysis")
+        .await
+        .expect("read")
+}
+
+/// An install that had analysis off (the switch off or absent on an install
+/// with media, or a discovery cadence of 0) lands with Activity's analysis
+/// pause; one that had it on, and a new install, keep analysis running.
+/// Every case leaves the old switch at `1` for older binaries, a valid
+/// cadence, and the marker.
+#[tokio::test]
+async fn retiring_the_index_cache_switch_maps_off_to_the_analysis_pause() {
+    for (switch, cadence, library, paused) in [
+        (Some("0"), None, true, true),
+        (Some("off"), None, false, true),
+        (None, None, true, true),
+        (None, Some("0"), false, true),
+        (Some("1"), Some("0"), true, true),
+        (Some("1"), None, true, false),
+        (Some("true"), Some("60"), true, false),
+        (Some("1"), Some("5"), true, false),
+        (Some("1"), Some("-1"), true, true),
+        (None, None, false, false),
+    ] {
+        let store = retirement_store(switch, cadence, library).await;
+        retire_index_cluster_cache_switch(&store)
+            .await
+            .expect("retire");
+        let case = format!("switch {switch:?}, cadence {cadence:?}, library {library}");
+        assert_eq!(
+            analysis_pause(&store).await.as_deref(),
+            paused.then_some("true"),
+            "{case}"
+        );
+        assert_eq!(
+            store
+                .get_setting(RETIRED_INDEX_CLUSTER_CACHE)
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("1"),
+            "{case}"
+        );
+        assert_eq!(
+            store
+                .get_setting(keys::VOD_INDEX_MINS)
+                .await
+                .expect("read")
+                .as_deref(),
+            match cadence {
+                Some("0" | "5" | "-1") => Some("15"),
+                other => other,
+            },
+            "{case}"
+        );
+        assert!(
+            store
+                .get_setting(INDEX_CLUSTER_CACHE_RETIRED)
+                .await
+                .expect("read")
+                .is_some(),
+            "{case}"
+        );
+    }
+}
+
+/// The operator's own Activity choice outlives the inference, and the
+/// migration runs once: a later `0` from an older node's Settings page does
+/// not pause analysis on the next boot.
+#[tokio::test]
+async fn retiring_the_index_cache_switch_keeps_an_activity_choice_and_runs_once() {
+    let store = retirement_store(Some("0"), None, true).await;
+    store
+        .put_setting("jobs.paused.analysis", "false")
+        .await
+        .expect("the operator pressed Run");
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("retire");
+    assert_eq!(analysis_pause(&store).await.as_deref(), Some("false"));
+
+    let store = retirement_store(Some("1"), None, true).await;
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("retire");
+    store
+        .put_setting(RETIRED_INDEX_CLUSTER_CACHE, "0")
+        .await
+        .expect("an older node's Settings page");
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("again");
+    assert_eq!(analysis_pause(&store).await, None);
 }
 
 /// The always-on switches are written on once, overwriting an old `0`, so

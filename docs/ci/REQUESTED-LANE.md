@@ -1,6 +1,6 @@
 # The requested lane — how a pull request lands on `main`
 
-**Status:** built (`.forgejo/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-11-25 · **Owner:** Claude session for the batch-lane change
+**Status:** built (`.forgejo/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-12-06 · **Owner:** Claude session for the batch-lane change
 
 Any agent — Claude, GPT, OpenRouter — or person can follow this page. It
 replaces the merge train, which is retired.
@@ -42,6 +42,27 @@ same inputs are adopted, not repeated
 [RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md)).
 
 **Never add or remove labels in a loop.** Each label change is a run.
+
+**When `main` moves, do not merge it or request again.** The green gate
+belongs to the head, and the head lands as it is. `scripts/land` merges it
+into the current `main`, refuses only a real conflict, and prints how far
+`main` is past the head's base. Read those commits against your PR. That is
+the review of the merge result, and it costs no run. Merge `main` in, and
+then request the lane once on the new head, only in these cases:
+
+- `scripts/land` reports a conflict;
+- that reading shows a real interaction (a rename the PR uses, a changed
+  assertion);
+- the head is red from a defect, or lacks a CI change, that is already on
+  `main`;
+- you are using an exact-tree proof: the manual source gate below, an
+  effort's `ci.yml` qualification, or `publish-qualified-main`. These are the
+  only paths that a moved `main` voids.
+
+Integrate when you land, not while the PR waits: each early merge is another
+full lane, and it copies any breakage on `main` into the PR. AGENTS.md
+"Landing on main" is the rule. It also names the cost it accepts: a solo
+gate never builds the merge with later `main`.
 
 **The fold pull request does not take the lane.** `chore(fold):` pull
 requests from `.forgejo/workflows/fold.yml` only move content already on
@@ -97,11 +118,23 @@ Sessions do nothing different: `ci-fleet lane request` and `ci-fleet lane
 wait` as before, then `scripts/land`. A member's verdict may come from a
 batch.
 
+A batch is where a merge result gets tested. Its run builds each member head
+merged with the `main` the batch started from, so one run covers both the head
+and its integration. It replaces the member's solo run and is never a second
+run after a green solo gate, which would be the rerun the test-once rule
+forbids. Batching is conditional. ci-fleet runs a request solo when the
+controller is off or tripped, when no batch of two forms before its queue
+limit, when the request touches one of ci-fleet's `solo_paths` (the lane's
+own code), or when it is the last member of a red batch that split
+(`cifleet/lane_batch.py` lists every case). A solo pass has no
+merge-result coverage, and sessions never merge `main` just to get it.
+
 ## Known costs
 
 - **A push cancels an in-flight requested run.** The concurrency group is one
-  run per PR, `cancel-in-progress`. That is correct: the run's head is stale,
-  and its gate would refuse the moved head anyway. Request again on the new
+  run per PR, `cancel-in-progress`. That is correct: the run's head has been
+  replaced by a newer push, and its gate would refuse it anyway. (A moved
+  `main` cancels nothing and refuses nothing.) Request again on the new
   head.
 - **Any other label change while `lane` is present re-triggers the run.**
   Forgejo cannot say which label changed, so adding or removing an unrelated
