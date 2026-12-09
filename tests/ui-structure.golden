@@ -312,6 +312,7 @@ catalog|analysis@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ic
 catalog|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 catalog|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 catalog|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+catalog|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 catalog|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 catalog|analysis@1280x860|dom|button.px-tab[aria-expanded=false aria-controls=* type=button] > span[text]|1
 catalog|analysis@1280x860|dom|button.px-tab[aria-expanded=false aria-controls=* type=button] > svg.px-ico[aria-hidden=true]|1
@@ -340,7 +341,7 @@ catalog|analysis@1280x860|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@1280x860|dom|div.act-ctl > a[text]|1
-catalog|analysis@1280x860|dom|div.act-ctl > button.pri[text]|1
+catalog|analysis@1280x860|dom|div.act-ctl > button[text]|1
 catalog|analysis@1280x860|dom|div.act-ctl > label[text]|3
 catalog|analysis@1280x860|dom|div.act-ctl > span|1
 catalog|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -394,7 +395,7 @@ catalog|analysis@1280x860|dom|section.act-lane > div.act-lanehead|1
 catalog|analysis@1280x860|dom|section.act-lane > div.act-pad|1
 catalog|analysis@1280x860|dom|section.act-lane > div.act-toolbar|2
 catalog|analysis@1280x860|dom|section.act-lane > table.act-ntable|1
-catalog|analysis@1280x860|dom|select#act-an-every > option[text]|5
+catalog|analysis@1280x860|dom|select#act-an-every > option[text]|4
 catalog|analysis@1280x860|dom|select#act-an-readers > option[text]|6
 catalog|analysis@1280x860|dom|select#act-an-tries > option[text]|4
 catalog|analysis@1280x860|dom|select[aria-label=*] > option[text]|5
@@ -430,14 +431,14 @@ catalog|analysis@1280x860|focus|015|button "Starts"
 catalog|analysis@1280x860|focus|016|button "Server"
 catalog|analysis@1280x860|focus|017|button.idle "All work Idle"
 catalog|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
-catalog|analysis@1280x860|focus|019|button.idle "Analysis Idle"
+catalog|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
 catalog|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
 catalog|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 catalog|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 catalog|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 catalog|analysis@1280x860|focus|024|a "measure now"
-catalog|analysis@1280x860|focus|025|button.pri "Pause analysis"
-catalog|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+catalog|analysis@1280x860|focus|025|button "Resume analysis"
+catalog|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 catalog|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
 catalog|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 catalog|analysis@1280x860|focus|029|a "All analysis settings →"
@@ -485,6 +486,7 @@ catalog|analysis@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico
 catalog|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 catalog|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 catalog|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+catalog|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 catalog|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 catalog|analysis@390x780|dom|button.px-tab[aria-expanded=false aria-controls=* type=button] > span[text]|1
 catalog|analysis@390x780|dom|button.px-tab[aria-expanded=false aria-controls=* type=button] > svg.px-ico[aria-hidden=true]|1
@@ -513,7 +515,7 @@ catalog|analysis@390x780|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@390x780|dom|div.act-ctl > a[text]|1
-catalog|analysis@390x780|dom|div.act-ctl > button.pri[text]|1
+catalog|analysis@390x780|dom|div.act-ctl > button[text]|1
 catalog|analysis@390x780|dom|div.act-ctl > label[text]|3
 catalog|analysis@390x780|dom|div.act-ctl > span|1
 catalog|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -567,7 +569,7 @@ catalog|analysis@390x780|dom|section.act-lane > div.act-lanehead|1
 catalog|analysis@390x780|dom|section.act-lane > div.act-pad|1
 catalog|analysis@390x780|dom|section.act-lane > div.act-toolbar|2
 catalog|analysis@390x780|dom|section.act-lane > table.act-ntable|1
-catalog|analysis@390x780|dom|select#act-an-every > option[text]|5
+catalog|analysis@390x780|dom|select#act-an-every > option[text]|4
 catalog|analysis@390x780|dom|select#act-an-readers > option[text]|6
 catalog|analysis@390x780|dom|select#act-an-tries > option[text]|4
 catalog|analysis@390x780|dom|select[aria-label=*] > option[text]|5
@@ -596,14 +598,14 @@ catalog|analysis@390x780|focus|008|button "Starts"
 catalog|analysis@390x780|focus|009|button "Server"
 catalog|analysis@390x780|focus|010|button.idle "All work Idle"
 catalog|analysis@390x780|focus|011|button.idle "Library Idle · ran 0 s ago"
-catalog|analysis@390x780|focus|012|button.idle "Analysis Idle"
+catalog|analysis@390x780|focus|012|button.idle "Analysis Idle Paused"
 catalog|analysis@390x780|focus|013|button.idle "Dolby Vision Idle"
 catalog|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
 catalog|analysis@390x780|focus|015|button.idle "Subtitles Idle"
 catalog|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
 catalog|analysis@390x780|focus|017|a "measure now"
-catalog|analysis@390x780|focus|018|button.pri "Pause analysis"
-catalog|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+catalog|analysis@390x780|focus|018|button "Resume analysis"
+catalog|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 catalog|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
 catalog|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 catalog|analysis@390x780|focus|022|a "All analysis settings →"
@@ -4023,6 +4025,7 @@ classic|analysis@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ic
 classic|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 classic|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 classic|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+classic|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 classic|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 classic|analysis@1280x860|dom|div > b[text]|1
 classic|analysis@1280x860|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
@@ -4044,7 +4047,7 @@ classic|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 classic|analysis@1280x860|dom|div#activity-root > div|1
 classic|analysis@1280x860|dom|div#app > div.layout-frame|1
 classic|analysis@1280x860|dom|div.act-ctl > a[text]|1
-classic|analysis@1280x860|dom|div.act-ctl > button.pri[text]|1
+classic|analysis@1280x860|dom|div.act-ctl > button[text]|1
 classic|analysis@1280x860|dom|div.act-ctl > label[text]|3
 classic|analysis@1280x860|dom|div.act-ctl > span|1
 classic|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -4093,7 +4096,7 @@ classic|analysis@1280x860|dom|section.act-lane > div.act-lanehead|1
 classic|analysis@1280x860|dom|section.act-lane > div.act-pad|1
 classic|analysis@1280x860|dom|section.act-lane > div.act-toolbar|2
 classic|analysis@1280x860|dom|section.act-lane > table.act-ntable|1
-classic|analysis@1280x860|dom|select#act-an-every > option[text]|5
+classic|analysis@1280x860|dom|select#act-an-every > option[text]|4
 classic|analysis@1280x860|dom|select#act-an-readers > option[text]|6
 classic|analysis@1280x860|dom|select#act-an-tries > option[text]|4
 classic|analysis@1280x860|dom|select[aria-label=*] > option[text]|5
@@ -4128,14 +4131,14 @@ classic|analysis@1280x860|focus|015|button "Starts"
 classic|analysis@1280x860|focus|016|button "Server"
 classic|analysis@1280x860|focus|017|button.idle "All work Idle"
 classic|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
-classic|analysis@1280x860|focus|019|button.idle "Analysis Idle"
+classic|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
 classic|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
 classic|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 classic|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 classic|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 classic|analysis@1280x860|focus|024|a "measure now"
-classic|analysis@1280x860|focus|025|button.pri "Pause analysis"
-classic|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+classic|analysis@1280x860|focus|025|button "Resume analysis"
+classic|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 classic|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
 classic|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 classic|analysis@1280x860|focus|029|a "All analysis settings →"
@@ -4172,6 +4175,7 @@ classic|analysis@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico
 classic|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 classic|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 classic|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+classic|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 classic|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 classic|analysis@390x780|dom|div > b[text]|1
 classic|analysis@390x780|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
@@ -4193,7 +4197,7 @@ classic|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 classic|analysis@390x780|dom|div#activity-root > div|1
 classic|analysis@390x780|dom|div#app > div.layout-frame|1
 classic|analysis@390x780|dom|div.act-ctl > a[text]|1
-classic|analysis@390x780|dom|div.act-ctl > button.pri[text]|1
+classic|analysis@390x780|dom|div.act-ctl > button[text]|1
 classic|analysis@390x780|dom|div.act-ctl > label[text]|3
 classic|analysis@390x780|dom|div.act-ctl > span|1
 classic|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -4242,7 +4246,7 @@ classic|analysis@390x780|dom|section.act-lane > div.act-lanehead|1
 classic|analysis@390x780|dom|section.act-lane > div.act-pad|1
 classic|analysis@390x780|dom|section.act-lane > div.act-toolbar|2
 classic|analysis@390x780|dom|section.act-lane > table.act-ntable|1
-classic|analysis@390x780|dom|select#act-an-every > option[text]|5
+classic|analysis@390x780|dom|select#act-an-every > option[text]|4
 classic|analysis@390x780|dom|select#act-an-readers > option[text]|6
 classic|analysis@390x780|dom|select#act-an-tries > option[text]|4
 classic|analysis@390x780|dom|select[aria-label=*] > option[text]|5
@@ -4276,14 +4280,14 @@ classic|analysis@390x780|focus|014|button "Starts"
 classic|analysis@390x780|focus|015|button "Server"
 classic|analysis@390x780|focus|016|button.idle "All work Idle"
 classic|analysis@390x780|focus|017|button.idle "Library Idle · ran 0 s ago"
-classic|analysis@390x780|focus|018|button.idle "Analysis Idle"
+classic|analysis@390x780|focus|018|button.idle "Analysis Idle Paused"
 classic|analysis@390x780|focus|019|button.idle "Dolby Vision Idle"
 classic|analysis@390x780|focus|020|button.idle "Preparing for playback Idle"
 classic|analysis@390x780|focus|021|button.idle "Subtitles Idle"
 classic|analysis@390x780|focus|022|button.idle "Housekeeping Idle"
 classic|analysis@390x780|focus|023|a "measure now"
-classic|analysis@390x780|focus|024|button.pri "Pause analysis"
-classic|analysis@390x780|focus|025|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+classic|analysis@390x780|focus|024|button "Resume analysis"
+classic|analysis@390x780|focus|025|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 classic|analysis@390x780|focus|026|select#act-an-readers "1 2 3 4 6 8"
 classic|analysis@390x780|focus|027|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 classic|analysis@390x780|focus|028|a "All analysis settings →"
@@ -7302,6 +7306,7 @@ marquee|analysis@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ic
 marquee|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 marquee|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 marquee|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+marquee|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 marquee|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 marquee|analysis@1280x860|dom|button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button] > span.mq-label[text]|1
 marquee|analysis@1280x860|dom|button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button] > svg.px-ico[aria-hidden=true]|1
@@ -7327,7 +7332,7 @@ marquee|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 marquee|analysis@1280x860|dom|div#activity-root > div|1
 marquee|analysis@1280x860|dom|div#app > div.mq-shell|1
 marquee|analysis@1280x860|dom|div.act-ctl > a[text]|1
-marquee|analysis@1280x860|dom|div.act-ctl > button.pri[text]|1
+marquee|analysis@1280x860|dom|div.act-ctl > button[text]|1
 marquee|analysis@1280x860|dom|div.act-ctl > label[text]|3
 marquee|analysis@1280x860|dom|div.act-ctl > span|1
 marquee|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -7392,7 +7397,7 @@ marquee|analysis@1280x860|dom|section.act-lane > div.act-lanehead|1
 marquee|analysis@1280x860|dom|section.act-lane > div.act-pad|1
 marquee|analysis@1280x860|dom|section.act-lane > div.act-toolbar|2
 marquee|analysis@1280x860|dom|section.act-lane > table.act-ntable|1
-marquee|analysis@1280x860|dom|select#act-an-every > option[text]|5
+marquee|analysis@1280x860|dom|select#act-an-every > option[text]|4
 marquee|analysis@1280x860|dom|select#act-an-readers > option[text]|6
 marquee|analysis@1280x860|dom|select#act-an-tries > option[text]|4
 marquee|analysis@1280x860|dom|select[aria-label=*] > option[text]|5
@@ -7429,14 +7434,14 @@ marquee|analysis@1280x860|focus|016|button "Starts"
 marquee|analysis@1280x860|focus|017|button "Server"
 marquee|analysis@1280x860|focus|018|button.idle "All work Idle"
 marquee|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
-marquee|analysis@1280x860|focus|020|button.idle "Analysis Idle"
+marquee|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
 marquee|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
 marquee|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
 marquee|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
 marquee|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
 marquee|analysis@1280x860|focus|025|a "measure now"
-marquee|analysis@1280x860|focus|026|button.pri "Pause analysis"
-marquee|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+marquee|analysis@1280x860|focus|026|button "Resume analysis"
+marquee|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 marquee|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
 marquee|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 marquee|analysis@1280x860|focus|030|a "All analysis settings →"
@@ -7489,6 +7494,7 @@ marquee|analysis@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico
 marquee|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 marquee|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 marquee|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+marquee|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 marquee|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 marquee|analysis@390x780|dom|button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button] > span.mq-label[text]|1
 marquee|analysis@390x780|dom|button.mq-bar-item.mq-link[aria-expanded=false aria-controls=* type=button] > svg.px-ico[aria-hidden=true]|1
@@ -7514,7 +7520,7 @@ marquee|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 marquee|analysis@390x780|dom|div#activity-root > div|1
 marquee|analysis@390x780|dom|div#app > div.mq-shell|1
 marquee|analysis@390x780|dom|div.act-ctl > a[text]|1
-marquee|analysis@390x780|dom|div.act-ctl > button.pri[text]|1
+marquee|analysis@390x780|dom|div.act-ctl > button[text]|1
 marquee|analysis@390x780|dom|div.act-ctl > label[text]|3
 marquee|analysis@390x780|dom|div.act-ctl > span|1
 marquee|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -7579,7 +7585,7 @@ marquee|analysis@390x780|dom|section.act-lane > div.act-lanehead|1
 marquee|analysis@390x780|dom|section.act-lane > div.act-pad|1
 marquee|analysis@390x780|dom|section.act-lane > div.act-toolbar|2
 marquee|analysis@390x780|dom|section.act-lane > table.act-ntable|1
-marquee|analysis@390x780|dom|select#act-an-every > option[text]|5
+marquee|analysis@390x780|dom|select#act-an-every > option[text]|4
 marquee|analysis@390x780|dom|select#act-an-readers > option[text]|6
 marquee|analysis@390x780|dom|select#act-an-tries > option[text]|4
 marquee|analysis@390x780|dom|select[aria-label=*] > option[text]|5
@@ -7606,14 +7612,14 @@ marquee|analysis@390x780|focus|006|button "Starts"
 marquee|analysis@390x780|focus|007|button "Server"
 marquee|analysis@390x780|focus|008|button.idle "All work Idle"
 marquee|analysis@390x780|focus|009|button.idle "Library Idle · ran 0 s ago"
-marquee|analysis@390x780|focus|010|button.idle "Analysis Idle"
+marquee|analysis@390x780|focus|010|button.idle "Analysis Idle Paused"
 marquee|analysis@390x780|focus|011|button.idle "Dolby Vision Idle"
 marquee|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
 marquee|analysis@390x780|focus|013|button.idle "Subtitles Idle"
 marquee|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
 marquee|analysis@390x780|focus|015|a "measure now"
-marquee|analysis@390x780|focus|016|button.pri "Pause analysis"
-marquee|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+marquee|analysis@390x780|focus|016|button "Resume analysis"
+marquee|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 marquee|analysis@390x780|focus|018|select#act-an-readers "1 2 3 4 6 8"
 marquee|analysis@390x780|focus|019|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 marquee|analysis@390x780|focus|020|a "All analysis settings →"
@@ -11418,6 +11424,7 @@ meridian|analysis@1280x860|dom|button.ghost[type=button] > svg.px-ico[aria-hidde
 meridian|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 meridian|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 meridian|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+meridian|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 meridian|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 meridian|analysis@1280x860|dom|div > b[text]|1
 meridian|analysis@1280x860|dom|div > div.act-gbar[role=tablist aria-label=*]|1
@@ -11435,7 +11442,7 @@ meridian|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist ari
 meridian|analysis@1280x860|dom|div#activity-root > div|1
 meridian|analysis@1280x860|dom|div#app > div.md-shell|1
 meridian|analysis@1280x860|dom|div.act-ctl > a[text]|1
-meridian|analysis@1280x860|dom|div.act-ctl > button.pri[text]|1
+meridian|analysis@1280x860|dom|div.act-ctl > button[text]|1
 meridian|analysis@1280x860|dom|div.act-ctl > label[text]|3
 meridian|analysis@1280x860|dom|div.act-ctl > span|1
 meridian|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -11490,7 +11497,7 @@ meridian|analysis@1280x860|dom|section.act-lane > div.act-lanehead|1
 meridian|analysis@1280x860|dom|section.act-lane > div.act-pad|1
 meridian|analysis@1280x860|dom|section.act-lane > div.act-toolbar|2
 meridian|analysis@1280x860|dom|section.act-lane > table.act-ntable|1
-meridian|analysis@1280x860|dom|select#act-an-every > option[text]|5
+meridian|analysis@1280x860|dom|select#act-an-every > option[text]|4
 meridian|analysis@1280x860|dom|select#act-an-readers > option[text]|6
 meridian|analysis@1280x860|dom|select#act-an-tries > option[text]|4
 meridian|analysis@1280x860|dom|select[aria-label=*] > option[text]|5
@@ -11527,14 +11534,14 @@ meridian|analysis@1280x860|focus|016|button "Starts"
 meridian|analysis@1280x860|focus|017|button "Server"
 meridian|analysis@1280x860|focus|018|button.idle "All work Idle"
 meridian|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
-meridian|analysis@1280x860|focus|020|button.idle "Analysis Idle"
+meridian|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
 meridian|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
 meridian|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
 meridian|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
 meridian|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
 meridian|analysis@1280x860|focus|025|a "measure now"
-meridian|analysis@1280x860|focus|026|button.pri "Pause analysis"
-meridian|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+meridian|analysis@1280x860|focus|026|button "Resume analysis"
+meridian|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 meridian|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
 meridian|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 meridian|analysis@1280x860|focus|030|a "All analysis settings →"
@@ -11581,6 +11588,7 @@ meridian|analysis@390x780|dom|button.ghost[type=button] > svg.px-ico[aria-hidden
 meridian|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 meridian|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 meridian|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+meridian|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 meridian|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 meridian|analysis@390x780|dom|div > b[text]|1
 meridian|analysis@390x780|dom|div > div.act-gbar[role=tablist aria-label=*]|1
@@ -11598,7 +11606,7 @@ meridian|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria
 meridian|analysis@390x780|dom|div#activity-root > div|1
 meridian|analysis@390x780|dom|div#app > div.md-shell|1
 meridian|analysis@390x780|dom|div.act-ctl > a[text]|1
-meridian|analysis@390x780|dom|div.act-ctl > button.pri[text]|1
+meridian|analysis@390x780|dom|div.act-ctl > button[text]|1
 meridian|analysis@390x780|dom|div.act-ctl > label[text]|3
 meridian|analysis@390x780|dom|div.act-ctl > span|1
 meridian|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -11653,7 +11661,7 @@ meridian|analysis@390x780|dom|section.act-lane > div.act-lanehead|1
 meridian|analysis@390x780|dom|section.act-lane > div.act-pad|1
 meridian|analysis@390x780|dom|section.act-lane > div.act-toolbar|2
 meridian|analysis@390x780|dom|section.act-lane > table.act-ntable|1
-meridian|analysis@390x780|dom|select#act-an-every > option[text]|5
+meridian|analysis@390x780|dom|select#act-an-every > option[text]|4
 meridian|analysis@390x780|dom|select#act-an-readers > option[text]|6
 meridian|analysis@390x780|dom|select#act-an-tries > option[text]|4
 meridian|analysis@390x780|dom|select[aria-label=*] > option[text]|5
@@ -11680,14 +11688,14 @@ meridian|analysis@390x780|focus|006|button "Starts"
 meridian|analysis@390x780|focus|007|button "Server"
 meridian|analysis@390x780|focus|008|button.idle "All work Idle"
 meridian|analysis@390x780|focus|009|button.idle "Library Idle · ran 0 s ago"
-meridian|analysis@390x780|focus|010|button.idle "Analysis Idle"
+meridian|analysis@390x780|focus|010|button.idle "Analysis Idle Paused"
 meridian|analysis@390x780|focus|011|button.idle "Dolby Vision Idle"
 meridian|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
 meridian|analysis@390x780|focus|013|button.idle "Subtitles Idle"
 meridian|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
 meridian|analysis@390x780|focus|015|a "measure now"
-meridian|analysis@390x780|focus|016|button.pri "Pause analysis"
-meridian|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+meridian|analysis@390x780|focus|016|button "Resume analysis"
+meridian|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 meridian|analysis@390x780|focus|018|select#act-an-readers "1 2 3 4 6 8"
 meridian|analysis@390x780|focus|019|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 meridian|analysis@390x780|focus|020|a "All analysis settings →"
@@ -14977,6 +14985,7 @@ theater|analysis@1280x860|dom|button.ghost[aria-label=* type=submit] > svg.px-ic
 theater|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 theater|analysis@1280x860|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 theater|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+theater|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 theater|analysis@1280x860|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 theater|analysis@1280x860|dom|div > b[text]|1
 theater|analysis@1280x860|dom|div > div.act-gbar[role=tablist aria-label=*]|1
@@ -14994,7 +15003,7 @@ theater|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 theater|analysis@1280x860|dom|div#activity-root > div|1
 theater|analysis@1280x860|dom|div#app > div.layout-frame|1
 theater|analysis@1280x860|dom|div.act-ctl > a[text]|1
-theater|analysis@1280x860|dom|div.act-ctl > button.pri[text]|1
+theater|analysis@1280x860|dom|div.act-ctl > button[text]|1
 theater|analysis@1280x860|dom|div.act-ctl > label[text]|3
 theater|analysis@1280x860|dom|div.act-ctl > span|1
 theater|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -15048,7 +15057,7 @@ theater|analysis@1280x860|dom|section.act-lane > div.act-lanehead|1
 theater|analysis@1280x860|dom|section.act-lane > div.act-pad|1
 theater|analysis@1280x860|dom|section.act-lane > div.act-toolbar|2
 theater|analysis@1280x860|dom|section.act-lane > table.act-ntable|1
-theater|analysis@1280x860|dom|select#act-an-every > option[text]|5
+theater|analysis@1280x860|dom|select#act-an-every > option[text]|4
 theater|analysis@1280x860|dom|select#act-an-readers > option[text]|6
 theater|analysis@1280x860|dom|select#act-an-tries > option[text]|4
 theater|analysis@1280x860|dom|select[aria-label=*] > option[text]|5
@@ -15083,14 +15092,14 @@ theater|analysis@1280x860|focus|015|button "Starts"
 theater|analysis@1280x860|focus|016|button "Server"
 theater|analysis@1280x860|focus|017|button.idle "All work Idle"
 theater|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
-theater|analysis@1280x860|focus|019|button.idle "Analysis Idle"
+theater|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
 theater|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
 theater|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 theater|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 theater|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 theater|analysis@1280x860|focus|024|a "measure now"
-theater|analysis@1280x860|focus|025|button.pri "Pause analysis"
-theater|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+theater|analysis@1280x860|focus|025|button "Resume analysis"
+theater|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 theater|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
 theater|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 theater|analysis@1280x860|focus|029|a "All analysis settings →"
@@ -15127,6 +15136,7 @@ theater|analysis@390x780|dom|button.ghost[aria-label=* type=submit] > svg.px-ico
 theater|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > b[text]|6
 theater|analysis@390x780|dom|button.idle[role=tab aria-selected=false] > small[text]|6
 theater|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > b[text]|1
+theater|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small.warn[text]|1
 theater|analysis@390x780|dom|button.idle[role=tab aria-selected=true] > small[text]|1
 theater|analysis@390x780|dom|div > b[text]|1
 theater|analysis@390x780|dom|div > div.act-gbar[role=tablist aria-label=*]|1
@@ -15144,7 +15154,7 @@ theater|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 theater|analysis@390x780|dom|div#activity-root > div|1
 theater|analysis@390x780|dom|div#app > div.layout-frame|1
 theater|analysis@390x780|dom|div.act-ctl > a[text]|1
-theater|analysis@390x780|dom|div.act-ctl > button.pri[text]|1
+theater|analysis@390x780|dom|div.act-ctl > button[text]|1
 theater|analysis@390x780|dom|div.act-ctl > label[text]|3
 theater|analysis@390x780|dom|div.act-ctl > span|1
 theater|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
@@ -15198,7 +15208,7 @@ theater|analysis@390x780|dom|section.act-lane > div.act-lanehead|1
 theater|analysis@390x780|dom|section.act-lane > div.act-pad|1
 theater|analysis@390x780|dom|section.act-lane > div.act-toolbar|2
 theater|analysis@390x780|dom|section.act-lane > table.act-ntable|1
-theater|analysis@390x780|dom|select#act-an-every > option[text]|5
+theater|analysis@390x780|dom|select#act-an-every > option[text]|4
 theater|analysis@390x780|dom|select#act-an-readers > option[text]|6
 theater|analysis@390x780|dom|select#act-an-tries > option[text]|4
 theater|analysis@390x780|dom|select[aria-label=*] > option[text]|5
@@ -15226,14 +15236,14 @@ theater|analysis@390x780|focus|008|button "Starts"
 theater|analysis@390x780|focus|009|button "Server"
 theater|analysis@390x780|focus|010|button.idle "All work Idle"
 theater|analysis@390x780|focus|011|button.idle "Library Idle · ran 0 s ago"
-theater|analysis@390x780|focus|012|button.idle "Analysis Idle"
+theater|analysis@390x780|focus|012|button.idle "Analysis Idle Paused"
 theater|analysis@390x780|focus|013|button.idle "Dolby Vision Idle"
 theater|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
 theater|analysis@390x780|focus|015|button.idle "Subtitles Idle"
 theater|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
 theater|analysis@390x780|focus|017|a "measure now"
-theater|analysis@390x780|focus|018|button.pri "Pause analysis"
-theater|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily Nev
+theater|analysis@390x780|focus|018|button "Resume analysis"
+theater|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
 theater|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
 theater|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
 theater|analysis@390x780|focus|022|a "All analysis settings →"
