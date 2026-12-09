@@ -5746,6 +5746,11 @@ pub async fn system_io(
 
 /// Whether the request carries Curator's key as a bearer token. An empty
 /// key matches nothing.
+///
+/// It reads the key from the store, not the node's applied settings view: a
+/// read that decides authentication stays a quorum read, so a node that has
+/// not yet applied a rotated key never admits the old one
+/// (`applied_settings_inventory`).
 async fn curator_key_presented(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
     let Some(presented) = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -5757,8 +5762,8 @@ async fn curator_key_presented(state: &AppState, headers: &HeaderMap) -> Result<
         return Ok(false);
     };
     let key = state
-        .applied
-        .setting(keys::MONARR_API_KEY)
+        .store
+        .get_setting(keys::MONARR_API_KEY)
         .await?
         .unwrap_or_default();
     let key = key.trim();
