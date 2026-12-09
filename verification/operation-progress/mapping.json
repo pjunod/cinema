@@ -248,10 +248,10 @@
       {
         "table": "30 authority job-kind boundary",
         "source": "crates/plurx-core/src/store/background_jobs.rs",
-        "anchor": "Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,",
+        "anchor": "| Self::Hdr10plusGeneration => false,",
         "scope": "item",
         "item": "impl JobKind > fn permits_artifact_execution",
-        "item_sha256": "34d09e6d41e4f25fb147eb7fa3101e85f1a2b50c1dfe19a5b5f645bb2170894a"
+        "item_sha256": "c427a54e2adf599c4fa9a469e458441d2a479e95184068f8431d246b559f5bb4"
       },
       {
         "table": "31 authority implementation",
