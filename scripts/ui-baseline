@@ -2115,24 +2115,17 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
             raise Fail(f"{name}: " + "; ".join(problems[:5]))
         return focus, counted_api_calls(name, route, api_calls), dom
     finally:
-        # A context disappearing is not the same lifecycle as a viewer closing
-        # the player. Return an HLS capability immediately instead of leaving
-        # later layout captures to race the idle reaper, but do not call
-        # closePlayer(): its real viewer lifecycle correctly writes progress,
-        # while the baseline fixture must remain immutable across captures.
-        # The page may already have failed or closed, so cleanup is deliberately
-        # best-effort and cannot replace the verdict from the capture itself.
+        # Close while the progress interceptor is still active. Otherwise
+        # pagehide can write watch state while Playwright closes the context,
+        # changing Home and category captures for the next layout.
+        # Cleanup stays best-effort if the page failed before opening a player.
         if route.get("player") and not page.is_closed():
             try:
                 page.evaluate("""() => {
-                  if (PLAYER && PLAYER.sessionId) {
-                    releaseSession(PLAYER.sessionId);
-                    PLAYER.sessionId = null;
+                  if (typeof PLAYER !== "undefined" && PLAYER) {
+                    return closePlayer({routeLeave:true});
                   }
-                  stopPlayerTimers();
-                  teardownHls();
                 }""")
-                page.wait_for_timeout(100)
             except Exception:
                 pass
         page.close()

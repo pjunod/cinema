@@ -699,15 +699,17 @@ assert.equal(context.ACT_TIMER, null);
         fail = contract["Fail"]
         root_attach = contract["RetryableRootAttach"]
 
-        self.assertIn("releaseSession(PLAYER.sessionId);", script)
         self.assertIn(
             'call == "GET /api/v1/files/<id>/direct"',
             script,
         )
-        cleanup = script.index(
-            "releaseSession(PLAYER.sessionId);", script.index("def capture_route")
-        )
-        self.assertNotIn("closePlayer();", script[cleanup : cleanup + 500])
+        capture = script[script.index("def capture_route") : script.index("def context_prefs")]
+        interceptor = capture.index('"**/api/v1/items/*/progress"')
+        report = capture.index('page.evaluate("() => reportProgress(PLAYER.fileId)")')
+        cleanup = capture.index("return closePlayer({routeLeave:true});")
+        self.assertLess(interceptor, report)
+        self.assertLess(report, cleanup)
+        self.assertLess(cleanup, capture.index("page.close()", cleanup))
         self.assertIn("class RetryableRootAttach(Fail):", script)
         self.assertIn("except PlaywrightTimeoutError as error:", script)
         self.assertIn("attempts = 2", script)
@@ -3814,7 +3816,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 90)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
                 # The serial Store suite is not a compiler lane; the full unit
