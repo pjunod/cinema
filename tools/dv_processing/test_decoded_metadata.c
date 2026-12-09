@@ -172,6 +172,15 @@ static void malformed_metadata_refuses(void) {
   REFUSE(h->disable_residual_flag = 1);
   REFUSE(h->el_bit_depth = 12);
   REFUSE(h->ext_mapping_idc_0_4 = 1);
+  // ext_mapping_idc_5_7 is reserved (libavutil/dovi_meta.h): encoders set
+  // it (The Man with the Bag's Profile 8 RPU carries 7) and it selects no
+  // mapping, so it is admitted on both lanes while 0_4 stays refused.
+  p7_mapping_fixture(data);
+  h->ext_mapping_idc_5_7 = 7;
+  assert(dv_map_metadata(data, size, 7, true, &out));
+  assert(dv_map_metadata(data, size, 7, false, &out));
+  h->ext_mapping_idc_0_4 = 1;
+  assert(!dv_map_metadata(data, size, 7, false, &out));
   REFUSE(c->ycc_to_rgb_matrix[0].den = 0);
   REFUSE(c->rgb_to_lms_matrix[0].num = INT32_MAX);
 #undef REFUSE
