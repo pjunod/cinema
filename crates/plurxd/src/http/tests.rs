@@ -17917,14 +17917,12 @@ async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
         )
         .await
         .expect("range response");
-    assert_eq!(served.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(served.headers()["content-type"], "audio/wav");
-    assert_eq!(served.headers()["content-range"], "bytes 4-6/10");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
     assert_eq!(
-        axum::body::to_bytes(served.into_body(), 10)
-            .await
-            .expect("body")
-            .as_ref(),
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
         b"012"
     );
     assert_eq!(
