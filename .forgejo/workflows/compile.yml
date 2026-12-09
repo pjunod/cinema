@@ -152,6 +152,21 @@ jobs:
           rm -rf -- "$home"
           mkdir -p -- "$home"
           echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
+          # Cargo also reads .cargo/config* in every parent of the checkout,
+          # which no key covers; a check builds only with the checkout's own.
+          dir="$(dirname -- "$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)")"
+          while :; do
+            for config in "$dir/.cargo/config" "$dir/.cargo/config.toml"; do
+              if [ -e "$config" ]; then
+                echo "::error::$config is outside the checkout; a development check refuses it"
+                exit 1
+              fi
+            done
+            [ "$dir" = / ] && break
+            dir="$(dirname -- "$dir")"
+          done
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - name: Provision the private D-Bus session runtime for unit tests
         if: ${{ inputs.units != '' }}
         run: |

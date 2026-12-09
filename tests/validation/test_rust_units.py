@@ -729,7 +729,11 @@ class CompileWorkflowContractTests(unittest.TestCase):
 
     def test_a_check_reads_crate_sources_from_a_fresh_cargo_home(self):
         step = self.compile.split("      - name: Use a fresh Cargo home for crate sources\n", 1)[1]
-        self.assertIn('echo "CARGO_HOME=$home" >> "$GITHUB_ENV"', step.split("      - ", 1)[0])
+        step = step.split("      - ", 1)[0]
+        self.assertIn('echo "CARGO_HOME=$home" >> "$GITHUB_ENV"', step)
+        # No Cargo configuration from outside the checkout, and no compiler wrapper.
+        self.assertIn('"$dir/.cargo/config.toml"', step)
+        self.assertIn('echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"', step)
         # After the cache action, which would otherwise point Cargo at the shared cache disk.
         self.assertLess(self.compile.index("uses: ./.github/actions/cargo-cache\n"),
                         self.compile.index("Use a fresh Cargo home for crate sources"))

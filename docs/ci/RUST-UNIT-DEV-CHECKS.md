@@ -43,8 +43,9 @@ unchanged) takes the `units` branch instead of running a command:
 1. builds `cargo nextest archive --workspace --exclude plurx-cluster-check` of
    the named crates' test binaries, so feature unification is the lane's.
    Crate sources come from a fresh Cargo home, downloaded and checked against
-   `Cargo.lock`, not from the cache disk other jobs write; the target
-   directory stays warm (see the trust base below);
+   `Cargo.lock`, not from the cache disk other jobs write. Cargo
+   configuration from outside the checkout and compiler wrappers are refused.
+   The target directory stays warm (see the trust base below);
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
    with nothing adopted, narrowed to the matching tests, in one shard;
