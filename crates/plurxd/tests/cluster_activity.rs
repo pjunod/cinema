@@ -95,8 +95,7 @@ impl Daemon {
         let errors = output.try_clone().expect("clone daemon log");
         let child = Command::new(env!("CARGO_BIN_EXE_plurxd"))
             .args(["--config", config.to_str().expect("config path"), "run"])
-            // The index-completion wait reads structured fields from this
-            // file. ANSI styling splits `built=1` into control-coded pieces.
+            // Keep captured daemon diagnostics readable in CI failure output.
             .env("NO_COLOR", "1")
             .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
@@ -555,26 +554,112 @@ async fn wait_for_remote_file(
     }
 }
 
-async fn wait_for_fragment_index(first: &mut Daemon, second: &mut Daemon) {
+fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+    history["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["file_id"] == file_id
+                && row["component"] == "fragment_index"
+                && row["state"] == "ready"
+        })
+    })
+}
+
+async fn wait_for_fragment_index(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    file_id: i64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let file_id = file_id.to_string();
+    loop {
+        daemon.assert_running("waiting for the durable fragment index");
+        let response = client
+            .get(format!("{base}/api/v1/analysis/jobs"))
+            .bearer_auth(token)
+            .query(&[("q", file_id.as_str()), ("state", "published")])
+            .send()
+            .await;
+        let last = match response {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(history) if analysis_history_has_ready_index(&history, &file_id) => return,
+                    Ok(history) => history["rows"].to_string(),
+                    Err(error) => error.to_string(),
+                }
+            }
+            Ok(response) => response.status().to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "fragment index for file {file_id} was not published: {last}\n{}",
+            daemon.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn prepare_fragment_index_on_voter(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    item_id: i64,
+    file_id: i64,
+) {
+    let request = client
+        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+        .bearer_auth(token)
+        .json(&json!({"components":["fragment_index"]}))
+        .send()
+        .await
+        .expect("request analysis on the playback voter");
+    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    let request = request
+        .json::<Value>()
+        .await
+        .expect("analysis acknowledgement");
+    let job_id = request["request_id"].as_str().expect("analysis request id");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        first.assert_running("waiting for the fragment index on the first voter");
-        second.assert_running("waiting for the fragment index on the second voter");
-        let first_diagnostics = first.diagnostics();
-        let second_diagnostics = second.diagnostics();
-        let pass_finished = |diagnostics: &str| {
-            diagnostics.lines().any(|line| {
-                let line = strip_ansi_csi(line);
-                line.contains("fragment indexing pass finished") && line.contains("built=1")
-            })
-        };
-        if pass_finished(&first_diagnostics) || pass_finished(&second_diagnostics) {
-            return;
+        daemon.assert_running("waiting for an index on the playback voter");
+        let job = client
+            .get(format!("{base}/api/v1/analysis/jobs/{job_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("read the targeted analysis job")
+            .error_for_status()
+            .expect("analysis job status")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+            let item = client
+                .get(format!("{base}/api/v1/items/{item_id}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("read indexed item on the playback voter")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            if item["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| file["id"] == file_id && file["vod_index_status"] == "indexed")
+            }) {
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "fragment index was not built:\nfirst voter:\n{first_diagnostics}\n\
-             second voter:\n{second_diagnostics}"
+            "file {file_id} never became indexed on the playback voter: {job}\n{}",
+            daemon.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -650,14 +735,24 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 #[test]
-fn fragment_index_completion_match_ignores_forced_terminal_color() {
-    let line = "fragment indexing pass finished \x1b[3mattempted\x1b[0m\x1b[2m=\x1b[0m1 \
-                \x1b[3mbuilt\x1b[0m\x1b[2m=\x1b[0m1";
-    assert!(strip_ansi_csi(line).contains("built=1"));
+fn fragment_index_readiness_requires_the_exact_published_file() {
+    let mut history = json!({"rows": [
+        {"file_id":"11", "component":"fragment_index", "state":"ready"},
+        {"file_id":"1", "component":"skip_markers", "state":"ready"},
+        {"file_id":"1", "component":"fragment_index", "state":"running"},
+    ]});
+    assert!(!analysis_history_has_ready_index(&history, "1"));
+    history["rows"][2]["state"] = json!("ready");
+    assert!(analysis_history_has_ready_index(&history, "1"));
 }
 
 fn write_av_fixture(path: &Path) {
-    write_av_fixture_secs(path, 30);
+    write_av_fixture_sized(
+        path,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
@@ -914,14 +1009,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     // Roster membership means the join was accepted; it does not mean the new
     // voter has already applied the schema and file rows needed by its
-    // node-local VOD indexer. Make that prerequisite observable before waiting
-    // on the indexer's completed-work signal.
+    // VOD indexer. Observe the replicated file before polling the durable
+    // analysis history.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
     // VOD deliberately refuses to start until this prerequisite is durable.
-    // The indexing lease is cluster-wide, so either voter may complete it;
-    // waiting on node B alone makes scheduler timing decide the test verdict.
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    // The indexing lease is cluster-wide, so the journal can show either
+    // voter's publication to node B.
+    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, file_id).await;
 
     // The joined voter has proved its replicated file row and index, but its
     // short-lived serving fence may still be refreshing after quorum startup.
@@ -2859,7 +2954,17 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
     )
     .await;
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    // A cluster publication can belong to the other voter. Complete the
+    // exact index on the voter that will serve the measured playback.
+    prepare_fragment_index_on_voter(
+        &client,
+        &mut node_b,
+        &b_base,
+        &token,
+        indexed_item,
+        indexed_file,
+    )
+    .await;
 
     // The index-miss shape needs a title with no index when it is created.
     // Activity's pause of the analysis group is the one stop: with it stored,
@@ -2939,7 +3044,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         json!({"playback_id":"create-path-first","copy":true}),
     )
     .await;
-    assert_eq!(first["vod"], true, "first play is a VOD session: {first}");
+    assert_eq!(
+        first["vod"],
+        true,
+        "first play is a VOD session: {first}\nStore operations: {line:?}\n{}",
+        node_b.diagnostics()
+    );
     measured.push(("first play, VOD index", line));
     let (reopen, line) = create_and_measure(
         &client,
@@ -3078,11 +3188,15 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     };
     // Reopen's session maintenance asks the committed catalogue for the
     // adaptive attempt tables only until this store has seen them: they are
-    // permanent once installed, so the probe is cached (32 -> 31, and
-    // `maintain_media_sessions` 2 -> 1 below).
+    // permanent once installed, so the probe is cached
+    // (`maintain_media_sessions` 2 -> 1 below).
+    // The clustered copy path reads the exact legacy artifact after the v3
+    // lookup misses, then records its verified location on the serving voter.
+    // An index miss instead submits an exact analysis request and joins its
+    // viewer interest before continuing with rolling copy.
     let expected = [
-        ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (31, 1, 8)),
+        ("first play, VOD index", (23, 1, 7)),
+        ("reopen, new position", (33, 1, 9)),
         (
             "Auto encode, VOD",
             if adaptive_auto {
@@ -3094,9 +3208,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "index miss, rolling copy",
             if adaptive_auto {
-                (19, 1, 7)
+                (22, 1, 9)
             } else {
-                (18, 1, 8)
+                (21, 1, 10)
             },
         ),
         (
@@ -3142,14 +3256,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("get_setting", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 // Two timed writes, one physical UPDATE: Confirm is double-timed
                 // (`source_layout_idempotent` times its retry loop and the inner
@@ -3165,17 +3281,19 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (3, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("complete_media_session_handoff", (1, 0, 1)),
                 ("complete_media_session_terminal_projection", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("maintain_media_sessions", (1, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
                 ("session_layout", (13, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
@@ -3225,13 +3343,15 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("claim_media_session_request", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("enqueue_analysis_request_with", (2, 0, 1)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 #[cfg(target_os = "linux")]
                 ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("queue_sql", (0, 0, 1)),
                 #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),

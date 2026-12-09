@@ -149,6 +149,92 @@ SELECT id,1,100,20,json_object('source_size',100,'source_mtime',20,'provider_fil
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_import_retires_unpromoted_provisional_assets_and_keeps_promoted_ones() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let target = open_contract_hiqlite_store(&cluster).await;
+    target
+        .validation_reset_contract_state()
+        .await
+        .expect("fresh provisional import target");
+
+    let dir = tempfile::tempdir().expect("source directory");
+    let path = dir.path().join("plurx.db");
+    let _source = SqliteStore::open(&path).expect("SQLite source");
+    {
+        let mut connection = rusqlite::Connection::open(&path).expect("seed provisional rows");
+        let tx = connection.transaction().expect("fixture transaction");
+        tx.execute(
+            "UPDATE settings SET value=?1 WHERE key='instance.id'",
+            [CONTRACT_INSTANCE_ID],
+        )
+        .expect("same instance through backend migration");
+        tx.execute_batch(
+            r#"
+INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','["/media"]');
+INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');
+INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');
+INSERT INTO subtitle_translation_operations
+    (id,recipe_key,file_id,source_json,profile_json,audio_index,spoken_language,duration_ms,
+     target_node_id,operation_epoch,view_revision,state,stopped,asset_id,created_at_ms,updated_at_ms)
+VALUES('00000000-0000-4000-8000-000000000011',printf('%064x',17),1,
+       '{"file_id":1,"source_size":100,"source_mtime":20}','{"core_ms":30000}',0,'de',30000,
+       'worker',3,5,'partial',0,printf('%064x',41),1000,2000),
+      ('00000000-0000-4000-8000-000000000012',printf('%064x',18),1,
+       '{"file_id":1,"source_size":100,"source_mtime":20}','{"core_ms":30000}',1,'de',30000,
+       'worker',1,5,'partial',0,printf('%064x',42),1000,2000);
+INSERT INTO subtitle_translation_assets
+    (id,operation_id,file_id,source_json,source_sha256,source_proof_kind,promoted_sha256,profile_json,
+     profile_id,audio_index,spoken_language,duration_ms,core_count,manifest_revision,accepted_bytes,
+     created_at_ms,last_read_at_ms)
+SELECT asset_id,id,file_id,source_json,printf('%064d',audio_index+1),'local',
+       CASE WHEN audio_index=1 THEN printf('%064d',9) END,profile_json,printf('%064d',2),audio_index,
+       spoken_language,duration_ms,1,0,0,1000,2000 FROM subtitle_translation_operations;
+"#,
+        )
+        .expect("provisional and promoted assets");
+        tx.commit().expect("provisional source fixture");
+    }
+    let prepared = prepare_sqlite_import(dir.path()).expect("source backup");
+    target
+        .import_sqlite_backup(
+            &prepared.backup_path,
+            &prepared.backup_sha256,
+            prepared.schema_version,
+        )
+        .await
+        .expect("import with exact parity");
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("remote reader");
+    let mut rows = client
+        .query_consistent(
+            "SELECT a.id,a.retired_at_ms IS NOT NULL AS retired,COALESCE(a.promoted_sha256,'') AS promoted,COALESCE(op.asset_id,'') AS bound,op.operation_epoch AS epoch,op.state AS state FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id ORDER BY a.id",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("imported provisional rows");
+    assert_eq!(rows.len(), 2);
+    let mut unpromoted = rows.remove(0);
+    assert_eq!(unpromoted.get::<i64>("retired"), 1);
+    assert_eq!(unpromoted.get::<String>("bound"), "");
+    assert_eq!(unpromoted.get::<i64>("epoch"), 4);
+    assert_eq!(unpromoted.get::<String>("state"), "suspended");
+    let mut promoted = rows.remove(0);
+    assert_eq!(promoted.get::<i64>("retired"), 0);
+    assert_eq!(promoted.get::<String>("promoted"), format!("{:064}", 9));
+    assert_eq!(promoted.get::<String>("bound"), format!("{:064x}", 42));
+    assert_eq!(promoted.get::<i64>("epoch"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_progressive_retarget_upgrade_preserves_owned_data_and_refuses_unknown_shapes() {
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
@@ -187,6 +273,9 @@ async fn replicated_progressive_retarget_upgrade_preserves_owned_data_and_refuse
             .map(|sql| (sql, hiqlite::params!()))
             .collect();
     statements.extend([
+        ("ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind".to_owned(),hiqlite::params!()),
+        ("ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256".to_owned(),hiqlite::params!()),
+        ("ALTER TABLE subtitle_translation_assets DROP COLUMN source_proof_kind".to_owned(),hiqlite::params!()),
         ("DROP TABLE subtitle_translation_stored_tracks".to_owned(),hiqlite::params!()),
         ("DROP TABLE subtitle_translation_finish_demands".to_owned(),hiqlite::params!()),
         ("DROP TABLE subtitle_translation_schedule_exclusions".to_owned(),hiqlite::params!()),

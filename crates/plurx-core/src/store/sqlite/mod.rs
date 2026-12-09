@@ -128,6 +128,13 @@ const _: () = assert!(
     ),
     "background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA,
+        super::subtitle_translation_schema::PROVISIONAL_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -1420,7 +1427,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::analysis_history_sweep::SCHEMA,
     // v156: F+ curve retention drives from the expired tables, by key.
     super::dv_refit_jobs::MIGRATION_V2,
-    // v157: indexes for the Activity view's later-run lookups.
+    // v157: AI subtitles bind a node-local provisional source proof that a
+    // later complete content digest promotes.
+    super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
+    // v158: indexes for the Activity view's later-run lookups.
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
 ];
 
@@ -1968,6 +1978,9 @@ impl SqliteStore {
             }
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
+            }
+            if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+                super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
             }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(

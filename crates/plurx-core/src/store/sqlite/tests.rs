@@ -888,9 +888,10 @@ async fn v6_rebuild_preserves_everything() {
     // v154 indexes lookups that replicated applies make on every node.
     // v155 sweeps terminal analysis history behind a replicated cursor.
     // v156 drives F+ curve retention from the expired tables.
-    // v157 indexes the Activity view's later-run lookups.
+    // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 indexes the Activity view's later-run lookups.
     assert_eq!(
-        version, 157,
+        version, 158,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

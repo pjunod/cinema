@@ -1832,7 +1832,10 @@ mod tests {
             // v156 replaces the F+ publish and prune triggers; the
             // source-tail rewind restores the version-1 triggers and marker.
             "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
-            // v157 adds the Activity later-run indexes; the source-tail
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 adds the Activity later-run indexes; the source-tail
             // rewind drops both.
             "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
         ];

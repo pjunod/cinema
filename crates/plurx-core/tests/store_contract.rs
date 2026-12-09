@@ -838,6 +838,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "mutate_subtitle_translation",
     "bind_translation_source",
     "publish_translation_segment",
+    // Provisional source proofs: subtitle_translation_contract's
+    // provisional_bind_publishes_cues_but_withholds_stored_track_until_promotion
+    // and discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_read_leases.
+    "promote_translation_source",
+    "discard_provisional_translation_sources",
     // text_caption_dispatch_refuses_unowned_work_and_reads_absent_state checks
     // typed dispatch, absent state and invalid-input refusal on every backend.
     // subtitle_text_contract_preserves_receipts_and_immutable_cues additionally
@@ -1229,14 +1234,29 @@ where
     #[cfg(feature = "hiqlite-contract-tests")]
     {
         let _case = HIQLITE_CASE.lock().await;
-        let cluster = ContractCluster::start().await;
-        let store = open_contract_hiqlite_store(&cluster).await;
-        store
-            .validation_reset_contract_state()
-            .await
-            .expect("reset replicated contract state");
+        let (_cluster, store) = open_empty_backend_contract_store().await;
         contract(Arc::new(store), "hiqlite-3-voter").await;
     }
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn open_empty_backend_contract_store() -> (ContractCluster, HiqliteAuthStore) {
+    for attempt in 1..=2 {
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
+        match classify_replicated(store.validation_reset_contract_state().await) {
+            ReplicatedOutcome::Ready(()) => return (cluster, store),
+            ReplicatedOutcome::Fault(error) => panic!("reset replicated contract state: {error}"),
+            ReplicatedOutcome::Deadline if attempt == 1 => {
+                // The reset may still commit after the client deadline. Reap
+                // these voters before starting another fixture so it cannot
+                // race with the scenario's writes on the retry.
+                eprintln!("reset replicated contract state timed out; replacing the fixture");
+            }
+            ReplicatedOutcome::Deadline => break,
+        }
+    }
+    panic!("reset replicated contract state: {REPLICATED_DEADLINE_MESSAGE} on two fixtures");
 }
 
 /// Exercise a newly bootstrapped fixture without applying the shared reset.
@@ -14734,6 +14754,7 @@ async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)> {
+    rewind_apply_path_extensions(client).await;
     // Capture the current oracle before removing managed triggers: ordinary
     // reopen must restore those exact definitions along with the old queue.
     let mut trigger_rows = client
@@ -14865,7 +14886,6 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
-    rewind_apply_path_extensions(client).await;
     drop_post_v39_extension_schema(client).await;
     let session_objects = extension_shape(
         client,
@@ -23354,13 +23374,18 @@ fn contract_inventory_matches_every_store_method() {
     // read (MEDIA_METHODS, both backends in
     // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
     // No new trait or supertrait of `Store`.
-    // 684 -> 687: the Activity gap batch adds `latest_job_run` (a failure's
+    // 684 -> 686: provisional AI subtitle source proofs add
+    // `promote_translation_source` (record the complete digest beside a
+    // local revision key) and `discard_provisional_translation_sources`
+    // (retire a dead boot's unpromoted local proofs), both on the
+    // background-job store beside `bind_translation_source`.
+    // 686 -> 689: the Activity gap batch adds `latest_job_run` (a failure's
     // newest later run), `analysis_request_failures` (request-only failures
     // a cause retry acts on) and `enqueue_continuation` (a follow-on a drain
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 687, "review the Store method count");
+    assert_eq!(declared.len(), 689, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -45136,7 +45161,11 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
     for sql in [
         "DROP TRIGGER live_tv_capture_revision_update",
         "DROP TRIGGER live_tv_capture_revision_delete",
+        // Drops both custody triggers. Remove their tables in the same
+        // transaction so the daemon can reinstall the complete extension.
         "DROP TABLE live_tv_resource_records",
+        "DROP TABLE dvr_capture_custody_grants",
+        "DROP TABLE dvr_capture_custody_transports",
         "DROP TABLE live_tv_resource_revision",
     ] {
         rewind.push((sql.to_owned(), hiqlite::params!()));

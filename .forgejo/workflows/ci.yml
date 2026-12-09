@@ -272,7 +272,7 @@ jobs:
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
-            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
           else
             # An empty include creates one job without a generated name suffix.
             echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
@@ -603,11 +603,9 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Run 5447 failed after 88m50s; the two following serial FFmpeg checks
-    # never ran. Source fixture admission may also queue independent bodies.
-    # Preserve every command with a finite 120m cap. Passing full-gate duration
-    # remains unmeasured; this budget is not a completion guarantee.
-    timeout-minutes: 180
+    # Run 13264 hit the runner's 180-minute execution cap before completing
+    # the daemon binary. Split its exact test inventory across bounded jobs.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
@@ -743,7 +741,12 @@ jobs:
         if: matrix.partition
         env:
           PARTITION: ${{ matrix.partition }}
-        run: python3 -m validation.workspace_rust_partitions --run "$PARTITION"
+          # The pinned image's general FFprobe cannot parse descriptor-bound
+          # media inside the held-source sandbox. Use its packaged static parser.
+          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
+        run: |
+          test -x "$PLURX_BOUND_FFPROBE"
+          python3 -m validation.workspace_rust_partitions --run "$PARTITION"
       - name: Keep the official Rust partition receipt
         if: matrix.partition
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -1392,9 +1395,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 5447 passed 213 commands; the next feature target was still compiling
-    # at 30 minutes. Full completion time remains unmeasured.
-    timeout-minutes: 60
+    # Run 13264 passed 227 test result groups before the 60-minute limit
+    # interrupted compilation of the first Store promotion test.
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -1654,8 +1657,10 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Cold builds, fixture setup and 104 captures need room for later browser gates.
-    timeout-minutes: 45
+    # Release runs 13066 and 13073 finished the 130 captures but exhausted
+    # 45 minutes before all browser contracts finished. A cold
+    # build and the captures alone took about 42 minutes in run 13066.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: "1"
     steps:

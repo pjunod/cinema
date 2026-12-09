@@ -958,6 +958,8 @@ const TABLES: &[TablePlan] = &[
             "created_at_ms",
             "last_read_at_ms",
             "retired_at_ms",
+            "source_proof_kind",
+            "promoted_sha256",
         ],
         order_by: "id",
         minimum_schema: 112,
@@ -3164,6 +3166,17 @@ impl HiqliteAuthStore {
                 )
                 .await?;
         }
+        if schema_version >= super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+            // A provisional proof holds only on the node and boot that attested
+            // it, and source bindings are never imported. Retire every unpromoted
+            // provisional asset after parity, exactly as discarding a dead boot
+            // does, so the imported cluster re-proves its source.
+            for sql in super::subtitle_translation_publication::RETIRE_IMPORTED_PROVISIONAL {
+                self.client()
+                    .execute("import_sqlite_backup_inner", *sql, params!())
+                    .await?;
+            }
+        }
         if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
             // A read-only backup predates the SQLite migration that ended legacy
             // speech jobs. Apply the same transition after verifying copied rows.
@@ -4115,6 +4128,17 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()
             } else if table.name == "subtitle_translation_demands" && *column == "continuity_id" && schema_version < 119 {
+                "NULL".to_owned()
+            } else if table.name == "subtitle_translation_assets"
+                && *column == "source_proof_kind"
+                && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
+            {
+                // Every asset before the provisional proof carried a full digest.
+                "'sha256'".to_owned()
+            } else if table.name == "subtitle_translation_assets"
+                && *column == "promoted_sha256"
+                && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
+            {
                 "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()

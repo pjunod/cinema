@@ -447,6 +447,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
                 operation_epoch: epoch,
                 source: source.clone(),
                 source_sha256: held.sha256().into(),
+                source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
                 profile: profile.clone(),
                 audio_index: number(&op["audio_index"])
                     .ok_or_else(|| StoreError::Task("translation audio identity".into()))?,
