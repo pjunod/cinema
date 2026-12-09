@@ -922,13 +922,28 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .find("dv_title_demand_for_file")
         .expect("the turn looks up its own demand");
     assert!(request < lookup, "request first, then claim");
+    // The last argument is render_admitted: measurement only, no rendered head.
+    let call: String = arm[request..lookup]
+        .split(".await")
+        .next()
+        .expect("request call")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        arm.contains("false,\n"),
-        "measurement only, no rendered head"
+        call.ends_with("now_ms(),false,)"),
+        "measurement only, no rendered head: {call}"
     );
     assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
-    // The stale pass lists titles; it issues no request of its own.
+    // Nothing reopened anywhere: the long retry, not the turn backoff.
+    let unrequestable = arm
+        .find("fel_requalification_unrequestable(file_id)")
+        .expect("an unrequestable title waits the long retry");
+    assert!(lookup < unrequestable);
+    assert!(arm[lookup..unrequestable].contains("open.is_empty()"));
+    // The stale pass lists titles; it issues no request of its own, and
+    // honours both switches the request checks.
     let pass = source
         .split("async fn stale_fel_pass(")
         .nth(1)
@@ -936,6 +951,48 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .expect("stale FEL pass");
     assert!(pass.contains("list_stale_fel_titles"));
     assert!(!pass.contains("request_native_fel_measurement"));
+    let listing = source
+        .split("async fn stale_fel_listing(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL listing");
+    assert!(listing.contains("(keys::DV_FEL_REENCODE, false)"));
+    assert!(listing.contains("(keys::DV_CONVERT, true)"));
+    assert!(!listing.contains("return;"), "every exit yields a listing");
+}
+
+/// A Requalify turn starts only at the ordinary maintenance boundary (after
+/// the probe pass, with no probe page pending), alternating with the walk,
+/// and a yielded turn keeps its reopen for the next one.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
+    let source = include_str!("../source_probe.rs");
+    let requalify = source
+        .find("title_work::TitleDispatch::Requalify(file_id)")
+        .expect("requalify dispatch");
+    let boundary = source
+        .find("&& cursor.is_none()\n            && !yielded\n            && !published")
+        .expect("maintenance boundary");
+    let probes = source
+        .find("let published = if ordinary_idle")
+        .expect("probe pass");
+    let maintenance = source
+        .find("title_work::TitleDispatch::Maintenance")
+        .expect("maintenance dispatch");
+    assert!(probes < boundary && boundary < requalify && requalify < maintenance);
+    assert_eq!(source.matches("TitleDispatch::Requalify(").count(), 1);
+    let turn = &source[requalify..maintenance];
+    assert!(turn.contains("prefer_requalify = work.is_none();"));
+    assert!(source[boundary..requalify]
+        .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    let yielded = source
+        .find("fel_requalification_yielded(file_id)")
+        .expect("a yielded Requalify keeps its reopen");
+    let should_yield = source
+        .find("work.should_yield(&state)")
+        .expect("title yield");
+    assert!(should_yield < yielded && yielded < probes);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this

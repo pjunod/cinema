@@ -132,6 +132,9 @@ pub(super) struct TitleTask {
     playback_recipe: Option<String>,
     #[cfg(target_os = "linux")]
     live_after: i64,
+    /// A `Requalify` turn: a yield keeps its reopen for the next turn.
+    #[cfg(target_os = "linux")]
+    requalify: bool,
 }
 impl TitleTask {
     /// Discovery is bounded by the existing runner tick. Durable demand survives
@@ -145,6 +148,8 @@ impl TitleTask {
     ) -> Result<Option<Self>, StoreError> {
         let playback_only = dispatch.viewer();
         let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
+        #[cfg(target_os = "linux")]
+        let requalify = matches!(dispatch, TitleDispatch::Requalify(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -312,10 +317,18 @@ impl TitleTask {
                         tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
                     }
                 }
-                let demands = state
+                let open = state
                     .store
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
-                    .await?
+                    .await?;
+                if open.is_empty() {
+                    // Nothing reopened on any node: the request's own
+                    // preconditions rule this title out for now.
+                    state.transcode.fel_requalification_unrequestable(file_id);
+                }
+                // Another node's reopen holds the title's job until it
+                // settles; the stale listing drops the title meanwhile.
+                let demands = open
                     .into_iter()
                     .filter(|demand| {
                         demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
@@ -638,6 +651,8 @@ impl TitleTask {
                 playback_recipe,
                 #[cfg(target_os = "linux")]
                 live_after: 0,
+                #[cfg(target_os = "linux")]
+                requalify,
             }));
         }
         Ok(None)
@@ -711,6 +726,11 @@ impl TitleTask {
             &mut self.probe_after,
         )
         .await
+    }
+    /// The stale-FEL title this `Requalify` turn measures, if it is one.
+    #[cfg(target_os = "linux")]
+    pub(super) fn requalified_title(&self) -> Option<i64> {
+        self.requalify.then_some(self.file_id)
     }
     pub(super) async fn stop(mut self) -> bool {
         self.cancel.cancel();
@@ -918,9 +938,23 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
     const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
+    let titles = stale_fel_listing(state, tools, scanner, STALE_LISTING).await;
+    state.transcode.list_stale_fel_titles(titles);
+}
+
+/// The titles this node's `Requalify` turns should measure: none while FEL
+/// re-encoding or DV conversion is off, with no FEL backend, or when the
+/// pass cannot read its inputs (the request would refuse them all).
+#[cfg(target_os = "linux")]
+async fn stale_fel_listing(
+    state: &AppState,
+    tools: &ToolSet,
+    scanner: &str,
+    limit: u32,
+) -> Vec<i64> {
+    use plurx_core::store::{keys, stored_switch};
     if !state.transcode.fel_qualification_capable() {
-        state.transcode.list_stale_fel_titles(Vec::new());
-        return;
+        return Vec::new();
     }
     let identity = match state
         .transcode
@@ -930,36 +964,31 @@ async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
-            return;
+            return Vec::new();
         }
     };
-    match state
-        .store
-        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
-        .await
-    {
-        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
-        Ok(_) => {
-            state.transcode.list_stale_fel_titles(Vec::new());
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
-            return;
+    // The same switches and defaults the measurement request applies.
+    for (key, default) in [(keys::DV_FEL_REENCODE, false), (keys::DV_CONVERT, true)] {
+        match state.store.get_setting(key).await {
+            Ok(value) if stored_switch(value.as_deref(), default) => {}
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, key, "reading a DV setting for FEL re-qualification");
+                return Vec::new();
+            }
         }
     }
-    let titles = match state
+    match state
         .store
-        .dv_fel_stale_titles(&identity, scanner, STALE_LISTING)
+        .dv_fel_stale_titles(&identity, scanner, limit)
         .await
     {
         Ok(titles) => titles,
         Err(error) => {
             tracing::warn!(%error, "listing FEL titles to re-qualify");
-            return;
+            Vec::new()
         }
-    };
-    state.transcode.list_stale_fel_titles(titles);
+    }
 }
 
 /// Drain the store's obsolete FEL state (pre-v4 rows, and every FEL key on a

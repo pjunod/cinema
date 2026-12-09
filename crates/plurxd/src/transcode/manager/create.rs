@@ -2732,18 +2732,14 @@ impl TranscodeManager {
     /// Replace this node's stale-FEL listing with the stale pass's.
     #[cfg(target_os = "linux")]
     pub(crate) fn list_stale_fel_titles(&self, titles: Vec<i64>) {
-        self.fel_requalification
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.fel_requalification_queue()
             .replace(titles, std::time::Instant::now());
     }
 
     /// The next stale-FEL title for a targeted `Requalify` turn, if any.
     #[cfg(target_os = "linux")]
     pub(crate) fn next_fel_requalification(&self) -> Option<i64> {
-        self.fel_requalification
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.fel_requalification_queue()
             .next(std::time::Instant::now())
     }
 
@@ -2751,16 +2747,39 @@ impl TranscodeManager {
     /// measurement runs) or not (it waits a short backoff).
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_requalification_turn(&self, file_id: i64, started: bool) {
-        let mut queue = self
-            .fel_requalification
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = self.fel_requalification_queue();
         let now = std::time::Instant::now();
         if started {
-            queue.started(file_id, now);
+            queue.attempted(file_id, now);
         } else {
             queue.defer(file_id, now);
         }
+    }
+
+    /// `file_id`'s request reopened nothing on any node: the request's own
+    /// preconditions (conversion off, the file unreadable here) rule it out
+    /// for now, so it waits the long retry, not the turn backoff.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_unrequestable(&self, file_id: i64) {
+        self.fel_requalification_queue()
+            .attempted(file_id, std::time::Instant::now());
+    }
+
+    /// `file_id`'s measurement yielded the lane; its reopen stays queued
+    /// for this node, so the next `Requalify` turn claims it first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_yielded(&self, file_id: i64) {
+        self.fel_requalification_queue()
+            .yielded(file_id, std::time::Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fel_requalification_queue(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::transcode::fel_requalification::FelRequalification> {
+        self.fel_requalification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether this node's stale-FEL pass is due: at most once per

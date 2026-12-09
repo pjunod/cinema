@@ -232,7 +232,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             match work.should_yield(&state).await {
                 Ok(true) => {
                     if let Some(work) = title.take() {
+                        #[cfg(target_os = "linux")]
+                        let requalified = work.requalified_title();
                         work.stop().await;
+                        // Its reopen is queued again for this node: the next
+                        // Requalify turn claims it before it lapses.
+                        #[cfg(target_os = "linux")]
+                        if let Some(file_id) = requalified {
+                            state.transcode.fel_requalification_yielded(file_id);
+                        }
                     }
                     // Revisit ordinary priority order after the child is reaped.
                     cursor = None;
@@ -346,43 +354,6 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 Err(error) => tracing::warn!(%error, "prepared titles unavailable"),
             }
         }
-        // A stale-FEL title the stale pass listed: requested and claimed in
-        // one turn under ordinary admission, behind Prepare requests.
-        #[cfg(target_os = "linux")]
-        if prefer_requalify
-            && title.is_none()
-            && refit.is_none()
-            && !yielded
-            && !shutdown.is_cancelled()
-        {
-            if let Some(file_id) = state.transcode.next_fel_requalification() {
-                match box_background_work(|| {
-                    title_work::TitleTask::start(
-                        &state,
-                        &boot,
-                        &mut title_cursor,
-                        &mut live_title_after,
-                        title_work::TitleDispatch::Requalify(file_id),
-                    )
-                })
-                .await
-                {
-                    Ok(work) => {
-                        state
-                            .transcode
-                            .fel_requalification_turn(file_id, work.is_some());
-                        if work.is_some() {
-                            prefer_requalify = false;
-                        }
-                        title = work;
-                    }
-                    Err(error) => {
-                        state.transcode.fel_requalification_turn(file_id, false);
-                        tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
-                    }
-                }
-            }
-        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let ordinary_idle = title.is_none() && refit.is_none() && levels.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -477,9 +448,38 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            // A stale-FEL title the stale pass listed: requested and claimed
+            // in one turn, alternating with the maintenance walk so neither
+            // starves the other. A turn that cannot start falls through.
             #[cfg(target_os = "linux")]
-            {
-                prefer_requalify = true;
+            if title.is_none() && refit.is_none() {
+                if !prefer_requalify {
+                    prefer_requalify = true;
+                } else if let Some(file_id) = state.transcode.next_fel_requalification() {
+                    match box_background_work(|| {
+                        title_work::TitleTask::start(
+                            &state,
+                            &boot,
+                            &mut title_cursor,
+                            &mut live_title_after,
+                            title_work::TitleDispatch::Requalify(file_id),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(work) => {
+                            state
+                                .transcode
+                                .fel_requalification_turn(file_id, work.is_some());
+                            prefer_requalify = work.is_none();
+                            title = work;
+                        }
+                        Err(error) => {
+                            state.transcode.fel_requalification_turn(file_id, false);
+                            tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                        }
+                    }
+                }
             }
             if title.is_none() && refit.is_none() {
                 match box_background_work(|| {
