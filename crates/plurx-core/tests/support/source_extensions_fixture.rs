@@ -1578,7 +1578,7 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
             .execute_batch(include_str!(
                 "../../src/store/subtitle_translation_provisional.sql"
             ))
-            .expect("published provisional proof extension");
+            .expect("published translation provisional proof extension");
     }
     translation_shape(&expected)
 }
