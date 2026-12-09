@@ -2647,6 +2647,11 @@ fn positive_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+enum MeasuredCreate<'a> {
+    Fixed(i64, Value),
+    Rolling(std::slice::Iter<'a, (i64, i64)>),
+}
+
 /// Return the budget line for the create that succeeds. Wait for a renewed
 /// serving fence or the server's capacity retry interval within one deadline.
 async fn create_and_measure(
@@ -2654,12 +2659,44 @@ async fn create_and_measure(
     daemon: &mut Daemon,
     base: &str,
     token: &str,
-    file_id: i64,
-    body: Value,
+    mut target: MeasuredCreate<'_>,
 ) -> (Value, CreateBudgetLine) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (response, before) = loop {
+    let (response, before, body) = loop {
         daemon.assert_running("creating a measured session");
+        let (file_id, body) = match &mut target {
+            MeasuredCreate::Fixed(file_id, body) => (*file_id, body.clone()),
+            MeasuredCreate::Rolling(fixtures) => {
+                let (item_id, file_id) = *fixtures
+                    .next()
+                    .expect("measured rolling create exhausted its fresh fixtures");
+                let item = client
+                    .get(format!("{base}/api/v1/items/{item_id}"))
+                    .timeout(deadline.saturating_duration_since(Instant::now()))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .expect("read the rolling fixture")
+                    .error_for_status()
+                    .expect("the rolling fixture exists")
+                    .json::<Value>()
+                    .await
+                    .expect("rolling fixture JSON");
+                assert!(
+                    item["files"]
+                        .as_array()
+                        .is_some_and(|files| files
+                            .iter()
+                            .any(|file| file["id"].as_i64() == Some(file_id)
+                                && file["vod_index_status"] == "pending")),
+                    "rolling fixture {file_id} did not have a pending index: {item}"
+                );
+                (
+                    file_id,
+                    json!({"playback_id": format!("create-path-rolling-{file_id}"), "copy": true}),
+                )
+            }
+        };
         // Refused creates also log Store operations. Count only the line
         // emitted after the cursor for the request that succeeds.
         let before = create_budget_lines(&daemon.diagnostics()).len();
@@ -2678,6 +2715,7 @@ async fn create_and_measure(
             break (
                 serde_json::from_str::<Value>(&text).expect("create response JSON"),
                 before,
+                body,
             );
         }
         let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -2698,6 +2736,7 @@ async fn create_and_measure(
                 daemon.diagnostics()
             );
         };
+        eprintln!("retrying measured create {body} after {status}: {text}");
         tokio::time::sleep(delay).await;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -3032,27 +3071,40 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "pausing indexing failed: {}",
         paused.text().await.unwrap_or_default()
     );
-    // A different length, so the two fixtures are different content. The
-    // encode fixture is tall enough for the transcode ladder's lowest rung
-    // (a 64-line source cannot be an encoded session); encoded VOD needs no
-    // fragment index, so it is added with the paused pass too.
-    write_av_fixture_secs(&media.join("Create Path Unindexed.mp4"), 24);
+    // A refused rolling create can start foreground indexing. Use a
+    // different file and playback ID on each retry so it still measures a
+    // viewer's first request on an index miss. Vary the duration to give
+    // each fixture distinct content from the indexed file and its peers.
+    let rolling_titles: Vec<_> = (24..30)
+        .map(|seconds| {
+            let title = format!("Create Path Unindexed {seconds}");
+            write_av_fixture_secs(&media.join(format!("{title}.mp4")), seconds);
+            title
+        })
+        .collect();
+    // The 64-line copy fixtures cannot be encoded sessions. The encode
+    // fixture fits the lowest transcode rung and needs no fragment index.
     write_av_fixture_sized(
         &media.join("Create Path Encode.mp4"),
         20,
         "426x240",
         &["libx264", "-preset", "ultrafast"],
     );
-    let (unindexed_item, unindexed_file) = wait_for_library_file(
-        &client,
-        &mut node_a,
-        &a_base,
-        &token,
-        library_id,
-        "Create Path Unindexed",
-        true,
-    )
-    .await;
+    let mut rolling_fixtures = Vec::with_capacity(rolling_titles.len());
+    for title in &rolling_titles {
+        let (item, file) = wait_for_library_file(
+            &client,
+            &mut node_a,
+            &a_base,
+            &token,
+            library_id,
+            title,
+            true,
+        )
+        .await;
+        wait_for_remote_file(&client, &mut node_b, &b_base, &token, item, file).await;
+        rolling_fixtures.push((item, file));
+    }
     let (encode_item, encode_file) = wait_for_library_file(
         &client,
         &mut node_a,
@@ -3072,15 +3124,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         encode_file,
     )
     .await;
-    wait_for_remote_file(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        unindexed_item,
-        unindexed_file,
-    )
-    .await;
 
     // Each create goes to node B, a follower: its Authority reads travel to
     // the leader, as on every non-leader fleet node.
@@ -3090,8 +3133,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true}),
+        ),
     )
     .await;
     assert_eq!(first["vod"], true, "first play is a VOD session: {first}");
@@ -3101,8 +3146,10 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        ),
     )
     .await;
     assert_ne!(
@@ -3116,8 +3163,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({"playback_id":"create-path-encode"}),
+        MeasuredCreate::Fixed(encode_file, json!({"playback_id":"create-path-encode"})),
     )
     .await;
     assert_eq!(
@@ -3135,8 +3181,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        unindexed_file,
-        json!({"playback_id":"create-path-rolling","copy":true}),
+        MeasuredCreate::Rolling(rolling_fixtures.iter()),
     )
     .await;
     assert_ne!(
@@ -3161,31 +3206,33 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({
-            "playback_id":"create-path-caps-intent",
-            "caps":{
-                "v":2,
-                "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
-                "audio":["aac"],
-                "containers":["mp4"],
-                "transports":["hls"]
-            },
-            "intent":{
-                "lifetime_id":"create-path-lifetime",
-                "recipe_revision":1,
-                "destination_revision":1,
-                "transport_revision":1,
-                "selection":{
-                    "quality":{"mode":"auto"},
-                    "codec":"auto",
-                    "dynamic_range":"auto",
-                    "audio_track":null,
-                    "audio_offset_ms":0,
-                    "subtitles":{"mode":"off"}
+        MeasuredCreate::Fixed(
+            encode_file,
+            json!({
+                "playback_id":"create-path-caps-intent",
+                "caps":{
+                    "v":2,
+                    "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
+                    "audio":["aac"],
+                    "containers":["mp4"],
+                    "transports":["hls"]
+                },
+                "intent":{
+                    "lifetime_id":"create-path-lifetime",
+                    "recipe_revision":1,
+                    "destination_revision":1,
+                    "transport_revision":1,
+                    "selection":{
+                        "quality":{"mode":"auto"},
+                        "codec":"auto",
+                        "dynamic_range":"auto",
+                        "audio_track":null,
+                        "audio_offset_ms":0,
+                        "subtitles":{"mode":"off"}
+                    }
                 }
-            }
-        }),
+            }),
+        ),
     )
     .await;
     assert_eq!(
