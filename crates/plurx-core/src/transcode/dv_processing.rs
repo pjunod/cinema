@@ -799,6 +799,28 @@ pub enum DvProcessingMode {
     Fel,
     BaseRpu,
 }
+impl DvProcessingMode {
+    /// The mode a processed (HDR10, SDR or P8.1) run of a source uses. A
+    /// Profile 7 source with an enhancement layer composes it, unless the
+    /// complete-title scan settled that every RPU declares a minimal layer
+    /// (MEL): a MEL adds no picture detail, so its picture is the base layer
+    /// plus the RPU and decoding the layer is wasted work. An unknown or
+    /// inconsistent kind keeps composition, whose own checks refuse what it
+    /// cannot compose.
+    pub fn for_source(
+        facts: &DolbyVisionFacts,
+        title_el_kind: Option<crate::scan::dv_title::TitleElKind>,
+    ) -> Self {
+        if facts.profile == Some(7)
+            && facts.el_present != Some(false)
+            && title_el_kind != Some(crate::scan::dv_title::TitleElKind::Mel)
+        {
+            Self::Fel
+        } else {
+            Self::BaseRpu
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DvMetadataSubset {
     SyntheticP7IdentityLinearNlqV1,
