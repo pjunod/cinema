@@ -3192,6 +3192,8 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // (`maintain_media_sessions` 2 -> 1 below).
     // The clustered copy path reads the exact legacy artifact after the v3
     // lookup misses, then records its verified location on the serving voter.
+    // An index miss instead submits an exact analysis request and joins its
+    // viewer interest before continuing with rolling copy.
     let expected = [
         ("first play, VOD index", (23, 1, 7)),
         ("reopen, new position", (33, 1, 9)),
@@ -3206,7 +3208,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "index miss, rolling copy",
             if adaptive_auto {
-                (19, 1, 7)
+                (22, 1, 9)
             } else {
                 (21, 1, 10)
             },
@@ -3341,11 +3343,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("claim_media_session_request", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                #[cfg(not(target_os = "linux"))]
                 ("enqueue_analysis_request_with", (2, 0, 1)),
-                #[cfg(target_os = "linux")]
-                ("fragment_index_source", (1, 0, 0)),
-                #[cfg(not(target_os = "linux"))]
                 ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
@@ -3353,7 +3351,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 #[cfg(target_os = "linux")]
                 ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                #[cfg(not(target_os = "linux"))]
                 ("queue_sql", (0, 0, 1)),
                 #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
