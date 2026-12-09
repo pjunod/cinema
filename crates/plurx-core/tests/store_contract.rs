@@ -1228,14 +1228,29 @@ where
     #[cfg(feature = "hiqlite-contract-tests")]
     {
         let _case = HIQLITE_CASE.lock().await;
-        let cluster = ContractCluster::start().await;
-        let store = open_contract_hiqlite_store(&cluster).await;
-        store
-            .validation_reset_contract_state()
-            .await
-            .expect("reset replicated contract state");
+        let (_cluster, store) = open_empty_backend_contract_store().await;
         contract(Arc::new(store), "hiqlite-3-voter").await;
     }
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn open_empty_backend_contract_store() -> (ContractCluster, HiqliteAuthStore) {
+    for attempt in 1..=2 {
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
+        match classify_replicated(store.validation_reset_contract_state().await) {
+            ReplicatedOutcome::Ready(()) => return (cluster, store),
+            ReplicatedOutcome::Fault(error) => panic!("reset replicated contract state: {error}"),
+            ReplicatedOutcome::Deadline if attempt == 1 => {
+                // The reset may still commit after the client deadline. Reap
+                // these voters before starting another fixture so it cannot
+                // race with the scenario's writes on the retry.
+                eprintln!("reset replicated contract state timed out; replacing the fixture");
+            }
+            ReplicatedOutcome::Deadline => break,
+        }
+    }
+    panic!("reset replicated contract state: {REPLICATED_DEADLINE_MESSAGE} on two fixtures");
 }
 
 /// Exercise a newly bootstrapped fixture without applying the shared reset.

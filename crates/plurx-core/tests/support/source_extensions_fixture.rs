@@ -1536,7 +1536,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 4,
+        version <= 5,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1572,6 +1572,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_finish.sql"
             ))
             .expect("published translation finish extension");
+    }
+    if version >= 5 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_provisional.sql"
+            ))
+            .expect("published translation provisional proof extension");
     }
     translation_shape(&expected)
 }
