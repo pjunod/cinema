@@ -4429,6 +4429,11 @@ async fn read_bounded_with_limit(
 }
 
 /// [`read_bounded_with_limit`], adding every byte read to `delivered`.
+///
+/// Reads straight into the output's spare capacity. A read buffer held
+/// across the `.await` would live in this future, and so in every bounded
+/// command's future and its callers': a 64 KiB array here overflowed an
+/// 8 MiB worker stack in debug builds.
 async fn read_bounded_counting(
     input: impl AsyncRead + Unpin,
     max_bytes: u64,
@@ -4437,16 +4442,15 @@ async fn read_bounded_counting(
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     let mut input = input.take(max_bytes + 1);
-    let mut chunk = [0u8; 64 * 1024];
     loop {
+        bytes.reserve(8 * 1024);
         let read = input
-            .read(&mut chunk)
+            .read_buf(&mut bytes)
             .await
             .map_err(|error| error.to_string())?;
         if read == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..read]);
         delivered.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
     }
     if bytes.len() as u64 > max_bytes {

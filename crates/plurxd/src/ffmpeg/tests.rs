@@ -3088,6 +3088,18 @@ async fn output_past_the_bound_is_still_refused_and_names_the_bound() {
     assert_eq!(exact.len() as u64, ENGINE_PROBE_MAX_BYTES);
 }
 
+/// A bounded command's reader keeps no read buffer in its future. Every
+/// bounded ffmpeg command joins two of them, and that future is nested in
+/// its callers' (the preparation lane's among them): a 64 KiB chunk array
+/// held across the read overflowed an 8 MiB debug worker stack.
+#[test]
+fn a_bounded_reader_future_holds_no_read_buffer() {
+    let delivered = std::sync::atomic::AtomicU64::new(0);
+    let reader = read_bounded_counting(tokio::io::empty(), 16, "probe", &delivered);
+    let size = std::mem::size_of_val(&reader);
+    assert!(size < 4 * 1024, "the bounded reader future is {size} bytes");
+}
+
 #[tokio::test]
 #[ignore = "nightly runner capability contract"]
 async fn nightly_runner_has_ffmpeg_readrate() {
