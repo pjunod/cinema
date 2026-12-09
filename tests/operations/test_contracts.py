@@ -3845,7 +3845,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
         matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
-        self.assertEqual(matrices, [{"partition": ["core", "store", "daemon"]}, {"include": [{}]}])
+        self.assertEqual(matrices, [
+            {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]},
+            {"include": [{}]},
+        ])
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
         self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
@@ -3855,7 +3858,9 @@ assert.equal(context.ACT_TIMER, null);
         stock = (*heavy, "ci-nonvoter-compile-amd64")
         for mode, partition, expected in (("official-image", "core", heavy),
                                           ("official-image", "store", heavy),
-                                          ("official-image", "daemon", stock),
+                                          ("official-image", "daemon-0", stock),
+                                          ("official-image", "daemon-1", stock),
+                                          ("official-image", "daemon-2", stock),
                                           ("official-image", "future", stock),
                                           ("legacy", None, stock), ("accelerated", None, stock)):
             with self.subTest(mode=mode, partition=partition):

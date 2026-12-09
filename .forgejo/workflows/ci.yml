@@ -272,7 +272,7 @@ jobs:
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
-            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
           else
             # An empty include creates one job without a generated name suffix.
             echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
@@ -603,9 +603,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Runs 13066 and 13073 reached the daemon's VOD tests at the 180-minute
-    # deadline after running about 6,000 of 6,247 cases. Leave up to one hour
-    # for the remaining cases on the same bounded workers.
+    # Run 13264 hit the runner's 180-minute execution cap before completing
+    # the daemon binary. Split its exact test inventory across bounded jobs.
     timeout-minutes: 240
     strategy:
       fail-fast: false
