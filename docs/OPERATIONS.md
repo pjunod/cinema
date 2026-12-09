@@ -3376,6 +3376,8 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-12-09: protocol 23 adds the optional speaker-Atmos source pin to
+  SessionRequest and the `SpeakerAtmos` relay resource.
 - 2026-12-07: protocol 22 names a delivery's companion audio; 21 adds `route` reopens.
 - 2026-12-06: protocol 20 — bounded adaptive planning: offers carry
   `bounded_planning` and a signed `whole_planner_quote`; Prepare gains
