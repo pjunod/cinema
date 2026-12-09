@@ -18060,8 +18060,10 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
                 &session,
                 id,
                 audio,
-                origin,
-                exact,
+                crate::transcode::MediaOrigin {
+                    seconds: origin,
+                    exact,
+                },
                 session_pin,
                 directory.path().join(name),
             )

@@ -5641,7 +5641,6 @@ async fn create_with_purpose_inner(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Pin the create's single source fence for speaker-sidecar eligibility
 /// (`SessionRequest::speaker_atmos_source`). Only a source with an object
 /// soundtrack can have a speaker render, so no other create pays for the
@@ -5684,6 +5683,7 @@ pub(super) async fn pin_speaker_atmos_source(
     request.speaker_atmos_source = Some(version);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_with_purpose_attempt(
     user: plurx_core::domain::User,
     state: AppState,

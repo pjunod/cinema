@@ -839,8 +839,7 @@ impl TranscodeManager {
         session_id: &str,
         file_id: i64,
         audio_index: Option<i64>,
-        media_origin_seconds: f64,
-        media_origin_exact: bool,
+        origin: crate::transcode::MediaOrigin,
         pin: Option<&str>,
         dir: PathBuf,
     ) {
@@ -851,8 +850,8 @@ impl TranscodeManager {
         );
         session.file_id = file_id;
         session.source_audio_index = audio_index;
-        session.media_origin_seconds = media_origin_seconds;
-        session.media_origin_exact = media_origin_exact;
+        session.media_origin_seconds = origin.seconds;
+        session.media_origin_exact = origin.exact;
         if let Some(pin) = pin {
             session
                 .speaker_atmos_source
