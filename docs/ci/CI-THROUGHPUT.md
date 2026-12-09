@@ -72,6 +72,19 @@ change the run or publish an artifact between the inventory read and the rerun
 request. Requiring a terminal run avoids retrying while its jobs can still
 publish; it cannot serialize other clients against Forgejo's deletion.
 
+### 1b. A development check's passes count at merge
+
+Over 48 hours to 2026-12-09, 101 development checks on the compile service
+caught real errors on 57 commits at about 14 minutes each, and the requested
+lane then ran the same tests again: it failed 71% of the time, at about 3.3
+lane runs per landing. A check submitted as
+`ci-fleet compile submit --units 'crate …'` now publishes per-crate Rust unit
+receipts, and the lane's select step adopts every pass whose content key
+matches the head exactly, so only the tests no check covered run at merge.
+A cancelled check publishes nothing, a command request never counts, and a
+one-byte change to a crate's inputs runs its tests again.
+[RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md) has the rules.
+
 ### 2. Derivable paperwork fixes itself
 
 The PR `paperwork` jobs run `scripts/paperwork` and stop on failure before
