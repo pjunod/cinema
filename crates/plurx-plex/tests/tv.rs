@@ -251,3 +251,121 @@ async fn sign_out_is_best_effort() {
     let (uri, _) = fake.seen.last();
     assert!(uri.ends_with("/api/v2/users/signout"));
 }
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn client_for(base: &str) -> PlexTvClient {
+    PlexTvClient::new(
+        ClientInfo {
+            client_identifier: "i".into(),
+            product: "Cinema".into(),
+            version: "t".into(),
+            platform: "Linux".into(),
+            device_name: "d".into(),
+        },
+        base,
+    )
+    .expect("client")
+}
+
+#[tokio::test]
+async fn redirect_is_refused_and_the_token_never_leaves() {
+    let elsewhere = Seen::default();
+    let seen = elsewhere.clone();
+    let other = serve(Router::new().fallback(move |uri: Uri, h: HeaderMap| {
+        let seen = seen.clone();
+        async move {
+            seen.0.lock().expect("lock").push((uri.to_string(), h));
+            json(fixture("user-free"))
+        }
+    }))
+    .await;
+    let target = format!("{other}/api/v2/user");
+    let plex = serve(Router::new().fallback(move || {
+        let target = target.clone();
+        async move { (StatusCode::FOUND, [("location", target)]).into_response() }
+    }))
+    .await;
+    let client = client_for(&plex);
+
+    assert!(matches!(
+        client.account(&token()).await,
+        Err(TvError::Protocol(_))
+    ));
+    assert!(matches!(
+        client.sign_out(&token()).await,
+        Err(TvError::Protocol(_))
+    ));
+    assert!(matches!(
+        client.create_pin().await,
+        Err(TvError::Protocol(_))
+    ));
+    assert!(
+        elsewhere.0.lock().expect("lock").is_empty(),
+        "the redirect target never saw a request, let alone the token"
+    );
+}
+
+/// A raw HTTP/1.1 server answering every request with a chunked body of
+/// `total` bytes and no Content-Length, so only the streaming cap can stop it.
+async fn serve_chunked(total: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                            transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![b' '; 64 * 1024];
+                let mut sent = 0;
+                while sent < total {
+                    let n = chunk.len().min(total - sent);
+                    let frame = format!("{n:x}\r\n");
+                    if sock.write_all(frame.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk[..n]).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                    sent += n;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn oversized_body_is_refused() {
+    const OVER: usize = 8 * 1024 * 1024 + 1;
+    // Declared up front: refused before reading.
+    let declared = serve(Router::new().fallback(|| async { json(" ".repeat(OVER)) })).await;
+    match client_for(&declared).create_pin().await {
+        Err(TvError::Protocol(m)) => assert!(m.contains("too large"), "{m}"),
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+    // Streamed without a length: refused once the cap is crossed.
+    let streamed = serve_chunked(OVER).await;
+    match client_for(&streamed).create_pin().await {
+        Err(TvError::Protocol(m)) => assert!(m.contains("too large"), "{m}"),
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}

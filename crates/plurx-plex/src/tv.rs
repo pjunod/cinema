@@ -167,6 +167,9 @@ impl PlexTvClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent("plurx")
+            // The token rides in a header; a redirect must never carry it to
+            // another host. A 3xx is a protocol error instead.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TvError::Transport(e.without_url().to_string()))?;
         Ok(Self {
@@ -200,19 +203,31 @@ impl PlexTvClient {
     async fn send<T: serde::de::DeserializeOwned>(
         req: reqwest::RequestBuilder,
     ) -> Result<T, TvError> {
-        let res = crate::metrics::send(req, None)
+        let mut res = crate::metrics::send(req, None)
             .await
             .map_err(TvError::from)?;
         match res.status().as_u16() {
             401 | 403 => return Err(TvError::Unauthorized),
             404 => return Err(TvError::PinExpired),
+            s if (300..400).contains(&s) => return Err(redirect_refused(s)),
             s if !(200..300).contains(&s) => return Err(TvError::Status(s)),
             _ => {}
         }
-        let body = res
-            .bytes()
+        let limit = crate::pms::MAX_JSON_BYTES;
+        if res.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(TvError::Protocol("response too large".into()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = res
+            .chunk()
             .await
-            .map_err(|e| TvError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| TvError::Transport(e.without_url().to_string()))?
+        {
+            if body.len() + chunk.len() > limit {
+                return Err(TvError::Protocol("response too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
         serde_json::from_slice(&body).map_err(|e| TvError::Protocol(e.to_string()))
     }
 
@@ -263,7 +278,14 @@ impl PlexTvClient {
         .map_err(TvError::from)?;
         match res.status().as_u16() {
             s if (200..300).contains(&s) || s == 401 => Ok(()),
+            s if (300..400).contains(&s) => Err(redirect_refused(s)),
             s => Err(TvError::Status(s)),
         }
     }
+}
+
+/// plex.tv answers its API directly; a redirect is never followed, because
+/// following it would hand the account token to wherever it points.
+fn redirect_refused(status: u16) -> TvError {
+    TvError::Protocol(format!("plex.tv redirected (HTTP {status}); not followed"))
 }
