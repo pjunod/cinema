@@ -3864,6 +3864,74 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
                          "matrix.partition")
 
+    def test_full_promotion_qualification_partitions_rust_like_main(self):
+        # One unpartitioned workspace job exceeds the runners' 180-minute cap.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        self.assertIn("WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}", scope)
+        self.assertIn("rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}", jobs["scope"])
+        lines = textwrap.dedent(scope.split("run: |\n", 1)[1]).splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith('if [ "$MEASURE_COVERAGE" != true ]'))
+        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+        selection = "\n".join(lines[start:end + 1])
+        partitioned = {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]}
+        whole = {"include": [{}]}
+        for mode, coverage, evidence, expected in (
+                ("official-image", "false", "", partitioned),
+                ("official-image", "true", "", whole),
+                ("promotion", "false", "", partitioned),
+                ("promotion", "true", "", whole),
+                ("promotion", "false", '{"sha256":"x"}', whole),
+                ("legacy", "false", "", whole),
+                ("accelerated", "false", "", whole)):
+            with self.subTest(mode=mode, coverage=coverage, evidence=bool(evidence)):
+                with tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory) / "output"
+                    subprocess.run(["bash", "-euo", "pipefail", "-c", selection], check=True, env={
+                        "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output), "mode": mode,
+                        "MEASURE_COVERAGE": coverage, "WORKSPACE_RUST_EVIDENCE": evidence})
+                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(json.loads(values["rust_matrix"]), expected)
+                self.assertEqual(values["rust_partitions"], "true" if expected == partitioned else "false")
+
+        gate = workflow_step_blocks(jobs["pr_gate"])
+        condition = "needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'"
+        download = gate["Download exact workspace Rust partition receipts"]
+        self.assertEqual(workflow_step_scalar(download, "if"), condition)
+        self.assertIn("pattern: official-rust-*", download)
+        self.assertIn("path: target/validation/promotion-rust", download)
+        verify = gate["Require all official workspace Rust partitions"]
+        self.assertEqual(workflow_step_scalar(verify, "if"), condition)
+        self.assertIn("python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust",
+                      verify)
+        order = list(gate)
+        self.assertLess(order.index("Require all official workspace Rust partitions"),
+                        order.index("Write the exact-tree effort qualification record"))
+
+    def test_workflow_mapping_keys_are_separated_from_expressions(self):
+        # YAML needs a space after a mapping key's colon; `KEY:${{` makes the
+        # whole workflow unloadable, and no YAML parser runs in this suite.
+        glued = re.compile(r'^\s*-?\s*[A-Za-z0-9_.-]+:\$\{\{', re.M)
+        for path in sorted(Path('.forgejo/workflows').glob('*.yml')):
+            with self.subTest(path=str(path)):
+                self.assertEqual(glued.findall(path.read_text()), [])
+
+    def test_vod_acceptance_runs_its_server_on_custody_storage(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        steps = workflow_step_blocks(jobs["vod_web"])
+        prepare = steps["Prepare durable storage for the server under test"]
+        self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', prepare)
+        self.assertIn('mktemp -d -- "$workspace/.plurx-vod.XXXXXXXX"', prepare)
+        self.assertIn("require_custody_filesystem", prepare)
+        self.assertIn("TMPDIR: ${{ steps.vod-storage.outputs.path }}", steps["Run VOD browser acceptance"])
+        self.assertEqual(workflow_step_scalar(steps["Remove temporary VOD server storage"], "if"),
+                         "always() && steps.vod-storage.outputs.path != ''")
+        order = list(steps)
+        self.assertLess(order.index("Prepare durable storage for the server under test"),
+                        order.index("Run VOD browser acceptance"))
+        self.assertLess(order.index("Run VOD browser acceptance"),
+                        order.index("Remove temporary VOD server storage"))
+
     def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
@@ -5142,7 +5210,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}", publish)
         scope_steps = workflow_step_blocks(jobs["scope"])
         self.assertIn(
-            'if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then',
+            'if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||',
             scope_steps["Resolve the fail-safe execution rollout mode"],
         )
         publish_steps = workflow_step_blocks(publish)
