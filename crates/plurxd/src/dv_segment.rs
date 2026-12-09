@@ -1849,7 +1849,8 @@ async fn drain_bounded(
         Ok(bytes)
     }
 }
-/// A helper's stderr as a failure detail that leads with its own verdict.
+
+/// A stage's stderr as a failure detail that leads with its own verdict.
 ///
 /// The helpers end with one `Segment refused: …` or `Probe failed: …` line,
 /// but FFmpeg's demuxer warnings (for example "Could not find codec
@@ -1857,7 +1858,9 @@ async fn drain_bounded(
 /// Every consumer of the detail is bounded -- the enhancement status keeps
 /// 512 characters -- so leading with the log hid the cause behind noise.
 /// The verdict goes first and the remaining lines follow, one per `|`, so
-/// the log is still there for whoever reads the full detail.
+/// the log is still there for whoever reads the full detail. Every `stage`
+/// goes through this; a stage without a verdict line (the FFmpeg encoder and
+/// muxer) keeps its lines in order, trimmed and joined the same way.
 fn helper_failure_detail(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
