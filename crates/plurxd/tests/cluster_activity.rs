@@ -1027,13 +1027,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 node_b.create_request_failed("start node B HLS session", error)
             });
         let hls_status = hls.status();
-        let retry_after = hls
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|seconds| *seconds > 0)
-            .map(Duration::from_secs);
+        let retry_after = positive_retry_after(hls.headers());
         let hls_body = hls
             .text()
             .await
@@ -2644,11 +2638,17 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     assert!(parse_methods("").is_empty());
 }
 
-/// Post one create to `base` and return the budget line of the create that
-/// succeeded. The joined voter can return `media_owner_transition` while
-/// its serving fence refreshes or if authority is lost during startup.
-/// Retry the typed response within the existing deadline, then read the
-/// successful attempt's budget line.
+fn positive_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+}
+
+/// Return the budget line for the create that succeeds. Wait for a renewed
+/// serving fence or the server's capacity retry interval within one deadline.
 async fn create_and_measure(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -2657,31 +2657,48 @@ async fn create_and_measure(
     file_id: i64,
     body: Value,
 ) -> (Value, CreateBudgetLine) {
-    let before = create_budget_lines(&daemon.diagnostics()).len();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let response = loop {
+    let (response, before) = loop {
         daemon.assert_running("creating a measured session");
+        // Refused creates also log Store operations. Count only the line
+        // emitted after the cursor for the request that succeeds.
+        let before = create_budget_lines(&daemon.diagnostics()).len();
         let response = client
             .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(token)
             .json(&body)
             .send()
             .await
             .unwrap_or_else(|error| daemon.create_request_failed("measured create request", error));
         let status = response.status();
+        let retry_after = positive_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
-            break serde_json::from_str::<Value>(&text).expect("create response JSON");
+            break (
+                serde_json::from_str::<Value>(&text).expect("create response JSON"),
+                before,
+            );
         }
-        let retryable = status == StatusCode::SERVICE_UNAVAILABLE
-            && serde_json::from_str::<Value>(&text)
-                .is_ok_and(|error| error["code"] == "media_owner_transition");
-        assert!(
-            retryable && Instant::now() < deadline,
-            "measured create {body} failed: {status}: {text}\nlog:\n{}",
-            daemon.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
+            serde_json::from_str::<Value>(&text).ok().and_then(|error| {
+                match error["code"].as_str() {
+                    Some("media_owner_transition") => Some(Duration::from_millis(100)),
+                    Some("transcode_capacity_pending") => retry_after,
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "measured create {body} failed: {status}: {text}\nlog:\n{}",
+                daemon.diagnostics()
+            );
+        };
+        tokio::time::sleep(delay).await;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
