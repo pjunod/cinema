@@ -1835,6 +1835,9 @@ mod tests {
             // v157 adds the provisional source proof columns; the source-tail
             // rewind drops them while no local proof exists.
             "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
         ];
 
         assert!(
