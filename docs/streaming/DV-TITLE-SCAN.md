@@ -89,10 +89,12 @@ It runs two ways, with one aggregate:
 
   The demand stays open; the title job finds that generation's aggregate
   stored and settles without reading the file (and qualifies a FEL title).
-  While a fragment-index request for the same source is queued or running,
-  the maintenance walk does not start a standalone scan of that title: the
-  pass reads the file anyway, and a second whole read from shared storage
-  would only compete with it. A viewer's demand never waits for the pass.
+  While a fragment-index pass for the same source is due or running, the
+  maintenance walk does not start a standalone scan of that title: the pass
+  reads the file anyway, and a second whole read from shared storage would
+  only compete with it. A pass in retry backoff, one whose owner's lease
+  lapsed, a submitted pass and a pass queued for a day do not hold the scan
+  back. A viewer's demand never waits for the pass.
 
 A standalone scan reads through the budgeted source bridge, and a failed read
 there means the scanner saw truncated input, so no aggregate from that run is
@@ -150,26 +152,27 @@ scans retain their idle-node admission and index-read reuse.
 
 A complete-title scan keeps its whole aggregate inside the scanner, so it cannot
 checkpoint, and a cancelled attempt starts again from byte 0. Foreground demand
-for the CPU or the heavy lane therefore parks a running scan instead of cancelling
-it. That demand is a waiting live start, a pending qualification, or other
-capacity in use.
+for the CPU therefore parks a running scan instead of cancelling it. That demand
+is a waiting live start or other capacity in use.
 
 When parked:
 - The owner SIGSTOPs the scanner's process group. Once the stop is verified it
-  gives the CPU and heavy-lane permits back to the viewer, and then the source
-  slot.
-- It keeps its restart admission, job fence and lease.
-- While any admission is parked, the node admits no new source work. So the
-  parked scan resumes first, and at most one stopped scanner stays resident.
+  gives its CPU permit back to the viewer, and then the source slot.
+- It keeps the heavy lane, its restart admission, job fence and lease. Holding
+  the lane means no other background job starts into the capacity lent to the
+  viewer, so the parked scan resumes first and at most one stopped scanner
+  stays resident.
 - Parked time earns active-time credit, so a long evening of playback does not
   spend the scan's wall budget.
 
-The owner resumes the same process once the node is idle. It reacquires the
-source slot and then the whole CPU bundle and heavy lane, or neither. If the
-capacity is taken again, it gives the slot back and stays stopped.
+The owner resumes the same process once the node is idle. It reacquires its CPU
+bundle first, then validates the source and reacquires the slot. If the CPU is
+taken again first, it stays stopped without touching the Store or the source.
 
 These still cancel and reap as before:
 - an upgrade's background pause;
+- a viewer's pending qualification or caption speech, which need the heavy lane
+  the scan holds;
 - shutdown;
 - an exhausted pause budget;
 - a stop that is not verified within 5 s (a thread blocked in an NFS read).
@@ -179,8 +182,8 @@ its own promotion to a playback turn) also still yields through cancellation.
 Its distinct yield code says which.
 
 A pending qualification posts a distinct bounded heavy-lane request. Ordinary
-indexing yields through its existing cancellation path, and maintenance title
-scans park as above, even when native/copy playback holds no encoder permit.
+indexing and maintenance title scans yield through their existing cancellation
+paths even when native/copy playback holds no encoder permit.
 This signal does not preempt a running qualification or speech task. Cancellation removes the request, and
 dispatch revalidates the exact viewer interest after the handoff before claiming
 work. No CPU, GPU or source capacity is discounted while the prior owner exits.

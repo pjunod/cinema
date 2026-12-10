@@ -1030,9 +1030,11 @@ where
 pub(crate) enum CapacityPolicy {
     /// Cancel and reap: the work restarts from its own checkpoint, if any.
     Cancel,
-    /// Stop the children and give the permits back until the node is idle
+    /// Stop the children and give the CPU permit back until the node is idle
     /// again, then continue the same process: for whole-file scans that
-    /// cannot checkpoint, so a viewer never costs them a re-read.
+    /// cannot checkpoint, so a viewer never costs them a re-read. The heavy
+    /// lane stays held, so a viewer's qualification that needs it cancels
+    /// instead ([`crate::transcode::TranscodeManager::background_park_refused`]).
     Park,
 }
 
@@ -1079,10 +1081,11 @@ where
     .await
 }
 
-/// [`run_source_admitted_probe`], except that foreground CPU or heavy-lane
-/// demand parks the scan ([`CapacityPolicy::Park`]) instead of cancelling
-/// it. An upgrade, shutdown, an exhausted pause budget or a stop that is not
-/// verified within [`PARK_STOP_GRACE`] still cancel.
+/// [`run_source_admitted_probe`], except that foreground CPU demand parks the
+/// scan ([`CapacityPolicy::Park`]) instead of cancelling it. An upgrade, a
+/// qualification waiting for the heavy lane, shutdown, an exhausted pause
+/// budget or a stop that is not verified within [`PARK_STOP_GRACE`] still
+/// cancel.
 #[expect(
     clippy::too_many_arguments,
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
@@ -1175,8 +1178,7 @@ where
             if shutdown.is_cancelled()
                 || control.pause_budget_exhausted()
                 || (busy
-                    && (capacity == CapacityPolicy::Cancel
-                        || transcode.background_upgrade_paused()))
+                    && (capacity == CapacityPolicy::Cancel || transcode.background_park_refused()))
             {
                 cancel.cancel();
             } else if busy && capacity_hold.is_none() && !cancel.is_cancelled() {
@@ -1186,21 +1188,23 @@ where
             let observation = control.observation();
             if let Some(since) = capacity_hold.filter(|_| !cancel.is_cancelled()) {
                 if observation.phase == SourcePausePhase::Paused {
-                    // Verified stopped: give the viewer the permits now,
-                    // before any Store round trip. While parked the hold is
-                    // not active execution (credit stops only while this
-                    // owner reacquires, below).
-                    let newly = !admission.is_parked();
-                    if !newly || transcode.park_fragment(admission) {
+                    // Verified stopped. While parked the hold is not active
+                    // execution (credit stops only while this owner
+                    // reacquires, below).
+                    if admission.is_parked() {
                         control.confirm_capacity_hold(observation.revision);
-                        if newly {
+                    } else if busy {
+                        // Give the viewer the CPU now, before any Store
+                        // round trip.
+                        if transcode.park_fragment(admission) {
+                            control.confirm_capacity_hold(observation.revision);
                             tracing::info!(
                                 pause_revision = observation.revision,
                                 "owned source scan parked for foreground capacity"
                             );
+                        } else {
+                            cancel.cancel();
                         }
-                    } else {
-                        cancel.cancel();
                     }
                 } else if busy && since.elapsed() >= PARK_STOP_GRACE {
                     tracing::info!(
@@ -1281,19 +1285,16 @@ where
                 // never a finite service hold. The child remains stopped.
                 control.suspend_pause_credit(observation.revision);
                 control.end_capacity_hold();
-                if !validate_resume().await {
+                if !transcode.try_unpark_fragment(admission).await {
+                    // Capacity was taken again before this owner got its CPU
+                    // back: stay parked and stopped. Nothing was touched on
+                    // the Store or the source, so a retry costs nothing.
+                    control.confirm_capacity_hold(observation.revision);
+                } else if !validate_resume().await {
                     cancel.cancel();
                 } else if fence.resume_source().await.unwrap_or(false) {
                     fence.source_budget().invalidate_grant();
-                    if !transcode.try_unpark_fragment(admission).await {
-                        // Capacity was taken again: never hold a source slot
-                        // without the permits to read it. Stay stopped.
-                        if fence.pause_source().await.unwrap_or(false) {
-                            control.confirm_capacity_hold(observation.revision);
-                        } else {
-                            cancel.cancel();
-                        }
-                    } else if !control.resume(observation.revision) {
+                    if !control.resume(observation.revision) {
                         cancel.cancel();
                     } else {
                         source_paused = false;
@@ -1331,27 +1332,28 @@ where
                             || control.pause_budget_exhausted()
                             || (busy
                                 && (capacity == CapacityPolicy::Cancel
-                                    || transcode.background_upgrade_paused()))
-                            || !validate_resume().await
+                                    || transcode.background_park_refused()))
+                            || (!busy && !validate_resume().await)
                         {
                             cancel.cancel();
                             break;
                         }
+                        if busy && !admission.is_parked() && !transcode.park_fragment(admission) {
+                            // No child runs between stages, so this stage is
+                            // stopped by construction: lend the viewer its CPU
+                            // rather than hold it while waiting for a slot.
+                            cancel.cancel();
+                            break;
+                        }
                         // A parked stage that finished keeps its result and
-                        // waits, stopped, for the capacity the next stage uses.
-                        if !busy && (!source_paused || fence.resume_source().await.unwrap_or(false)) {
-                            source_paused = false;
-                            if transcode.try_unpark_fragment(admission).await {
-                                control.resume(control.observation().revision);
-                                break;
-                            }
-                            // Capacity was taken again: give the slot back.
-                            if fence.pause_source().await.unwrap_or(false) {
-                                source_paused = true;
-                            } else {
-                                cancel.cancel();
-                                break;
-                            }
+                        // waits, stopped, for the capacity the next stage
+                        // uses: the CPU first, then the source slot.
+                        if !busy
+                            && transcode.try_unpark_fragment(admission).await
+                            && (!source_paused || fence.resume_source().await.unwrap_or(false))
+                        {
+                            control.resume(control.observation().revision);
+                            break;
                         }
                         if let Some(progress) = progress {
                             progress.keep_fresh();

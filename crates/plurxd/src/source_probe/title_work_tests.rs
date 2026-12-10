@@ -1866,9 +1866,11 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
     active.finish().await;
 }
 
-/// A viewer that needs the node takes a parked title scan's CPU and heavy
-/// lane; while it is parked the node admits no other source work, and the
-/// scan takes its permits back only once the node is idle again.
+/// A viewer that needs the node takes a parked title scan's CPU. The scan
+/// keeps the heavy lane, so no other background job starts into the lent
+/// capacity, and it takes its CPU back only once the node is idle again. A
+/// viewer's caption speech or qualification, which need that lane, refuse
+/// the park.
 #[tokio::test]
 async fn a_parked_title_scan_lends_its_capacity_and_takes_it_back_when_idle() {
     use crate::admission::Priority;
@@ -1898,6 +1900,12 @@ async fn a_parked_title_scan_lends_its_capacity_and_takes_it_back_when_idle() {
     assert!(!scan.is_probe_only(), "a parked scan is not a probe");
     assert_eq!(scan.claimed(), (0, 0));
     assert_eq!(manager.test_software_threads_in_use(), 0);
+    assert_eq!(
+        manager.background_heavy_gate().available_permits(),
+        0,
+        "the parked scan keeps the heavy lane"
+    );
+    assert!(!manager.background_park_refused());
     drop(waiting);
     let viewer = admissions
         .try_admit_software(4, 4, Priority::Live)
@@ -1914,6 +1922,37 @@ async fn a_parked_title_scan_lends_its_capacity_and_takes_it_back_when_idle() {
     assert!(!scan.is_parked());
     assert_eq!(scan.claimed(), (0, 1));
     assert_eq!(manager.test_software_threads_in_use(), 1);
+    {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let speech = manager.admit_progressive_speech(&cancel);
+        tokio::pin!(speech);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut speech)
+                .await
+                .is_err(),
+            "a viewer's caption speech waits for the scan's heavy lane"
+        );
+        assert!(
+            manager.background_park_refused(),
+            "so the scan cancels rather than parking in its way"
+        );
+    }
+    assert!(!manager.background_park_refused(), "the waiter left");
+    #[cfg(target_os = "linux")]
+    {
+        let qualification = manager.admit_dv_title(true);
+        tokio::pin!(qualification);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut qualification)
+                .await
+                .is_err(),
+            "the qualification waits for the scan's heavy lane"
+        );
+        assert!(
+            manager.background_park_refused(),
+            "so the scan cancels rather than parking in its way"
+        );
+    }
     drop(scan);
     // A parked admission that is dropped (a cancel) frees the node as well.
     let scan = manager.admit_dv_title(false).await.expect("admitted again");
@@ -1965,7 +2004,10 @@ async fn a_viewer_parks_a_running_title_scan_and_the_same_child_finishes() {
         bounded::output(
             "/bin/sh",
             &["-c", "sleep 1; echo scanned"],
-            Duration::from_secs(2),
+            // Unproved stop time is active by design: the owner's 250 ms
+            // wake, two stop observations and the slot RPCs each way. Leave
+            // room for them on a loaded test host.
+            Duration::from_secs(5),
             1024,
             plurx_core::process::ChildWork::background("parked title scan"),
         ),
@@ -1984,12 +2026,12 @@ async fn a_viewer_parks_a_running_title_scan_and_the_same_child_finishes() {
         let playing = admissions
             .try_admit_software(4, 4, Priority::Live)
             .expect("the viewer starts while the scan is parked");
-        // Longer than the child's whole 2 s active budget.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Longer than the child's whole 5 s active budget.
+        tokio::time::sleep(Duration::from_millis(6000)).await;
         assert!(admission.is_parked(), "parked while the viewer plays");
         drop(playing);
     };
-    let (output, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(scan, viewer)
     })
     .await

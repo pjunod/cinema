@@ -2785,7 +2785,7 @@ pub(crate) fn observe_index_read_rate(bytes: u64, active: Duration) {
         return;
     }
     let sample = (bytes as f64 / secs) as u64;
-    let _ = INDEX_READ_RATE.fetch_update(
+    let _ = INDEX_READ_RATE.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
         |current| {
