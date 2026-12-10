@@ -294,10 +294,18 @@ impl PlexMarks {
             let mut wanted = requested;
             loop {
                 // A stopping node sends no further passes; the guard frees
-                // the key so nothing is left marked pending.
+                // the key so nothing is left marked pending, and the dropped
+                // mark is counted like any other unsent one.
                 tokio::select! {
                     () = tokio::time::sleep(MARK_SETTLE) => {}
-                    () = state.shutdown.cancelled() => return,
+                    () = state.shutdown.cancelled() => {
+                        let last = match state.sharing.plex_marks.pending().get(&key) {
+                            Some(Some(again)) => *again,
+                            _ => wanted,
+                        };
+                        marked(MarkTrigger::Watched, last, MarkOutcome::Skipped);
+                        return;
+                    }
                 }
                 if let Some(Some(again)) =
                     state.sharing.plex_marks.pending().insert(key.clone(), None)

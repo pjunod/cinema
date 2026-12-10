@@ -134,7 +134,8 @@ pub(crate) enum MarkOutcome {
     /// was refused.
     Refused,
     Failed,
-    /// Not sent: too many marks were pending on this node.
+    /// Not sent: too many marks were pending on this node, or the node
+    /// was shutting down.
     Skipped,
 }
 

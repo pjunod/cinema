@@ -426,12 +426,14 @@ async fn the_watched_route_marks_the_viewers_own_account() {
 async fn a_watched_mark_is_not_sent_once_the_node_is_shutting_down() {
     let mut h = harness().await;
     let _a = viewers(&mut h).await;
+    let skipped = marks(MarkTrigger::Watched, Mark::Scrobble, MarkOutcome::Skipped);
     h.state().shutdown.cancel();
     let answer = mark_watched(&h, true).await;
     assert_eq!(answer["watch"]["watched"], json!(true));
     marks_done(&h).await;
     assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
     assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
+    assert!(marks(MarkTrigger::Watched, Mark::Scrobble, MarkOutcome::Skipped) > skipped);
 }
 
 /// Watched in Cinema, already counted in Plex (the viewer watched it
