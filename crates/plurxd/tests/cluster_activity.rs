@@ -3893,4 +3893,25 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+    // A Stop for a stream on node B, sent to node A, is carried to B over the
+    // same signed control path and comes back as B's own answer: here, that
+    // nothing by that id is playing there. A refused or broken forward would
+    // answer 401, 502 or 503 instead.
+    let missing = format!("direct-{}", "0".repeat(64));
+    let response = client
+        .post(format!("{a_base}/api/v1/activity/streams/stop"))
+        .bearer_auth(&token)
+        .timeout(Duration::from_secs(60))
+        .json(&json!({"node_id": b_id, "kind": "direct", "id": missing}))
+        .send()
+        .await
+        .expect("stop through node A");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or_default();
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found")),
+        "node B's answer to a forwarded stop: {body}\n{}",
+        cluster.diagnostics()
+    );
 }
