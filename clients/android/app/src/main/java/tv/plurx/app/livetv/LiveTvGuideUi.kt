@@ -67,8 +67,6 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
-import tv.plurx.app.ui.theme.Surface
-import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.ui.theme.Warning
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.ui.draw.drawBehind
@@ -632,8 +630,12 @@ fun LiveTvGuideGrid(
     }
 }
 
-/** Which surface a programme tile sits on. There is no transparent tile. */
-internal enum class LiveTvTileFill { Upcoming, Airing }
+/**
+ * Which surface a programme tile sits on. There is no transparent tile. The
+ * fill is the text colour at [tint] over whatever the grid is drawn on, so a
+ * tile stands off the page and off the Surface-coloured guide panels alike.
+ */
+internal enum class LiveTvTileFill(val tint: Float) { Upcoming(0.10f), Airing(0.18f) }
 
 internal data class LiveTvTileStyle(val fill: LiveTvTileFill, val dimmed: Boolean, val watching: Boolean)
 
@@ -666,10 +668,7 @@ private fun LiveTvGridCellButton(
     // step lighter than upcoming ones; past titles dim. Colours are the
     // palette's roles, so every layout and theme draws its own guide.
     val style = liveTvTileStyle(cell.airing, past, playing)
-    val fill = when (style.fill) {
-        LiveTvTileFill.Airing -> SurfaceHi
-        LiveTvTileFill.Upcoming -> Surface
-    }
+    val fill = OnBg.copy(alpha = style.fill.tint)
     val accent = Accent
     // The cell is positioned by an outer box rather than by the button, so the
     // recording underline can sit at the bottom edge of the drawn cell. The
@@ -692,8 +691,8 @@ private fun LiveTvGridCellButton(
             onClick = { onFuture(channel, cell.programme) },
             compact = true,
             shape = shape,
-            modifier = modifier
-                .matchParentSize()
+            modifier = modifier.matchParentSize(),
+            surface = Modifier
                 .background(fill, shape)
                 .border(1.dp, Outline, shape)
                 .then(
@@ -753,7 +752,6 @@ private fun LiveTvGridCellButton(
 private val DvrMarkSizeTelevision: Dp = 12.dp
 private val DvrMarkSizePhone: Dp = 8.dp
 
-/** Amber, not red: the now line already owns red in this grid. */
 
 @Composable
 private fun LiveTvCellMarks(mark: DvrCellMark) {
