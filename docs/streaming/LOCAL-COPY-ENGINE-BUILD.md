@@ -1,7 +1,8 @@
 # Local copy on the one engine — build plan for the rest of item 6
 
-**Status:** open. Step 1 built on `item6b`. Step 2's publication guard is in
-qualification. Trigger attribution and steps 3–10 remain open.
+**Status:** open. Step 1 and step 2's publication guard are on main. Trigger
+attribution and steps 3–10 remain open. The order of work was revised on
+2026-12-10 ([§2a](#2a-order-of-work-revised-2026-12-10)).
 
 **Executes:** item 6 of [PLAYBACK-START-STATUS.md](PLAYBACK-START-STATUS.md)
 under the [A1/B1 build contract](PLAYBACK-START-A1-B1-BUILD.md) ·
@@ -9,7 +10,7 @@ under the [A1/B1 build contract](PLAYBACK-START-A1-B1-BUILD.md) ·
 
 Any agent may work a step. Claim it by adding a row to the Execution log at
 the end, with your exact model identifier and session, before you start.
-Work the steps in order unless a step says it is independent. Every path is
+Work the steps in the order of §2a unless a step says it is independent. Every path is
 under `crates/plurxd/src/` unless it starts with `plurx-core`; re-verify
 names by function, not by line. Unit tests are written with each step and
 run once, in the fast lane, when its PR is together; a step's log row says
@@ -69,9 +70,53 @@ structural; P5–P9 are behaviour a local owner must supply itself.
 | P8 | Crash-orphan reaping | Source session recovery over `source-copy-ranges/<incarnation>` | A range a dead process left is reaped through its Source incarnation |
 | P9 | Rendered milestone | `checkpoint.first_frame_rendered`, set from the Source route's accepted rendered report | No observation is sent before it |
 
+## 2a. Order of work (revised 2026-12-10)
+
+The step numbers below are unchanged; the order they are worked in is not.
+A design review against a month of fleet starts
+([path map](STREAMING-PATH-MAP.md)) found:
+
+- Only an existing index gives a native client (Apple, Safari, Android) a
+  start near three seconds. Steps 4–8 serve a cold title from the growing
+  engine, but native admission (A1-N, 48 s of produced media) still applies,
+  so they bring a cold native start to an estimated 5–10 s, not 3 s.
+- About two thirds of first plays served by the rolling engine were files
+  more than a week old. The index queue published about 140 a day against
+  about 1,200 waiting, and a change of engine digest retires every
+  engine-keyed (v2) head. Coverage does not converge on v2.
+- Local playback resolves a v3 head first, but nothing produces one for a
+  title nobody has played through Source: the fleet had published none.
+
+So coverage that survives a deploy comes before the engine migration:
+
+1. **Measure first.** Record the server's time to first publication on each
+   rolling start, and attribute every indexed title that still starts on the
+   rolling engine by its recorded reason. No behaviour change.
+2. **Index-queue failures.** Triage the failed classes (`attempt_limit`,
+   `index_completion_unverified`, `index_process_failed`, `truncated`) and a
+   health verdict that reads healthy while a foreground request waits for
+   days. No added retry, timer or watchdog.
+3. **Step 3, with discovery asking for v3.** Library discovery
+   (`State::build_fragment_indexes`) asks per copy-video identity that lacks
+   a v3 head, not per missing node-local index, and the pass that answers
+   produces the v3 head in the same read. Background indexing is held back
+   per source by `SourceReadBudget` and foreground pressure, as the demand
+   worker already is, not by the whole node being idle.
+4. **Adoption of validated v2 heads** (build contract §6.3), so the existing
+   library is not read again.
+5. **Step 2's trigger value.** Hygiene; independent.
+6. **Steps 4–7**, as the path for a file too new to have been indexed.
+7. **Step 8 only if step 9's counts justify it.** It moves the indexed
+   start, the fastest path there is, for no start-time gain.
+
+Acceptance is read from `scripts/start-matrix`: the rolling share of cold
+copy starts of files older than a week falls toward zero, the indexed-copy
+cells do not move across a deploy, and a cold native start with no index is
+reported per transport rather than against one five-second figure.
+
 ## 3. Steps
 
-### Step 1 — Durable demand (built)
+### Step 1 — Durable demand (built, on main)
 
 A demand survives a restart.
 
@@ -382,3 +427,5 @@ session id or URL. **Tests** says whether the step's tests have been run.
 | Date | Step | Model | Session | Branch / PR | Outcome / evidence | Tests |
 |---|---|---|---|---|---|---|
 | 2026-11-12 | 1 Durable demand | claude-fable-5-2 | https://claude.ai/code/session_01BCWL9ypnQEiQUyRaZtMhh3 | `item6b` | Built, with its review fixes; clippy `-D warnings` and fmt clean, inventory and pins green | Written, not yet run: the fast lane is their one run |
+| 2026-11-20 | 2 Publication guard | — | — | main, `3288945a4` | Guard installed on both backends; the `local_playback` trigger value is not built | Unit and store-contract tests in the tree |
+| 2026-12-10 | Order revised (§2a) | claude-fable-5-2 | Claude Code, effort E-1632026A9A | `claude/start-plan-reorder` | Design review against fleet starts; step 1 confirmed on main | No code |
