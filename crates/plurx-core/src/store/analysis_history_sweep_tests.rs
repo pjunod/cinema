@@ -79,7 +79,9 @@ fn seed_mixed_history(conn: &Connection, count: u64) {
     };
     for index in 0..count {
         let file_id = 1 + next(22) as i64;
-        let stale = next(10) == 0;
+        // Staleness belongs to the file, so every request of one (file,
+        // component, target) agrees on it (see `rule_candidates`).
+        let stale = file_id % 5 == 0;
         let state = [
             "queued",
             "running",
@@ -115,8 +117,36 @@ fn seed_mixed_history(conn: &Connection, count: u64) {
 }
 
 /// The sweep's age gate: 30 days by the firing transition's clock, the age
-/// arm of `prune_analysis_requests` (ANALYSIS_RETENTION_MS in plurxd).
+/// arm of the hourly prune version 2 replaced.
 const AGE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// The retention rule as the removed hourly `prune_analysis_requests`
+/// stated it, without its batch limit: `{old}` is its age threshold.
+const PRUNE_RULE: &str = "WITH ranked AS (
+   SELECT request_id, updated_at_ms, file_id, source_size, source_mtime, force_rebuild,
+          ROW_NUMBER() OVER (PARTITION BY file_id, component, target_node_id
+            ORDER BY updated_at_ms DESC, request_id DESC) AS generation_rank,
+          ROW_NUMBER() OVER (PARTITION BY file_id, component, target_node_id, force_rebuild
+            ORDER BY updated_at_ms DESC, request_id DESC) AS priority_generation_rank,
+          ROW_NUMBER() OVER (PARTITION BY file_id, source_size, source_mtime, component,
+                                          pipeline_version, requested_generation,
+                                          target_node_id, force_rebuild
+            ORDER BY updated_at_ms DESC, request_id DESC) AS identity_rank
+     FROM analysis_requests WHERE state IN ('ready', 'failed', 'cancelled'))
+ SELECT request_id FROM ranked
+  WHERE (updated_at_ms < {old} OR generation_rank > 20)
+    AND (force_rebuild = 1 OR identity_rank > 1 OR priority_generation_rank > 1
+      OR NOT EXISTS (SELECT 1 FROM files WHERE files.id = ranked.file_id
+           AND files.size = ranked.source_size AND files.mtime = ranked.source_mtime))";
+
+/// What the prune would delete with age threshold `old`: `i64::MAX` admits
+/// every age, `i64::MIN` only rows beyond their group's 20 newest. Deleting a row
+/// can only change another's standing through a newer row of its group
+/// that was itself deleted, which needs a stale newest row beside an older
+/// row that matches its file; the fixtures keep staleness per file.
+fn rule_candidates(conn: &Connection, old: i64) -> BTreeSet<String> {
+    ids(conn, &PRUNE_RULE.replace("{old}", &old.to_string()))
+}
 
 fn ids(conn: &Connection, sql: &str) -> BTreeSet<String> {
     conn.prepare(sql)
@@ -142,27 +172,41 @@ fn legacy_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
     ids(conn, &query)
 }
 
-/// The legacy candidates that are also older than the age gate when
-/// `fired` transitions at its own `updated_at_ms`.
-fn aged_legacy_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
-    let old_enough = ids(
-        conn,
-        &format!(
-            "SELECT request_id FROM analysis_requests WHERE updated_at_ms < \
-               (SELECT updated_at_ms FROM analysis_requests WHERE request_id = '{fired}') - {AGE_MS}"
-        ),
-    );
-    legacy_candidates(conn, fired)
-        .intersection(&old_enough)
-        .cloned()
-        .collect()
+/// What the prune would delete, older than the age gate when `fired`
+/// transitions at its own `updated_at_ms`, `fired` excepted.
+fn aged_rule_candidates(conn: &Connection, fired: &str) -> BTreeSet<String> {
+    let at: i64 = conn
+        .query_row(
+            "SELECT updated_at_ms FROM analysis_requests WHERE request_id = ?1",
+            [fired],
+            |row| row.get(0),
+        )
+        .expect("firing clock");
+    let mut candidates = rule_candidates(conn, at - AGE_MS);
+    candidates.remove(fired);
+    candidates
 }
 
+/// Moves terminal `request` back to an active state and into its terminal
+/// state again: only a transition into a terminal state fires the sweep.
+/// Returns the virtual machine steps of the transition alone.
 fn fire(conn: &Connection, request: &str) -> i32 {
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM analysis_requests WHERE request_id = ?1",
+            [request],
+            |row| row.get(0),
+        )
+        .expect("terminal state");
+    conn.execute(
+        "UPDATE analysis_requests SET state = 'submitted' WHERE request_id = ?1",
+        [request],
+    )
+    .expect("back to active");
     let mut statement = conn
-        .prepare_cached("UPDATE analysis_requests SET state = state WHERE request_id = ?1")
+        .prepare_cached("UPDATE analysis_requests SET state = ?2 WHERE request_id = ?1")
         .expect("terminal transition");
-    assert_eq!(statement.execute([request]).expect("transition"), 1);
+    assert_eq!(statement.execute([request, &state]).expect("transition"), 1);
     let steps = statement.get_status(StatementStatus::VmStep);
     statement.reset_status(StatementStatus::VmStep);
     steps
@@ -177,12 +221,12 @@ fn cursor(conn: &Connection) -> (String, String, Option<String>) {
     .expect("cursor")
 }
 
-/// Enough firings to complete one cursor cycle delete exactly the set the
-/// replaced trigger's predicate defines (without its 8192 floor) that is
-/// older than 30 days by the firing clock, never the request that fired,
-/// never a younger candidate, and never anything outside that set.
+/// Enough firings to complete one cursor cycle delete exactly what the
+/// removed hourly prune deleted past 30 days by the firing clock (a superset
+/// of the v47 trigger's candidates), never the request that fired, never a
+/// younger candidate, and never anything outside that set.
 #[test]
-fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
+fn a_full_cursor_cycle_deletes_exactly_the_prune_candidates() {
     let conn = current();
     seed_files(&conn);
     seed_mixed_history(&conn, 700);
@@ -208,11 +252,31 @@ fn a_full_cursor_cycle_deletes_exactly_the_legacy_candidates() {
     );
     let fired = "8000000000000000-fired";
     let all = ids(&conn, "SELECT request_id FROM analysis_requests");
-    let expected = aged_legacy_candidates(&conn, fired);
-    let young = legacy_candidates(&conn, fired)
+    let largest_group: i64 = conn
+        .query_row(
+            "SELECT max(n) FROM (SELECT count(*) AS n FROM analysis_requests
+              WHERE state IN ('ready','failed','cancelled')
+              GROUP BY file_id, component, target_node_id)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("group sizes");
+    assert!(largest_group <= 20, "no group reaches the generation cap");
+    let expected = aged_rule_candidates(&conn, fired);
+    let young = rule_candidates(&conn, i64::MAX)
         .difference(&expected)
+        .filter(|id| id.as_str() != fired)
         .cloned()
         .collect::<BTreeSet<_>>();
+    let legacy = legacy_candidates(&conn, fired);
+    assert!(
+        legacy.is_subset(&rule_candidates(&conn, i64::MAX)),
+        "the prune's rule covers the v47 candidates"
+    );
+    assert!(
+        expected.len() > legacy.intersection(&expected).count(),
+        "the fixture has candidates only the prune's coarser rule finds"
+    );
     assert!(!expected.contains(fired));
     assert!(
         young.len() > 30,
@@ -435,13 +499,209 @@ fn a_multi_row_transition_fires_once_per_row() {
     assert_eq!(cursor(&conn).0, "");
 }
 
-/// Terminal requests that are all current: none is a candidate.
+/// A statement that moves terminal requests to another terminal state (a
+/// subtitle retire, `retire_subtitle_source_ready_for_ordinal`) fires no
+/// sweep: a delete there could reach a row the statement has yet to change,
+/// skipping that row's own triggers and its count. Here a group of 25 old
+/// ready requests, the ten oldest forced, is retired at once.
+#[test]
+fn a_terminal_retire_changes_every_row_it_matches() {
+    let conn = current();
+    seed_files(&conn);
+    let triggers = ids(
+        &conn,
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger'
+            AND name IN ('analysis_requests_bound_terminal_history',
+                         'analysis_requests_bound_terminal_generations')",
+    );
+    assert_eq!(triggers.len(), 2);
+    conn.execute_batch(
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;
+         DROP TRIGGER analysis_requests_bound_terminal_history;",
+    )
+    .expect("seed a group past 20");
+    for index in 0..25_i64 {
+        insert(
+            &conn,
+            &Request {
+                id: format!("retire-{index:02}"),
+                file_id: 1,
+                size: 10,
+                mtime: 1,
+                component: "subtitle_source",
+                pipeline: "p1",
+                generation: format!("g{index}"),
+                target: "node-a",
+                force: i64::from(index < 10),
+                state: "ready",
+                updated: index,
+            },
+        );
+    }
+    for trigger in &triggers {
+        conn.execute_batch(trigger).expect("sweep triggers");
+    }
+    let changed = conn
+        .execute(
+            "UPDATE analysis_requests SET state = 'cancelled', last_error_code = 'artifact_lost',
+                    updated_at_ms = ?1
+              WHERE file_id = 1 AND component = 'subtitle_source' AND state = 'ready'",
+            [2 * AGE_MS],
+        )
+        .expect("retire");
+    assert_eq!(changed, 25);
+    let epochs: i64 = conn
+        .query_row(
+            "SELECT next_epoch FROM subtitle_source_repair_epochs WHERE file_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("repair epoch");
+    assert_eq!(epochs, 25, "one repair epoch per retired request");
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT request_id FROM analysis_requests WHERE state = 'cancelled'"
+        )
+        .len(),
+        25
+    );
+}
+
+/// The rows of the generation-cap fixture: group `node-a` mixes forced
+/// rebuilds, pipelines and `updated_at_ms` ties; in group `node-b` the one
+/// current request is older than 24 forced rebuilds, so it ranks beyond 20.
+fn generation_fixture() -> Vec<Request<'static>> {
+    let mut rows = Vec::new();
+    for i in 0..30_i64 {
+        rows.push(Request {
+            id: format!("a-{i:02}"),
+            file_id: 1,
+            size: 10,
+            mtime: 1,
+            component: "fragment_index",
+            pipeline: ["p1", "p2"][(i % 2) as usize],
+            generation: format!("g{i}"),
+            target: "node-a",
+            force: i64::from(i % 4 == 3),
+            state: "ready",
+            updated: (i / 2) * 10,
+        });
+    }
+    for i in 0..25_i64 {
+        rows.push(Request {
+            id: format!("b-{i:02}"),
+            file_id: 2,
+            size: 20,
+            mtime: 2,
+            component: "fragment_index",
+            pipeline: "p1",
+            generation: format!("g{i}"),
+            target: "node-b",
+            force: i64::from(i > 0),
+            state: "ready",
+            updated: i * 10,
+        });
+    }
+    rows
+}
+
+/// The survivors of the prune's rule over `rows`, evaluated once over all
+/// of them with no trigger installed.
+fn generation_survivors(rows: &[Request<'_>]) -> BTreeSet<String> {
+    let conn = current();
+    seed_files(&conn);
+    conn.execute_batch(
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;
+         DROP TRIGGER analysis_requests_bound_terminal_history;",
+    )
+    .expect("oracle fixture only");
+    for row in rows {
+        insert(&conn, row);
+    }
+    let all = ids(&conn, "SELECT request_id FROM analysis_requests");
+    all.difference(&rule_candidates(&conn, i64::MIN))
+        .cloned()
+        .collect()
+}
+
+/// A (file, component, target) that gains terminal requests keeps what the
+/// prune's generation arm kept: its 20 newest, and beyond them only a
+/// current request. Requests inserted already terminal and requests that
+/// become terminal one at a time are trimmed the same way.
+#[test]
+fn a_group_beyond_twenty_keeps_what_the_prune_kept() {
+    let rows = generation_fixture();
+    let expected = generation_survivors(&rows);
+    assert!(
+        expected.contains("b-00"),
+        "the current request beyond 20 stays"
+    );
+    assert_eq!(
+        expected.iter().filter(|id| id.starts_with("b-")).count(),
+        21,
+        "group node-b keeps its 20 newest and its current request"
+    );
+    assert!(
+        expected.iter().filter(|id| id.starts_with("a-")).count() == 20,
+        "group node-a keeps its 20 newest: {expected:?}"
+    );
+
+    // Inserted already terminal.
+    let conn = current();
+    seed_files(&conn);
+    for row in &rows {
+        insert(&conn, row);
+    }
+    assert_eq!(
+        ids(&conn, "SELECT request_id FROM analysis_requests"),
+        expected,
+        "terminal inserts"
+    );
+
+    // Becoming terminal one at a time, oldest first.
+    let conn = current();
+    seed_files(&conn);
+    for row in &rows {
+        insert(
+            &conn,
+            &Request {
+                id: row.id.clone(),
+                file_id: row.file_id,
+                size: row.size,
+                mtime: row.mtime,
+                component: row.component,
+                pipeline: row.pipeline,
+                generation: row.generation.clone(),
+                target: row.target,
+                // Active requests: one forced rebuild per source at a time.
+                force: 0,
+                state: "queued",
+                updated: 0,
+            },
+        );
+        conn.execute(
+            "UPDATE analysis_requests SET state = ?2, force_rebuild = ?3, updated_at_ms = ?4
+              WHERE request_id = ?1",
+            params![row.id, row.state, row.force, row.updated],
+        )
+        .expect("terminal transition");
+    }
+    assert_eq!(
+        ids(&conn, "SELECT request_id FROM analysis_requests"),
+        expected,
+        "terminal transitions"
+    );
+}
+
+/// Terminal requests that are all current, each the only request of its
+/// target: none is a candidate.
 fn seed_current_history(conn: &Connection, count: usize) {
     let mut insert = conn
         .prepare(
             "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,
                requested_generation,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms)
-             VALUES(?1,2,30,40,'fragment_index','pipeline-a',?1,0,'node-a',?2,1,1,1)",
+             VALUES(?1,2,30,40,'fragment_index','pipeline-a',?1,0,'node-'||?1,?2,1,1,1)",
         )
         .expect("history fixture");
     for index in 0..count {
@@ -512,6 +772,7 @@ const PRODUCTION_STATS: &str = "
  ('analysis_requests','sqlite_autoindex_analysis_requests_1','32000 1'),
  ('analysis_requests','analysis_requests_status','32000 5000 1 1'),
  ('analysis_requests','analysis_requests_terminal_identity','30000 3 2 2 2 2 2 2 1 1'),
+ ('analysis_requests','analysis_requests_terminal_generation','30000 3 2 2 1 1'),
  ('analysis_requests','analysis_requests_source_identity','32000 4 3 3 2 2 1'),
  ('files',NULL,'50000')";
 
@@ -523,13 +784,43 @@ const ADVERSARIAL_STATS: &str = "
  ('analysis_requests','analysis_requests_status','32000 1 1 1'),
  ('analysis_requests','analysis_requests_due','32000 1 1 1 1 1'),
  ('analysis_requests','analysis_requests_terminal_identity','30000 1 1 1 1 1 1 1 1 1'),
+ ('analysis_requests','analysis_requests_terminal_generation','30000 30000 30000 30000 30000 1'),
  ('analysis_requests','analysis_requests_source_identity','32000 1 1 1 1 1 1'),
  ('files',NULL,'3')";
 
+/// The trim walks NEW's group in the generation index, newest first, and
+/// probes each row's newer requests in the same index.
+fn assert_trim_plan(conn: &Connection, trim: &str, stats: &str) {
+    let trim = plan(conn, trim);
+    assert!(
+        trim.contains(
+            "SEARCH generation USING INDEX analysis_requests_terminal_generation (file_id=? AND component=? AND target_node_id=?)"
+        ) && trim.contains(
+            "SEARCH newer USING INDEX analysis_requests_terminal_generation (file_id=? AND component=? AND target_node_id=? AND updated_at_ms>?)"
+        ) && trim.contains("SEARCH files USING INTEGER PRIMARY KEY (rowid=?)"),
+        "{stats}: the trim does not seek the generation index:\n{trim}"
+    );
+    assert_no(&trim, stats, &["SCAN", "AUTOMATIC", "TEMP B-TREE"]);
+}
+
 fn assert_sweep_plans(conn: &Connection, stats: &str) {
     let statements = trigger_statements(conn, "analysis_requests_bound_terminal_history");
-    assert_eq!(statements.len(), 2, "{statements:#?}");
-    let window = plan(conn, &statements[0]);
+    assert_eq!(statements.len(), 3, "{statements:#?}");
+    assert_trim_plan(conn, &statements[0], stats);
+    let code = |sql: &str| {
+        sql.lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let inserted = trigger_statements(conn, "analysis_requests_bound_terminal_generations");
+    assert_eq!(inserted.len(), 1, "{inserted:#?}");
+    assert_eq!(
+        code(&inserted[0]),
+        code(&statements[0]),
+        "the insert trim is the transition's trim"
+    );
+    let window = plan(conn, &statements[1]);
     assert_eq!(
         window
             .matches("SEARCH analysis_requests USING COVERING INDEX sqlite_autoindex_analysis_requests_1 (request_id>?)")
@@ -538,12 +829,14 @@ fn assert_sweep_plans(conn: &Connection, stats: &str) {
         "{stats}: the window does not seek the primary key:\n{window}"
     );
     assert_no(&window, stats, &["SCAN", "TEMP B-TREE"]);
-    let delete = plan(conn, &statements[1]);
+    let delete = plan(conn, &statements[2]);
     assert!(
         delete.contains(
             "SEARCH analysis_requests USING INDEX sqlite_autoindex_analysis_requests_1 (request_id>? AND request_id<?)"
         ) && delete.contains("SEARCH files USING INTEGER PRIMARY KEY (rowid=?)")
-            && delete.contains("SEARCH newer USING"),
+            && delete.contains(
+                "SEARCH newer USING INDEX analysis_requests_terminal_generation (file_id=? AND component=? AND target_node_id=? AND updated_at_ms>?)"
+            ),
         "{stats}: the sweep does not delete through the window:\n{delete}"
     );
     assert_no(&delete, stats, &["SCAN", "AUTOMATIC", "TEMP B-TREE"]);
@@ -554,10 +847,11 @@ fn assert_sweep_plans(conn: &Connection, stats: &str) {
 #[test]
 fn the_sweep_seeks_under_any_statistics() {
     let conn = current();
-    assert!(SCHEMA.contains(&format!("LIMIT 1 OFFSET {}", WINDOW - 1)));
-    assert!(SCHEMA.contains(&format!(
+    assert!(MIGRATION_V2.contains(&format!("LIMIT 1 OFFSET {}", WINDOW - 1)));
+    assert!(MIGRATION_V2.contains(&format!(
         "AND +updated_at_ms < NEW.updated_at_ms - {AGE_MS}"
     )));
+    assert!(MIGRATION_V2.contains("LIMIT -1 OFFSET 20)"));
     assert_sweep_plans(&conn, "no statistics");
     with_stats(&conn, PRODUCTION_STATS);
     assert_sweep_plans(&conn, "production statistics");
@@ -573,8 +867,9 @@ fn history_sweep_extension_is_exact() {
     let conn = current();
     verify_sqlite(&conn).expect("current schema carries the extension");
     let shape = rows(&conn).expect("shape");
-    assert_eq!(shape.len(), 3, "{shape:?}");
-    assert_eq!(version(&shape).expect("exact"), Some(1));
+    assert_eq!(shape.len(), 5, "{shape:?}");
+    assert_eq!(version(&shape).expect("exact"), Some(2));
+    assert_eq!(version(&V1_SHAPE).expect("version 1"), Some(1));
     assert_eq!(version(&LEGACY_SHAPE).expect("published trigger"), None);
     assert!(version(&[]).is_err(), "no trigger at all is refused");
     assert!(version(&shape[1..]).is_err(), "partial is refused");
@@ -585,10 +880,25 @@ fn history_sweep_extension_is_exact() {
         replica
             .execute_batch(legacy_trigger())
             .expect("published trigger");
-        for sql in statements() {
+        for sql in migration_statements(None) {
             replica.execute_batch(&sql).expect("replica statement");
         }
         assert_eq!(rows(&replica).expect("replica shape"), shape);
+        // A replica at version 1 upgrades in place to the same shape.
+        let upgraded = Connection::open_in_memory().expect("version 1 replica");
+        upgraded.execute_batch(DEPENDENCIES).expect("dependencies");
+        upgraded
+            .execute_batch(legacy_trigger())
+            .expect("published trigger");
+        upgraded.execute_batch(SCHEMA).expect("version 1");
+        assert_eq!(
+            version(&rows(&upgraded).expect("v1 shape")).expect("v1"),
+            Some(1)
+        );
+        for sql in migration_statements(Some(1)) {
+            upgraded.execute_batch(&sql).expect("upgrade statement");
+        }
+        assert_eq!(rows(&upgraded).expect("upgraded shape"), shape);
     }
     conn.execute_batch("DELETE FROM analysis_history_sweep")
         .expect("damage");

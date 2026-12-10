@@ -889,8 +889,9 @@ async fn v6_rebuild_preserves_everything() {
     // v155 sweeps terminal analysis history behind a replicated cursor.
     // v156 drives F+ curve retention from the expired tables.
     // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 carries the whole terminal-history retention rule in the sweep.
     assert_eq!(
-        version, 157,
+        version, 158,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

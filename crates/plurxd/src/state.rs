@@ -2076,9 +2076,6 @@ pub struct JobManager {
     dv_disk_working: std::sync::atomic::AtomicBool,
     /// Boot-time availability of the two pinned destructive-media tools.
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
-    /// Throttle bounded, replicated analysis-history pruning so an idle queue
-    /// does not produce a Raft write on every scheduler tick.
-    last_analysis_prune_ms: AtomicI64,
     /// The peer activity inventory (shared with `AppState`'s client, so one
     /// fan-out serves both) that carries each worker's engine digest.
     peer_activity: Option<crate::http::internal_activity::PeerActivityClient>,
@@ -4438,7 +4435,6 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
-            last_analysis_prune_ms: AtomicI64::new(0),
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
             last_analysis_reconcile_ms: AtomicI64::new(0),
@@ -10429,31 +10425,6 @@ impl JobManager {
         if may_produce {
             if let Err(error) = self.store.settle_analysis_requests(now).await {
                 tracing::warn!(%error, "settling analysis requests");
-            }
-        }
-        const ANALYSIS_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1_000;
-        const ANALYSIS_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
-        let last_prune = self.last_analysis_prune_ms.load(Ordering::Relaxed);
-        if may_produce
-            && now.saturating_sub(last_prune) >= ANALYSIS_PRUNE_INTERVAL_MS
-            && self
-                .last_analysis_prune_ms
-                .compare_exchange(last_prune, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            match self
-                .store
-                .prune_analysis_requests(now.saturating_sub(ANALYSIS_RETENTION_MS), 256)
-                .await
-            {
-                Ok(removed) if removed > 0 => {
-                    tracing::info!(removed, "pruned analysis request history")
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.last_analysis_prune_ms.store(0, Ordering::Relaxed);
-                    tracing::warn!(%error, "pruning analysis request history");
-                }
             }
         }
         if fragment_engine_current {
