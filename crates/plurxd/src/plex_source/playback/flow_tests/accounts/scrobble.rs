@@ -419,6 +419,21 @@ async fn the_watched_route_marks_the_viewers_own_account() {
     assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
 }
 
+/// A stopping node sends no watched mark: the route still answers from
+/// Cinema, the background sync ends at its first pass on shutdown without
+/// asking Plex, and the key is freed rather than left pending.
+#[tokio::test]
+async fn a_watched_mark_is_not_sent_once_the_node_is_shutting_down() {
+    let mut h = harness().await;
+    let _a = viewers(&mut h).await;
+    h.state().shutdown.cancel();
+    let answer = mark_watched(&h, true).await;
+    assert_eq!(answer["watch"]["watched"], json!(true));
+    marks_done(&h).await;
+    assert!(h.pms.asked(SCROBBLE).is_empty(), "{:?}", h.pms.asked(""));
+    assert_eq!(h.pms.view_count(VIEWER_TOKEN), 0);
+}
+
 /// Watched in Cinema, already counted in Plex (the viewer watched it
 /// there): nothing is sent, and the count stays.
 #[tokio::test]

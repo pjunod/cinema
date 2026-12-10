@@ -565,7 +565,10 @@ where
     T: Send + 'static,
     Check: std::future::Future<Output = T> + Send + 'static,
 {
-    let running: Vec<_> = checks.into_iter().map(tokio::spawn).collect();
+    let mut running = Vec::new();
+    for check in checks {
+        running.push(tokio::spawn(check));
+    }
     let mut answers = Vec::with_capacity(running.len());
     for check in running {
         answers.push(match tokio::time::timeout_at(deadline, check).await {

@@ -620,6 +620,8 @@ paths = [
   "crates/plurx-core/src/store/prepared_output.rs",
   "crates/plurx-core/src/store/hiqlite_shared_cache.rs",
   "crates/plurx-core/src/store/sqlite/reading.rs",
+  "crates/plurx-core/src/store/hiqlite_plex_accounts.rs",
+  "crates/plurx-core/src/store/sqlite/plex_account.rs",
   "crates/plurx-core/src/annotations.rs",
   "crates/plurx-core/src/store/sqlite/annotations.rs",
   "crates/plurx-core/src/store/library_annotations.sql",
