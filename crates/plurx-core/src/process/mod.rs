@@ -444,8 +444,10 @@ fn spawn_on_owner<C: Send, T: Send>(
 /// Runs `work` on the process-lifetime child-owner thread and returns its
 /// result. Every fork that installs a parent-death signal goes through here:
 /// Command spawns and contained native roots alike, so no child's lifetime
-/// is tied to a thread that may retire. `work` must stay short and must not
-/// panic, since the owner thread is shared by every launch.
+/// is tied to a thread that may retire. `work` must stay short, since the
+/// owner thread is shared by every launch. A panic in `work` is caught on the
+/// owner thread and resumed in the caller: the owner thread never unwinds,
+/// because its exit would SIGKILL every child forked from it.
 ///
 /// The caller blocks until the owner thread has run or dropped `work`, so
 /// `work` may borrow from the caller's stack.
@@ -470,9 +472,9 @@ pub(crate) fn run_on_owner<'work, R: Send + 'work>(
     let owner = OWNER
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
-    let (sender, receiver) = mpsc::sync_channel::<R>(1);
+    let (sender, receiver) = mpsc::sync_channel::<std::thread::Result<R>>(1);
     let request: Box<dyn FnOnce() + Send + 'work> = Box::new(move || {
-        let _ = sender.send(work());
+        let _ = sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
     });
     // SAFETY: only the lifetime is erased. The request owns the only result
     // sender, so `recv` below returns only after the owner thread has run or
@@ -484,9 +486,11 @@ pub(crate) fn run_on_owner<'work, R: Send + 'work>(
     owner
         .send(request)
         .map_err(|_| io::Error::other("child owner thread stopped"))?;
-    receiver
-        .recv()
-        .map_err(|_| io::Error::other("child owner thread lost spawn result"))
+    match receiver.recv() {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => Err(io::Error::other("child owner thread lost spawn result")),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -603,6 +607,15 @@ mod tests {
             .expect("owner thread");
         let first = run_on_owner(|| std::thread::current().id()).expect("owner thread");
         assert_eq!(again, (8, first), "one owner thread serves every caller");
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_on_owner(|| -> u8 { panic!("owner work panic") });
+        });
+        assert!(panicked.is_err(), "the caller sees the work's panic");
+        assert_eq!(
+            run_on_owner(|| std::thread::current().id()).expect("owner survives a panic"),
+            first,
+            "a panicking request must not end the owner thread"
+        );
     }
 
     #[tokio::test]
