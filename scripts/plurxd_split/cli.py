@@ -20,10 +20,17 @@ def main(argv=None) -> int:
     c.add_argument("--compare", help="a baseline census.json: print (and write) the delta")
     c.add_argument("--item-limit", type=int, default=0, help="cap item rows per edge in census.md (0: all)")
 
+    m = sub.add_parser("move-proof", help="prove a commit (or each commit of base..head) only moves code")
+    m.add_argument("target", help="a commit, or base..head")
+
     args = p.parse_args(argv)
     if args.command == "census":
         from . import census
 
         return census.run(args)
+    if args.command == "move-proof":
+        from . import move_proof
+
+        return move_proof.run(args)
     p.error(f"unknown command {args.command}")
     return 2
