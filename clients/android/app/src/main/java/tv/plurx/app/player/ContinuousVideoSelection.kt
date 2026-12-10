@@ -74,10 +74,13 @@ internal class ContinuousVideoSelection(family: JsonObject, private val protocol
         if (mapping.values.toSet().size != mapping.size) return null
         supported.set(mapping.values.toSet())
         // Media3 leaves out of a definition every track this device's decoder
-        // cannot open. A verified reservation for one of those is the
-        // candidate being decoder-incompatible, not a broken invariant.
+        // cannot open (the continuous selector clears Media3's viewport
+        // filter, so the server's reservation is the only size policy). A
+        // verified reservation for one of those is the candidate being
+        // decoder-incompatible, not a broken invariant.
         if (wanted.renditionId !in mapping.values) {
-            throw ContinuousRenditionUnsupported(wanted.renditionId, mapping.values.toSet())
+            val candidate = rows.singleOrNull { it.text("rendition_id") == wanted.renditionId }?.text("candidate_id")
+            throw ContinuousRenditionUnsupported(wanted.renditionId, candidate, mapping.values.toSet())
         }
         val old = selections[group]
         if (old != null && old.matches(definition.tracks, definition.type)) return old
@@ -101,6 +104,9 @@ internal class ContinuousVideoSelection(family: JsonObject, private val protocol
  */
 internal class ContinuousRenditionUnsupported(
     val renditionId: String,
+    /** The reserved rendition's candidate: the one the decoder refused, which
+     * during a switch is not the candidate still playing. */
+    val candidateId: String?,
     val admitted: Set<String>,
 ) : RuntimeException("Reserved continuous rendition $renditionId is not decodable on this device (admitted ${admitted.size})")
 
@@ -113,19 +119,23 @@ internal class ContinuousRenditionUnsupported(
  * is returned as is.
  */
 internal fun decoderCompatibilityFailure(error: androidx.media3.common.PlaybackException): androidx.media3.common.PlaybackException {
-    var cause: Throwable? = error.cause
+    val unsupported = continuousRenditionUnsupported(error) ?: return error
+    return androidx.media3.common.PlaybackException(
+        unsupported.message,
+        error,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    )
+}
+
+/** The [ContinuousRenditionUnsupported] in [error]'s causes, if any. */
+internal fun continuousRenditionUnsupported(error: Throwable): ContinuousRenditionUnsupported? {
+    var cause: Throwable? = error
     val seen = java.util.Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
     while (cause != null && seen.add(cause)) {
-        if (cause is ContinuousRenditionUnsupported) {
-            return androidx.media3.common.PlaybackException(
-                cause.message,
-                error,
-                androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-            )
-        }
+        if (cause is ContinuousRenditionUnsupported) return cause
         cause = cause.cause
     }
-    return error
+    return null
 }
 
 internal data class ReservedVideoChoice(val renditionId: String, val intentRevision: Long, val transactionId: String, val automatic: Boolean)

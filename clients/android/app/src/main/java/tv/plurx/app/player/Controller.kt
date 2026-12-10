@@ -1454,7 +1454,8 @@ class Controller internal constructor(
                 return
             }
             if (handleAudioSinkFailure(error, refusal)) return
-            val decodeRecovery = controlErrorCode(error.errorCode) == ClientErrorCode.DECODER && noteAutoDecodeFailure()
+            val decodeRecovery = controlErrorCode(error.errorCode) == ClientErrorCode.DECODER &&
+                noteAutoDecodeFailure(failedCandidateId = continuousRenditionUnsupported(error)?.candidateId)
             if (player !== failureAttachment || !stallGuard.isCurrent(failureAttempt)) return
             if (decodeRecovery) {
                 restartAt(realPosition(), "decode-quality")
@@ -4270,11 +4271,16 @@ class Controller internal constructor(
         surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:${if (severe) "link" else "encode"}:${next.id}")
     }
 
-    private fun noteAutoDecodeFailure(pressure: AutoDecodePressureEvidence? = null): Boolean {
+    /**
+     * [failedCandidateId] names the candidate the decoder refused when that is
+     * known and may differ from the one playing: a continuous switch whose
+     * reserved rendition Media3 could not admit. Otherwise the active one.
+     */
+    private fun noteAutoDecodeFailure(pressure: AutoDecodePressureEvidence? = null, failedCandidateId: String? = null): Boolean {
         if (!tv.plurx.app.data.Session.displayAwareAuto || !tv.plurx.app.data.Session.autoAbr ||
             tv.plurx.app.data.Session.displayAwareAutoProtocol != "route-v1" ||
             autoRouteProtocol != "route-v1" || !autoExecuting()) return false
-        val current = autoCatalog.firstOrNull { it.id == autoActiveCandidateId } ?: return false
+        val current = autoCatalog.firstOrNull { it.id == (failedCandidateId ?: autoActiveCandidateId) } ?: return false
         val session = sessionId ?: return false
         val observedAt = monotonicNowMs()
         // The failure is this device's own evidence, so the candidate joins the

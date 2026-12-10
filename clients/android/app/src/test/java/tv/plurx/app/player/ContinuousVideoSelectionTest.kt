@@ -188,6 +188,10 @@ class ContinuousVideoSelectionTest {
         val definition = androidx.media3.exoplayer.trackselection.ExoTrackSelection.Definition(group, 1)
         val thrown = assertThrows(ContinuousRenditionUnsupported::class.java) { binding.selection(definition) }
         assertEquals("b".repeat(64), thrown.renditionId)
+        assertEquals("the reserved candidate is the one refused", "1".repeat(32), thrown.candidateId)
+        assertSame(thrown, continuousRenditionUnsupported(decoderCompatibilityFailure(
+            androidx.media3.common.PlaybackException("x", IllegalStateException(thrown),
+                androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK))))
         assertEquals(setOf("c".repeat(64)), thrown.admitted)
 
         // Media3 reports the selection-thread throw as an unexpected runtime
