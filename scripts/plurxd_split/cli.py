@@ -23,6 +23,12 @@ def main(argv=None) -> int:
     m = sub.add_parser("move-proof", help="prove a commit (or each commit of base..head) only moves code")
     m.add_argument("target", help="a commit, or base..head")
 
+    t = sub.add_parser("test-count", help="static #[test] / #[tokio::test] count per crate and target")
+    t.add_argument("--repo", default=str(REPO))
+    t.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    t.add_argument("--out", help="also write the JSON here")
+    t.add_argument("--compare", help="a baseline JSON: print the delta, exit 1 if the workspace total dropped")
+
     args = p.parse_args(argv)
     if args.command == "census":
         from . import census
@@ -32,5 +38,9 @@ def main(argv=None) -> int:
         from . import move_proof
 
         return move_proof.run(args)
+    if args.command == "test-count":
+        from . import test_count
+
+        return test_count.run(args)
     p.error(f"unknown command {args.command}")
     return 2
