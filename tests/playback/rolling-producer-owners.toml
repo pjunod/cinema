@@ -2161,6 +2161,12 @@ pattern = "publication_ready_at_ms"
 # PR #1802 owner-mismatch tests build one blocked route and one ready route.
 # The remote upgrade reads this fence before arming its rendering intent.
 # Its regression exercises a blocked route and then marks the fixture ready.
+# Plex source (effort/plex-source): +1 shipped in plex_source/playback.rs. The
+# Plex Start activation commits its route at the blocked sentinel (the store
+# refuses any other value) and publishes (fence 0) only in
+# `activate_plex_session`, after Plex started the transcode and authority is
+# proved again. The same write every activation makes; no Plex path advances
+# or clears the fence outside that commit.
 [module_symbols.occurrences]
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
 "crates/plurxd/src/http/cluster.rs" = 2
@@ -2192,6 +2198,7 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd/src/media_sessions/tests.rs" = 4
 "crates/plurxd/src/playback_control.rs" = 1
 "crates/plurxd/src/playback_control/tests.rs" = 5
+"crates/plurxd/src/plex_source/playback.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 7
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 2
 "crates/plurxd/src/transcode/manager/create.rs" = 1
@@ -2291,6 +2298,10 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 # PR #1802 owner-mismatch coverage uses the blocked sentinel in its test fixture.
 # The owner refuses to arm a remote upgrade while publication is blocked,
 # as exercised by the blocked fixture in its regression.
+# Plex source (effort/plex-source): +2 in plex_source/playback.rs, the import
+# and the same blocked Plex activation described in
+# `m4-activation-publication-handoff-fence` above. Writes the sentinel at
+# commit only; no new path clears it.
 [module_symbols.occurrences]
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 1
 "crates/plurxd/src/http/cluster.rs" = 1
@@ -2316,6 +2327,7 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 1
 "crates/plurxd/src/media_sessions/tests.rs" = 2
 "crates/plurxd/src/playback_control/tests.rs" = 3
+"crates/plurxd/src/plex_source/playback.rs" = 2
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 5
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd/src/transcode/manager/create.rs" = 1
@@ -2581,6 +2593,11 @@ pattern = "terminal_reason"
 # durable reasons (`deleted`, `admin_stop`). No new writer of a terminal cause.
 # 56 -> 57 with the E1c review: route_view_tests.rs's ended-row helper names
 # the durable reason. Test-only.
+# Plex source (effort/plex-source): +4, all test-only reads. playback.rs's unit
+# test checks `route_reason` maps every Plex end onto a valid existing cause;
+# flow_tests.rs asserts `superseded` twice and accounts/scrobble.rs asserts
+# `deleted` on the retired route. The Plex retire writes those existing causes
+# through the store (plurx-core), not from these files. No new cause.
 [module_symbols.occurrences]
 "crates/plurxd/src/http/analysis.rs" = 3
 "crates/plurxd/src/http/browse.rs" = 2
@@ -2599,6 +2616,9 @@ pattern = "terminal_reason"
 "crates/plurxd/src/media_sessions/tests.rs" = 3
 "crates/plurxd/src/playback_control.rs" = 4
 "crates/plurxd/src/playback_control/tests.rs" = 8
+"crates/plurxd/src/plex_source/playback.rs" = 1
+"crates/plurxd/src/plex_source/playback/flow_tests.rs" = 2
+"crates/plurxd/src/plex_source/playback/flow_tests/accounts/scrobble.rs" = 1
 "crates/plurxd/src/state/tests.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/source_actor.rs" = 1
@@ -3148,6 +3168,21 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Settings UI batch (#2259): +3 Maintenance Run-now tasks in maintenance_runs.rs.
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
+# Plex source (effort/plex-source): +14. Test-only (+7): fake plex.tv/PMS
+# axum listeners in http/sharing.rs, plex_account.rs, flow_tests.rs,
+# flow_tests/accounts.rs and test_support.rs, scoped to the test runtime;
+# flow_tests.rs's two racing Start tasks are awaited. Owned production (+2):
+# main.rs's Plex sweep loop exits on background_shutdown like its neighbours;
+# plex_account.rs's link poller is held in its Attempt, aborted on replace,
+# unlink or delete, and ends at the pin's life (at most 30 min).
+# DETACHED production (+5, JoinHandle dropped, not joined at shutdown, flagged
+# for owner review): playback.rs's session actor `run` ends on the session's
+# own `ending` token and settles through the lease-bounded End (the sweep
+# settles what a stopped node leaves); playback.rs `abandon` runs that End;
+# successor.rs's successor Start is bounded only by the HTTP client timeouts
+# (its slot is withdrawn at the 60 s deadline); scrobble.rs's per-mark sync
+# runs MARK_BOUND-bounded passes under a 256-key cap; users.rs's post-delete
+# task waits at most END_WAIT then signs out of plex.tv. None holds a process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3278,6 +3313,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # requests.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 41
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
+"crates/plurxd/src/http/sharing.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/stream.rs" = 6
@@ -3288,6 +3324,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 1
 "crates/plurxd/src/http/trakt.rs" = 1
 "crates/plurxd/src/http/transcode_copies.rs" = 1
+"crates/plurxd/src/http/users.rs" = 1
 "crates/plurxd/src/https.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 2
 "crates/plurxd/src/https/transport.rs" = 7
@@ -3308,7 +3345,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Startup owns the superseded direct-source reconciliation loop.
 # Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
 # the admission capacity sample off request paths; it holds no lease.
-"crates/plurxd/src/main.rs" = 70
+"crates/plurxd/src/main.rs" = 71
 "crates/plurxd/src/maintenance_runs.rs" = 3
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
@@ -3324,6 +3361,13 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/playback_control/rolling_lifetime.rs" = 3
 "crates/plurxd/src/playback_control/tests.rs" = 53
 "crates/plurxd/src/playstart.rs" = 1
+"crates/plurxd/src/plex_account.rs" = 2
+"crates/plurxd/src/plex_source/playback.rs" = 2
+"crates/plurxd/src/plex_source/playback/flow_tests.rs" = 3
+"crates/plurxd/src/plex_source/playback/flow_tests/accounts.rs" = 1
+"crates/plurxd/src/plex_source/playback/successor.rs" = 1
+"crates/plurxd/src/plex_source/scrobble.rs" = 1
+"crates/plurxd/src/plex_source/test_support.rs" = 1
 "crates/plurxd/src/prodrun/owned.rs" = 2
 "crates/plurxd/src/prodrun/owned/tests.rs" = 1
 "crates/plurxd/src/prodrun/physical/tests.rs" = 1
@@ -5073,6 +5117,19 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # 20 ms poll in shared_source_forwarding::test_monitored_ack until the monitor
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
+# Plex source (effort/plex-source): +47. Test-only (+24): flow_tests.rs 10,
+# flow_tests/accounts.rs 6, accounts/scrobble.rs 1, plex_account.rs 3
+# fixture sleeps, account.rs 3 paused-clock sleeps, reader.rs 1
+# std::thread::sleep refilling the viewer budget. Production (+23), each
+# bounded: shared_receiver_forwarding.rs +2 timeout_at the Plex hop's
+# deadline; sharing.rs +1 15 s bound on one Plex decision read; plex_account.rs
+# the 2 s link-poll cadence (ends at pin life) and the 5 s resources timeout;
+# account.rs the 3 s library-list deadline and 8 s access budget; reader.rs
+# the 1 s viewer-budget wait and 1 s store read; scrobble.rs 5 s per mark, the
+# 500 ms settle and 15 s MARK_BOUND per pass, and four 2 s resume deadlines;
+# playback.rs two limit-bounded phase waits, the 10 s renew cadence (selects
+# on `ending`), End backoff (lease plus grace), retire (5 tries) and settle
+# (3 tries) backoff; sweep.rs the 30 s cadence under shutdown.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5237,7 +5294,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/shared_library/tests.rs" = 12
 "crates/plurxd/src/http/shared_playback.rs" = 1
 "crates/plurxd/src/http/shared_receiver_fixture.rs" = 26
-"crates/plurxd/src/http/shared_receiver_forwarding.rs" = 9
+"crates/plurxd/src/http/shared_receiver_forwarding.rs" = 11
 "crates/plurxd/src/http/shared_receiver_forwarding_fixture.rs" = 4
 "crates/plurxd/src/http/shared_receiver_ingress.rs" = 1
 "crates/plurxd/src/http/shared_receiver_ingress_custody.rs" = 12
@@ -5301,6 +5358,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/playback_control/rolling_lifetime.rs" = 2
 "crates/plurxd/src/playback_control/tests.rs" = 15
 "crates/plurxd/src/playstart.rs" = 1
+"crates/plurxd/src/plex_account.rs" = 5
+"crates/plurxd/src/plex_source/account.rs" = 5
+"crates/plurxd/src/plex_source/playback.rs" = 6
+"crates/plurxd/src/plex_source/playback/flow_tests.rs" = 10
+"crates/plurxd/src/plex_source/playback/flow_tests/accounts.rs" = 6
+"crates/plurxd/src/plex_source/playback/flow_tests/accounts/scrobble.rs" = 1
+"crates/plurxd/src/plex_source/reader.rs" = 3
+"crates/plurxd/src/plex_source/scrobble.rs" = 7
+"crates/plurxd/src/plex_source/sweep.rs" = 1
 "crates/plurxd/src/prodrun.rs" = 8
 "crates/plurxd/src/prodrun/owned/tests.rs" = 2
 "crates/plurxd/src/prodrun/physical/tests.rs" = 3
@@ -5311,7 +5377,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/seam_hooks.rs" = 7
 "crates/plurxd/src/serving_fence.rs" = 12
 "crates/plurxd/src/shared_cache.rs" = 12
-"crates/plurxd/src/sharing.rs" = 26
+"crates/plurxd/src/sharing.rs" = 27
 "crates/plurxd/src/sharing_asset_client.rs" = 1
 "crates/plurxd/src/sharing_client.rs" = 8
 "crates/plurxd/src/sharing_connection_custody.rs" = 2
@@ -7882,6 +7948,13 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # body guard, forwarding, the observer, and their tests.
 # Settings UI batch (#2259): three test-only launches in the Activity stop and
 # Maintenance Run-now fixtures; each child is kill_on_drop and reaped by its test.
+# Plex source (effort/plex-source): +24 lexical `.status(` matches, no OS
+# process. http/plex_account.rs (shipped) and plex_account.rs (4, tests)
+# read PlexAccountManager::status (the link state).
+# Shipped shared_receiver_forwarding.rs +1 reads the owner hop's HTTP status.
+# Test-only HTTP response status asserts: plex_source/account.rs 1, direct.rs
+# 2, flow_tests.rs 6, flow_tests/direct.rs 3, switch_tests.rs 1,
+# http/sharing.rs +3, shared_receiver_ingress.rs +1, shared_library/tests.rs +1.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -7975,6 +8048,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/mod.rs" = 3
 "crates/plurxd/src/http/offline.rs" = 6
 "crates/plurxd/src/http/offload.rs" = 1
+"crates/plurxd/src/http/plex_account.rs" = 1
 "crates/plurxd/src/http/remote.rs" = 3
 "crates/plurxd/src/http/remote/invitations.rs" = 1
 "crates/plurxd/src/http/remote/invitations/broker_client.rs" = 1
@@ -7985,15 +8059,15 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/remote/tests.rs" = 1
 "crates/plurxd/src/http/shared_artwork.rs" = 4
 "crates/plurxd/src/http/shared_library.rs" = 4
-"crates/plurxd/src/http/shared_library/tests.rs" = 32
+"crates/plurxd/src/http/shared_library/tests.rs" = 33
 "crates/plurxd/src/http/shared_playback.rs" = 2
 "crates/plurxd/src/http/shared_receiver_assets.rs" = 1
 "crates/plurxd/src/http/shared_receiver_control.rs" = 2
 "crates/plurxd/src/http/shared_receiver_direct.rs" = 4
 "crates/plurxd/src/http/shared_receiver_fixture.rs" = 11
-"crates/plurxd/src/http/shared_receiver_forwarding.rs" = 2
+"crates/plurxd/src/http/shared_receiver_forwarding.rs" = 3
 "crates/plurxd/src/http/shared_receiver_forwarding_fixture.rs" = 5
-"crates/plurxd/src/http/shared_receiver_ingress.rs" = 4
+"crates/plurxd/src/http/shared_receiver_ingress.rs" = 5
 "crates/plurxd/src/http/shared_receiver_ingress_custody.rs" = 1
 "crates/plurxd/src/http/shared_receiver_orphans.rs" = 6
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 2
@@ -8007,7 +8081,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/shared_source_playback.rs" = 10
 # Includes the fixture-only split HTTP client.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 88
-"crates/plurxd/src/http/sharing.rs" = 1
+"crates/plurxd/src/http/sharing.rs" = 4
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
@@ -8039,6 +8113,12 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/pipeprobe.rs" = 1
 "crates/plurxd/src/playback_control.rs" = 13
 "crates/plurxd/src/playback_control/tests.rs" = 12
+"crates/plurxd/src/plex_account.rs" = 4
+"crates/plurxd/src/plex_source/account.rs" = 1
+"crates/plurxd/src/plex_source/direct.rs" = 2
+"crates/plurxd/src/plex_source/playback/flow_tests.rs" = 6
+"crates/plurxd/src/plex_source/playback/flow_tests/direct.rs" = 3
+"crates/plurxd/src/plex_source/switch_tests.rs" = 1
 "crates/plurxd/src/prodrun.rs" = 4
 "crates/plurxd/src/producer_spawn.rs" = 1
 "crates/plurxd/src/progressive.rs" = 7
