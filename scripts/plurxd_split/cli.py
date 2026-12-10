@@ -36,6 +36,10 @@ def main(argv=None) -> int:
     r.add_argument("--baseline", help="registries.json whose stale references --check ignores")
     r.add_argument("--moved", action="append", metavar="OLD=NEW", help="list references a move must rewrite (repeatable)")
 
+    s = sub.add_parser("test-support", help="cfg(test) helpers used across subsystems")
+    s.add_argument("--src", default=str(SRC))
+    s.add_argument("--out", help="write test-support.json and test-support.md here")
+
     args = p.parse_args(argv)
     if args.command == "census":
         from . import census
@@ -53,5 +57,9 @@ def main(argv=None) -> int:
         from . import registries
 
         return registries.run(args)
+    if args.command == "test-support":
+        from . import test_support
+
+        return test_support.run(args)
     p.error(f"unknown command {args.command}")
     return 2

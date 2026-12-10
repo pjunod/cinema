@@ -69,6 +69,8 @@ class CfgTest(unittest.TestCase):
                 fn helper() { let _ = 1; }
                 #[test]
                 fn case() {}
+                #[cfg(test)]
+                type Pauses = std::collections::HashMap<u8, Vec<u8>>;
                 fn prod() {}
                 """
             )
@@ -78,6 +80,7 @@ class CfgTest(unittest.TestCase):
         self.assertFalse(syn.is_test(text.index("a: u8")))
         self.assertTrue(syn.is_test(text.index("let _")))
         self.assertTrue(syn.is_test(text.index("fn case")))
+        self.assertTrue(syn.is_test(text.index("Vec<u8>>")))  # past the comma in the generics
         self.assertFalse(syn.is_test(text.index("fn prod")))
 
 

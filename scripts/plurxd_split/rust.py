@@ -158,6 +158,7 @@ _BRACE_ITEM = re.compile(
     r"(?:(?:async|unsafe|const|default|extern\s*(?:\"[^\"]*\")?)\s+)*"
     r"(fn|mod|impl|trait|struct|enum|union|macro_rules\s*!|extern\b)"
 )
+_SEMI_ITEM = re.compile(r"(?:pub\s*(?:\([^)]*\))?\s*)?(?:type|const|static|use|let|extern\s+crate)\b")
 _MACRO_BRACE = re.compile(r"(?:[A-Za-z_][\w:]*)\s*!\s*(?:[A-Za-z_]\w*\s*)?\{")
 _MOD_DECL = re.compile(
     r"(?<![\w$])(?:pub\s*(?:\([^)]*\))?\s*)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([;{])"
@@ -204,6 +205,8 @@ def _match_close(masked: str, i: int) -> int:
 def _item_end(masked: str, start: int) -> int:
     n = len(masked)
     brace_item = bool(_BRACE_ITEM.match(masked, start)) or bool(_MACRO_BRACE.match(masked, start))
+    # `type X = Map<A, B>;`: commas inside generics are not item ends
+    semi_only = bool(_SEMI_ITEM.match(masked, start))
     if masked.startswith("{", start):
         return _match_close(masked, start)
     depth = 0
@@ -218,7 +221,7 @@ def _item_end(masked: str, start: int) -> int:
             if depth == 0:
                 return i
             depth -= 1
-        elif depth == 0 and (c == ";" or (c == "," and not brace_item)):
+        elif depth == 0 and (c == ";" or (c == "," and not brace_item and not semi_only)):
             return i + 1
         i += 1
     return n
