@@ -32,6 +32,7 @@ impl TranscodeManager {
             store: Arc::clone(&self.store),
             recent_marker_ambiguities: Arc::clone(&self.recent_marker_ambiguities),
             terminal_producer_failures: Arc::clone(&self.terminal_producer_failures),
+            serving_authority: self.serving_authority.clone(),
         }
     }
 

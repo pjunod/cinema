@@ -954,7 +954,18 @@ impl Session {
                         %reason,
                         "rolling publication clock retired an invalid presentation"
                     );
-                    session.fail(if reason.starts_with("rolling_insufficient_capacity:") {
+                    let insufficient_capacity =
+                        reason.starts_with("rolling_insufficient_capacity:");
+                    // Short capacity is this node's own verdict on the
+                    // generation, and a fresh create may be placed where
+                    // there is room. The clock's other errors (an output
+                    // that is closing, a playlist read under a removed
+                    // directory) can be a close racing it, so they leave the
+                    // route to the ordinary settlement.
+                    if insufficient_capacity {
+                        session.record_terminal_producer_failure();
+                    }
+                    session.fail(if insufficient_capacity {
                         PlaylistError::InsufficientCapacity(reason)
                     } else {
                         PlaylistError::SessionFailed(reason)
@@ -1920,9 +1931,13 @@ impl Session {
         }
     }
 
-    /// Record that this generation's producer failed for good before its
-    /// first publication, so the owner's lease loop ends the durable route
-    /// rather than holding it for a takeover ([`TerminalProducerFailures`]).
+    /// The one sink for a producer failure that is final for this
+    /// generation: the owner's lease loop then ends the durable route rather
+    /// than holding it for a takeover ([`TerminalProducerFailures`]).
+    ///
+    /// Only this node's own verdict counts. A failure while serving authority
+    /// is lost, or once the process drains (the ledger refuses it then), is
+    /// the node loss a takeover exists for, and is not recorded.
     pub(super) fn record_terminal_producer_failure(&self) {
         let (Some(context), Some((incarnation_id, owner_epoch))) = (
             self.retirement_context.as_ref(),
@@ -1930,6 +1945,9 @@ impl Session {
         ) else {
             return;
         };
+        if context.serving_authority.admit().is_none() {
+            return;
+        }
         context
             .terminal_producer_failures
             .record(incarnation_id, owner_epoch);

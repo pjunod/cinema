@@ -9354,9 +9354,10 @@ async fn lease_tick_live_after_handoff(
 /// frontier, and is neither renewed nor settled, so a client retrying fast
 /// enough could keep it out of settlement until its lease ran out, and the
 /// route would fall back to waiting for a takeover. Only the exact failed
-/// generation is touched. A worker still renewable (its cleanup has not
-/// retired it yet) and a protected takeover or replacement keep their
-/// liveness.
+/// generation is touched. A protected takeover or replacement keeps its
+/// liveness, and so does a worker still renewable (its cleanup has not
+/// retired it yet): the route is still being renewed, so the verdict's clock
+/// is restarted rather than left to run out before the worker retires.
 async fn exclude_terminally_failed_generations(
     manager: &TranscodeManager,
     routes: &[OwnedMediaSessionLease],
@@ -9368,10 +9369,14 @@ async fn exclude_terminally_failed_generations(
     }
     let protected = settlement_protected_ids();
     for route in routes {
-        if failed.get(&route.incarnation_id) == Some(&route.owner_epoch)
-            && !protected.contains(&route.session_id)
-            && !manager.rolling_worker_is_renewable(&route.session_id).await
+        if failed.get(&route.incarnation_id) != Some(&route.owner_epoch)
+            || protected.contains(&route.session_id)
         {
+            continue;
+        }
+        if manager.rolling_worker_is_renewable(&route.session_id).await {
+            manager.refresh_rolling_terminal_failure(&route.incarnation_id, route.owner_epoch);
+        } else {
             live.remove(&route.session_id);
         }
     }
