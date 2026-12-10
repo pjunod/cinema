@@ -1,14 +1,23 @@
 """Prove that a commit only moves code, so review can skip it.
 
-MOVE-ONLY, the one verdict that skips review, is narrow by design: same-crate
-whole-file renames with identical content and mode, plus the `mod`, `use` and
-registry lines that provably follow them (one `mod` line per renamed file,
-attributes and visibility unchanged). A renamed file must not hold a
+MOVE-ONLY, the one verdict that skips review, is a positive allow-list. Every
+rename is an identical `.rs` file inside one crate's src/ (a Cargo.toml on both
+sides), mode 100644 on both sides, not a target root (except a root renamed in
+place, like main.rs -> lib.rs), and mounted under the same cfg chain on both
+sides. Its mounting `mod` line is replaced in place, in the same hunk, with
+only the name changed and no `#[path]`, or is untouched because the module
+path stays the same. Every other changed line is the i-th removed and i-th
+added line of one hunk, equal once full repo paths of the renamed files are
+substituted (a registry entry following its file). No file is added or
+deleted, and no `use` line or module-stem rewrite in code is part of it: those
+need name resolution, so they are MOVE-ITEMS. A renamed file must not hold a
 construct whose meaning depends on where it sits (`super::`, `pub(super)`,
 `pub(in …)`, `include*!`, `#[path]`, `mod x;`, `file!`, `module_path!`,
 `type_name`, `CARGO_MANIFEST_DIR`, `macro_rules!`, `#[macro_use]`), unless
 its directory and module path stay the same (a crate root renamed in place),
-when only `file!` counts. Every other move that the checks below accept is
+when only `file!` counts. (`module_path!`, and so log and tracing targets,
+change with every rename; a reviewer of a MOVE-ITEMS commit should check
+target filters.) Every other move that the checks below accept is
 MOVE-ITEMS: the item-level checks approximate Rust name resolution line by
 line, so they are advisory detail for a reviewer, not a proof.
 
@@ -79,7 +88,9 @@ follows them). Only `MOVE-ONLY` skips review. Exit
 status 0 when every commit is `MOVE-ONLY`, 1 otherwise (a merge commit in a
 range is not checked, so it also gives 1), 2 on a usage error.
 
-Limits of the advisory item-level detail: two `macro_rules!` of the same name,
+Limits of the advisory item-level detail (MOVE-ONLY does not depend on them):
+`_mech` drops `crate::` qualifiers, so a `crate::a::f` path re-spelled after a
+rename shows as mechanical; two `macro_rules!` of the same name,
 or a move past a second same-name macro or `#[macro_use] mod`, and two glob
 imports that shadow each other, can swap order unseen; a module-level `use`
 moved alone to another file can shadow a glob or prelude name. A dedented
@@ -166,12 +177,61 @@ class FileDiff:
     removed: list  # runs: list[list[Line]]
     added: list
     mode: str = ""  # "old -> new" when the file mode changes
+    hunks: list = dataclasses.field(default_factory=list)  # per hunk: (removed lines, added lines)
 
 
 def git(*args, cwd=None) -> str:
     """git output as text: undecodable bytes survive (surrogateescape) and a lone CR stays a CR."""
     out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True).stdout
     return out.decode("utf-8", "surrogateescape")
+
+
+class _GitTree:
+    """Every file of one revision (mode, blob) from one `ls-tree`; contents through a
+    shared `cat-file --batch` process instead of one `git show` per lookup."""
+
+    def __init__(self, rev, cwd, batch):
+        self.batch = batch
+        self.entries = {}
+        for rec in git("ls-tree", "-r", "-z", "--full-tree", rev, cwd=cwd).split("\0"):
+            if not rec:
+                continue
+            meta, path = rec.split("\t", 1)
+            mode, typ, sha = meta.split()
+            if typ == "blob":
+                self.entries[path] = (mode, sha)
+
+    def mode(self, path):
+        e = self.entries.get(path)
+        return e[0] if e else None
+
+    def read(self, path):
+        e = self.entries.get(path)
+        if e is None:
+            return None
+        return self.batch.read(e[1])
+
+
+class _Batch:
+    def __init__(self, cwd):
+        self.proc = subprocess.Popen(
+            ["git", "cat-file", "--batch"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+
+    def read(self, sha):
+        self.proc.stdin.write(sha.encode() + b"\n")
+        self.proc.stdin.flush()
+        header = self.proc.stdout.readline().split()
+        if len(header) < 3 or header[1] == b"missing":
+            return None
+        size = int(header[2])
+        data = self.proc.stdout.read(size)
+        self.proc.stdout.read(1)
+        return data.decode("utf-8", "surrogateescape")
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()
 
 
 def parse_diff(text: str):
@@ -226,6 +286,8 @@ def parse_diff(text: str):
         rleft = int(mt.group(2)) if mt.group(2) is not None else 1
         aleft = int(mt.group(4)) if mt.group(4) is not None else 1
         run_r, run_a = [], []
+        hunk = ([], [])
+        cur.hunks.append(hunk)
         while (rleft > 0 or aleft > 0) and i < n:
             body = lines[i]
             i += 1
@@ -234,10 +296,12 @@ def parse_diff(text: str):
             tag, rest = body[:1], body[1:]
             if tag == "-" and rleft > 0:
                 run_r.append(Line(cur.old, ro, rest))
+                hunk[0].append(run_r[-1])
                 ro += 1
                 rleft -= 1
             elif tag == "+" and aleft > 0:
                 run_a.append(Line(cur.new, an, rest))
+                hunk[1].append(run_a[-1])
                 an += 1
                 aleft -= 1
             else:  # context (absent with -U0) ends a run
@@ -681,7 +745,93 @@ class _Tree:
         return (crate,) + mnt[0]
 
 
-def classify(diff_text: str, new_source, old_source, commit="", subject="", new_files=None) -> Verdict:
+_MOD_LINE = re.compile(r"^(\s*(?:pub\s*(?:\([^)]*\))?\s+)?mod\s+)(?:r#)?([A-Za-z_]\w*)(\s*;\s*)$")
+
+
+def _move_only_allowlist(files, tree, rename_map, modes):
+    """Reasons a commit is not MOVE-ONLY under the positive allow-list, or [].
+
+    MOVE-ONLY holds only when every rename is a `.rs` file inside one crate's
+    src/ (a crate with a Cargo.toml on both sides), identical (no lines), mode
+    100644 on both sides, not a target root (unless a root renamed in place),
+    with the same cfg chain on both sides; its mounting `mod` line is replaced in
+    place, in the same hunk, with only the name changed (or is untouched because
+    the module path does not change); and every other changed line is the i-th
+    removed and i-th added line of one hunk, equal once full repo paths of the
+    renamed files are substituted. Nothing else.
+    """
+    why = []
+    subs = [
+        (re.compile(r"(?<![\w./-])" + re.escape(o) + r"(?![\w.-])"), n)
+        for o, n in sorted(rename_map.items(), key=lambda kv: -len(kv[0]))
+    ]
+
+    def substituted(text):
+        for pat, n in subs:
+            text = pat.sub(lambda _m, n=n: n, text)
+        return text
+
+    mod_pairs = {}  # (old file, new file) -> count of in-place mod line replacements
+    for f in files:
+        if f.status == "R":
+            continue
+        if f.status != "M" or f.mode or not f.old or f.old != f.new:
+            why.append(f"{f.new or f.old}: {'added' if f.status == 'A' else 'deleted' if f.status == 'D' else 'changed'} file beside the renames")
+            continue
+        for rem, add in f.hunks:
+            if len(rem) != len(add):
+                why.append(f"{f.new}:{(add or rem)[0].lineno}: lines added or removed, not replaced in place")
+                continue
+            for r, a in zip(rem, add):
+                mr, ma = _MOD_LINE.match(r.text), _MOD_LINE.match(a.text)
+                if f.new.endswith(".rs") and mr and ma and (mr.group(1), mr.group(3)) == (ma.group(1), ma.group(3)):
+                    vo, vn = tree.view("old", f.old), tree.view("new", f.new)
+                    do = next((d for d in (vo.decls if vo else []) if d.name == mr.group(2) and vo.syn.line_of(d.start) == r.lineno), None)
+                    dn = next((d for d in (vn.decls if vn else []) if d.name == ma.group(2) and vn.syn.line_of(d.start) == a.lineno), None)
+                    if do and dn and not do.inline and not dn.inline and do.explicit is None and dn.explicit is None:
+                        key = (tree.resolve("old", vo, do), tree.resolve("new", vn, dn))
+                        if rename_map.get(key[0]) == key[1]:
+                            mod_pairs[key] = mod_pairs.get(key, 0) + 1
+                            continue
+                    why.append(f"{f.new}:{a.lineno}: `mod` line not replaced by the one that mounts the renamed file")
+                    continue
+                if substituted(r.text) != a.text or r.text == a.text:
+                    why.append(f"{f.new}:{a.lineno}: not the same line with a renamed file's repo path substituted")
+    for f in files:
+        if f.status != "R":
+            continue
+        o, n = f.old, f.new
+        label = f"{o} -> {n}"
+        if f.removed or f.added or f.mode or f.status == "B":
+            continue  # already reported
+        if not (o.endswith(".rs") and n.endswith(".rs")):
+            why.append(f"{label}: only .rs renames inside a crate's src/ can be MOVE-ONLY")
+            continue
+        co, cn = tree.crate_of(o), tree.crate_of(n)
+        if co is None or co != cn or not tree.exists("old", co + "Cargo.toml") or not tree.exists("new", cn + "Cargo.toml"):
+            why.append(f"{label}: not inside one crate's src/")
+            continue
+        if modes is None or modes["old"](o) != "100644" or modes["new"](n) != "100644":
+            why.append(f"{label}: mode is not 100644 on both sides")
+            continue
+        ro, rn = _is_root(o), _is_root(n)
+        if ro or rn:
+            if not (ro and rn and posixpath.dirname(o) == posixpath.dirname(n)):
+                why.append(f"{label}: a target root, not renamed in place")
+            continue
+        fo, fn = tree.file_cfg("old", o), tree.file_cfg("new", n)
+        if fo is None or fn is None or fo != fn:
+            why.append(f"{label}: mounted under another cfg chain (or not known)")
+            continue
+        k = mod_pairs.get((o, n), 0)
+        mo, mn = tree.mount("old", o), tree.mount("new", n)
+        if k == 1 or (k == 0 and mo is not None and mn is not None and mo[0] == mn[0]):
+            continue
+        why.append(f"{label}: its `mod` line is not replaced in place, in the same hunk, with only the name changed")
+    return why
+
+
+def classify(diff_text: str, new_source, old_source, commit="", subject="", new_files=None, modes=None) -> Verdict:
     """`new_source(path)` / `old_source(path)` return file text after / before the commit;
     `new_files` lists every file after it (a directory rename is assumed only when it is given)."""
     files = parse_diff(diff_text)
@@ -1150,6 +1300,8 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="", new_
             edits.append(f"binary {f.old or f.new}")
         if f.mode:
             edits.append(f"mode {f.new or f.old}: {f.mode}")
+        if any((x or "").startswith('"') for x in (f.old, f.new)):
+            edits.append(f"quoted path {f.new or f.old}: not checked")
         if f.status in ("A", "D") and not f.removed and not f.added:
             edits.append(f"{'added' if f.status == 'A' else 'deleted'} empty file {f.new or f.old}")
 
@@ -1177,6 +1329,8 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="", new_
                 moved_place = mo is None or mo != mn or posixpath.dirname(f.old) != posixpath.dirname(f.new)
                 pat = _POSITIONAL if moved_place else _NAMED  # same directory and module: only the file name changes
                 found = sorted({re.sub(r"\s+", "", mt.group(0)) for mt in pat.finditer(masked)})
+                if moved_place and "CARGO_MANIFEST_DIR" in t and "CARGO_MANIFEST_DIR" not in found:
+                    found.append("CARGO_MANIFEST_DIR")
                 if found:
                     items.append(f"{f.new}: position-dependent constructs: {', '.join(found[:6])}")
     for o, n in rename_map.items():
@@ -1205,6 +1359,11 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="", new_
         verdict = "MOVE-ITEMS"
     else:
         verdict = "MOVE-ONLY"
+    if verdict == "MOVE-ONLY":
+        why = _move_only_allowlist(files, tree, rename_map, modes)
+        if why:
+            verdict = "MOVE-ITEMS"
+            items += why
     counts = {
         "moved": moved,
         "wiring": len(wiring),
@@ -1227,21 +1386,18 @@ def check_commit(commit: str, cwd=None) -> Verdict:
     parent = parents[1]
     top = git("rev-parse", "--show-toplevel", cwd=cwd).strip()
     diff = git(
-        "diff", "-M", "-U0", "--histogram", "--no-color", "--no-ext-diff", "--no-relative", "--no-textconv", parent, sha, cwd=top
+        "-c", "core.quotePath=false", "diff", "-M", "-U0", "--histogram", "--no-color", "--no-ext-diff",
+        "--no-relative", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", parent, sha, cwd=top,
     )
-    cwd = top
-
-    def show(rev):
-        def read(path):
-            try:
-                return git("show", f"{rev}:{path}", cwd=cwd)
-            except subprocess.CalledProcessError:
-                return None
-
-        return read
-
-    new_files = git("ls-tree", "-r", "--name-only", "-z", sha, cwd=cwd).split("\0")
-    v = classify(diff, show(sha), show(parent), sha, subject, new_files=[x for x in new_files if x])
+    batch = _Batch(top)
+    try:
+        new_tree, old_tree = _GitTree(sha, top, batch), _GitTree(parent, top, batch)
+        v = classify(
+            diff, new_tree.read, old_tree.read, sha, subject,
+            new_files=list(new_tree.entries), modes={"old": old_tree.mode, "new": new_tree.mode},
+        )
+    finally:
+        batch.close()
     if len(parents) > 2:
         v.verdict = "EDIT"
         v.edits.append("merge commit: compare its result with scripts/land's merge check, not here")
@@ -1250,11 +1406,18 @@ def check_commit(commit: str, cwd=None) -> Verdict:
 
 def run(args) -> int:
     target = args.target
-    if ".." in target:
-        commits = git("rev-list", "--reverse", "--no-merges", target).split()
-        merges = git("rev-list", "--merges", target).split()
-    else:
-        commits, merges = [git("rev-parse", target).strip()], []
+    try:
+        if ".." in target:
+            commits = git("rev-list", "--reverse", "--no-merges", target).split()
+            merges = git("rev-list", "--merges", target).split()
+        else:
+            commits, merges = [git("rev-parse", "--verify", target + "^{commit}").strip()], []
+    except subprocess.CalledProcessError:
+        sys.stderr.write(f"move-proof: unknown revision or range: {target}\n")
+        return 2
+    if not commits and not merges:
+        sys.stderr.write(f"move-proof: {target} has no commits\n")
+        return 2
     worst = 0
     out = []
     for c in commits:

@@ -51,6 +51,7 @@ class MoveProofTest(unittest.TestCase):
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
         self.env = env
         self.git("init", "-q")
+        self.write("crates/plurxd/Cargo.toml", '[package]\nname = "plurxd"\n')
         self.write(P + "main.rs", "mod a;\nmod b;\n")
         self.write(P + "a.rs", A_RS)
         self.write(P + "b.rs", "pub fn other() {}\n")
@@ -136,8 +137,10 @@ class MoveProofTest(unittest.TestCase):
         self.assertEqual(v.verdict, "EDIT", v.report())
 
     def test_file_rename_with_registry_update_is_move_only(self):
+        self.write(P + "a.rs", A_RS.replace("use std::fmt;\n", ""))
+        self.commit("no imports")
         self.git("mv", P + "a.rs", P + "a_mod.rs")
-        self.write(P + "main.rs", '#[path = "a_mod.rs"]\nmod a;\nmod b;\n')
+        self.write(P + "main.rs", "mod a_mod;\nmod b;\n")
         self.write("validation/points.toml", f'path = "{P}a_mod.rs"\n')
         self.commit("rename")
         v = self.check()
@@ -401,12 +404,12 @@ class MoveProofTest(unittest.TestCase):
         self.git("mv", P + "d.rs", P + "y.rs")
         self.wiring(main='mod a;\n#[path = "y.rs"]\nmod b;\n#[path = "x.rs"]\nmod d;\n')
 
-    def test_whole_file_moved_with_its_path_is_move_only(self):
+    def test_whole_file_moved_with_an_added_path_is_move_items(self):
         self.git("mv", P + "b.rs", P + "x.rs")
         self.write(P + "main.rs", 'mod a;\n#[path = "x.rs"]\nmod b;\n')
         self.commit("rename b")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
 
     def test_whole_file_moved_to_another_crate_is_mechanical_only_for_pub(self):
         base = "crates/" "plurxd-base/src/"
@@ -478,7 +481,9 @@ class MoveProofTest(unittest.TestCase):
         self.write(P + "main.rs", "mod a;\nmod b;\nmod vodserve;\npub fn go() {\n    vodserve::v();\n}\n")
         self.commit("rename vod")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        # a module-stem rewrite in code needs name resolution: reviewed, with the rewrite listed
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertEqual(v.counts["path_rewrite"], 1, v.report())
 
     # -- N6: a mode change is an edit
 
@@ -576,6 +581,95 @@ class MoveProofTest(unittest.TestCase):
         self.commit("empty")
         v = self.check()
         self.assertEqual(v.verdict, "EDIT", v.report())
+
+    # -- round 4: MOVE-ONLY is a positive allow-list
+
+    def rename_b_to_x(self, main_after):
+        self.git("mv", P + "b.rs", P + "x.rs")
+        self.write(P + "main.rs", main_after)
+
+    def test_rename_with_its_mod_line_replaced_in_place_is_move_only(self):
+        self.rename_b_to_x("mod a;\nmod x;\n")
+        self.commit("rename b")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+
+    def test_call_moved_between_functions_beside_a_rename_is_not_move_only(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nfn foo() {\n    b::other();\n}\nfn bar() {\n}\n")
+        self.commit("calls")
+        self.rename_b_to_x("mod a;\nmod x;\nfn foo() {\n}\nfn bar() {\n    x::other();\n}\n")
+        self.commit("rename b, move the call")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_registry_entry_moved_to_another_section_is_not_move_only(self):
+        self.write("validation/points.toml", f'[fast]\npath = "{P}b.rs"\n[slow]\n')
+        self.commit("sections")
+        self.rename_b_to_x("mod a;\nmod x;\n")
+        self.write("validation/points.toml", f'[fast]\n[slow]\npath = "{P}x.rs"\n')
+        self.commit("rename b, move the entry")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_use_moved_between_files_without_a_rename_is_not_move_only(self):
+        self.write(P + "a.rs", "use crate::b::{other, more};\n" + A_RS)
+        self.write(P + "b.rs", "pub fn other() {}\npub fn more() {}\n")
+        self.commit("imports")
+        self.write(P + "a.rs", "use crate::b::{more};\n" + A_RS)
+        self.write(P + "main.rs", "use crate::b::other;\nmod a;\nmod b;\n")
+        self.commit("move an import")
+        v = self.check()
+        self.assertNotEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(self.run_cli("HEAD"), 1)
+
+    def test_rename_into_a_cfg_test_module_is_not_move_only(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\n#[cfg(test)]\nmod sub;\n")
+        self.write(P + "sub.rs", "")
+        self.commit("sub")
+        (self.repo / P / "sub").mkdir()
+        self.git("mv", P + "b.rs", P + "sub/b.rs")
+        self.write(P + "main.rs", "mod a;\n#[cfg(test)]\nmod sub;\n")
+        self.write(P + "sub.rs", "mod b;\n")
+        self.commit("move b under cfg(test)")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_junk_file_renamed_onto_an_existing_module_is_not_move_only(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod junk;\n")
+        self.write(P + "junk.rs", "pub fn junk() {}\n")
+        self.commit("junk")
+        self.git("mv", P + "b.rs", P + "x.rs")
+        (self.repo / P / "b").mkdir()
+        self.git("mv", P + "junk.rs", P + "b/mod.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod x;\n")
+        self.commit("swap bodies")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_build_script_and_non_rust_renames_are_not_move_only(self):
+        self.write("crates/plurxd/build.rs", "fn main() {}\n")
+        self.write("scripts/test_thing.py", "def test_x():\n    pass\n")
+        self.commit("build.rs and a python test")
+        self.git("mv", "crates/plurxd/build.rs", "crates/plurxd/build.rs.off")
+        self.git("mv", "scripts/test_thing.py", "scripts/thing_disabled.py")
+        self.commit("disable")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_mod_line_moved_elsewhere_is_not_move_only(self):
+        self.write(P + "main.rs", "mod a;\nmacro_rules! m { () => {} }\nmod b;\n")
+        self.commit("macro")
+        self.rename_b_to_x("mod x;\nmod a;\nmacro_rules! m { () => {} }\n")
+        self.commit("rename b, move its mod line above the macro")
+        self.assertNotEqual(self.check().verdict, "MOVE-ONLY")
+
+    def run_cli(self, target):
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return run(argparse.Namespace(target=target))
+        finally:
+            os.chdir(cwd)
+
+    def test_empty_range_and_unknown_revision_exit_2(self):
+        self.assertEqual(self.run_cli("HEAD..HEAD"), 2)
+        self.assertEqual(self.run_cli("no-such-rev"), 2)
 
     # -- finding 13: a merge in a range is not proven
 
