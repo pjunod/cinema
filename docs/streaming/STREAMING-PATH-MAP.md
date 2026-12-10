@@ -1,0 +1,183 @@
+# Streaming path map and start times
+
+**Status:** open · **Owner:** Claude (effort E-1632026A9A) · **Reading:** 2026-12-10
+
+Every path a title can take from Play to a picture, what selects each one, how
+long each takes on the fleet, and which are broken or off their intended path.
+The rule-by-rule inventory of each fork is in
+[PLAYBACK.md](../PLAYBACK.md#routing-inventory--every-fork-has-one-owner-and-one-regression-pin);
+this page is the view across them. The target is a first frame within 3 s.
+
+The numbers are 821 starts from shipped clients between 26 November and
+10 December 2026, read from `GET /api/v1/activity/starts` at main `a793afb9c`.
+Take the reading again with:
+
+```
+PLURX_ADMIN_TOKEN=… scripts/start-matrix --base http://media1:32400 --days 14
+```
+
+`--save FILE` keeps a reading and `--compare FILE` prints every path against a
+saved one. A change to the start path cites both ([AGENTS.md](../../AGENTS.md)),
+so a faster path cannot quietly cost another one.
+
+## 1. The short version
+
+Start time is decided by which **server engine** serves the title, not by SDR vs HDR.
+
+| Engine | Starts | Median | p90 | Over 3 s |
+|---|---|---|---|---|
+| Copy HLS from the fragment index (`vod`) | 257 | 2.5 s | 7.2 s | 45% |
+| Copy HLS from the rolling writer (no index) | 129 | 14.5 s | 33.9 s | 98% |
+| Transcode, indexed engine | 11 | 3.9 s | 10.2 s | 73% |
+| Direct play (Android only reports it) | 20 | 9.8 s | 16.4 s | 90% |
+| Progressive remux (session-less, on an indexed title) | 23 | 2.2 s | 3.9 s | 30% |
+
+SDR looks slow because SDR titles are mostly watched once, so their first play has no
+index and lands on the rolling writer. The Dolby Vision titles are replayed (and tested)
+heavily, so they are warm. Of titles started in the window: 23 SDR titles were only ever
+served by the rolling writer against 10 only by the index; for HDR/DV it was 15 against 4,
+but the replayed HDR titles account for most HDR starts.
+
+## 2. The path map
+
+A start is four choices in a row. Each row of the tables is one choice and what picks it.
+
+### 2.1 Verdict (server, `server.verdict` in docs/PLAYBACK.md)
+
+| Verdict | Picked when | Typical media |
+|---|---|---|
+| direct | codec, container, audio all playable as stored | H.264/AAC MP4 in a browser; almost anything on the Linux player and Android |
+| remux | video is fine; container, audio or A/V offset is not | any MKV in a browser or Apple app |
+| transcode | codec, height, bitrate or dynamic range fails | HEVC on a browser without HEVC; HDR on an SDR display; DV Profile 5 off Apple; MPEG-4/VC-1 |
+
+### 2.2 Transport (client)
+
+| Client | direct | remux | transcode |
+|---|---|---|---|
+| Chrome / Firefox / Edge | range request | copy HLS through hls.js; progressive `/stream.mp4` only if bitrate unknown or MSE refuses the codec pair | HLS through hls.js |
+| Safari (web) | range request | HEVC: copy HLS, native player. H.264: copy HLS through hls.js | HLS through hls.js |
+| Apple app (iOS, tvOS, macOS) | AVPlayer on the file, only with one audio track, no subtitle session | copy HLS, native | HLS, native |
+| Android / Android TV | Media3 on the file | progressive `/stream.mp4`, or copy HLS when the server says `requires_hls` | HLS |
+| Linux player (mpv) | claims every codec, so nearly always direct | copy HLS | HLS |
+| Jellyfin clients | same direct handler | copy HLS, index only, no rolling fallback | same |
+
+### 2.3 Server engine for an HLS session
+
+| Engine | Picked when | What must exist before the first picture |
+|---|---|---|
+| Indexed copy (`vod`) | a fragment index matches this source and this output recipe | nothing; the whole playlist exists, first segment is cut on request |
+| Rolling copy | the index attempt declined: `vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown | produced media: 16 s for hls.js, **48 s for every native player** (Apple app, Android app, Safari native) |
+| Indexed encode | transcode verdict, encoded-VOD available | first 2 s segment; a 5 s held-source probe is paid per start |
+| Rolling encode | encoded-VOD declined | 2 segments and 4 s of media; hardware start has 12 s before software takes over |
+| Completed cache | an identical finished encode exists | nothing |
+
+### 2.4 Variations that change the recipe (and so the index identity)
+
+| Variation | Effect on start |
+|---|---|
+| Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | `aac` recipe: a different index identity from the plain copy |
+| H.264 copy with 2+ soundtracks on hls.js | split audio/video: per-soundtrack probe and AAC encode at start |
+| DV Profile 7 for a Profile 8 client | conversion runs in the copy pipe; its own index identity |
+| DV Profile 5 off Apple | transcode with a per-source pixel proof, up to 2 x 30 s, repaid after every daemon restart |
+| HEVC, first play of a file revision | parameter-set census, up to 6 s |
+| Processed DV / HDR10-E | an upgrade after the first frame; not on the start path |
+| Burned subtitle (PGS, ASS) | forces transcode; refused on HDR |
+| Resume (start mid-file) | same engine, but slower: see 3.2 |
+| Shared-library title | owner node builds a growing copy with the same 16 s / 48 s rule, or scans a whole-title index inside the start |
+| Live TV, library channels | separate short-segment engine; not measured here |
+
+## 3. Measured start times by path (14 days)
+
+### 3.1 Client x media x engine
+
+| Client | Media | Engine | Starts | Median | p90 |
+|---|---|---|---|---|---|
+| Chrome | DV P7 | indexed copy | 16 | 1.1 s | 2.0 s |
+| Chrome | DV P8 | indexed copy | 7 | 1.3 s | 1.9 s |
+| Chrome | SDR H.264 | indexed copy | 3 | 1.3 s | 1.5 s |
+| Firefox | DV P7 | indexed copy | 90 | 1.4 s | 4.4 s |
+| Android | DV P7 | indexed copy | 36 | 3.2 s | 8.9 s |
+| Android | DV P7 | progressive on indexed title | 11 | 2.6 s | 4.0 s |
+| Apple app | DV P7 | indexed copy | 19 | 4.1 s | 12.3 s |
+| Apple app | SDR H.264 | indexed copy | 17 | 5.1 s | 9.8 s |
+| Safari | DV P7 | indexed copy | 32 | 4.7 s | 6.3 s |
+| Safari | DV P8 | indexed copy | 13 | 4.7 s | 6.6 s |
+| Safari | SDR H.264 | rolling copy | 9 | 5.4 s | 22.2 s |
+| Safari | DV P7 | rolling copy | 56 | 8.8 s | 27.2 s |
+| Android | DV P7 | rolling, session-less | 6 | 9.0 s | 32.9 s |
+| Android | DV P8 | direct play | 14 | 9.9 s | 12.2 s |
+| Apple app | DV P8 | rolling copy | 5 | 17.0 s | 37.4 s |
+| Apple app | SDR HEVC | rolling copy | 8 | 21.2 s | 33.9 s |
+| Apple app | SDR H.264 | rolling copy | 29 | 21.4 s | 38.1 s |
+| Safari | DV P8 | rolling copy | 6 | 23.0 s | 35.6 s |
+
+### 3.2 Cold start vs resume, same engine
+
+| Engine | Cold start | Resume |
+|---|---|---|
+| Indexed copy | 1.5 s (114) | 3.9 s (138) |
+| Rolling copy | 14.9 s (41) | 13.9 s (86) |
+
+### 3.3 Outcomes of the 821 starts
+
+| Outcome | Count |
+|---|---|
+| First frame reported | 483 |
+| Refused by the server | 182 |
+| No report reached the node (`unobserved`) | 134 |
+| Client reported failure | 22 |
+
+## 4. Broken or not on the intended path
+
+Ordered by measured cost.
+
+1. **First play of an unindexed title waits for 48 s of produced media on native players.**
+   `RollingStartupPolicy` (crates/plurxd/src/transcode/rolling/publication.rs:288-302) gives
+   the 16 s window only to `transport: "hlsjs"`. The Apple and Android apps send no
+   transport, so they take `NativePresentationWindow` (3 x 16 s). This is the 21 s Apple TV
+   SDR start. It is the designed admission rule (A1-N, added because Safari stalled on a
+   shorter window), so the window itself should not be shortened; the defect is that first
+   plays reach it at all. Not yet separated: how much of the 21 s is the producer taking
+   that long to make 48 s of media. That needs a time-to-first-publication reading.
+2. **The index does not exist for most of the library at first play.** 58 of the titles
+   started in the window were served only or first by the rolling writer. Plan lanes A1
+   (first play produces the index) and C1/C3 (queue coverage) are still open.
+3. **Indexed titles still fall to the rolling writer.** 14 HDR titles alternate
+   (for example `VVVVVRRVVVV`), and 11 titles show an index yet only rolling starts. The
+   start row does not record why the index declined, so these cannot be attributed today.
+   Likely candidates from the code: a different output recipe (`aac`, split audio, DV
+   conversion) than the one indexed, or a recipe change at deploy retiring the index.
+4. **Android direct play takes about 10 s** (20 reports, 18 over 3 s, mostly resumes of
+   DV P8). Direct is meant to be the fastest path. Candidates: TV display-mode match
+   (up to 2 s), serial detail then decision, Media3 seeking an MKV without a seek index.
+5. **Safari and the Apple app are 3 s slower than Chrome on the same indexed engine**
+   (4.1–5.1 s against 1.1–1.4 s). The cost is client side: Safari fetches master, media and
+   audio playlists serially before assigning the source; the Apple app awaits the
+   predecessor's delete and waits on AVPlayer's own stall-avoidance buffer.
+6. **Resume costs 2.4 s more than a cold start on the indexed engine.**
+7. **182 refused starts, 113 never recovered within a minute.** 59 codeless `http_500`
+   (39 on 30 Nov), 80 `media_owner_transition`, 24 `startup_timeout` at the 10 s create
+   budget, 12 `transcode_capacity_pending`.
+8. **Android DV P7 on the rolling route fails outright**: 12 `playback_error` out of 16.
+9. **SDR transcodes on web and Android take three extra serial calls** (continuous-quality
+   enrolment) before the player attaches; HDR10 transcodes and all copies skip it. From
+   the code; too few SDR transcodes in the window to measure.
+10. **Safari + H.264 with no index and no rolling fallback** drops to progressive
+    `/stream.mp4`, which Safari cannot play from MKV sources. From the code; reachable only
+    on index-only starts.
+
+## 5. What the reading can and cannot see
+
+Each start row now carries its engine (`engine`, `encoder`), its media kind
+(`source`), whether it was a cold start or a resume (`start_kind`), and for a
+rolling start the refusal that kept it off the index (`rolling_reason`,
+`rolling_detail`). Rolling reasons exist only for starts made after that
+change deployed; older rolling rows read `not recorded`.
+
+| Still missing | Consequence |
+|---|---|
+| Engine facts for a session another node owns | the row has a route but no engine or rolling reason |
+| No time-to-first-segment on the server | server and client shares of a slow start cannot be separated |
+| The Linux player reports no first frame | 15 of 15 starts unobserved |
+| 16% of starts unobserved, reports land on another node | thin samples for iOS and tvOS |
+| No budget is enforced anywhere on fleet start time | regressions are found by eye |

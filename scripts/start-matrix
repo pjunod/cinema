@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""The start-time matrix: how long each playback path takes to reach a picture.
+
+A start is slow or fast because of the path it took, and there are many paths:
+the engine that served it (indexed copy, rolling copy, an encode, direct,
+progressive), the kind of media, and the client. A change that speeds one path
+up can slow another down, and nothing shows that unless every path is read the
+same way before and after. This reads them all at once, from the fleet's own
+record of real starts (`GET /api/v1/activity/starts`), and prints one row per
+path that was actually taken:
+
+    scripts/start-matrix --base http://media1:32400
+    scripts/start-matrix --base http://media1:32400 --days 7 --save before.json
+    scripts/start-matrix --base http://media1:32400 --days 7 --compare before.json
+
+The admin token is read from $PLURX_ADMIN_TOKEN (never an argument). `--save`
+keeps the reading; `--compare` prints each path against a saved one, so a pull
+request that touches the start path can cite its before and after
+(AGENTS.md, "A start-path change").
+
+It measures nothing itself and starts no session. Time to first frame is the
+client's own report, from the click. A start no client reported is counted as
+unobserved, not as slow.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BUDGET_MS = 3000
+PAGE = 100
+# Builds of the shipped clients. Anything else is a tool (a benchmark, curl, a
+# qualification harness): it opens starts but shows no picture, so it is left
+# out unless asked for.
+CLIENTS = ("web", "tvos", "ios", "android", "linux-player")
+
+
+def client_of(row):
+    build = (row.get("client_build") or "").split("/", 1)[0].lower()
+    return build if build in CLIENTS else "tool"
+
+
+def media_of(row):
+    """`sdr-h264`, `hdr10-hevc`, `dv-p7`, ... from the row's source facts."""
+    source = row.get("source") or {}
+    codec = source.get("video_codec") or "unknown"
+    hdr = source.get("hdr")
+    if not source:
+        return "unknown"
+    if hdr == "dolby_vision":
+        profile = re.search(r"Profile (\d+)", source.get("hdr_format") or "")
+        return f"dv-p{profile.group(1)}" if profile else "dv"
+    if not hdr or hdr == "sdr":
+        return f"sdr-{codec}"
+    return f"{hdr}-{codec}"
+
+
+def path_of(row):
+    """The engine that served the start, in words."""
+    route, engine = row.get("route"), row.get("engine")
+    if row.get("outcome") == "refused" or not route:
+        return "refused"
+    if route in ("direct", "progressive"):
+        return route
+    presentation = "indexed" if route == "vod" else "rolling"
+    kind = {"copy": "copy", "transcode": "encode"}.get(engine, "session")
+    return f"{presentation} {kind}"
+
+
+def percentile(values, fraction):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
+
+
+def summarize(rows):
+    """One cell of the matrix from the rows on one path."""
+    times = [
+        row["ttff_ms"]
+        for row in rows
+        if row.get("outcome") == "presented" and isinstance(row.get("ttff_ms"), (int, float))
+    ]
+    count = lambda outcome: sum(1 for row in rows if row.get("outcome") == outcome)
+    return {
+        "starts": len(rows),
+        "presented": len(times),
+        "p50_ms": percentile(times, 0.5) if times else None,
+        "p90_ms": percentile(times, 0.9) if times else None,
+        "over_budget": sum(1 for ms in times if ms > BUDGET_MS),
+        "unobserved": count("unobserved"),
+        "failed": count("failed"),
+        "refused": count("refused"),
+    }
+
+
+def group(rows, key):
+    cells = {}
+    for row in rows:
+        cells.setdefault(key(row), []).append(row)
+    return {name: summarize(members) for name, members in cells.items()}
+
+
+def build(rows, days, now_ms):
+    """The whole reading: every table, keyed so two readings can be compared."""
+    played = [row for row in rows if path_of(row) != "refused"]
+    rolling = [row for row in played if row.get("route") == "rolling"]
+    counts = lambda items: dict(sorted(_tally(items).items(), key=lambda kv: -kv[1]))
+    return {
+        "taken_at_ms": now_ms,
+        "days": days,
+        "budget_ms": BUDGET_MS,
+        "starts": len(rows),
+        "by_path": group(played, path_of),
+        "by_path_media_client": group(
+            played, lambda row: " | ".join((path_of(row), media_of(row), client_of(row)))
+        ),
+        "by_path_start_kind": group(
+            [row for row in played if row.get("start_kind")],
+            lambda row: " | ".join((path_of(row), row["start_kind"])),
+        ),
+        "rolling_reasons": counts(row.get("rolling_reason") or "not recorded" for row in rolling),
+        "refusals": counts(
+            row.get("refusal") or "unknown" for row in rows if row.get("outcome") == "refused"
+        ),
+    }
+
+
+def _tally(items):
+    out = {}
+    for item in items:
+        out[item] = out.get(item, 0) + 1
+    return out
+
+
+def fetch(base, token, days, all_clients, opener=urllib.request.urlopen):
+    """Every start of the last `days` days, newest first."""
+    now_ms = int(time.time() * 1000)
+    since_ms = now_ms - days * 86_400_000
+    rows, before, unavailable = {}, None, set()
+    while True:
+        url = f"{base.rstrip('/')}/api/v1/activity/starts?limit={PAGE}"
+        if before:
+            url += f"&before={before}"
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with opener(request, timeout=60) as response:
+            page = json.load(response)
+        unavailable.update(page.get("unavailable") or [])
+        for row in page.get("rows") or []:
+            if row["at_unix_ms"] >= since_ms and (all_clients or client_of(row) != "tool"):
+                rows[(row.get("node_id"), row["attempt"], row["at_unix_ms"])] = row
+        cursor = page.get("next_before")
+        oldest = min((row["at_unix_ms"] for row in page.get("rows") or []), default=0)
+        if not cursor or cursor == before or oldest < since_ms:
+            break
+        before = cursor
+    return list(rows.values()), now_ms, sorted(unavailable)
+
+
+def seconds(ms):
+    return "-" if ms is None else f"{ms / 1000:.1f} s"
+
+
+def render(reading, previous=None):
+    lines = [
+        f"{reading['starts']} starts over {reading['days']} days; "
+        f"budget {reading['budget_ms'] / 1000:.0f} s to first frame",
+    ]
+
+    def table(title, name, minimum):
+        cells = reading[name]
+        old = (previous or {}).get(name, {})
+        lines.append("")
+        lines.append(title)
+        header = f"  {'path':58} {'starts':>6} {'seen':>5} {'median':>8} {'p90':>8} {'over':>5}"
+        lines.append(header + ("   median before" if previous else ""))
+        for key, cell in sorted(cells.items(), key=lambda kv: -kv[1]["starts"]):
+            if cell["starts"] < minimum:
+                continue
+            line = (
+                f"  {key:58} {cell['starts']:>6} {cell['presented']:>5} "
+                f"{seconds(cell['p50_ms']):>8} {seconds(cell['p90_ms']):>8} {cell['over_budget']:>5}"
+            )
+            if previous:
+                before = old.get(key, {}).get("p50_ms")
+                change = ""
+                if before is not None and cell["p50_ms"] is not None:
+                    change = f" ({(cell['p50_ms'] - before) / 1000:+.1f} s)"
+                line += f"   {seconds(before)}{change}"
+            lines.append(line)
+
+    table("By engine", "by_path", 1)
+    table("By engine, media and client (3 starts or more)", "by_path_media_client", 3)
+    table("Cold start against resume", "by_path_start_kind", 3)
+    for title, name in (
+        ("Why rolling starts were not served from the index", "rolling_reasons"),
+        ("Refused starts", "refusals"),
+    ):
+        lines.append("")
+        lines.append(title)
+        for key, count in reading[name].items():
+            lines.append(f"  {key:58} {count:>6}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--base", required=True, help="a node's address, e.g. http://media1:32400")
+    parser.add_argument("--days", type=int, default=14)
+    parser.add_argument("--all-clients", action="store_true", help="include tools and harnesses")
+    parser.add_argument("--save", metavar="FILE", help="write this reading as JSON")
+    parser.add_argument("--compare", metavar="FILE", help="show each path against a saved reading")
+    args = parser.parse_args(argv)
+    token = os.environ.get("PLURX_ADMIN_TOKEN")
+    if not token:
+        print("set PLURX_ADMIN_TOKEN to an admin token", file=sys.stderr)
+        return 2
+    try:
+        rows, now_ms, unavailable = fetch(args.base, token, args.days, args.all_clients)
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        print(f"could not read starts from {args.base}: {error}", file=sys.stderr)
+        return 2
+    reading = build(rows, args.days, now_ms)
+    previous = None
+    if args.compare:
+        with open(args.compare, encoding="utf-8") as handle:
+            previous = json.load(handle)
+    print(render(reading, previous))
+    if unavailable:
+        print(f"\n{len(unavailable)} node(s) did not answer; their starts are missing.")
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as handle:
+            json.dump(reading, handle, indent=1, sort_keys=True)
+            handle.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,126 @@
+"""scripts/start-matrix: the path a start took, and the matrix built from them."""
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LOADER = importlib.machinery.SourceFileLoader("start_matrix", str(ROOT / "scripts" / "start-matrix"))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+MATRIX = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(MATRIX)
+
+NOW = 1_800_000_000_000
+
+
+def start(attempt, **fields):
+    row = {
+        "attempt": attempt,
+        "node_id": "node-a",
+        "at_unix_ms": NOW - 1000,
+        "client_build": "tvos/300",
+        "route": "vod",
+        "engine": "copy",
+        "outcome": "presented",
+        "ttff_ms": 2000,
+        "source": {"video_codec": "h264", "hdr": None, "hdr_format": None},
+    }
+    row.update(fields)
+    return row
+
+
+class PathTests(unittest.TestCase):
+    def test_the_path_names_the_engine_not_only_the_route(self):
+        self.assertEqual(MATRIX.path_of(start("a")), "indexed copy")
+        self.assertEqual(MATRIX.path_of(start("a", route="rolling")), "rolling copy")
+        self.assertEqual(MATRIX.path_of(start("a", engine="transcode")), "indexed encode")
+        self.assertEqual(MATRIX.path_of(start("a", route="direct", engine=None)), "direct")
+        # A row from a node that predates the engine field still has a path.
+        self.assertEqual(MATRIX.path_of(start("a", engine=None)), "indexed session")
+        self.assertEqual(MATRIX.path_of(start("a", outcome="refused", route=None)), "refused")
+
+    def test_media_kind_separates_sdr_from_each_dolby_vision_profile(self):
+        self.assertEqual(MATRIX.media_of(start("a")), "sdr-h264")
+        dolby = {"video_codec": "hevc", "hdr": "dolby_vision", "hdr_format": "Dolby Vision · Profile 7 (FEL)"}
+        self.assertEqual(MATRIX.media_of(start("a", source=dolby)), "dv-p7")
+        hdr10 = {"video_codec": "hevc", "hdr": "hdr10", "hdr_format": "HDR10"}
+        self.assertEqual(MATRIX.media_of(start("a", source=hdr10)), "hdr10-hevc")
+        self.assertEqual(MATRIX.media_of(start("a", source=None)), "unknown")
+
+    def test_a_harness_is_not_a_client(self):
+        self.assertEqual(MATRIX.client_of(start("a")), "tvos")
+        self.assertEqual(MATRIX.client_of(start("a", client_build="Python-urllib/3.15")), "tool")
+
+
+class MatrixTests(unittest.TestCase):
+    def rows(self):
+        return [
+            start("fast", ttff_ms=1500, start_kind="cold-start"),
+            start("slow", ttff_ms=4000, start_kind="resume"),
+            start("silent", outcome="unobserved", ttff_ms=None),
+            start(
+                "rolling",
+                route="rolling",
+                ttff_ms=21000,
+                rolling_reason="vod_index_pending",
+                start_kind="cold-start",
+            ),
+            start("old-rolling", route="rolling", ttff_ms=9000),
+            start("no", outcome="refused", route=None, engine=None, ttff_ms=None, refusal="startup_timeout"),
+        ]
+
+    def test_an_unobserved_start_is_counted_and_never_timed(self):
+        reading = MATRIX.build(self.rows(), 14, NOW)
+        indexed = reading["by_path"]["indexed copy"]
+        self.assertEqual((indexed["starts"], indexed["presented"], indexed["unobserved"]), (3, 2, 1))
+        self.assertEqual(indexed["p50_ms"], 4000)
+        self.assertEqual(indexed["over_budget"], 1)
+        self.assertNotIn("refused", reading["by_path"])
+        self.assertEqual(reading["refusals"], {"startup_timeout": 1})
+
+    def test_a_rolling_start_names_why_the_index_did_not_serve_it(self):
+        reading = MATRIX.build(self.rows(), 14, NOW)
+        self.assertEqual(reading["rolling_reasons"], {"vod_index_pending": 1, "not recorded": 1})
+        self.assertIn("rolling copy | sdr-h264 | tvos", reading["by_path_media_client"])
+        self.assertEqual(reading["by_path_start_kind"]["indexed copy | resume"]["p50_ms"], 4000)
+
+    def test_a_comparison_shows_each_path_against_the_saved_reading(self):
+        before = MATRIX.build([start("was", ttff_ms=5000)], 14, NOW)
+        after = MATRIX.build([start("now", ttff_ms=2000)], 14, NOW)
+        text = MATRIX.render(after, json.loads(json.dumps(before)))
+        self.assertIn("median before", text)
+        self.assertIn("5.0 s (-3.0 s)", text)
+
+    def test_paging_stops_at_the_window_and_drops_tools(self):
+        pages = [
+            {
+                "rows": [start("new"), start("tool", client_build="curl/8")],
+                "next_before": NOW - 2000,
+                "unavailable": ["node-c"],
+            },
+            {"rows": [start("ancient", at_unix_ms=NOW - 40 * 86_400_000)], "next_before": 5},
+        ]
+        asked = []
+
+        def opener(request, timeout):
+            asked.append(request.full_url)
+            self.assertEqual(request.get_header("Authorization"), "Bearer t")
+            return io.BytesIO(json.dumps(pages[len(asked) - 1]).encode())
+
+        original = MATRIX.time.time
+        MATRIX.time.time = lambda: NOW / 1000
+        try:
+            rows, _, unavailable = MATRIX.fetch("http://node:1/", "t", 14, False, opener)
+        finally:
+            MATRIX.time.time = original
+        self.assertEqual([row["attempt"] for row in rows], ["new"])
+        self.assertEqual(unavailable, ["node-c"])
+        self.assertEqual(len(asked), 2)
+        self.assertTrue(asked[1].endswith(f"&before={NOW - 2000}"))
+
+
+if __name__ == "__main__":
+    unittest.main()
