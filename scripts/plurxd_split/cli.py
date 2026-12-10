@@ -1,0 +1,29 @@
+"""Argument parsing for scripts/plurxd-split."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SRC = REPO / "crates" / "plurxd" / "src"
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="plurxd-split", description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("census", help="edge-level module census, SCCs, http/AppState importers")
+    c.add_argument("--src", default=str(SRC), help="crate src directory (default: plurxd)")
+    c.add_argument("--depth", type=int, default=1, help="module segments per node (default 1)")
+    c.add_argument("--out", help="write census.json, census.md and edges.tsv here")
+    c.add_argument("--compare", help="a baseline census.json: print (and write) the delta")
+    c.add_argument("--item-limit", type=int, default=0, help="cap item rows per edge in census.md (0: all)")
+
+    args = p.parse_args(argv)
+    if args.command == "census":
+        from . import census
+
+        return census.run(args)
+    p.error(f"unknown command {args.command}")
+    return 2
