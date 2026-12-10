@@ -130,5 +130,22 @@ Still in the trust base, as for the lane's own receipts:
 
 ## Proof
 
-Pending: a pull request whose head had targeted tests pass on the compile
-service shows them adopted in its lane; a one-byte input change runs them.
+2026-12-10, on main `9c777139d` (#2379) and ci-fleet `488fcac6` (#220). The
+branch `claude/proof-devcheck-adoption` added one comment line to
+`crates/plurx-tray/src/lib.rs` (head `81f3576f0`).
+
+1. `ci-fleet compile submit --units plurx-tray` ran compile run 13844 on its
+   snapshot `65af17073`: 44 passed, 2 skipped, `complete=true`, receipt
+   `rust-units-plurx-tray-a3e1c2ea…`, the same key as the branch head.
+2. `rust-units.yml` dispatched on the head (run 13857). Its select step:
+   `plurx-tray: adopted 44 passes from development check (compile) run 13844
+   at 65af170730ba` and `every test already passed under key
+   a3e1c2ea7b1fcfaa; not run`. The planned crates were `plurx-compat-plex`,
+   `plurx-core`, `plurx-support` and `plurxd`, without `plurx-tray`.
+3. A one-byte change to the same line (head `843a92a05`, run 13858) gave
+   `plurx-tray` the key `272709bf876cd229`. Nothing was adopted and
+   `plurx-tray` was planned with the other four.
+
+Both runs were cancelled once select had finished, to save the shards: the
+plan is the claim under test. The tray change also re-keys `plurx-core` (whose
+tests read every crate's sources) and so `plurxd`; no crate change avoids that.
