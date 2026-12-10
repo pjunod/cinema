@@ -945,13 +945,21 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .expect("an unrequestable title waits the long retry");
     assert!(lookup < unrequestable);
     assert!(arm[lookup..unrequestable].contains("ours.is_none()"));
-    // The sweep's reopen (render_admitted false) carries no deadline; only
-    // the play target's lapses with its viewer.
+    // The sweep's reopen (render_admitted false) is this node's maintenance
+    // work; only the play target's is a viewer's, and lapses with it.
     let native = include_str!("../transcode/manager/native_fel.rs");
-    assert!(native
-        .contains("deadline_ms: render_admitted.then(|| now_ms.saturating_add(30 * 60 * 1000)),"));
-    // The stale pass lists titles; it issues no request of its own, and
-    // honours both switches the request checks.
+    let purpose = native
+        .split("purpose: if render_admitted {")
+        .nth(1)
+        .expect("the request names its purpose");
+    let viewer = purpose.find("FelHeadPurpose::Viewer").expect("viewer");
+    let sweep = purpose
+        .find("FelHeadPurpose::Requalification")
+        .expect("sweep");
+    assert!(viewer < sweep);
+    // The stale pass lists titles; it issues no request of its own, honours
+    // both switches the request checks, and ends this node's queued reopens
+    // only when it cannot measure at all.
     let pass = source
         .split("async fn stale_fel_pass(")
         .nth(1)
@@ -959,6 +967,10 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .expect("stale FEL pass");
     assert!(pass.contains("list_stale_fel_titles"));
     assert!(!pass.contains("request_native_fel_measurement"));
+    let retire = pass
+        .find("retire_dv_fel_requalification(&state.node_id")
+        .expect("retires its own reopens");
+    assert!(pass[..retire].contains("None =>"));
     let listing = source
         .split("async fn stale_fel_listing(")
         .nth(1)
@@ -967,6 +979,9 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
     assert!(listing.contains("(keys::DV_FEL_REENCODE, false)"));
     assert!(listing.contains("(keys::DV_CONVERT, true)"));
     assert!(!listing.contains("return;"), "every exit yields a listing");
+    // Only incapacity and a switch turned off say "cannot measure"; a
+    // failed read retries next pass and ends nothing.
+    assert_eq!(listing.matches("return None").count(), 2);
 }
 
 /// A Requalify turn starts only at the ordinary maintenance boundary (after

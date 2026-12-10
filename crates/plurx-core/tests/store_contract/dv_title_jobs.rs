@@ -2056,7 +2056,9 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             request: recipe.clone(),
             measure_if_missing: false,
             now_ms,
-            deadline_ms: Some(now_ms + 120_000),
+            purpose: FelHeadPurpose::Viewer {
+                deadline_ms: now_ms + 120_000,
+            },
         };
         assert!(
             !store
@@ -2242,15 +2244,15 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
     .await;
 }
 
-/// The stale-verdict sweep's reopen has no deadline: it is this node's
-/// maintenance work and waits for a source reader as long as it takes. On
-/// 2026-12-10 every 30-minute sweep reopen on one live node lapsed unclaimed
-/// behind the per-root reader cap. Only the target claims it; a removed target
-/// releases the title to the other nodes' walks.
+/// The stale-verdict sweep's reopen is this node's maintenance work: a
+/// `fel_requalification` waiter with no deadline. On 2026-12-10 every
+/// 30-minute sweep reopen on one live node lapsed unclaimed behind the
+/// per-root reader cap. It now waits for a reader as long as it takes, and
+/// only its target claims it. It is paused like any maintenance, a viewer
+/// may join it, and it ends when its target leaves the cluster or can no
+/// longer measure, or when the scanner changes.
 #[tokio::test]
 async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
-    use plurx_core::transcode::dv_fel_qualification as q;
-
     for_each_backend(|store, backend| async move {
         let scanner = "a".repeat(64);
         let file = seed_playback(&store, "title-fel-durable").await;
@@ -2263,34 +2265,64 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
                 .expect("settle original title scan"),
             JobPublishOutcome::Published { .. }
         ));
-        let sweep = FelHeadRequest {
+        let request = |node: &str, now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
             file_id: file.id,
-            node: "title-node".into(),
+            node: node.into(),
             scanner_digest: scanner.clone(),
             request: recipe.clone(),
             measure_if_missing: true,
-            now_ms: 1_002,
-            deadline_ms: None,
+            now_ms,
+            purpose,
         };
+        let try_claim = |id: String, node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let job = store.background_job(&id).await.expect("job").expect("job");
+                let outcome = store
+                    .claim_job(ClaimJob {
+                        job_id: id,
+                        expected_revision: job.revision,
+                        node_id: node.into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::DvTitleScan,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
+                    })
+                    .await
+                    .expect("authoritative claim");
+                matches!(outcome, ClaimOutcome::Claimed { .. })
+            }
+        };
+        let open_job = |now_ms: i64| {
+            let store = store.clone();
+            let scanner = scanner.clone();
+            async move {
+                store
+                    .dv_title_demand_for_file(&scanner, 1, file.id, now_ms)
+                    .await
+                    .expect("read the title")
+                    .filter(|demand| demand.active_job_id.is_some())
+            }
+        };
+        let sweep = request("title-node", 1_002, FelHeadPurpose::Requalification);
         assert!(
             store
                 .request_dv_fel_head(sweep.clone())
                 .await
-                .expect("durable sweep reopen"),
+                .expect("sweep reopen"),
             "{backend}"
         );
         assert!(!store
             .request_dv_fel_head(sweep)
             .await
             .expect("deduplicated sweep reopen"));
+
         // Well past any viewer deadline, and after queue upkeep has run.
         let later = 1_002 + 6 * 60 * 60 * 1000;
         store.maintain_jobs(later).await.expect("queue upkeep");
-        let open = store
-            .dv_title_demand_for_file(&scanner, 1, file.id, later)
-            .await
-            .expect("read the reopened title")
-            .expect("the reopen has not lapsed");
+        let open = open_job(later).await.expect("the reopen has not lapsed");
         assert_eq!(
             open.fel_head_target.as_deref(),
             Some("title-node"),
@@ -2301,45 +2333,141 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
             Some(recipe.identity.as_str())
         );
         let id = open.active_job_id.clone().expect("queued sweep job");
-        let queued = store
-            .background_job(&id)
+
+        // Maintenance, not a viewer: a pause holds it, and only its target
+        // may take it.
+        store
+            .put_setting("jobs.paused.all", "true")
             .await
-            .expect("read the sweep job")
-            .expect("the sweep job remains");
-        assert_eq!(queued.state, JobState::Queued, "{backend}");
-        let wrong_node = store
-            .claim_job(ClaimJob {
-                job_id: id.clone(),
-                expected_revision: queued.revision,
-                node_id: "other-node".into(),
-                boot_id: uuid::Uuid::new_v4().to_string(),
-                claim_id: uuid::Uuid::new_v4().to_string(),
-                kind: JobKind::DvTitleScan,
-                payload_version: 1,
-                now_ms: later,
-                dispatched_at_ms: later,
-            })
-            .await
-            .expect("authoritative claim");
+            .expect("pause background work");
         assert!(
-            !matches!(wrong_node, ClaimOutcome::Claimed { .. }),
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: a paused sweep reopen was claimed"
+        );
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert!(
+            !try_claim(id.clone(), "other-node", later).await,
             "{backend}"
         );
-        let running = claim(&store, &id, later + 1).await;
-        assert_eq!(running.state, JobState::Running, "{backend}");
 
-        // Removing the target releases the title from its reopen.
+        // A viewer joins the queued reopen and is served first; when the
+        // viewer lapses the reopen is this node's again.
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "viewer-node",
+                    later,
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: later + 60_000
+                    },
+                ))
+                .await
+                .expect("viewer joins the sweep reopen"),
+            "{backend}"
+        );
+        let joined = open_job(later).await.expect("joined title");
+        assert_eq!(joined.fel_head_target.as_deref(), Some("viewer-node"));
+        assert_eq!(joined.active_job_id.as_deref(), Some(id.as_str()));
+        store
+            .maintain_jobs(later + 60_001)
+            .await
+            .expect("viewer lapses");
+        let resumed = open_job(later + 60_002).await.expect("still open");
+        assert_eq!(resumed.fel_head_target.as_deref(), Some("title-node"));
+        assert_eq!(
+            store
+                .background_job(&id)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Queued,
+            "{backend}"
+        );
+
+        // The target leaves the cluster: upkeep ends its reopen and the
+        // title settles again.
+        let gone = later + 120_000;
+        assert!(try_claim(id.clone(), "title-node", gone).await, "{backend}");
         store
             .put_setting("internal.cluster_job_owner_removed.title-node", "1")
             .await
             .expect("remove the target node");
-        let released = store
-            .dv_title_demand_for_file(&scanner, 1, file.id, later + 2)
+        store.maintain_jobs(gone + 1).await.expect("queue upkeep");
+        assert!(
+            matches!(
+                store
+                    .background_job(&id)
+                    .await
+                    .expect("job")
+                    .expect("job")
+                    .state,
+                JobState::Cancelling | JobState::Cancelled
+            ),
+            "{backend}"
+        );
+
+        // A node that can no longer measure ends its own reopen.
+        let mut retire_at = gone + 24 * 60 * 60 * 1000;
+        store.maintain_jobs(retire_at).await.expect("settle");
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "node-b",
+                    retire_at,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("node-b reopen"),
+            "{backend}"
+        );
+        let node_b_job = open_job(retire_at)
             .await
-            .expect("read the released title")
-            .expect("the title is still open");
-        assert_eq!(released.fel_head_target, None, "{backend}");
-        assert_eq!(released.active_job_id.as_deref(), Some(id.as_str()));
+            .expect("node-b reopen")
+            .active_job_id
+            .expect("node-b job");
+        retire_at += 1;
+        assert_eq!(
+            store
+                .retire_dv_fel_requalification("node-b", retire_at, 16)
+                .await
+                .expect("retire node-b"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&node_b_job)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}"
+        );
+
+        // A queued sweep reopen never holds back a scanner change.
+        retire_at += 1;
+        assert!(store
+            .request_dv_fel_head(request(
+                "node-c",
+                retire_at,
+                FelHeadPurpose::Requalification
+            ))
+            .await
+            .expect("node-c reopen"));
+        let node_c = open_job(retire_at).await.expect("node-c reopen");
+        assert!(
+            store
+                .bind_dv_title_demand(node_c.probe_revision, &"b".repeat(64), 2, retire_at + 1)
+                .await
+                .expect("bind a new scanner")
+                .is_some(),
+            "{backend}: a sweep reopen held the scanner back"
+        );
     })
     .await;
 }

@@ -585,9 +585,11 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND prior_job IS NULL AND active_job IS NULL
           AND json_extract(body,'$.request.scope')='dv-title'
         WHEN json_type(body,'$.native_fel_head_reopen') IS NULL THEN d.terminal=0
-        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND d.terminal=1 AND prior_job IS NULL
-          AND json_extract(body,'$.request.scope')='dv-native-fel-head'
-          AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND prior_job IS NULL
+          AND ((json_extract(body,'$.request.scope')='dv-native-fel-head'
+              AND json_extract(body,'$.request.consumer_kind')='native_fel_head')
+            OR (json_extract(body,'$.request.scope')='dv-fel-requalification'
+              AND json_extract(body,'$.request.consumer_kind')='fel_requalification'))
           AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
           AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
           AND (
@@ -596,8 +598,18 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
             OR (json_extract(body,'$.native_fel_head_measure_missing')=1
              AND json_type(f.probe_json,'$.plurx_dv_fel_variants_v3.'||json_extract(body,'$.request.request_digest')) IS NULL)
           )
-          AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-            AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+          AND (
+            (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+            -- A viewer joins the sweep's still-queued reopen of this title,
+            -- which then serves the viewer's node first (DEMAND_ROWS).
+            OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+              AND active_job IS NOT NULL AND active_state='queued'
+              AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.consumer_kind='fel_requalification' AND w.state='pending')
+              AND NOT EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.state IN ('pending','awaiting_hydration') AND w.consumer_kind!='fel_requalification'))
+          )
       END) THEN 'no_demand'
     WHEN json_type(body, '$.legacy_key') IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM background_job_legacy WHERE legacy_key = json_extract(body, '$.legacy_key')
@@ -936,13 +948,14 @@ macro_rules! claim_kind_demand {
     AND f.size=json_extract(background_jobs.payload_json,'$.source_size') AND f.mtime=json_extract(background_jobs.payload_json,'$.source_mtime')))
   AND (kind!='dv_title_scan' OR NOT EXISTS (
       SELECT 1 FROM background_job_waiters w
-      WHERE w.job_id=background_jobs.id AND w.consumer_kind='native_fel_head'
+      WHERE w.job_id=background_jobs.id AND w.consumer_kind IN ('native_fel_head','fel_requalification')
     ) OR EXISTS (
       SELECT 1 FROM background_job_waiters w WHERE w.job_id=background_jobs.id
         AND w.state IN ('pending','awaiting_hydration')
         AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms'))
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
-          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id')))
+          OR (w.consumer_kind IN ('native_fel_head','fel_requalification')
+            AND w.target_node_id=json_extract($1,'$.node_id')))
     ))
   AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
@@ -3737,6 +3750,14 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
     ) -> Result<bool, StoreError>;
+    /// End `node`'s own stale-verdict sweep reopens (it can no longer
+    /// measure), up to `limit`; upkeep ends a removed node's. How many.
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
     /// Settled, complete FEL titles under `scanner` whose verdict another FEL
     /// identity measured: what a head measurement can re-qualify.
@@ -5283,6 +5304,14 @@ LIMIT 1
     ) -> Result<bool, StoreError> {
         super::dv_title_jobs::request_fel_head(self, request).await
     }
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError> {
+        super::dv_title_jobs::retire_fel_requalification(self, Some(node), now_ms, limit).await
+    }
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError> {
         super::dv_title_jobs::fel_verdict_counts(self, identity).await
     }
@@ -6461,6 +6490,11 @@ LIMIT 1
             &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
         )?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
+        // A removed node's stale-verdict sweep reopens hold their titles for
+        // nobody; cancelling them settles each title again.
+        let retired =
+            super::dv_title_jobs::retire_fel_requalification(self, None, now_ms, 128).await? > 0;
+        let reconciled = reconciled || retired;
         let refreshed = !self
             .queue_sql(
                 REFRESH_ANALYSIS_VIEWERS_NEEDED.to_owned(),

@@ -291,11 +291,13 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
-            // The request and its claim in one turn. The reopen has no
-            // deadline and only this node claims it, so a claim refused for
-            // a source reader is retried after the backoff, not lost. The
-            // measurement only, on the existing aggregate (a non-prewarm
-            // target renders no head and runs no M7).
+            // The request and its claim in one turn. The reopen is this
+            // node's maintenance work (a `fel_requalification` waiter, no
+            // deadline) and only this node claims it, so a claim refused for
+            // a source reader stays queued for this node's later turns and
+            // its maintenance walk. The measurement only, on the existing
+            // aggregate (a non-prewarm target renders no head and runs no
+            // M7).
             #[cfg(target_os = "linux")]
             TitleDispatch::Requalify(file_id) => {
                 match state
@@ -932,28 +934,41 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 /// then list the stale titles for this node's `Requalify` turns, which
 /// request and claim one title's measurement at a time on its existing
 /// aggregate: no rescan. With FEL re-encoding off, or no FEL backend, the
-/// listing is emptied.
+/// listing is emptied and this node's queued sweep reopens are ended: only
+/// this node may claim them, and it can no longer measure.
 #[cfg(target_os = "linux")]
 async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
     const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
-    let titles = stale_fel_listing(state, tools, scanner, STALE_LISTING).await;
+    let titles = match stale_fel_listing(state, tools, scanner, STALE_LISTING).await {
+        Some(titles) => titles,
+        None => {
+            if let Err(error) = state
+                .store
+                .retire_dv_fel_requalification(&state.node_id, now_ms(), STALE_LISTING)
+                .await
+            {
+                tracing::warn!(%error, "ending FEL re-qualification this node cannot measure");
+            }
+            Vec::new()
+        }
+    };
     state.transcode.list_stale_fel_titles(titles);
 }
 
-/// The titles this node's `Requalify` turns should measure: none while FEL
-/// re-encoding or DV conversion is off, with no FEL backend, or when the
-/// pass cannot read its inputs (the request would refuse them all).
+/// The titles this node's `Requalify` turns should measure. `None` while
+/// this node cannot measure at all: FEL re-encoding or DV conversion off, or
+/// no FEL backend. Empty when the pass cannot read its inputs this time.
 #[cfg(target_os = "linux")]
 async fn stale_fel_listing(
     state: &AppState,
     tools: &ToolSet,
     scanner: &str,
     limit: u32,
-) -> Vec<i64> {
+) -> Option<Vec<i64>> {
     use plurx_core::store::{keys, stored_switch};
     if !state.transcode.fel_qualification_capable() {
-        return Vec::new();
+        return None;
     }
     let identity = match state
         .transcode
@@ -963,17 +978,17 @@ async fn stale_fel_listing(
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
-            return Vec::new();
+            return Some(Vec::new());
         }
     };
     // The same switches and defaults the measurement request applies.
     for (key, default) in [(keys::DV_FEL_REENCODE, false), (keys::DV_CONVERT, true)] {
         match state.store.get_setting(key).await {
             Ok(value) if stored_switch(value.as_deref(), default) => {}
-            Ok(_) => return Vec::new(),
+            Ok(_) => return None,
             Err(error) => {
                 tracing::warn!(%error, key, "reading a DV setting for FEL re-qualification");
-                return Vec::new();
+                return Some(Vec::new());
             }
         }
     }
@@ -982,10 +997,10 @@ async fn stale_fel_listing(
         .dv_fel_stale_titles(&identity, scanner, limit)
         .await
     {
-        Ok(titles) => titles,
+        Ok(titles) => Some(titles),
         Err(error) => {
             tracing::warn!(%error, "listing FEL titles to re-qualify");
-            Vec::new()
+            Some(Vec::new())
         }
     }
 }
