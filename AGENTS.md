@@ -93,7 +93,8 @@ cases:
   through a merge.
 - You are using an exact-tree proof. Three paths bind the `main` they ran
   against and require it in the head: `scripts/land --source-gate-run`, an
-  effort's `ci.yml` qualification and `publish-qualified-main`. A moved `main`
+  effort's `ci.yml` qualification (`scripts/land --qualification-run`) and
+  `publish-qualified-main`. A moved `main`
   voids those, and only those
   ([DEVELOPMENT_PIPELINE.md §5](docs/DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
 
@@ -119,7 +120,12 @@ A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
 draft, a moved head, a head with no green `Main promotion gate`
 (`--accept-untested '<reason>'` only when the owner ordered a direct merge;
-the reason is recorded in the landing commit), a `Regression-Test:` line
+the reason is recorded in the landing commit), an `effort/` or
+`integration/*-into-main` head that does not name, with
+`--qualification-run <run>`, the `ci.yml` run whose
+`effort-qualification-<pr>` receipt binds that head and the current `main`
+(`--accept-untested` is again the owner's only override, recorded the same
+way), a `Regression-Test:` line
 that does not resolve in the merge's tree, and a landing commit whose
 corrective history (anchor rows, mappings, landing lines) has an error the
 `main` it lands on does not; it merges with the description as
@@ -331,7 +337,15 @@ the merge base's. The plan and the slice order are in
 - Merge only after `Main promotion gate` passes on the reviewed PR head and
   the qualification receipt exists. The receipt is an exact-tree proof: it
   binds the `main` it ran against, so a moved `main` voids it
-  (DEVELOPMENT_PIPELINE.md §5). The test-once rule in "Landing on main"
+  (DEVELOPMENT_PIPELINE.md §5). `scripts/land <pr> --head <sha>
+  --qualification-run <ci.yml run>` enforces both and refuses an effort head
+  without the receipt; a green requested lane alone is not "ready to land".
+- Clear every non-CI blocker (reviews, owner sign-off, device QA) before the
+  promotion takes the requested lane. The lane and the qualification belong
+  together at the end: request the lane and dispatch the qualification on the
+  same frozen head, then land at once. A lane spent while the PR still waits
+  on people is spent again when `main` moves and the effort has to merge it
+  for its receipt. The test-once rule in "Landing on main"
   governs everything else. A moved effort head is a new head and needs its own
   gate.
 

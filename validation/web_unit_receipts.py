@@ -46,9 +46,11 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2318 adds the Marquee registry and contrast Node tests to
 # web-unit-check and the Marquee browser journey to the browser recipe.
 # The Store query-efficiency change adds only a cluster-wal-check run.
+# plurx#1988 renames the docker-up image helper to scripts/shared-image and
+# rewords its comment; no web command changes.
 # The Plex source connector adds only the Plex settings Node test to
 # web-unit-check.
-MAKEFILE_SHA256 = '51004be6b3ab62ddcdf6e080eadea1941915f6eda69e2d67ce0fe8ef4feb9e90'
+MAKEFILE_SHA256 = '1541f7024fb016e1b737f7287955f2ce5ddcae63ff4cffb44e1e0a8e361f5436'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
