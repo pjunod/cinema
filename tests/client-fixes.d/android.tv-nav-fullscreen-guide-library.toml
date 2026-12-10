@@ -1,0 +1,23 @@
+[[fixes]]
+id = "android.live-tv-fullscreen-hides-shell-chrome"
+commits = ["1dd81b36535f06f0196fb19e4430c088e75b0cfe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ImmersiveChromeTest.kt"
+test_anchor = "fun liveTvFullScreenHidesTheShellChrome()"
+
+[[fixes]]
+id = "android.live-tv-guide-programme-tiles"
+commits = ["4f16718e141e1308f9e81f847b27b0f357811285"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "val style = liveTvTileStyle(cell.airing, past, playing)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTileStyleTest.kt"
+test_anchor = "fun everyProgrammeSitsOnATile()"
+
+[[fixes]]
+id = "android.library-single-toolbar-row"
+commits = ["376558f86b5b440a809f26cf774f8711aa8516ae"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "item(key = \"library-toolbar\", span = { GridItemSpan(maxLineSpan) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = "fun titlesSitAfterTheToolbarItem()"
