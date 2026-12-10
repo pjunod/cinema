@@ -15,6 +15,13 @@ name: Compile
 # under the lane's names, so the requested lane adopts the passes instead of
 # running them again (docs/ci/RUST-UNIT-FANOUT.md §4a). It never runs a
 # command. This file is a key input of every crate (rust-unit-inputs.toml).
+#
+# `memory` sizes the job container (8, 12, 16 or 20 GiB; 20 when empty).
+# ci-fleet's compile policy reads the same input and boots the VM at that size
+# plus its 2 GiB margin, so a heavy slot holds two 8 GiB jobs. Only those four
+# values reach the container options: anything else means 20, so no input
+# can add a Docker flag. The job ends by printing the container's own memory
+# peak, the figure to size the next request by.
 on:
   workflow_dispatch:
     inputs:
@@ -50,6 +57,11 @@ on:
         required: false
         default: ""
         type: string
+      memory:
+        description: The job container's memory in GiB, 8, 12, 16 or 20 (empty means 20).
+        required: false
+        default: "20"
+        type: string
 
 run-name: "Compile ${{ inputs.id }}"
 
@@ -69,7 +81,7 @@ jobs:
     # The same private CI image and bounds as rust-units.yml's build archive.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory ${{ inputs.memory == '8' && '8g' || inputs.memory == '12' && '12g' || inputs.memory == '16' && '16g' || '20g' }} --memory-swap ${{ inputs.memory == '8' && '8g' || inputs.memory == '12' && '12g' || inputs.memory == '16' && '16g' || '20g' }} --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -87,10 +99,13 @@ jobs:
           ARTIFACTS: ${{ inputs.artifacts }}
           UNITS: ${{ inputs.units }}
           UNITS_FILTER: ${{ inputs.units_filter }}
+          MEMORY: ${{ inputs.memory }}
         run: |
           set -eu
           printf '%s' "$ID" | grep -Eqx '[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}'
           [ "$SOURCE" = "refs/compile/$ID" ]
+          # A size the container options do not map would silently mean 20 GiB.
+          case "$MEMORY" in ""|8|12|16|20) ;; *) echo "::error::memory is 8, 12, 16 or 20" >&2; exit 1 ;; esac
           printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
           # Exactly one of a command and a development check.
           if [ -n "$UNITS" ]; then
@@ -371,6 +386,16 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Report the container's memory peak
+        if: always()
+        continue-on-error: true
+        env:
+          MEMORY: ${{ inputs.memory }}
+        run: |
+          limit="$(cat /sys/fs/cgroup/memory.max)"
+          peak="$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo unknown)"
+          printf 'Compile container memory: peak %s bytes, limit %s (requested %s GiB)\n' \
+            "$peak" "$limit" "${MEMORY:-20}"
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
