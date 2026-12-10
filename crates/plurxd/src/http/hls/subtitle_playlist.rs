@@ -106,9 +106,6 @@ async fn subtitle_playlist_for_catalog_before(
                         VodResurrection::Absent => {}
                         VodResurrection::Ended => return Err(media_session_ended()),
                         VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
-                        VodResurrection::Unrestorable(resume) => {
-                            return Err(media_session_unrestorable(resume))
-                        }
                         VodResurrection::Unavailable => return Err(vod_resurrection_unavailable()),
                         VodResurrection::Resurrected => {
                             let answer = tokio::time::timeout_at(

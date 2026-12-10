@@ -3143,162 +3143,166 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     let _ = loop_task.await;
 }
 
-/// Regression (Hisense U7, 2026-12-08): a copy producer failed before its
-/// first publication, so the durable recipe kept its `pending` copy layout.
-/// Recovery can never seal that layout, yet each HLS request answered the
-/// retryable `vod_resurrection_unavailable` 503. Each doomed attempt also
-/// renewed the route through its preparation marker. The client retried
-/// forever. The refusal is final for this route, so the answer must be the
-/// terminal reopen 410. Once the client stops asking, the owner's lease loop
-/// ends the route, and later requests read the terminal row.
+/// Regression (Hisense U7, 2026-12-08): a VOD start fell back to the rolling
+/// engine, and its copy producer failed before its first publication. The
+/// worker retired, but nothing ended the durable route. Its recipe was
+/// takeover-eligible, so the owner's lease loop held it active for a
+/// takeover that this live owner never makes and that would only rerun the
+/// same recipe, and every request answered a retryable 503 for as long as the
+/// route stayed in owner transition.
+///
+/// Two takeover-eligible rolling routes this node owns, neither with a
+/// worker. One generation's producer failed terminally; the other's worker is
+/// simply gone, which is what node loss looks like to its owner. Requests on
+/// both keep arriving the whole time, as a retrying client's do, and each one
+/// holds a resurrection marker while it reads the route. The owner's lease
+/// loop must end the failed route, so its requests read `media_session_ended`,
+/// and must leave the other one active for a survivor, with its requests
+/// still answered by the retryable 503 rather than a terminal 410.
 #[tokio::test]
-async fn unrestorable_vod_route_answers_reopen_instead_of_endless_retry() {
+async fn rolling_terminal_producer_failure_ends_its_route_but_owner_loss_still_waits_for_takeover()
+{
     let dir = crate::test_tempdir().expect("state dir");
     let fixture = HlsDeliveryFixture::publish(dir.path(), "unused-rolling-fixture").await;
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let incarnation_id = uuid::Uuid::new_v4().to_string();
     let user = fixture
         .store
-        .create_user("pending-layout-viewer", "hash", false)
+        .create_user("rolling-failure-viewer", "hash", false)
         .await
         .expect("fixture user");
     let principal =
         plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
-    let recipe = RemoteStartRequest {
-        retained_output: None,
-        retained_output_receiver: None,
-        candidate_catalog: None,
-        candidate_id: None,
-        presentation_target: None,
-        decoder_caps: None,
-        protocol_version: crate::media_pool::PROTOCOL_VERSION,
-        incarnation_id: incarnation_id.clone(),
-        principal: principal.clone(),
-        source_size: 1,
-        source_mtime: 1,
-        typeless_playlist: false,
-        library_channel: None,
-        request: crate::transcode::SessionRequest {
-            // The owner never sealed its verdict: the producer failed first.
-            split_audio: true,
-            vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
-            rolling_hls_layout: None,
-            source_telemetry: None,
-            speaker_atmos_source: None,
-            dv_processing_destination: None,
-            retain_output: None,
-            dv_refit_digest: None,
-            continuous_media: None,
-            quality_catalog: None,
-            candidate_context: None,
-            accepted_processed_ask: None,
-            hdr10plus_known_peak: false,
-            vod_only: false,
-            passive_vod: false,
-            finite_bitrate_limit_bps: None,
-            control_sequence: None,
-            file_id: fixture.file_id(),
-            playback_id: "pending-layout".to_owned(),
-            request_id: Some(incarnation_id.clone()),
-            automatic: false,
-            previous_session_id: None,
-            reopen_reason: None,
-            kind: crate::transcode::SessionKind::Copy {
-                aac: false,
-                preserve_dolby_vision: false,
-                convert_dolby_vision: false,
-                dual_layer_as_copied: false,
-            },
-            start_seconds: 0.0,
-            audio_index: None,
-            audio_delivery: None,
-            audio_claim: None,
-            subtitle_burn: None,
-            audio_offset_ms: 0,
-            hdr10: false,
-            presentation: crate::transcode::Presentation::Vod,
-            block_budget_secs: None,
-            transport: None,
-        },
-    };
-    let now_ms = unix_ms();
-    activate_ready(
-        &fixture.store,
-        MediaSessionActivation {
+    let activate = |playback: &'static str| {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let incarnation_id = uuid::Uuid::new_v4().to_string();
+        let recipe_json =
+            crate::media_sessions::takeover_eligible_route(&session_id, &incarnation_id)
+                .recipe_json
+                .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id));
+        let now_ms = unix_ms();
+        let activation = MediaSessionActivation {
             recovery_epoch: String::new(),
             expected_desired_revision: None,
             incarnation_id: incarnation_id.clone(),
             session_id: session_id.clone(),
-            principal,
-            playback_id: "pending-layout".to_owned(),
+            principal: principal.clone(),
+            playback_id: playback.to_owned(),
             expected_predecessor_incarnation_id: None,
             fence_predecessor: false,
             request_id: None,
             request_fingerprint: "a".repeat(64),
             owner_node_id: fixture.state.node_id.clone(),
             lease_expires_at_ms: now_ms.saturating_add(60_000),
-            recipe_json: serde_json::to_string(&recipe).expect("recipe"),
+            recipe_json,
             response_json: serde_json::json!({
-                "playlist_url": format!("/api/v1/hls/{session_id}/master.m3u8"),
+                "playlist_url": format!("/api/v1/hls/{session_id}/index.m3u8"),
             })
             .to_string(),
             publication_ready_at_ms: 0,
             media_origin_ms: 0,
             now_ms,
-        },
-    )
-    .await;
-    let request = || {
-        continuous_family_local_before(
-            &fixture.state,
-            &session_id,
-            // Past the 5 s the handler reserves for response publication.
-            Instant::now() + Duration::from_secs(20),
-        )
+        };
+        let store = Arc::clone(&fixture.store);
+        async move { activate_ready(&store, activation).await }
     };
-    for attempt in 0..2 {
-        match request().await {
-            Err(ApiError::TypedDetail {
-                status,
-                code,
-                detail,
-                ..
-            }) => {
-                assert_eq!(status, StatusCode::GONE, "attempt {attempt}");
-                assert_eq!(code, "media_owner_lost", "attempt {attempt}");
-                assert_eq!(detail["reopen_required"], true);
-                assert_eq!(detail["film_position_ms"], 0);
+    let failed = activate("rolling-terminal-failure").await;
+    let orphaned = activate("rolling-owner-loss").await;
+    // What the prepublication executor records on the actor's Fail decision.
+    fixture
+        .state
+        .transcode
+        .record_rolling_terminal_failure_for_test(&failed.incarnation_id, failed.owner_epoch);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = Arc::new(std::sync::Mutex::new(Vec::<(String, StatusCode, &'static str)>::new()));
+    let requests = {
+        let state = fixture.state.clone();
+        let ids = [failed.session_id.clone(), orphaned.session_id.clone()];
+        let stop = Arc::clone(&stop);
+        let answers = Arc::clone(&answers);
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                for id in &ids {
+                    let answer = continuous_family_local_before(
+                        &state,
+                        id,
+                        Instant::now() + Duration::from_secs(20),
+                    )
+                    .await;
+                    let (status, code) = match answer {
+                        Err(ApiError::Typed { status, code, .. }) => (status, code),
+                        Err(other) => panic!("{id}: unexpected refusal {other:?}"),
+                        Ok(_) => panic!("{id}: a route with no worker served media"),
+                    };
+                    answers
+                        .lock()
+                        .expect("answers")
+                        .push((id.clone(), status, code));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            other => panic!("attempt {attempt}: expected the reopen 410, got {other:?}"),
-        }
-    }
+        })
+    };
     let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
-    tokio::time::timeout(Duration::from_secs(12), async {
-        loop {
-            let route = fixture
-                .store
+    let route_state = |session_id: String| {
+        let store = Arc::clone(&fixture.store);
+        async move {
+            store
                 .media_session_route(&session_id)
                 .await
                 .expect("route read")
-                .expect("route");
-            if route.state == "ended" {
-                break;
-            }
+                .expect("route")
+                .state
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while route_state(failed.session_id.clone()).await != "ended" {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("the owner's lease loop ends a route nothing serves");
-    assert!(matches!(
-        request().await,
-        Err(ApiError::Typed {
-            status: StatusCode::GONE,
-            code: "media_session_ended",
-            ..
-        })
-    ));
+    .expect("the owner's lease loop ends a route whose producer failed for good");
+    // One more full lease tick with requests still arriving: owner loss is
+    // not a producer verdict, so that route stays for a survivor to claim.
+    tokio::time::sleep(
+        plurx_core::cluster::timing::media::LEASE_INTERVAL + Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(route_state(orphaned.session_id.clone()).await, "active");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    requests.await.expect("request loop");
     loop_task.abort();
     let _ = loop_task.await;
+
+    let answers = answers.lock().expect("answers");
+    let ended_at = answers
+        .iter()
+        .position(|(id, status, code)| {
+            *id == failed.session_id
+                && *status == StatusCode::GONE
+                && *code == "media_session_ended"
+        })
+        .expect("requests on the failed route read its terminal row");
+    for (id, status, code) in &answers[..ended_at] {
+        assert_eq!(
+            (*status, *code),
+            (StatusCode::SERVICE_UNAVAILABLE, "vod_resurrection_unavailable"),
+            "{id}: before its route ends, a rolling route is never rebuilt or refused for good"
+        );
+    }
+    for (id, status, code) in &answers[ended_at..] {
+        let expected = if *id == failed.session_id {
+            (StatusCode::GONE, "media_session_ended")
+        } else {
+            (StatusCode::SERVICE_UNAVAILABLE, "vod_resurrection_unavailable")
+        };
+        assert_eq!((*status, *code), expected, "{id}");
+    }
+    assert!(
+        answers[ended_at..]
+            .iter()
+            .any(|(id, _, _)| *id == orphaned.session_id),
+        "the owner-loss route was asked again after the failed one ended"
+    );
 }
 
 #[test]

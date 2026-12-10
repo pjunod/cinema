@@ -75,7 +75,6 @@ pub(super) async fn continuous_family_local_before(
                 VodResurrection::Absent => ApiError::NotFound("session"),
                 VodResurrection::Ended => media_session_ended(),
                 VodResurrection::OwnerLost(resume) => media_owner_lost(resume),
-                VodResurrection::Unrestorable(resume) => media_session_unrestorable(resume),
                 VodResurrection::Unavailable | VodResurrection::Resurrected => {
                     vod_resurrection_unavailable()
                 }
@@ -191,7 +190,6 @@ pub(super) async fn child_playlist_local_before(
                 VodResurrection::Absent => ApiError::NotFound("session"),
                 VodResurrection::Ended => media_session_ended(),
                 VodResurrection::OwnerLost(resume) => media_owner_lost(resume),
-                VodResurrection::Unrestorable(resume) => media_session_unrestorable(resume),
                 VodResurrection::Unavailable | VodResurrection::Resurrected => {
                     vod_resurrection_unavailable()
                 }
@@ -313,7 +311,6 @@ pub(super) async fn child_segment_local_before(
                 VodResurrection::Absent => ApiError::NotFound("session"),
                 VodResurrection::Ended => media_session_ended(),
                 VodResurrection::OwnerLost(resume) => media_owner_lost(resume),
-                VodResurrection::Unrestorable(resume) => media_session_unrestorable(resume),
                 VodResurrection::Unavailable | VodResurrection::Resurrected => {
                     vod_resurrection_unavailable()
                 }
@@ -409,12 +406,6 @@ pub(super) enum VodResurrection {
     /// reopen on any node serves the same film from the same place — but it
     /// is a reopen, and the client is told so rather than left retrying.
     OwnerLost(crate::media_sessions::OwnerLossResume),
-    /// This node owns the active route, but resurrection refused it for
-    /// good: its immutable recipe, its source or this node's VOD policy rule
-    /// it out ([`crate::transcode::VodRecipeOutcome::Unrestorable`]). Waiting
-    /// cannot change that, so the client is told to reopen, which is the
-    /// same answer an unrecoverable owner loss gives.
-    Unrestorable(crate::media_sessions::OwnerLossResume),
 }
 
 pub(super) fn vod_resurrection_unavailable() -> ApiError {
@@ -487,27 +478,6 @@ pub(super) fn media_owner_lost(resume: crate::media_sessions::OwnerLossResume) -
         "media_owner_lost",
         "the node serving this media session is gone and this session cannot be taken over; \
          reopen playback from the position in this response",
-        owner_loss_detail(resume, true),
-    )
-}
-
-/// The answer for [`VodResurrection::Unrestorable`].
-///
-/// It is the `media_owner_lost` 410 on purpose. The contract's
-/// `media_owner_lost_410` row is the answer every client already treats as
-/// "this session will not come back; reopen at this position". It is terminal
-/// (`then_when_stopped: stopped`) and carries `position_ms`, and any 410
-/// stops a client that knows no code at all. A new code would mean the same
-/// thing to every client, so this one is reused. Only the sentence differs,
-/// because here the owner is alive.
-pub(super) fn media_session_unrestorable(
-    resume: crate::media_sessions::OwnerLossResume,
-) -> ApiError {
-    ApiError::typed_detail(
-        StatusCode::GONE,
-        "media_owner_lost",
-        "this media session can no longer be restored on its node; reopen playback from the \
-         position in this response",
         owner_loss_detail(resume, true),
     )
 }
@@ -588,19 +558,19 @@ async fn resurrect_vod_before(
         Ok(DurableRouteResolution::ActiveLocal(route)) => route,
         Err(_) => return VodResurrection::Unavailable,
     };
-    let unrestorable = |reason: &'static str| {
-        tracing::warn!(
-            target: "plurxd::http::hls",
-            session = %crate::transcode::session_log_id(session),
-            reason,
-            "vod session cannot be restored from its durable route; the client must reopen"
-        );
-        VodResurrection::Unrestorable(crate::media_sessions::unrestorable_route_resume(&route))
-    };
-    // Resurrection rebuilds only a local user's session. The principal is
-    // part of the route, so a sharing route never qualifies here.
+    // Only a recipe the VOD engine delivered can be rebuilt here. A rolling
+    // one (a takeover's live recipe, or a VOD request that fell back to the
+    // rolling engine and sealed its layout) never ran on the VOD engine: a
+    // VOD rebuild would put a different presentation behind its URL, and each
+    // request paid a whole VOD preparation to be refused. Its worker belongs
+    // to the rolling registry, and an absent one is the owner lease's to
+    // settle: the lease loop ends the route, or holds it for a takeover while
+    // the client waits on this retryable answer.
+    if rolling_delivery_recipe(&route.recipe_json) {
+        return VodResurrection::Unavailable;
+    }
     let Some(local_user_id) = route.principal.local_user_id() else {
-        return unrestorable("principal_not_local_user");
+        return VodResurrection::Unavailable;
     };
     match tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -615,10 +585,17 @@ async fn resurrect_vod_before(
     )
     .await
     {
-        Ok(crate::transcode::VodRecipeOutcome::Attached) => VodResurrection::Resurrected,
-        Ok(crate::transcode::VodRecipeOutcome::Unrestorable(reason)) => unrestorable(reason),
-        Ok(crate::transcode::VodRecipeOutcome::Retryable) | Err(_) => VodResurrection::Unavailable,
+        Ok(true) => VodResurrection::Resurrected,
+        Ok(false) | Err(_) => VodResurrection::Unavailable,
     }
+}
+
+/// Whether a durable recipe is delivered by the rolling engine. One that does
+/// not parse is left to the VOD path, which refuses it.
+fn rolling_delivery_recipe(recipe_json: &str) -> bool {
+    serde_json::from_str::<crate::media_sessions::RemoteStartRequest>(recipe_json).is_ok_and(
+        |recipe| recipe.request.delivery_presentation() != crate::transcode::Presentation::Vod,
+    )
 }
 
 /// Map a VOD serving refusal to its typed response (plan §2.3).
@@ -1308,9 +1285,6 @@ async fn segment_local_answer(
                     VodResurrection::Absent => {}
                     VodResurrection::Ended => return Err(media_session_ended()),
                     VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
-                    VodResurrection::Unrestorable(resume) => {
-                        return Err(media_session_unrestorable(resume))
-                    }
                     VodResurrection::Unavailable => return Err(vod_resurrection_unavailable()),
                     VodResurrection::Resurrected => {
                         let answer = vod_segment_before(state, session, seg, request_deadline)

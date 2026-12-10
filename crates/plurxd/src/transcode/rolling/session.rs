@@ -1905,6 +1905,36 @@ impl Session {
         })
     }
 
+    /// The durable route generation this worker serves: a takeover's
+    /// claimed epoch, otherwise the original owner's, which is always the
+    /// first (`rolling_session_for_owner` relies on the same fact). `None`
+    /// when no durable route names this worker.
+    fn durable_route_generation(&self) -> Option<(&str, i64)> {
+        match &self.takeover {
+            Some(takeover) => Some((takeover.incarnation_id.as_str(), takeover.owner_epoch)),
+            None => self
+                .recovery
+                .as_ref()
+                .filter(|recovery| !recovery.incarnation_id.is_empty())
+                .map(|recovery| (recovery.incarnation_id.as_str(), 1)),
+        }
+    }
+
+    /// Record that this generation's producer failed for good before its
+    /// first publication, so the owner's lease loop ends the durable route
+    /// rather than holding it for a takeover ([`TerminalProducerFailures`]).
+    pub(super) fn record_terminal_producer_failure(&self) {
+        let (Some(context), Some((incarnation_id, owner_epoch))) = (
+            self.retirement_context.as_ref(),
+            self.durable_route_generation(),
+        ) else {
+            return;
+        };
+        context
+            .terminal_producer_failures
+            .record(incarnation_id, owner_epoch);
+    }
+
     pub(super) fn compatibility_producer_attempt(&self) -> u64 {
         *self
             .compatibility_attempt

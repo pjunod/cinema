@@ -190,28 +190,28 @@ async fn staged_processed_replacement_never_inherits_preparation_or_cleanup_auth
         if boundary == "replay-owner" {
             // Keep a real first attachment pending, as if the first caller
             // stopped after attachment but before its durable seal.
-            assert!(f
-                .manager
-                .resurrect_vod_from_recipe_before(
-                    &json,
-                    &session,
-                    f.user_id,
-                    f.manager
-                        .session_adoption_token(&session)
-                        .expect("adoption"),
-                    Instant::now() + Duration::from_secs(5),
-                    VodRecipeAttachment::FirstPreparation {
-                        owner: PreparedVodOwner {
-                            node_id: "node".into(),
-                            source_authority: None
+            assert!(
+                f.manager
+                    .resurrect_vod_from_recipe_before(
+                        &json,
+                        &session,
+                        f.user_id,
+                        f.manager
+                            .session_adoption_token(&session)
+                            .expect("adoption"),
+                        Instant::now() + Duration::from_secs(5),
+                        VodRecipeAttachment::FirstPreparation {
+                            owner: PreparedVodOwner {
+                                node_id: "node".into(),
+                                source_authority: None
+                            },
+                            bootstrap: false,
+                            processed_predecessor: Some(expectation(&f, &incarnation, &session)),
+                            attachment_owner: Arc::new(std::sync::Mutex::new(None)),
                         },
-                        bootstrap: false,
-                        processed_predecessor: Some(expectation(&f, &incarnation, &session)),
-                        attachment_owner: Arc::new(std::sync::Mutex::new(None)),
-                    },
-                )
-                .await
-                .attached());
+                    )
+                    .await
+            );
         }
         let pause = pause_at(&session, boundary);
         let work = spawn_prepare(&f, &session, &json);
@@ -256,8 +256,7 @@ async fn staged_processed_replacement_never_inherits_preparation_or_cleanup_auth
                         attachment_owner: Arc::new(std::sync::Mutex::new(None)),
                     },
                 )
-                .await
-                .attached(),
+                .await,
             "real common attachment installs replacement"
         );
         let replacement = f
@@ -678,28 +677,28 @@ async fn first_processed_attachment_arms_exact_owner_cleanup_before_returning() 
         session_id: session.clone(),
         owner: Arc::new(std::sync::Mutex::new(None)),
     };
-    assert!(f
-        .manager
-        .resurrect_vod_from_recipe_before(
-            &json,
-            &session,
-            f.user_id,
-            f.manager
-                .session_adoption_token(&session)
-                .expect("adoption"),
-            Instant::now() + Duration::from_secs(5),
-            VodRecipeAttachment::FirstPreparation {
-                owner: PreparedVodOwner {
-                    node_id: "node".into(),
-                    source_authority: None
-                },
-                bootstrap: false,
-                processed_predecessor: Some(expectation(&f, &incarnation, &session)),
-                attachment_owner: Arc::clone(&cleanup.owner)
-            }
-        )
-        .await
-        .attached());
+    assert!(
+        f.manager
+            .resurrect_vod_from_recipe_before(
+                &json,
+                &session,
+                f.user_id,
+                f.manager
+                    .session_adoption_token(&session)
+                    .expect("adoption"),
+                Instant::now() + Duration::from_secs(5),
+                VodRecipeAttachment::FirstPreparation {
+                    owner: PreparedVodOwner {
+                        node_id: "node".into(),
+                        source_authority: None
+                    },
+                    bootstrap: false,
+                    processed_predecessor: Some(expectation(&f, &incarnation, &session)),
+                    attachment_owner: Arc::clone(&cleanup.owner)
+                }
+            )
+            .await
+    );
     let owner = cleanup
         .owner
         .lock()

@@ -965,6 +965,11 @@ pub struct TranscodeManager {
     /// Recently retired rolling presentations remain ambiguous for delayed
     /// fire-and-forget marker beacons after their live registry row is gone.
     recent_marker_ambiguities: RecentMarkerAmbiguities,
+    /// Rolling generations whose producer failed for good before first
+    /// publication. The lease loop reads it to end their durable routes
+    /// instead of holding them open for a takeover that would rerun the
+    /// same recipe.
+    terminal_producer_failures: Arc<TerminalProducerFailures>,
     /// Bounded terminal operations outlive rolling-session cleanup so an
     /// exact End can retry the original immutable durable acknowledgement
     /// after one Store-attempt window expires.
@@ -1342,7 +1347,7 @@ mod manager_construct;
 mod manager_control;
 #[path = "transcode/manager/create.rs"]
 mod manager_create;
-pub(crate) use manager_create::{split_copy_eligible, VodRecipeOutcome};
+pub(crate) use manager_create::split_copy_eligible;
 #[path = "transcode/manager/describe.rs"]
 mod manager_describe;
 #[path = "transcode/manager/maintenance.rs"]

@@ -1214,6 +1214,16 @@ async fn run_prepublication_producer_executor(
                                 ))
                             },
                         );
+                        // The actor's Fail is final for this generation: its
+                        // retry policy has already run, and nothing on this
+                        // node will produce for the route again. This owner
+                        // is alive, so the failure is not the node loss a
+                        // takeover exists for; a successor would rerun the
+                        // same immutable recipe. Tell the lease loop, which
+                        // ends the durable route. Recorded before cleanup:
+                        // the loop leaves a still-renewable worker alone, and
+                        // a slow close must not let the lease run out first.
+                        session.record_terminal_producer_failure();
                         let mut replacement = session.begin_child_replacement().await;
                         replacement.mark_admission_pending();
                         let cleanup = async {

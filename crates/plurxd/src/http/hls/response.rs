@@ -997,9 +997,6 @@ pub(in crate::http) async fn session_file(
                     }
                     VodResurrection::Ended => return Err(media_session_ended()),
                     VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
-                    VodResurrection::Unrestorable(resume) => {
-                        return Err(media_session_unrestorable(resume))
-                    }
                     VodResurrection::Unavailable => {
                         return Err(vod_resurrection_unavailable());
                     }

@@ -5097,3 +5097,77 @@ async fn request_decode_software_encode_has_one_frozen_software_startup_successo
     assert_eq!(initial_policy.retry_recipe, Some(retry.actor_recipe));
     assert!(initial_policy.decode_alternate.is_none());
 }
+
+/// A terminal producer failure names the exact durable route generation the
+/// worker served, so the lease loop ends that generation and no other: the
+/// original owner's first epoch, or the epoch a takeover claimed. A worker no
+/// durable route names records nothing.
+#[tokio::test]
+async fn terminal_producer_failure_names_the_exact_durable_generation() {
+    let store: Arc<dyn Store> = Arc::new(
+        plurx_core::store::SqliteStore::open_in_memory().expect("store"),
+    );
+    let work = crate::test_tempdir().expect("work");
+    let manager = TranscodeManager::new(
+        store,
+        work.path().to_owned(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let dir = crate::test_tempdir().expect("dir");
+
+    // No retirement context, as in a cache serve or a fixture: nothing to
+    // tell, and nothing recorded.
+    let mut session = test_session(dir.path().to_path_buf());
+    session.recovery = Some(SessionRecoveryIdentity {
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+        incarnation_id: "original".to_owned(),
+        recovery_epoch: "epoch-1".to_owned(),
+    });
+    session.record_terminal_producer_failure();
+    assert!(manager.rolling_terminal_failures().is_empty());
+
+    // A legacy start with no durable route records nothing either.
+    session.retirement_context = Some(manager.rolling_retirement_context());
+    session.recovery = None;
+    session.record_terminal_producer_failure();
+    assert!(manager.rolling_terminal_failures().is_empty());
+
+    // The original owner serves the first epoch.
+    session.recovery = Some(SessionRecoveryIdentity {
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+        incarnation_id: "original".to_owned(),
+        recovery_epoch: "epoch-1".to_owned(),
+    });
+    session.record_terminal_producer_failure();
+    assert!(manager.rolling_generation_failed_terminally("original", 1));
+    assert!(
+        !manager.rolling_generation_failed_terminally("original", 2),
+        "a later owner epoch of the same route is a different generation"
+    );
+
+    // A takeover serves the epoch it claimed, for the incarnation it continues.
+    session.takeover = Some(SessionTakeoverStart {
+        provisional_session_id: "provisional".to_owned(),
+        incarnation_id: "adopted".to_owned(),
+        origin_base_ms: 0,
+        frontier_offset_ms: 0,
+        media_sequence: 0,
+        discontinuity_sequence: 1,
+        owner_epoch: 3,
+        predecessor_node_id: Some("peer".to_owned()),
+    });
+    session.record_terminal_producer_failure();
+    assert!(manager.rolling_generation_failed_terminally("adopted", 3));
+    assert!(!manager.rolling_generation_failed_terminally("adopted", 1));
+
+    // Settling a different epoch leaves the verdict; the exact one clears it.
+    manager.settle_rolling_terminal_failure("adopted", 2);
+    assert!(manager.rolling_generation_failed_terminally("adopted", 3));
+    manager.settle_rolling_terminal_failure("adopted", 3);
+    assert!(!manager.rolling_generation_failed_terminally("adopted", 3));
+    assert_eq!(
+        manager.rolling_terminal_failures(),
+        HashMap::from([("original".to_owned(), 1)])
+    );
+}

@@ -460,6 +460,87 @@ pub(super) struct RollingRetirementContext {
     pub(super) active_session_count: Arc<AtomicUsize>,
     pub(super) store: Arc<dyn Store>,
     pub(super) recent_marker_ambiguities: RecentMarkerAmbiguities,
+    pub(super) terminal_producer_failures: Arc<TerminalProducerFailures>,
+}
+
+/// How long a terminal producer verdict waits for the owner's lease loop.
+/// The route it names was last renewed while the worker was still live, so
+/// its lease runs out within one `LEASE_TTL_MS` of the failure; after that
+/// the verdict can no longer act and is only memory.
+const TERMINAL_PRODUCER_FAILURE_TTL: Duration = Duration::from_secs(60);
+const MAX_TERMINAL_PRODUCER_FAILURES: usize = 4_096;
+
+/// Rolling generations whose producer failed for good before it published
+/// any media, keyed by the durable route generation (incarnation and owner
+/// epoch) they served.
+///
+/// The durable route outlives its worker on purpose. When a worker vanishes
+/// (a restart, a lease that went ambiguous, a serving fence), the lease loop
+/// leaves a takeover-eligible route active until its lease runs out, so a
+/// surviving node can adopt the immutable recipe. That is the right answer
+/// for node loss, and the wrong one here: this owner is alive, its actor
+/// has already spent the retries its policy allows and failed the
+/// generation, and a takeover would only run the same recipe against the
+/// same source. The owner never takes over its own route, and a peer claims
+/// one only when the media pool picks it, so the route sat in owner
+/// transition and every request answered a retryable 503 (Hisense U7,
+/// 2026-12-08). This ledger is the fact the lease loop was missing: why the
+/// worker is gone. It is process-local, so a restart forgets it and the
+/// route goes back to the node-loss path, which is what a restart is.
+#[derive(Default)]
+pub(crate) struct TerminalProducerFailures {
+    entries: std::sync::Mutex<HashMap<String, (i64, Instant)>>,
+}
+
+impl TerminalProducerFailures {
+    pub(super) fn record(&self, incarnation_id: &str, owner_epoch: i64) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        entries.retain(|_, (_, at)| now.duration_since(*at) < TERMINAL_PRODUCER_FAILURE_TTL);
+        if entries.len() >= MAX_TERMINAL_PRODUCER_FAILURES && !entries.contains_key(incarnation_id)
+        {
+            // Forgetting a verdict only returns that route to the node-loss
+            // path it had before this ledger existed.
+            return;
+        }
+        entries.insert(incarnation_id.to_owned(), (owner_epoch, now));
+    }
+
+    /// Every unexpired verdict, as incarnation to owner epoch.
+    pub(crate) fn snapshot(&self) -> HashMap<String, i64> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        entries
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < TERMINAL_PRODUCER_FAILURE_TTL)
+            .map(|(incarnation_id, (owner_epoch, _))| (incarnation_id.clone(), *owner_epoch))
+            .collect()
+    }
+
+    pub(crate) fn matches(&self, incarnation_id: &str, owner_epoch: i64) -> bool {
+        self.snapshot().get(incarnation_id) == Some(&owner_epoch)
+    }
+
+    /// The route this verdict names is settled (ended, gone, or owned by a
+    /// newer epoch); nothing is left for the verdict to do.
+    pub(crate) fn settle(&self, incarnation_id: &str, owner_epoch: i64) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(incarnation_id)
+            .is_some_and(|(epoch, _)| *epoch == owner_epoch)
+        {
+            entries.remove(incarnation_id);
+        }
+    }
 }
 
 impl RollingRetirementTicket {
