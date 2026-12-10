@@ -2220,3 +2220,20 @@ contract = "A plurx-player:// URL is played only when it is exactly play?server=
 paths = ["clients/linux-player/**"]
 checks = ["linux-player-launcher"]
 depends_on = ["server.api", "playback.pipeline"]
+
+[[points]]
+id = "validation.plurxd-split-tools"
+title = "plurxd crate split measurements"
+contract = "scripts/plurxd-split reports, from source text alone, the plurxd module tree as rustc builds it (#[path] mounts, include!, cfg(test) subtrees), per-edge references and items with the largest SCC and a delta against a baseline; proves a commit only moves code or lists every edited line; counts #[test] and #[tokio::test] per crate and target and fails when the workspace total drops; lists every path-keyed reference to plurxd source with its stale entries and the rewrites a move needs; and lists the cfg(test) helpers used across subsystems."
+paths = [
+  "scripts/plurxd-split",
+  "scripts/plurxd_split/**",
+  "tests/operations/test_plurxd_split_census.py",
+  "tests/operations/test_plurxd_split_move_proof.py",
+  "tests/operations/test_plurxd_split_registries.py",
+  "tests/operations/test_plurxd_split_test_count.py",
+  "tests/operations/test_plurxd_split_test_support.py",
+  "docs/ci/PLURXD-SPLIT-TOOLS.md",
+]
+checks = ["operations-contract"]
+depends_on = ["validation.framework"]

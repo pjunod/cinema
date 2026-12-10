@@ -7,7 +7,7 @@
     scripts/plurxd-split registries [--check] [--moved OLD=NEW ...]
     scripts/plurxd-split test-support [--src DIR] [--out DIR]
 
-docs/server/PLURXD-SPLIT-TOOLS.md says what each one measures and how a slice
+docs/ci/PLURXD-SPLIT-TOOLS.md says what each one measures and how a slice
 uses it.
 """
 
