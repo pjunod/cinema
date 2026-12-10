@@ -1608,6 +1608,11 @@ pub const SUBTITLE_SOURCE_REPAIR_LIMIT: i64 = 3;
 pub const SUBTITLE_SOURCE_REPAIR_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS: i64 = 120_000;
 
+/// Background subtitle requests still waiting for a worker. Backfill adds
+/// work only while this is below its depth target, so the backlog it keeps is
+/// bounded by what the workers can take, not by the uncovered library.
+pub(crate) const SUBTITLE_BACKFILL_QUEUED: &str = "SELECT COUNT(*) AS count FROM analysis_requests WHERE component = 'subtitle_source' AND trigger = 'background' AND state = 'queued'";
+
 /// An already-ready request can still have an eligible ordinal without
 /// settled extraction coverage. Keep this predicate identical in the two
 /// store implementations so a partial publication can be repaired without
@@ -2250,6 +2255,10 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         now_ms: i64,
         limit: i64,
     ) -> Result<Vec<SubtitleBackfillCandidate>, StoreError>;
+
+    /// Background (backfill) subtitle requests that are queued and not yet
+    /// claimed, cluster-wide.
+    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError>;
 
     /// Atomically join or create a request. `None` means the bounded repair
     /// budget has been exhausted for this stamp during the preceding day.

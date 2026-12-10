@@ -11,7 +11,7 @@ use super::fragment_index_cluster::{
 };
 use super::fragment_index_cluster::{
     ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA,
-    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
+    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED,
     SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
@@ -1871,6 +1871,20 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect())
+    }
+
+    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .client()
+            .query_consistent_map::<SchemaCountRow, _>(
+                "subtitle_backfill_queued",
+                SUBTITLE_BACKFILL_QUEUED,
+                params!(),
+            )
+            .await?
+            .into_iter()
+            .next()
+            .map_or(0, |row| row.0))
     }
 
     async fn enqueue_or_promote_subtitle_source_with(

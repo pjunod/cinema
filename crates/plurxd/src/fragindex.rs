@@ -4025,6 +4025,24 @@ async fn build_with_args_owned(
         () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => None,
     };
     let mut early = vec![false; identities.len()];
+    if result.is_some() {
+        // A finished or budget-ended pass measured this node's read rate; a
+        // cancelled one (playback, lost claim) says nothing about storage.
+        // Source bytes, estimated from the share of the film covered: the
+        // counted bytes are the index output, which omits every other track.
+        let (output_bytes, media_ms, _) = observed.lock().map(|value| *value).unwrap_or_default();
+        let bytes = match (file.duration_ms, u64::try_from(file.size)) {
+            (Some(duration), Ok(size)) if duration > 0 && media_ms > 0 => {
+                (u128::from(size) * u128::from(media_ms.min(duration) as u64)
+                    / u128::from(duration as u64)) as u64
+            }
+            _ => output_bytes,
+        };
+        let paused = source_pause
+            .as_ref()
+            .map_or(Duration::ZERO, |control| control.paused_duration());
+        crate::state::observe_index_read_rate(bytes, started.elapsed().saturating_sub(paused));
+    }
     let (mut outcomes, deadline_fired) = match result {
         Some(Ok(answers)) => {
             let mut outcomes = Vec::with_capacity(answers.len());
