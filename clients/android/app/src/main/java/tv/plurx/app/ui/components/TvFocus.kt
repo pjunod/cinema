@@ -231,9 +231,10 @@ fun TvTextButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     compact: Boolean = false,
+    /** The button's and its focus ring's shape; a pill unless the caller draws a tile. */
+    shape: Shape = MaterialTheme.shapes.extraLarge,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val shape = MaterialTheme.shapes.extraLarge
     TightTvButtonFocusBounds {
         TextButton(
             onClick = onClick,

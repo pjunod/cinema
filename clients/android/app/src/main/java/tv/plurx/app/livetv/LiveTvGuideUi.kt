@@ -62,6 +62,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.OnBg
+import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.Surface
+import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.ui.theme.Warning
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipPath
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.currentFormFactor
 import java.text.SimpleDateFormat
@@ -107,8 +121,11 @@ object LiveTvGridMetrics {
     val slotWidth: Dp = 160.dp
     val rowHeight: Dp = 56.dp
     val channelColumnWidth: Dp = 132.dp
-    /** The grid's now rule. Red because every guide's is. */
-    val nowLine: Color = Color(0xFFE23A2E)
+    /** Programme tiles: the corner radius, and the gutter on each side of a tile. */
+    val tileRadius: Dp = 6.dp
+    val tileInset: Dp = 3.dp
+    /** The amber edge that marks the programme on the channel being watched. */
+    val watchingEdge: Dp = 3.dp
 
     /** Two hours on screen. The paging chips move by exactly this much. */
     const val TELEVISION_VISIBLE_SLOTS: Int = 4
@@ -562,6 +579,7 @@ fun LiveTvGuideGrid(
                                 channel = row.channel,
                                 dimensions = dimensions,
                                 playing = playingChannelId == row.channel.id && cell.airing,
+                                past = cell.programme.end <= now,
                                 mark = marks.mark(row.channel.id, cell.programme.start, now),
                                 onFuture = onFuture,
                                 modifier = Modifier
@@ -604,7 +622,9 @@ fun LiveTvGuideGrid(
                         .offset(x = offset)
                         .fillMaxHeight()
                         .width(2.dp)
-                        .background(LiveTvGridMetrics.nowLine),
+                        // The now rule is progress, so it is the accent (UI
+                        // design reference §1.6), like the airing tiles' bars.
+                        .background(Accent),
                 )
             }
         }
@@ -618,11 +638,20 @@ private fun LiveTvGridCellButton(
     channel: LiveTvChannel,
     dimensions: LiveTvGridDimensions,
     playing: Boolean,
+    past: Boolean,
     mark: DvrCellMark,
     onFuture: (LiveTvChannel, LiveTvProgramme) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val type = LiveTvTypography.current()
+    val inset = LiveTvGridMetrics.tileInset
+    val shape = RoundedCornerShape(LiveTvGridMetrics.tileRadius)
+    // A programme is a tile, not text on the page: before this every cell was
+    // transparent and the guide read as floating titles. Airing tiles are one
+    // step lighter than upcoming ones; past titles dim. Colours are the
+    // palette's roles, so every layout and theme draws its own guide.
+    val fill = if (cell.airing) SurfaceHi else Surface
+    val accent = Accent
     // The cell is positioned by an outer box rather than by the button, so the
     // recording underline can sit at the bottom edge of the drawn cell. The
     // passed modifier stays on the button: it carries the focus requester and
@@ -630,9 +659,9 @@ private fun LiveTvGridCellButton(
     // navigate would be a target the reducer cannot reach.
     Box(
         Modifier
-            .offset(x = (cell.left + 3f).dp, y = 3.dp)
-            .width((cell.width - 6f).coerceAtLeast(28f).dp)
-            .height((dimensions.rowHeight.value - 6f).coerceAtLeast(18f).dp),
+            .offset(x = cell.left.dp + inset, y = inset)
+            .width((cell.width.dp - inset * 2).coerceAtLeast(28.dp))
+            .height((dimensions.rowHeight - inset * 2).coerceAtLeast(18.dp)),
     ) {
         TvTextButton(
             // Every cell opens its actions sheet, airing or not. Branching on
@@ -643,13 +672,39 @@ private fun LiveTvGridCellButton(
             // more press and recording what you are watching is possible at all.
             onClick = { onFuture(channel, cell.programme) },
             compact = true,
+            shape = shape,
             modifier = modifier
                 .matchParentSize()
-                .background(if (playing) Color(0x33FFFFFF) else Color.Transparent),
+                .background(fill, shape)
+                .border(1.dp, Outline, shape)
+                .then(
+                    if (playing) {
+                        Modifier.drawBehind {
+                            val edge = LiveTvGridMetrics.watchingEdge.toPx()
+                            val radius = LiveTvGridMetrics.tileRadius.toPx()
+                            clipPath(androidx.compose.ui.graphics.Path().apply {
+                                addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(radius)))
+                            }) { drawRect(accent, size = Size(edge, size.height)) }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
+            if (playing) {
+                // Watching is said with a glyph as well as the amber edge, never
+                // colour alone (UI design reference §2, "Status").
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = "Watching",
+                    tint = accent,
+                    modifier = Modifier.size(type.cell.fontSize.value.dp + 2.dp),
+                )
+            }
             Text(
                 cell.programme.title,
                 style = type.cell,
+                color = if (past) Muted else OnBg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -660,9 +715,10 @@ private fun LiveTvGridCellButton(
             Box(
                 Modifier
                     .align(androidx.compose.ui.Alignment.BottomStart)
+                    .padding(horizontal = LiveTvGridMetrics.tileRadius / 2)
                     .fillMaxWidth(progress)
                     .height(2.dp)
-                    .background(LiveTvGridMetrics.nowLine),
+                    .background(accent),
             )
         }
     }
@@ -679,7 +735,6 @@ private val DvrMarkSizeTelevision: Dp = 12.dp
 private val DvrMarkSizePhone: Dp = 8.dp
 
 /** Amber, not red: the now line already owns red in this grid. */
-private val DvrConflictColor: Color = Color(0xFFE0A33A)
 
 @Composable
 private fun LiveTvCellMarks(mark: DvrCellMark) {
@@ -703,7 +758,7 @@ private fun LiveTvCellMarks(mark: DvrCellMark) {
                 LiveTvMarkDot(size, MaterialTheme.colorScheme.primary)
                 LiveTvMarkDot(size, MaterialTheme.colorScheme.primary)
             }
-            DvrMarkShape.Conflict -> LiveTvMarkDot(size, DvrConflictColor)
+            DvrMarkShape.Conflict -> LiveTvMarkDot(size, Warning)
             DvrMarkShape.Withdrawn -> LiveTvMarkDot(
                 size,
                 Color.Transparent,
@@ -712,7 +767,8 @@ private fun LiveTvCellMarks(mark: DvrCellMark) {
             DvrMarkShape.Recording -> Text(
                 "REC",
                 style = type.eyebrow,
-                color = LiveTvGridMetrics.nowLine,
+                // Recording is a status, so it takes the palette's danger role.
+                color = Palette.bad,
                 maxLines = 1,
             )
             null -> Unit
