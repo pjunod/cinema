@@ -21,3 +21,11 @@ source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
 source_anchor = "item(key = \"library-toolbar\", span = { GridItemSpan(maxLineSpan) }"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
 test_anchor = "fun titlesSitAfterTheToolbarItem()"
+
+[[fixes]]
+id = "android.tab-press-follows-back-stack"
+commits = ["63cdac4673a83703d3d9c29d9a82136fe6b1ac8e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
