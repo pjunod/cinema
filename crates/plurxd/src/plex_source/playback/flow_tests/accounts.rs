@@ -39,6 +39,8 @@ struct Tv {
     client_identifier: String,
     resources: Arc<AtomicUsize>,
     signouts: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The account token each sign-out carried.
+    signout_tokens: Arc<Mutex<Vec<String>>>,
     pms: Pms,
     /// How long `resources` takes to answer.
     delay: Arc<Mutex<Duration>>,
@@ -81,9 +83,18 @@ async fn tv_serve(tv: Tv) -> String {
         )
         .route(
             "/api/v2/users/signout",
-            delete(|State(tv): State<Tv>| async move {
+            delete(|State(tv): State<Tv>, h: HeaderMap| async move {
                 let stops = tv.pms.asked(STOP);
                 tv.signouts.lock().expect("signouts").push(stops);
+                let token = h
+                    .get("x-plex-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                tv.signout_tokens
+                    .lock()
+                    .expect("signout tokens")
+                    .push(token);
                 StatusCode::NO_CONTENT
             }),
         )
@@ -160,6 +171,7 @@ async fn viewers(h: &mut Harness) -> Accounts {
         client_identifier,
         resources: Arc::default(),
         signouts: Arc::default(),
+        signout_tokens: Arc::default(),
         pms: h.pms.clone(),
         delay: Arc::default(),
     };
@@ -1322,6 +1334,95 @@ async fn a_removed_link_refuses_renewal_and_a_user_delete_ends_everything() {
     );
     ended(&h, &own).await;
     ended(&h, &admin).await;
+}
+
+/// An administrator's delete of a user signs this server out of the Plex
+/// account that user had linked, in the background, once the delete
+/// succeeds. A delete refused because it would remove the last admin signs
+/// no one out.
+#[tokio::test]
+async fn deleting_a_user_signs_out_of_their_plex_account_and_a_refused_delete_does_not() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    let deleting = h
+        .state()
+        .store
+        .create_user("plex-deleting-admin", "fixture-hash", true)
+        .await
+        .expect("deleting admin");
+    let login = "plex-deleting-admin-login";
+    h.state()
+        .store
+        .create_token(&plurx_core::auth::hash_token(login), deleting.id, None)
+        .await
+        .expect("login");
+
+    // Demoted by a concurrent edit after the delete authenticated it as an
+    // administrator and before the delete is written: the importing
+    // administrator is then the last admin. The edit holds the write lock
+    // while the request authenticates (a read), and commits once the
+    // request is waiting to write.
+    let mut held = writer(&h);
+    let demotion = held
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .expect("write lock");
+    demotion
+        .execute(
+            "UPDATE users SET is_admin=0 WHERE id=?1",
+            rusqlite::params![deleting.id],
+        )
+        .expect("demote");
+    let last_admin = format!("/api/v1/users/{}", a.admin);
+    let ((status, _, body, _), ()) = tokio::join!(
+        h.call_as(login, Method::DELETE, &last_admin, VIEWER, &[], None,),
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            demotion.commit().expect("commit demotion");
+        }
+    );
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(h
+        .state()
+        .store
+        .get_user(a.admin)
+        .await
+        .expect("read")
+        .is_some());
+    writer(&h)
+        .execute(
+            "UPDATE users SET is_admin=1 WHERE id=?1",
+            rusqlite::params![deleting.id],
+        )
+        .expect("promote again");
+
+    let (status, _, body, _) = h
+        .call_as(
+            login,
+            Method::DELETE,
+            &format!("/api/v1/users/{}", h.viewer),
+            VIEWER,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let signed_out = || a.tv.signout_tokens.lock().expect("signout tokens").clone();
+    let deadline = tokio::time::Instant::now() + END_BOUND;
+    while signed_out().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Give a stray sign-out from the refused delete time to arrive too.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        signed_out(),
+        vec!["account-token".to_owned()],
+        "only the deleted user's account is signed out"
+    );
 }
 
 /// A successor keeps its predecessor's account, even when a fresh choice

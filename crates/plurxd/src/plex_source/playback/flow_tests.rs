@@ -1404,6 +1404,57 @@ async fn plex_source_sweep_still_ends_rows_after_the_switch_turns_off() {
         .expect("hint"));
 }
 
+/// Ending an orphan whose route moved to another owner epoch under us: the
+/// retire is refused, so Plex is not told to stop it and the row is left to
+/// whoever holds the route now. Ending it by its current owner and epoch
+/// stops and settles it.
+#[tokio::test]
+async fn plex_source_sweep_end_now_sends_no_stop_when_the_retire_is_refused() {
+    use plurx_core::sharing_plex_sessions::{PlexSessionState, UnsettledPlexSession};
+    let h = harness().await;
+    let (status, answer, code) = h.start(VIEWER, &start_request("tv-moved")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let session_id = session_of(&answer);
+    let session = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_id)
+        .expect("registered");
+    h.state().sharing.plex_sessions.remove(session_id);
+    let current = h
+        .state()
+        .store
+        .unsettled_plex_sessions(16)
+        .await
+        .expect("rows")
+        .into_iter()
+        .find(|row| row.incarnation_id == session.incarnation)
+        .expect("unsettled row");
+    assert_ne!(current.state, PlexSessionState::Ending);
+    let epoch = current.owner_epoch.expect("an owned route");
+    // What this node read before the route's epoch moved on.
+    let moved = UnsettledPlexSession {
+        owner_epoch: Some(epoch + 1),
+        ..current.clone()
+    };
+    let stops_of = |h: &Harness| -> usize {
+        h.pms
+            .asked(STOP)
+            .iter()
+            .filter(|stop| stop.contains(&session.incarnation.to_string()))
+            .count()
+    };
+
+    super::super::sweep::end_now(h.state(), &moved, "superseded").await;
+    assert_eq!(stops_of(&h), 0, "a refused retire tells Plex nothing");
+    assert_eq!(h.unsettled().await, 1, "the row is left to its owner");
+
+    super::super::sweep::end_now(h.state(), &current, "superseded").await;
+    assert_eq!(stops_of(&h), 1);
+    assert_eq!(h.unsettled().await, 0);
+}
+
 /// A predecessor still starting on this node (Plex has not answered its
 /// decision yet) is registered, so a fresh Start from the same player ends
 /// it through its own End: the predecessor is never published, Plex is
