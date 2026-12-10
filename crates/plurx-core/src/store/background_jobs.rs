@@ -837,13 +837,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     -- delivery of a finished job, the job of an analysis or subtitle request
     -- already queued, an offline package joining its running job, the next
     -- phase of an accepted artifact repair, the repair build of a published
-    -- fragment index no holder can serve, and a follow-on step a running job
-    -- enqueues to finish (`enqueue_continuation`).
+    -- fragment index no holder can serve, a follow-on step a running job
+    -- enqueues to finish (`enqueue_continuation`), and a title scan a waiting
+    -- viewer starts (`viewer_waited`; its playback waiter is attached next).
     WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
       AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
       AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
       AND json_type(body, '$.repair_id') IS NULL AND COALESCE(json_extract(body, '$.fragment_repair'), 0) = 0
       AND json_type(body, '$.continuation_of') IS NULL
+      AND json_type(body, '$.viewer_waited') IS NULL
       AND "#,
     crate::store::background_jobs_observation::job_draining_sql!(
         "body",

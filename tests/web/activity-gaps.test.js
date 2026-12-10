@@ -14,7 +14,8 @@
 //     where the group can decline new work;
 //   * a DVR overview that failed or went stale reads as unknown, not idle;
 //   * an opened analysis job shows its index diagnostics;
-//   * a standalone server's Server tab never talks about nodes or a cluster;
+//   * a standalone server's Server, Now, Work and Starts views never talk
+//     about nodes or a cluster;
 //   * Settings › Analysis shows the group's state and links to where it is
 //     changed; #/activity/analysis opens that group in Work.
 
@@ -230,7 +231,7 @@ test("an opened analysis job shows its index diagnostics from the job detail", (
 });
 
 test("the analysis header splits the queue in one line and opens coverage by picture class", () => {
-  const h = load({analysis: {available: true, now_ms: Date.now(), health: {verdict: "healthy", eligible: 40, waiting: 3, incompatible: 2, oldest_queued_at_ms: Date.now() - 3600000}}});
+  const h = load({clustered: true, analysis: {available: true, now_ms: Date.now(), health: {verdict: "healthy", eligible: 40, waiting: 3, incompatible: 2, oldest_queued_at_ms: Date.now() - 3600000}}});
   h.run(`ACTIVITY_ANALYSIS.coverage = ${j({last: {finished_at_ms: Date.now(), elapsed_ms: 94000, total: {files: 10, indexed: 8, refused: 1, unsupported: 0},
     classes: {sdr: {files: 6, indexed: 6}, dolby_vision_p8: {files: 4, indexed: 2, refused: 1}}}})}`);
   let html = h.run("activityAnalysisHeaderHtml(ACTIVITY_DATA.overview)");
@@ -285,6 +286,27 @@ test("an offline download opens with a link to its title, and a stream's detail 
   assert.match(h.run(`activityStreamDetailHtml(${j({...de, vod_observation: {processing: {delivered: "HDR10", work: "tone map", reason: "x", fel_composed: true}}})}, null, "", activityNames())`), /FEL composed/);
 });
 
+test("an analysis job's progress keeps the old workspace's facts", () => {
+  const h = load();
+  const index = text(h.run(`activityProgressExtras(${j({fragments_indexed: 12, media_ms_examined: 600000, total_media_ms: 5400000, shared_read_identities: 3, pgs_tracks: 2, pgs_bytes_written: 2048})})`));
+  assert.match(index, /12 fragments indexed/);
+  assert.match(index, /of video examined/);
+  assert.match(index, /one read of the source builds 3 copy indexes/);
+  assert.match(index, /also keeping 2 PGS tracks, 2(\.0)? KB written/);
+  assert.match(text(h.run(`activityProgressExtras(${j({component: "subtitle_source", text_tracks: 1, pgs_tracks: 2})})`)), /Reading for 1 text \+ 2 PGS tracks/);
+});
+
+test("source capacity that cannot be judged is said to be unknown, never as no leases", () => {
+  const me = {is_admin: true, admin: true};
+  const stale = load({analysis: {available: true, now_ms: Date.now() - 120000, source_io_holders: []}}, {me});
+  const items = JSON.parse(stale.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))"));
+  assert.ok(items.includes("Source capacity unknown"), items.join(" | "));
+  const fresh = load({analysis: {available: true, now_ms: Date.now(), source_io_holders: []}}, {me});
+  assert.ok(!JSON.parse(fresh.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))")).includes("Source capacity unknown"));
+  const none = load({}, {me});
+  assert.ok(!JSON.parse(none.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))")).includes("Source capacity unknown"), "no summary at all is not a warning");
+});
+
 // ---- standalone ---------------------------------------------------------------------------
 test("a standalone server's whole Server tab, with its row opened, never talks about nodes or a cluster", () => {
   const now = Date.now();
@@ -305,6 +327,35 @@ test("a standalone server's whole Server tab, with its row opened, never talks a
   assert.doesNotMatch(html, /activityNodeIntake/, "no Stop taking new work without other nodes");
   // The Work tab's controls say the same.
   assert.doesNotMatch(text(h.run("activityAllControlHtml(ACTIVITY_DATA.overview)")), /\bnodes?\b/i);
+});
+
+test("a standalone server's Now, Work and Starts never talk about nodes either", () => {
+  const now = Date.now();
+  const solo = {clustered: false, local_node_id: "solo",
+    analysis: {available: true, now_ms: now, health: {verdict: "healthy", eligible: 4, waiting: 0, incompatible: 2}, source_io_holders: [], source_capacity: {roots: []}}};
+  const h = load(solo, {overview: overview({overdue_manual: 1})});
+  // Now: the attention list, a job row's node cell, and uncollected leases.
+  const said = text(h.run("activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t + ' ' + i.s).join(' ')"));
+  assert.match(said, /Check this server and its source readers/);
+  const leases = text(h.run(`activityLeasesHtml(ACTIVITY_DATA.detail, ${j([{origin_job_kind: "fragment_index_build", work_id: "w1", origin_job_state: "failed", resource_key: "root:1", origin_node_id: "solo", lapsed_at_ms: now - 1000}])})`));
+  assert.doesNotMatch(leases, /\bnodes?\b|\bsolo\b/i, leases);
+  assert.equal(h.run("actNode(activityNodeName('solo'))"), "", "a row names no node");
+  assert.match(h.run("actNode(activityNodeName('solo'), 'Live · nvenc')"), /Live · nvenc/, "a row keeps its note");
+  // Work: the queue split, a wait reason, and an opened job with its history.
+  assert.match(text(h.run("activityAnalysisHeaderHtml(ACTIVITY_DATA.overview)")), /2 queued for an engine this server doesn’t run/);
+  assert.equal(h.run(`activityJobWaitText(${j({waiting_on: "root_unreadable:/srv/media"})})`), "Waiting until this server can read /srv/media");
+  const job = {id: "job-solo", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "source_unavailable", failed_attempts: 1, created_at_ms: 1};
+  h.run(`ACTIVITY_DATA.jobDetail.set('job-solo', {at: Date.now(), detail: ${j({job, attempts: [{node_id: "solo", outcome: "failed", error_code: "source_unavailable", started_at_ms: now - 5000, finished_at_ms: now - 4000}]})}})`);
+  const detail = text(h.run(`activityJobDetailHtml(${j(job)})`));
+  assert.doesNotMatch(detail, /\bnodes?\b|\bsolo\b/i, detail);
+  assert.match(detail, /Runs on This server/);
+  // Starts: no Node column, no handled-by, no other node to report to.
+  h.run(`ACTIVITY_DATA.starts = ${j({rows: [{attempt: "a1", at_unix_ms: now, node_id: "solo", owner_node: "solo", user: "paul", file_id: 9, title: "Avatar",
+    client_build: "web/Chrome", route: "rolling", phases: [], outcome: "unobserved", index: {status: "indexed", action: {kind: "none"}}}], nodes: []})}`);
+  h.run("ACTIVITY_UI.open.add('start:a1')");
+  const starts = text(h.run("activityStartsTabHtml()"));
+  assert.doesNotMatch(starts, /\bnodes?\b|\bsolo\b|Handled by|Stream owner/i, starts);
+  assert.match(starts, /No first-frame report reached this server/);
 });
 
 // ---- settings and routes -------------------------------------------------------------------

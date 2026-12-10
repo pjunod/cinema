@@ -66,7 +66,8 @@ test("a viewer's row leads with the machine name, never the id", () => {
 });
 
 test("without a roster map the row still shows the id it always showed", () => {
-  const html = watching(load(baseDetail()));
+  // A cluster whose roster carried no names (the server always says `clustered`).
+  const html = watching(load(baseDetail({clustered: true})));
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));
   assert.doesNotMatch(html, /undefined/);
 });
@@ -110,7 +111,7 @@ test("a non-string name is refused rather than printed", () => {
 test("names never survive into a snapshot that did not carry them", () => {
   const h = load(baseDetail({node_hostnames: {[NODE_A]: "lab3"}}));
   assert.match(watching(h), /lab3/);
-  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail())}; ACTIVITY_DATA.overview = null`);
+  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail({clustered: true}))}; ACTIVITY_DATA.overview = null`);
   const html = watching(h);
   assert.doesNotMatch(html, /lab3/);
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));

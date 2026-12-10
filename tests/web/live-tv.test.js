@@ -2076,7 +2076,7 @@ async function main() {
     const names = { "node-b": "media1" };
     const row = new Function("esc", "nodeLabel",
       `${ui}
-       function activityAdmin(){return true;} function activityNames(){return ${JSON.stringify(names)};}
+       function activityAdmin(){return true;} function activityClustered(){return true;} function activityNames(){return ${JSON.stringify(names)};}
        function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";} function activityBusy(){return "";}
        ${shipped("activityWatchRow")} return (live)=>activityWatchRow({key:"watch:live:"+live.channel_number,live},{});`,
     )((value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"),

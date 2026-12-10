@@ -2817,6 +2817,21 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
         )
         .expect("unchanged terminal");
     assert_eq!(terminal, 1, "read-only live discovery never reopens demand");
+    // Draining declines new background work, never a waiting viewer: the
+    // viewer's attach queues the title scan even while dv work drains.
+    let scans: i64 = db
+        .query_row(
+            "SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("scan count");
+    assert_eq!(scans, 0, "the viewer's attach is what queues the scan");
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES('jobs.draining.dv','true')",
+        [],
+    )
+    .expect("dv drains");
     assert!(store
         .attach_dv_title_viewer(viewer(60_000, 1_000))
         .await

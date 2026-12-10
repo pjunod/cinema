@@ -1441,7 +1441,7 @@ pub(super) async fn attach_viewer<T: QueueSql>(
     input: TitleViewerRequest,
 ) -> Result<bool, StoreError> {
     use super::background_jobs::{
-        BackgroundJobStore, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest,
+        enqueue_body, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, ENQUEUE_SQL,
     };
     if input.file_id <= 0
         || input.viewer.is_empty()
@@ -1512,35 +1512,45 @@ ORDER BY j.created_at_ms,j.id LIMIT 1
         decode::<String>(row)?
     } else {
         let episode = uuid::Uuid::new_v4().to_string();
-        let outcome = store
-            .enqueue_job(EnqueueJob {
-                id: episode.clone(),
-                payload: JobPayload::DvTitleScan {
-                    file_id: input.file_id,
-                    source_size: input.request.source_size,
-                    source_mtime: input.request.source_mtime,
-                    probe_revision: revision,
-                    scanner_digest: input.scanner_digest.clone(),
-                },
-                dedupe_key: format!(
-                    "dv-title-generation:{}:{}:{}",
-                    input.file_id, revision, input.scanner_digest
-                ),
-                priority: 0,
-                not_before_ms: input.now_ms,
-                now_ms: input.now_ms,
-                request: JobRequest {
-                    scope: "dv-title-maintenance".into(),
-                    request_id: episode,
-                    request_digest: input.request.identity.clone(),
-                    consumer_kind: "dv_title_scan".into(),
-                    consumer_ref: input.file_id.to_string(),
-                    target_node_id: None,
-                    deadline_ms: None,
-                    retain_identity: false,
-                },
-            })
+        let enqueue = EnqueueJob {
+            id: episode.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: input.file_id,
+                source_size: input.request.source_size,
+                source_mtime: input.request.source_mtime,
+                probe_revision: revision,
+                scanner_digest: input.scanner_digest.clone(),
+            },
+            dedupe_key: format!(
+                "dv-title-generation:{}:{}:{}",
+                input.file_id, revision, input.scanner_digest
+            ),
+            priority: 0,
+            not_before_ms: input.now_ms,
+            now_ms: input.now_ms,
+            request: JobRequest {
+                scope: "dv-title-maintenance".into(),
+                request_id: episode,
+                request_digest: input.request.identity.clone(),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: input.file_id.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        enqueue.validate()?;
+        // A viewer waits on this scan (its playback waiter is attached just
+        // below), so a draining group never declines it: drain holds back
+        // new background work, never a waiting viewer.
+        let mut body = enqueue_body(store, &enqueue).await?;
+        body["viewer_waited"] = 1.into();
+        let rows = store
+            .queue_sql(ENQUEUE_SQL.to_owned(), encode(&body)?, true, true)
             .await?;
+        let outcome: EnqueueOutcome = decode(rows.first().ok_or_else(|| {
+            StoreError::Task("title viewer admission returned no verdict".into())
+        })?)?;
         match outcome {
             EnqueueOutcome::Accepted { job_id, .. }
             | EnqueueOutcome::Existing {
