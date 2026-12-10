@@ -1866,3 +1866,138 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
     active.finish().await;
 }
 
+/// A viewer that needs the node takes a parked title scan's CPU and heavy
+/// lane; while it is parked the node admits no other source work, and the
+/// scan takes its permits back only once the node is idle again.
+#[tokio::test]
+async fn a_parked_title_scan_lends_its_capacity_and_takes_it_back_when_idle() {
+    use crate::admission::Priority;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    let dir = crate::test_tempdir().expect("scratch");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "4")
+        .await
+        .expect("budget");
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admissions = manager.admissions();
+    let scan = manager
+        .admit_dv_title(false)
+        .await
+        .expect("idle maintenance");
+    assert_eq!(manager.test_software_threads_in_use(), 1);
+    let waiting = admissions.wait_for_slot();
+    assert!(!manager.fragment_worker_idle(&scan), "a waiting viewer");
+    assert!(manager.park_fragment(&scan));
+    assert!(scan.is_parked());
+    assert!(!scan.is_probe_only(), "a parked scan is not a probe");
+    assert_eq!(scan.claimed(), (0, 0));
+    assert_eq!(manager.test_software_threads_in_use(), 0);
+    drop(waiting);
+    let viewer = admissions
+        .try_admit_software(4, 4, Priority::Live)
+        .expect("the viewer gets the whole pool");
+    assert!(!manager.fragment_worker_idle(&scan), "still busy");
+    assert!(!manager.try_unpark_fragment(&scan).await, "never beside it");
+    drop(viewer);
+    assert!(
+        manager.admit_dv_title(false).await.is_none(),
+        "the parked scan resumes before any new source work"
+    );
+    assert!(manager.fragment_worker_idle(&scan));
+    assert!(manager.try_unpark_fragment(&scan).await);
+    assert!(!scan.is_parked());
+    assert_eq!(scan.claimed(), (0, 1));
+    assert_eq!(manager.test_software_threads_in_use(), 1);
+    drop(scan);
+    // A parked admission that is dropped (a cancel) frees the node as well.
+    let scan = manager.admit_dv_title(false).await.expect("admitted again");
+    assert!(manager.park_fragment(&scan));
+    drop(scan);
+    assert!(manager.admit_dv_title(false).await.is_some());
+}
+
+/// A viewer parks a running scan instead of killing it: the same child
+/// stays stopped for longer than its whole active budget and still
+/// finishes, because a capacity hold is not active execution.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_viewer_parks_a_running_title_scan_and_the_same_child_finishes() {
+    use crate::admission::Priority;
+    use plurx_core::process::bounded;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::time::Duration;
+    let (store, _job, active) = crate::background_jobs::tests::active().await;
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "4")
+        .await
+        .expect("budget");
+    let fence = active.fence();
+    let dir = crate::test_tempdir().expect("scratch");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admissions = manager.admissions();
+    let admission = Arc::new(
+        manager
+            .admit_dv_title(false)
+            .await
+            .expect("idle maintenance"),
+    );
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let scan = super::super::run_source_admitted_parkable(
+        &manager,
+        &admission,
+        &cancel,
+        &shutdown,
+        None,
+        &fence,
+        || async { true },
+        bounded::output(
+            "/bin/sh",
+            &["-c", "sleep 1; echo scanned"],
+            Duration::from_secs(2),
+            1024,
+            plurx_core::process::ChildWork::background("parked title scan"),
+        ),
+    );
+    let viewer = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waiting = admissions.wait_for_slot();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !admission.is_parked() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the scan parks for the waiting viewer");
+        drop(waiting);
+        let playing = admissions
+            .try_admit_software(4, 4, Priority::Live)
+            .expect("the viewer starts while the scan is parked");
+        // Longer than the child's whole 2 s active budget.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(admission.is_parked(), "parked while the viewer plays");
+        drop(playing);
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(scan, viewer)
+    })
+    .await
+    .expect("the scan finishes");
+    let output = output.expect("the same child finished, neither killed nor timed out");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "scanned");
+    assert!(!cancel.is_cancelled());
+    assert!(!admission.is_parked());
+    active.finish().await;
+}

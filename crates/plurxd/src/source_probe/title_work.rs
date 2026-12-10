@@ -1195,10 +1195,12 @@ async fn execute(
     } else {
         TitleAcquisitionMode::Maintenance
     };
+    // A whole-title scan cannot checkpoint (its aggregate lives in the
+    // scanner), so viewer demand parks it rather than costing a re-read.
     let result = acquire_title(
         mode,
         reused,
-        super::run_source_admitted_probe(
+        super::run_source_admitted_parkable(
             &state.transcode,
             &admission,
             &cancel,

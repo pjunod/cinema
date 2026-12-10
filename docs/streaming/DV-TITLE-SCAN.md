@@ -146,10 +146,42 @@ foreground sharing permission, physical pause and freshness fences. Expired
 playback interest returns the task to maintenance. Ordinary complete-title
 scans retain their idle-node admission and index-read reuse.
 
+## Viewer demand parks a running scan
+
+A complete-title scan keeps its whole aggregate inside the scanner, so it cannot
+checkpoint, and a cancelled attempt starts again from byte 0. Foreground demand
+for the CPU or the heavy lane therefore parks a running scan instead of cancelling
+it. That demand is a waiting live start, a pending qualification, or other
+capacity in use.
+
+When parked:
+- The owner SIGSTOPs the scanner's process group. Once the stop is verified it
+  gives the CPU and heavy-lane permits back to the viewer, and then the source
+  slot.
+- It keeps its restart admission, job fence and lease.
+- While any admission is parked, the node admits no new source work. So the
+  parked scan resumes first, and at most one stopped scanner stays resident.
+- Parked time earns active-time credit, so a long evening of playback does not
+  spend the scan's wall budget.
+
+The owner resumes the same process once the node is idle. It reacquires the
+source slot and then the whole CPU bundle and heavy lane, or neither. If the
+capacity is taken again, it gives the slot back and stays stopped.
+
+These still cancel and reap as before:
+- an upgrade's background pause;
+- shutdown;
+- an exhausted pause budget;
+- a stop that is not verified within 5 s (a thread blocked in an NFS read).
+
+A scan whose title-lane turn is preempted (a probe, another title's viewer, or
+its own promotion to a playback turn) also still yields through cancellation.
+Its distinct yield code says which.
+
 A pending qualification posts a distinct bounded heavy-lane request. Ordinary
-indexing and maintenance yield through their existing cancellation paths even
-when native/copy playback holds no encoder permit. This signal does not preempt
-a running qualification or speech task. Cancellation removes the request, and
+indexing yields through its existing cancellation path, and maintenance title
+scans park as above, even when native/copy playback holds no encoder permit.
+This signal does not preempt a running qualification or speech task. Cancellation removes the request, and
 dispatch revalidates the exact viewer interest after the handoff before claiming
 work. No CPU, GPU or source capacity is discounted while the prior owner exits.
 

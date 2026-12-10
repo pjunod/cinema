@@ -185,6 +185,7 @@ impl TranscodeManager {
             background_heavy: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_HEAVY_LIMIT)),
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
+            parked_fragments: Arc::new(AtomicUsize::new(0)),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
             dv_convertible: false,
@@ -1453,9 +1454,10 @@ impl TranscodeManager {
                             coexist: false,
                             playback_qualification: false,
                             maintenance: false,
-                            _heavy: Some(heavy),
+                            _heavy: Some(heavy).into(),
+                parked: std::sync::Mutex::new(None),
                             threads,
-                            _permit: Some(permit),
+                            _permit: Some(permit).into(),
                             extension: std::sync::Mutex::new(None),
                         };
                         // Our registration may not reject its own reservation.
@@ -1530,9 +1532,10 @@ impl TranscodeManager {
                 coexist: false,
                 playback_qualification: false,
                 maintenance: false,
-                _heavy: Some(heavy),
+                _heavy: Some(heavy).into(),
+                parked: std::sync::Mutex::new(None),
                 threads,
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
                 extension: std::sync::Mutex::new(None),
             })
     }
@@ -1715,10 +1718,11 @@ impl TranscodeManager {
                 playback_qualification: true,
                 maintenance: false,
                 coexist: false,
-                _heavy: Some(heavy),
+                _heavy: Some(heavy).into(),
+                parked: std::sync::Mutex::new(None),
                 threads: 1,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
             })
     }
 
@@ -1759,10 +1763,11 @@ impl TranscodeManager {
                 coexist: true,
                 playback_qualification: false,
                 maintenance: true,
-                _heavy: Some(heavy),
+                _heavy: Some(heavy).into(),
+                parked: std::sync::Mutex::new(None),
                 threads,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
             })
     }
 
@@ -1778,7 +1783,9 @@ impl TranscodeManager {
     }
 
     async fn admit_source_work(&self, threads: usize) -> Option<FragmentAdmission> {
-        if !self.pretranscode_worker_idle() {
+        if !self.pretranscode_worker_idle()
+            || self.parked_fragments.load(std::sync::atomic::Ordering::Acquire) != 0
+        {
             return None;
         }
         let heavy = Arc::clone(&self.background_heavy)
@@ -1818,12 +1825,56 @@ impl TranscodeManager {
                 coexist: false,
                 playback_qualification: false,
                 maintenance: true,
-                _heavy: Some(heavy),
+                _heavy: Some(heavy).into(),
+                parked: std::sync::Mutex::new(None),
                 threads,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
                 _restart_admission: restart_admission,
             })
+    }
+
+    /// Park `admission` for a viewer: its owner's children are verified
+    /// stopped, so give its CPU and heavy-lane permits back (see
+    /// [`FragmentAdmission::park`]). False when it cannot be parked.
+    pub(crate) fn park_fragment(&self, admission: &FragmentAdmission) -> bool {
+        admission.park(&self.parked_fragments)
+    }
+
+    /// Reacquire a parked admission's permits under the same idle-node rule
+    /// that admitted it: the heavy lane and the whole CPU bundle, or nothing
+    /// (a partial hold is never kept). True when it holds them again.
+    pub(crate) async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool {
+        if !admission.is_parked() {
+            return true;
+        }
+        if !self.pretranscode_worker_idle() {
+            return false;
+        }
+        let Ok(heavy) = Arc::clone(&self.background_heavy).try_acquire_owned() else {
+            return false;
+        };
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        let Some(permit) = self.admissions.try_admit_bundle(
+            hardware_max,
+            software_budget,
+            &TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: admission.threads,
+                decoder_threads: None,
+            },
+            Priority::Background,
+        ) else {
+            return false;
+        };
+        admission.unpark(permit, heavy);
+        true
+    }
+
+    /// An upgrade is preparing: background work stops rather than parks.
+    pub(crate) fn background_upgrade_paused(&self) -> bool {
+        self.admissions.background_paused()
     }
 
     /// Admit a heavier bundle for a step of the background job that holds

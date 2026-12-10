@@ -1031,6 +1031,11 @@ pub struct TranscodeManager {
     /// Playback qualification demand waiting for the heavy lane. This reclaims
     /// maintenance work without pretending a foreground encoder is waiting.
     playback_qualification_waiters: tokio::sync::watch::Sender<usize>,
+    /// Admissions whose verified-stopped owner gave its permits back to a
+    /// viewer ([`FragmentAdmission::park`]). While any is parked no new
+    /// source work is admitted, so the parked job resumes first and at most
+    /// one stopped scanner stays resident.
+    parked_fragments: Arc<AtomicUsize>,
     offline_waiting: AtomicBool,
     /// Whether this daemon's ffmpeg can strip a Dolby Vision configuration —
     /// probed at boot ([`crate::ffmpeg::has_dovi_rpu`]).

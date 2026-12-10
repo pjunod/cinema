@@ -657,9 +657,14 @@ pub(crate) struct FragmentAdmission {
     /// job's own capacity, so the idle check counts it as the job's.
     pub(super) extension: std::sync::Mutex<Option<FragmentExtension>>,
     // Release resources before handing the shared gate to the next waiter.
-    // Both are absent only for a probe admission.
-    pub(super) _permit: Option<crate::admission::TranscodePermit>,
-    pub(super) _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
+    // Both are absent for a probe admission and while the admission is
+    // parked (`parked`); otherwise both are held.
+    pub(super) _permit: std::sync::Mutex<Option<crate::admission::TranscodePermit>>,
+    pub(super) _heavy: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// Present while the owner's children are verified stopped and this job
+    /// holds no CPU or heavy-lane permit (see [`Self::park`]). The node
+    /// refuses new source work while any admission is parked.
+    pub(super) parked: std::sync::Mutex<Option<ParkedFragment>>,
     // Last: release original physical permits before the admission barrier.
     pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
 }
@@ -669,6 +674,29 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
         self._restart_admission
             .retain_native_cleanup_uncertainty(reason);
     }
+}
+
+/// One parked admission on its node; dropping it (unpark, cancel or the
+/// admission's own drop) lets the node admit source work again.
+pub(crate) struct ParkedFragment(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ParkedFragment {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for ParkedFragment {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) struct FragmentExtension {
@@ -685,7 +713,9 @@ impl FragmentAdmission {
     pub(crate) fn register_disposable_background(
         &self,
     ) -> Option<Arc<crate::admission::DisposableBackground>> {
-        self._permit.as_ref()?.register_disposable_background()
+        locked(&self._permit)
+            .as_ref()?
+            .register_disposable_background()
     }
 
     /// The admission a targeted library request runs under: `stat` and
@@ -701,8 +731,9 @@ impl FragmentAdmission {
             playback_qualification: false,
             maintenance: false,
             extension: std::sync::Mutex::new(None),
-            _permit: None,
-            _heavy: None,
+            _permit: std::sync::Mutex::new(None),
+            _heavy: std::sync::Mutex::new(None),
+            parked: std::sync::Mutex::new(None),
             _restart_admission: restart_admission,
         }
     }
@@ -713,7 +744,45 @@ impl FragmentAdmission {
     }
 
     pub(crate) fn is_probe_only(&self) -> bool {
-        self._heavy.is_none()
+        locked(&self._heavy).is_none() && !self.is_parked()
+    }
+
+    /// Whether this admission is parked (see [`Self::park`]).
+    pub(crate) fn is_parked(&self) -> bool {
+        locked(&self.parked).is_some()
+    }
+
+    /// Release this job's CPU and heavy-lane permits while its children are
+    /// verified stopped, so a viewer gets the capacity without the job losing
+    /// what it has read. The restart admission stays: a stopped process is
+    /// still native work. Refused for a probe admission and while an
+    /// extension (a GPU step) is installed, whose permit a child may share.
+    pub(crate) fn park(&self, node_parked: &Arc<std::sync::atomic::AtomicUsize>) -> bool {
+        if self.is_probe_only() || locked(&self.extension).is_some() {
+            return false;
+        }
+        let mut parked = locked(&self.parked);
+        if parked.is_none() {
+            // Count first: no new source work is admitted into the capacity
+            // this release frees for the viewer.
+            *parked = Some(ParkedFragment::new(node_parked));
+            drop(parked);
+            // Same order as an ordinary drop: resources, then the lane.
+            drop(locked(&self._permit).take());
+            drop(locked(&self._heavy).take());
+        }
+        true
+    }
+
+    /// Reinstall the permits a parked admission gave up.
+    pub(super) fn unpark(
+        &self,
+        permit: crate::admission::TranscodePermit,
+        heavy: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        *locked(&self._heavy) = Some(heavy);
+        *locked(&self._permit) = Some(permit);
+        drop(locked(&self.parked).take());
     }
 
     /// A batch shares the already-reserved CPU budget and heavy permit.
@@ -724,6 +793,9 @@ impl FragmentAdmission {
     /// The hardware slots and CPU threads this job holds, its extension
     /// included.
     pub(crate) fn claimed(&self) -> (usize, usize) {
+        if self.is_parked() {
+            return (0, 0);
+        }
         let extension = self
             .extension
             .lock()
