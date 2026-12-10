@@ -1577,6 +1577,13 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
+    /// A speaker Atmos render: one bridged source pass, then the TrueHD
+    /// object decoder and a renderer limited to two threads.
+    #[cfg(unix)]
+    pub(crate) async fn admit_speaker_atmos(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(2).await
+    }
+
     pub(crate) async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {
         self.admit_source_work(1).await
     }

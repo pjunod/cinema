@@ -114,6 +114,8 @@ mod source_custody;
 mod source_generation;
 mod source_input;
 mod source_probe;
+#[cfg(unix)]
+mod speaker_atmos_prepare;
 mod state;
 mod store_result;
 mod storeprobe;
@@ -799,6 +801,8 @@ async fn dispatch(
     match &command {
         Command::Run => {
             canonicalize_storage_roots(&mut config)?;
+            #[cfg(unix)]
+            speaker_atmos_prepare::configure_bundle_root(&config.storage.data_dir);
         }
         #[cfg(windows)]
         Command::Service { .. } => {}

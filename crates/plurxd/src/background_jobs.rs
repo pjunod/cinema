@@ -2226,6 +2226,53 @@ impl JobFence {
         }
     }
 
+    /// Commit a published speaker render under this exact claim.
+    #[cfg(unix)]
+    pub(crate) async fn publish_speaker_atmos(
+        &self,
+        source_object_version: &str,
+        result_ref: &str,
+    ) -> Result<bool, StoreError> {
+        use plurx_core::store::background_jobs::JobKind;
+        let mut state = self.0.state.lock().await;
+        let kind = self.0.kind;
+        if kind != JobKind::SpeakerAtmosPrepare
+            || !self.0.authority.may_execute_job(kind).await
+            || !self.may_publish()
+        {
+            metrics::event(kind, Event::FencedPublication);
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let publish = || async {
+            self.0
+                .store
+                .publish_speaker_atmos(&token, source_object_version, result_ref, unix_ms()?)
+                .await
+        };
+        let published = match publish().await {
+            Ok(published) => published,
+            Err(_) if self.0.authority.may_execute_job(kind).await && self.may_publish() => {
+                publish().await?
+            }
+            Err(error) => return Err(error),
+        };
+        if published {
+            state.token = None;
+        }
+        metrics::event(
+            kind,
+            if published {
+                Event::Published
+            } else {
+                Event::FencedPublication
+            },
+        );
+        Ok(published)
+    }
+
     #[cfg(unix)]
     pub(crate) async fn publish_split_truehd(
         &self,

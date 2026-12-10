@@ -2069,6 +2069,8 @@ pub struct JobManager {
     cluster_analysis_working: std::sync::atomic::AtomicBool,
     #[cfg(unix)]
     split_truehd_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    speaker_atmos_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -3253,6 +3255,16 @@ impl Drop for SplitTrueHdWorkingGuard {
     }
 }
 
+#[cfg(unix)]
+struct SpeakerAtmosWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SpeakerAtmosWorkingGuard {
+    fn drop(&mut self) {
+        self.0.speaker_atmos_working.store(false, Ordering::Release);
+    }
+}
+
 struct ClusterAnalysisWorkingGuard(Arc<JobManager>);
 
 impl Drop for ClusterAnalysisWorkingGuard {
@@ -4431,6 +4443,8 @@ impl JobManager {
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
             #[cfg(unix)]
             split_truehd_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            speaker_atmos_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -7573,6 +7587,7 @@ impl JobManager {
                     JobKind::FragmentIndexBuild,
                     JobKind::ArtifactHydrate,
                     JobKind::SplitTrueHdPrepare,
+                    JobKind::SpeakerAtmosPrepare,
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
@@ -7592,6 +7607,26 @@ impl JobManager {
                         .await
                         {
                             tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.speaker_atmos_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SpeakerAtmosWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::speaker_atmos_prepare::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming speaker Atmos render");
                         }
                     });
                 }

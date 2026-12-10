@@ -762,6 +762,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // and resolves the result only on the placement that prepared it.
     "latest_split_truehd_job",
     "publish_split_truehd",
+    // The speaker render publication test checks the same source and job
+    // fencing for the node-local speaker Atmos cache.
+    "latest_speaker_atmos_job",
+    "publish_speaker_atmos",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -23418,7 +23422,12 @@ fn contract_inventory_matches_every_store_method() {
     // local revision key) and `discard_provisional_translation_sources`
     // (retire a dead boot's unpromoted local proofs), both on the
     // background-job store beside `bind_translation_source`.
-    assert_eq!(declared.len(), 686, "review the Store method count");
+    // 686 -> 688: speaker Atmos renders add `latest_speaker_atmos_job` (the
+    // newest attempt for one render key on one node) and
+    // `publish_speaker_atmos` (the fenced commit of a placed render), both in
+    // BACKGROUND_JOB_METHODS and exercised by
+    // speaker_atmos_publication_commits_only_the_matching_live_attempt.
+    assert_eq!(declared.len(), 688, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

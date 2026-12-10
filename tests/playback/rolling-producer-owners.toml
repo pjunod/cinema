@@ -3361,9 +3361,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/source_probe/refit_work.rs" = 1
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 2
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 5
+# Bundle hashing, the timeline report read and the WAVE header check run as awaited blocking tasks.
+"crates/plurxd/src/speaker_atmos_prepare.rs" = 4
 "crates/plurxd/src/startup_tests.rs" = 27
 # The node starts one split TrueHD worker at a time under its working guard.
-"crates/plurxd/src/state.rs" = 26
+"crates/plurxd/src/state.rs" = 27
 "crates/plurxd/src/state/tests.rs" = 17
 "crates/plurxd/src/storeprobe.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work.rs" = 1
@@ -5328,6 +5330,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 13
+# The pressure interval cancels and awaits its held-source render before returning.
+"crates/plurxd/src/speaker_atmos_prepare.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 32
 "crates/plurxd/src/state.rs" = 19
 "crates/plurxd/src/state/tests.rs" = 41
@@ -7794,6 +7798,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/source_probe/m7_title.rs" = 1
 "crates/plurxd/src/source_probe/m7_title/publication.rs" = 1
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 2
+# Bridged probe and copy close their bridge after the child; every child runs under bounded output ownership.
+"crates/plurxd/src/speaker_atmos_prepare.rs" = 5
 "crates/plurxd/src/startup_tests.rs" = 2
 "crates/plurxd/src/state.rs" = 1
 "crates/plurxd/src/subtitle_ranges.rs" = 2

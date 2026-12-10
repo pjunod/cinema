@@ -3062,3 +3062,116 @@ fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
         assert_eq!(sql, Some(i64::from(rust)), "{document}");
     }
 }
+
+#[tokio::test]
+async fn speaker_atmos_publication_commits_only_the_matching_live_attempt() {
+    let dir = tempfile::tempdir().expect("owned database directory");
+    let path = dir.path().join("jobs.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let db = rusqlite::Connection::open(path).expect("fixture connection");
+    db.execute_batch(
+        "INSERT INTO libraries (id,name,kind,paths) VALUES (1,'films','movies','[]');
+         INSERT INTO items (id,library_id,kind,title,sort_title) VALUES (1,1,'movie','film','film');
+         INSERT INTO files (id,item_id,path,size,mtime) VALUES (1,1,'/film.mkv',100,1);",
+    )
+    .expect("catalogue fixture");
+
+    let renderer = "e".repeat(64);
+    let key = speaker_atmos_job_key(1, 1, "object-v1", &renderer, "node-a");
+    assert_ne!(
+        key,
+        speaker_atmos_job_key(1, 1, "object-v2", &renderer, "node-a"),
+        "a replaced source is a new render"
+    );
+    assert_ne!(
+        key,
+        speaker_atmos_job_key(1, 1, "object-v1", &"f".repeat(64), "node-a"),
+        "a new renderer bundle is a new render"
+    );
+    let result = format!("sa1:{}", "b".repeat(64));
+    let mut request = enqueue(1000);
+    request.payload = JobPayload::SpeakerAtmosPrepare {
+        file_id: 1,
+        audio_index: 1,
+        source_size: 100,
+        source_mtime: 1,
+        source_object_version: "object-v1".into(),
+        renderer_digest: renderer.clone(),
+        target_node_id: "node-a".into(),
+    };
+    request.request.target_node_id = Some("node-a".into());
+    request.dedupe_key = key.clone();
+    let id = request.id.clone();
+    store.enqueue_job(request).await.expect("enqueue");
+    let mut admission = claim(&id, 0, 1001);
+    admission.kind = JobKind::SpeakerAtmosPrepare;
+    let token = claimed(&store, admission).await.token.expect("owned job");
+
+    assert!(!store
+        .publish_speaker_atmos(&token, "object-v2", &result, 1002)
+        .await
+        .expect("unrelated source must be refused"));
+    let mut stale = token.clone();
+    stale.revision += 1;
+    assert!(!store
+        .publish_speaker_atmos(&stale, "object-v1", &result, 1002)
+        .await
+        .expect("unrelated revision must be refused"));
+    assert!(store
+        .publish_speaker_atmos(&token, "object-v1", &result, 1002)
+        .await
+        .expect("exact publication"));
+    assert!(store
+        .publish_speaker_atmos(&token, "object-v1", &result, 1003)
+        .await
+        .expect("lost acknowledgement can be resolved"));
+    assert!(!store
+        .publish_speaker_atmos(
+            &token,
+            "object-v1",
+            &format!("sa1:{}", "c".repeat(64)),
+            1003
+        )
+        .await
+        .expect("succeeded attempt cannot change its render"));
+    assert!(store
+        .publish_speaker_atmos(&token, "object-v1", "thd1:not-a-render", 1003)
+        .await
+        .is_err());
+    let job = store
+        .background_job(&id)
+        .await
+        .expect("job read")
+        .expect("job");
+    assert_eq!(
+        store
+            .latest_speaker_atmos_job(&key, "node-a")
+            .await
+            .expect("placement lookup")
+            .expect("node render")
+            .id,
+        id,
+    );
+    assert!(store
+        .latest_speaker_atmos_job(&key, "node-b")
+        .await
+        .expect("other placement")
+        .is_none());
+    assert!(store
+        .latest_speaker_atmos_job("split-truehd:x", "node-a")
+        .await
+        .is_err());
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(job.result_ref.as_deref(), Some(result.as_str()));
+    let (state, waiter_result): (String, Option<String>) = db
+        .query_row(
+            "SELECT state,result_ref FROM background_job_waiters WHERE job_id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("waiter");
+    assert_eq!(
+        (state.as_str(), waiter_result),
+        ("succeeded", job.result_ref)
+    );
+}

@@ -1724,6 +1724,9 @@ pub enum JobKind {
     EncodedOutputPrepare,
     FragmentIndexBuild,
     SplitTrueHdPrepare,
+    /// A node-local speaker Atmos render of one object soundtrack, produced
+    /// by the node's verified renderer bundle.
+    SpeakerAtmosPrepare,
     /// Canonical publication consumes verified bytes, never original media.
     FragmentIndexPublish,
     ArtifactHydrate,
@@ -1759,6 +1762,7 @@ impl JobKind {
             | Self::EncodedOutputPrepare
             | Self::FragmentIndexBuild
             | Self::SplitTrueHdPrepare
+            | Self::SpeakerAtmosPrepare
             | Self::FragmentIndexPublish
             | Self::ArtifactHydrate
             | Self::SubtitleTranscribe
@@ -1959,6 +1963,18 @@ pub enum JobPayload {
         source_mtime: i64,
         source_object_version: String,
         demand_key: String,
+        target_node_id: String,
+    },
+    /// One object soundtrack of one exact source object version, rendered by
+    /// the renderer bundle whose manifest digest is `renderer_digest`. The
+    /// worker re-fences the source before and after rendering.
+    SpeakerAtmosPrepare {
+        file_id: i64,
+        audio_index: i64,
+        source_size: i64,
+        source_mtime: i64,
+        source_object_version: String,
+        renderer_digest: String,
         target_node_id: String,
     },
     /// Engine provenance never participates in contract identity or dedupe.
@@ -2188,6 +2204,7 @@ impl JobPayload {
             Self::TranscodePrepare { .. } => JobKind::TranscodePrepare,
             Self::FragmentIndexBuild { .. } => JobKind::FragmentIndexBuild,
             Self::SplitTrueHdPrepare { .. } => JobKind::SplitTrueHdPrepare,
+            Self::SpeakerAtmosPrepare { .. } => JobKind::SpeakerAtmosPrepare,
             Self::FragmentIndexPublish { .. } => JobKind::FragmentIndexPublish,
             Self::ArtifactHydrate { .. } => JobKind::ArtifactHydrate,
             Self::SubtitleExtract { .. } => JobKind::SubtitleExtract,
@@ -2217,6 +2234,7 @@ impl JobPayload {
             Self::EncodedOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::CopyOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::SplitTrueHdPrepare { target_node_id, .. }
+            | Self::SpeakerAtmosPrepare { target_node_id, .. }
             | Self::ArtifactHydrate { target_node_id, .. }
             | Self::ArtifactVerify { target_node_id, .. }
             | Self::SubtitleModelOperation { target_node_id, .. }
@@ -2354,6 +2372,26 @@ impl JobPayload {
                         .bytes()
                         .any(|byte| byte.is_ascii_control())
                     && digest(demand_key)
+                    && identifier(target_node_id)
+            }
+            Self::SpeakerAtmosPrepare {
+                file_id,
+                audio_index,
+                source_size,
+                source_object_version,
+                renderer_digest,
+                target_node_id,
+                ..
+            } => {
+                *file_id > 0
+                    && *audio_index >= 0
+                    && *source_size > 0
+                    && !source_object_version.is_empty()
+                    && source_object_version.len() <= 4096
+                    && !source_object_version
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    && digest(renderer_digest)
                     && identifier(target_node_id)
             }
             Self::FragmentIndexPublish {
@@ -3390,6 +3428,24 @@ pub fn split_truehd_job_key(demand: &str, node: &str) -> String {
     )
 }
 
+/// One render per node, source object version, soundtrack and renderer
+/// bundle: a new source or bundle is a new render, never a reuse.
+pub fn speaker_atmos_job_key(
+    file_id: i64,
+    audio_index: i64,
+    source_object_version: &str,
+    renderer_digest: &str,
+    node: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "speaker-atmos:{}",
+        hex::encode(Sha256::digest(format!(
+            "{file_id}:{audio_index}:{renderer_digest}:{node}:{source_object_version}"
+        )))
+    )
+}
+
 /// No generic public enqueue endpoint is implied by this internal boundary.
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
@@ -3407,6 +3463,23 @@ pub trait BackgroundJobStore: Send + Sync {
         source_object_version: &str,
         demand_key: &str,
         manifest_sha256: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+
+    /// The newest speaker Atmos render job with this exact key on this node.
+    async fn latest_speaker_atmos_job(
+        &self,
+        job_key: &str,
+        node: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+
+    /// Commit a rendered speaker soundtrack only under its exact source-owning
+    /// job claim; `result_ref` names the published render.
+    async fn publish_speaker_atmos(
+        &self,
+        token: &JobToken,
+        source_object_version: &str,
+        result_ref: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
 
@@ -4590,6 +4663,70 @@ const OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL: &str = concat!(
     split_truehd_publication_observation!(),
 );
 
+// A speaker render is a node-local cache file; its job commits the same way
+// as a split TrueHD preparation: only the exact running claim, for the exact
+// pinned source generation, while the catalogued file still matches.
+const PUBLISH_SPEAKER_ATMOS_SQL: &str = r#"
+UPDATE background_jobs AS job
+SET state = 'succeeded', result_ref = json_extract($1,'$.result_ref'),
+    owner_node_id = NULL, owner_boot_id = NULL, claim_id = NULL, lease_expires_ms = NULL,
+    last_error_code = NULL, revision = revision + 1, updated_at_ms = json_extract($1,'$.now')
+WHERE job.kind = 'speaker_atmos_prepare' AND job.payload_version = 1 AND job.state = 'running'
+  AND job.id = json_extract($1,'$.token.job_id')
+  AND job.fence = json_extract($1,'$.token.fence')
+  AND job.revision = json_extract($1,'$.token.revision') AND job.revision < 9223372036854775807
+  AND job.owner_node_id = json_extract($1,'$.token.node_id') AND job.target_node_id = job.owner_node_id
+  AND job.owner_boot_id = json_extract($1,'$.token.boot_id')
+  AND job.claim_id = json_extract($1,'$.token.claim_id')
+  AND job.lease_expires_ms = json_extract($1,'$.token.lease_expires_ms')
+  AND job.lease_expires_ms > json_extract($1,'$.now')
+  AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = json_extract(job.payload_json,'$.file_id')
+      AND f.size = json_extract(job.payload_json,'$.source_size')
+      AND f.mtime = json_extract(job.payload_json,'$.source_mtime'))
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || job.owner_node_id)
+  AND NOT EXISTS (SELECT 1 FROM background_job_required_resources r WHERE r.job_id = job.id
+      AND NOT EXISTS (SELECT 1 FROM background_job_reservations h WHERE h.job_id = job.id
+          AND h.fence = job.fence AND h.resource_key = r.resource_key
+          AND h.expires_at_ms >= job.lease_expires_ms))
+  AND EXISTS (SELECT 1 FROM background_job_waiters w WHERE w.job_id = job.id
+      AND w.state = 'pending' AND (w.deadline_ms IS NULL OR w.deadline_ms > json_extract($1,'$.now')))
+"#;
+
+macro_rules! speaker_atmos_publication_observation {
+    () => {
+        r#"
+FROM background_jobs job JOIN background_job_attempts attempt
+    ON attempt.job_id = job.id AND attempt.fence = job.fence
+WHERE job.kind = 'speaker_atmos_prepare' AND job.state = 'succeeded'
+  AND job.id = json_extract($1,'$.token.job_id') AND job.result_ref = json_extract($1,'$.result_ref')
+  AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
+  AND attempt.fence = json_extract($1,'$.token.fence') AND attempt.outcome = 'succeeded'
+  AND attempt.claim_id = json_extract($1,'$.token.claim_id')
+  AND attempt.owner_node_id = json_extract($1,'$.token.node_id')
+  AND attempt.owner_boot_id = json_extract($1,'$.token.boot_id')
+"#
+    };
+}
+
+const COMPLETE_SPEAKER_ATMOS_WAITERS_SQL: &str = concat!(
+    r#"
+UPDATE background_job_waiters
+SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' ELSE 'succeeded' END,
+    result_ref = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN NULL ELSE json_extract($1,'$.result_ref') END,
+    updated_at_ms = json_extract($1,'$.now')
+WHERE job_id = json_extract($1,'$.token.job_id') AND state = 'pending'
+  AND (target_node_id IS NULL OR target_node_id = json_extract($1,'$.token.node_id'))
+  AND EXISTS (SELECT 1 "#,
+    speaker_atmos_publication_observation!(),
+    ")"
+);
+
+const OBSERVE_SPEAKER_ATMOS_PUBLICATION_SQL: &str = concat!(
+    "SELECT json_quote(job.result_ref) AS result_json ",
+    speaker_atmos_publication_observation!(),
+);
+
 // Claim acknowledgement and renewal reconciliation must not revive a token
 // whose library now requires different storage. Return the row and resource
 // verdict from one authoritative snapshot, not two independently timed reads.
@@ -4695,6 +4832,65 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let rows = self
             .queue_sql(
                 OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL.into(),
+                body,
+                false,
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    async fn latest_speaker_atmos_job(
+        &self,
+        job_key: &str,
+        node: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        if !job_key.strip_prefix("speaker-atmos:").is_some_and(digest) || !identifier(node) {
+            return Err(invalid("invalid speaker Atmos result lookup"));
+        }
+        let sql = format!(
+            "SELECT {JOB_JSON} AS result_json FROM background_jobs
+             WHERE kind='speaker_atmos_prepare' AND dedupe_key=json_extract($1,'$.key')
+               AND target_node_id=json_extract($1,'$.node')
+             ORDER BY created_at_ms DESC, id DESC LIMIT 1"
+        );
+        let request = encode(&serde_json::json!({ "key": job_key, "node": node }))?;
+        self.queue_sql(sql, request, false, true)
+            .await?
+            .first()
+            .map(|row| decode(row))
+            .transpose()
+    }
+
+    async fn publish_speaker_atmos(
+        &self,
+        token: &JobToken,
+        source_object_version: &str,
+        result_ref: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        token.validate()?;
+        if !result_ref.strip_prefix("sa1:").is_some_and(digest)
+            || now_ms < 0
+            || source_object_version.is_empty()
+            || source_object_version.len() > 4096
+        {
+            return Err(invalid("invalid speaker Atmos publication"));
+        }
+        let body = encode(&serde_json::json!({
+            "token": token,
+            "object": source_object_version,
+            "result_ref": result_ref,
+            "now": now_ms,
+        }))?;
+        self.queue_transaction(vec![
+            (PUBLISH_SPEAKER_ATMOS_SQL.into(), body.clone()),
+            (COMPLETE_SPEAKER_ATMOS_WAITERS_SQL.into(), body.clone()),
+        ])
+        .await?;
+        let rows = self
+            .queue_sql(
+                OBSERVE_SPEAKER_ATMOS_PUBLICATION_SQL.into(),
                 body,
                 false,
                 true,

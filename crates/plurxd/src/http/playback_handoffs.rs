@@ -499,12 +499,6 @@ pub(super) async fn speaker_atmos_asset(
         .join("speaker-atmos-v1")
         .join(id.to_string())
         .join(track.to_string());
-    if !tokio::fs::metadata(&directory)
-        .await
-        .is_ok_and(|metadata| metadata.is_dir())
-    {
-        return Err(missing());
-    }
     let source = crate::fragment_index_cluster::inspect_source(&file)
         .await
         .map_err(|_| missing())?;
@@ -517,6 +511,22 @@ pub(super) async fn speaker_atmos_asset(
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
+        // Discovery of a missing render queues one for this node; this play
+        // keeps the ordinary soundtrack.
+        #[cfg(unix)]
+        if expected_source.is_none() {
+            if let Err(error) = crate::speaker_atmos_prepare::request(
+                state.store.as_ref(),
+                &state.node_id,
+                &file,
+                track,
+                &source,
+            )
+            .await
+            {
+                tracing::warn!(file_id = id, track, %error, "queueing speaker Atmos render");
+            }
+        }
         return Err(missing());
     }
     Ok((source_key, wave))
