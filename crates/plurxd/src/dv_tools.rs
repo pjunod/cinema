@@ -87,7 +87,7 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// `require_content` check or the RPU parser accepts more.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v1";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v2";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -107,7 +107,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// bump.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "da03bf112ae68ee8d5b4aeffa65d92a07f0c339d6d1d1e144674e3c96f3ba53a";
+    "da59f86979a0c13c6481a4e6fff59c2dc506bfae659aca3abfec7401e096e4a4";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
