@@ -120,6 +120,41 @@ the rig until it repeats in a quiet window. A refusal is not a fact about a
 file until its reason is captured and reproduced offline on that file's
 bytes.
 
+### Bootstrap: the change that introduces the qualifier
+
+The base of the change that adds this qualifier (#2136) has no qualifier, so
+it cannot be qualified beside its candidate. For that one change, the owner
+approved this gate on 2026-12-10 (effort E-1AD4A8E48B, A-91D71ECD):
+
+- **When the gate applies.** It applies when the candidate is first
+  deployed, not when it lands. The candidate is deployed to m6 alone, in a
+  quiet window the fleet coordinator grants. The other nodes stay on the
+  base.
+- **Base answers** come from three sources:
+  - **B1:** the six zero-position Safari and Chrome Air replays (6751,
+    7020, 7018) and one 1421 start, run on the deployed base just before m6
+    moves. The stage and reason for each start are read from the m6 logs.
+  - **B2:** the known answers in the table below.
+  - **B3:** earlier isolated base-and-candidate rows, used only when their
+    candidate identity matches the landed tree.
+- **Candidate run.** On m6, run the four titles at zero for all five
+  clients, then each shared library's HDR scope, then the same six
+  replays.
+- **Roll m6 back** to the previous `sha-` tag when any of these happens:
+  - 1421 is not `pass` for every client.
+  - A line differs from its base answer. A change from refused to pass is
+    the exception: it is the claimed fix, quoted in the pull request.
+  - A refusal's reason does not name the failing condition.
+  - A refusal has no base answer. After the rollback, replay that title
+    once on the base. If the stage and reason match, the title joins the
+    list the engine cannot carry. If the base passes, the change is
+    blocked.
+  - An Air replay fails where B1 passed.
+  - The run is still unfinished (`yielded`, `stopped` or `rig_limited`)
+    after one continuation from `--from-file` in the same window. This is
+    recorded as no verdict.
+- **Every later change** uses the full table above.
+
 Three titles from the original share are the known answers a healthy run must give
 until the engine changes them (2026-11-28):
 
