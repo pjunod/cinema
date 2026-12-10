@@ -4330,7 +4330,11 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     ));
     assert!(jobs.schedule_tick(&transcode).await);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // The tick spawns the DV disk pass; wait for its ledger retirement. The
+    // bound is liveness only (a loaded runner can take seconds to schedule
+    // the spawned pass), and the poll sleeps rather than yields so it does
+    // not contend with that pass for the store on every turn.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if store
                 .dv_recovery_guard_by_id(&intent.guard_id)
@@ -4340,7 +4344,7 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
