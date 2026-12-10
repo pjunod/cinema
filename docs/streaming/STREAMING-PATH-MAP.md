@@ -137,8 +137,28 @@ Ordered by measured cost.
    transport, so they take `NativePresentationWindow` (3 x 16 s). This is the 21 s Apple TV
    SDR start. It is the designed admission rule (A1-N, added because Safari stalled on a
    shorter window), so the window itself should not be shortened; the defect is that first
-   plays reach it at all. Not yet separated: how much of the 21 s is the producer taking
-   that long to make 48 s of media. That needs a time-to-first-publication reading.
+   plays reach it at all.
+
+   The window is about nine of those 21 seconds. A controlled reading on 2026-12-10 timed
+   cold starts of unindexed 1080p SDR titles (H.264 and HEVC) from the create request to
+   the first media playlist with a segment. Each title was started once, so no start could
+   reuse another's output:
+
+   | Policy | Starts | Create answered | First playlist, median (range) | Media in it |
+   |---|---|---|---|---|
+   | hls.js (16 s) | 4 | 2.0 s | 4.7 s (3.0-7.4) | 20-26 s |
+   | Native (48 s) | 5 | 1.8 s | 9.0 s (5.8-12.9) | 50-56 s |
+
+   Production is burst, not paced: 50 s of media existed within 4-10 s of the create
+   answering. So on a native client the server owns about 9 s, of which the wider window
+   is about 4 s and the rest is common to both policies (a create of about 2 s, then the
+   first segments). The remaining 12 s of the Apple TV figure is spent after the playlist
+   exists and is not yet explained. A sixth native start (HEVC) published nothing in
+   90 s, which is a failed start and is not yet diagnosed. A second start of the same title shortly after the first published in
+   about one second from retained output, so only first starts are counted here. Nine
+   starts is a small sample; the server's time to first publication belongs on every
+   rolling start row.
+
 2. **The index does not exist for most of the library at first play.** 58 of the titles
    started in the window were served only or first by the rolling writer. Plan lanes A1
    (first play produces the index) and C1/C3 (queue coverage) are still open.
