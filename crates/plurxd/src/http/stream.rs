@@ -977,7 +977,7 @@ fn capability_verdict(
         .iter()
         .filter(|entry| file.video_codec.as_deref() == Some(entry.codec.as_str()))
         .any(|entry| {
-            entry.geometry_admission(width, height, rate) != Some(false)
+            caps.video_geometry_admission(entry, width, height, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
         });
     if !geometry_fits && decision.method != playback::PlaybackMethod::Transcode {

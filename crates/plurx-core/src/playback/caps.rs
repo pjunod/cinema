@@ -394,6 +394,35 @@ impl DeviceCaps {
     /// The version this server understands.
     pub const VERSION: u8 = 2;
 
+    /// [`VideoCaps::geometry_admission`] for one of this document's entries,
+    /// read against the whole document. An entry with no measured width (a
+    /// legacy claim, or a decoder level whose profile the client could not
+    /// name) is bounded by the widest width this document measured for the
+    /// same codec: a decoder that proved 1920x1080 does not admit a 2592x1080
+    /// rung through a sibling entry that only stated its height. With no
+    /// measured width for the codec anywhere, the entry stays as unknown as
+    /// before.
+    pub fn video_geometry_admission(
+        &self,
+        entry: &VideoCaps,
+        width: u32,
+        height: u32,
+        rate: Option<(u32, u32)>,
+    ) -> Option<bool> {
+        if entry.max_width.is_none_or(|limit| limit <= 0) {
+            let measured = self
+                .video
+                .iter()
+                .filter(|other| other.codec == entry.codec)
+                .filter_map(|other| other.max_width.filter(|limit| *limit > 0))
+                .max();
+            if width > 0 && measured.is_some_and(|limit| i64::from(width) > limit) {
+                return Some(false);
+            }
+        }
+        entry.geometry_admission(width, height, rate)
+    }
+
     /// Rebuild the v2 document from the flat query a legacy client sends.
     ///
     /// Every mapping here is a restatement of an existing rule, not a
@@ -1172,6 +1201,37 @@ mod display_geometry_tests {
         );
         assert_eq!(
             VideoCaps::default().geometry_admission(1920, 1080, Some((30, 1))),
+            None
+        );
+
+        // A width-less sibling (an Android decoder level with an unmapped
+        // profile) is bounded by the width the document measured for its
+        // codec, and stays unknown inside it.
+        let scope: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"h264","profiles":["high"],"max_width":1920,"max_height":1080,"max_frame_rate":{"numerator":60,"denominator":1}},
+                {"codec":"h264","max_height":1080}
+            ]
+        }))
+        .expect("tablet capabilities");
+        let widthless = &scope.video[1];
+        assert_eq!(widthless.geometry_admission(2592, 1080, Some((24, 1))), None);
+        assert_eq!(
+            scope.video_geometry_admission(widthless, 2592, 1080, Some((24, 1))),
+            Some(false)
+        );
+        assert_eq!(
+            scope.video_geometry_admission(widthless, 1728, 720, Some((24, 1))),
+            None
+        );
+        // No measured width anywhere for the codec: unchanged.
+        let legacy: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "video": [{"codec":"h264","max_height":1080}]
+        }))
+        .expect("legacy capabilities");
+        assert_eq!(
+            legacy.video_geometry_admission(&legacy.video[0], 2592, 1080, None),
             None
         );
         assert_eq!(

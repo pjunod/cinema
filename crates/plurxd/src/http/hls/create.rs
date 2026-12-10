@@ -3994,7 +3994,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                         .iter()
                         .filter(|entry| source.video_codec.as_deref() == Some(entry.codec.as_str()))
                         .any(|entry| {
-                            entry.geometry_admission(width, height, rate) != Some(false)
+                            caps.video_geometry_admission(entry, width, height, rate) != Some(false)
                                 && (entry.max_frame_rate.is_none() || rate.is_some())
                         });
                     if !fits {
@@ -10600,7 +10600,7 @@ fn validate_prepared_copy_head(
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
             && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
-            && entry.geometry_admission(u32::from(facts.width), u32::from(facts.height), None)
+            && caps.video_geometry_admission(entry, u32::from(facts.width), u32::from(facts.height), None)
                 != Some(false)
             && match dolby_vision_profile {
                 Some(delivered) => entry.dv_profiles.contains(&delivered),

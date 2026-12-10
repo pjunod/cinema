@@ -252,7 +252,7 @@ impl TranscodeManager {
                     && (!profile81
                         || entry.dv_profiles.contains(&8)
                         || caps.legacy_blanket_dolby_vision)
-                    && entry.geometry_admission(width, height, Some(rate)) != Some(false)
+                    && caps.video_geometry_admission(entry, width, height, Some(rate)) != Some(false)
             }) {
                 match entry.max_bitrate_bps {
                     None => {
@@ -2595,7 +2595,7 @@ fn encoded_client_compatible_for_grade(
                             .iter()
                             .any(|value| normalized_profile(value) == normalized_profile(profile))
                 })
-                && entry.geometry_admission(width, height_px, rate) != Some(false)
+                && caps.video_geometry_admission(entry, width, height_px, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
                 && entry.max_bitrate_bps.is_none_or(|ceiling| {
                     plan.enhancement_rate_envelope().map_or_else(
@@ -2634,7 +2634,7 @@ fn copy_decoder_compatible(
     };
     caps.video.iter().any(|entry| {
         file.video_codec.as_deref() == Some(entry.codec.as_str())
-            && entry.geometry_admission(width, height, coded_rate) != Some(false)
+            && caps.video_geometry_admission(entry, width, height, coded_rate) != Some(false)
             && (entry.max_frame_rate.is_none() || coded_rate.is_some())
             && entry
                 .max_bitrate_bps
@@ -4355,6 +4355,13 @@ mod snapshot_catalog_regression {
     async fn macos_test_sdr_source(
         store: &Arc<dyn Store>,
     ) -> (plurx_core::domain::MediaFile, DecodeFacts) {
+        test_sdr_source_with(store, macos_test_sdr_document()).await
+    }
+
+    async fn test_sdr_source_with(
+        store: &Arc<dyn Store>,
+        probe: serde_json::Value,
+    ) -> (plurx_core::domain::MediaFile, DecodeFacts) {
         use plurx_core::{
             domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
             transcode::DecodeSourceIdentity,
@@ -4380,7 +4387,6 @@ mod snapshot_catalog_regression {
             })
             .await
             .expect("item");
-        let probe = macos_test_sdr_document();
         let parsed = plurx_core::scan::probe::parse_probe_json(&probe);
         let id = store
             .upsert_file(item, "/sanitized/exact-codec.mkv", 1234, 123, &parsed)
@@ -4393,6 +4399,73 @@ mod snapshot_catalog_regression {
         )
         .expect("facts");
         (file, facts)
+    }
+
+    /// The Man with the Bag on a TCL tablet: a 3840x1600 scope source, and an
+    /// H.264 decoder that measured High at 1920x1080 plus a sibling entry (a
+    /// Constrained High level Android could not name) that stated only its
+    /// height. The width-less entry used to admit the 2592x1080 rung, which
+    /// Media3 then refused before the first frame; it is bounded by the
+    /// document's measured width, and the 1728x720 rung stays compatible.
+    #[tokio::test]
+    async fn widthless_decoder_entry_cannot_admit_a_scope_rung_wider_than_the_measured_decoder() {
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let mut document = macos_test_sdr_document();
+        let video = &mut document["streams"][0];
+        video["codec_name"] = serde_json::json!("h264");
+        video["profile"] = serde_json::json!("High");
+        video["width"] = serde_json::json!(3840);
+        video["height"] = serde_json::json!(1600);
+        let (file, facts) = test_sdr_source_with(&store, document).await;
+        let base = crate::test_tempdir().expect("work");
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            base.path().join("cache"),
+            "synthetic-ffmpeg".into(),
+            "synthetic".into(),
+        );
+        let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v":2,"containers":["mp4"],"transports":["hls"],
+            "video":[
+                {"codec":"h264","profiles":["high"],"present":["sdr"],"max_width":1920,"max_height":1080,
+                 "max_frame_rate":{"numerator":60,"denominator":1}},
+                {"codec":"h264","present":["sdr"],"max_height":1080}
+            ]
+        }))
+        .expect("tablet capabilities");
+        for (height, width, compatible) in [(1080, 2592, false), (720, 1728, true)] {
+            let plan = manager
+                .resolve_movie_plan_with_facts(
+                    &file,
+                    &TranscodeOptions {
+                        target_height: height,
+                        ..TranscodeOptions::default()
+                    },
+                    Encoder::Software,
+                    &facts,
+                    &AttemptRestrictions::none(),
+                )
+                .expect("scope plan");
+            assert_eq!(
+                (
+                    plan.output_contract().effective_width(),
+                    plan.output_contract().effective_height()
+                ),
+                (Some(width), Some(height)),
+                "fixture: the scope rung keeps the source aspect"
+            );
+            assert_eq!(
+                encoded_client_compatible(&caps, &plan, &facts),
+                compatible,
+                "{width}x{height}"
+            );
+        }
     }
 
     /// Hardware acceptance: stored Unknown must not advertise CPU while the
