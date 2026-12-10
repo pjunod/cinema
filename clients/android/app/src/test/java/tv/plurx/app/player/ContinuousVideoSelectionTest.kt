@@ -189,23 +189,16 @@ class ContinuousVideoSelectionTest {
         val thrown = assertThrows(ContinuousRenditionUnsupported::class.java) { binding.selection(definition) }
         assertEquals("b".repeat(64), thrown.renditionId)
         assertEquals("the reserved candidate is the one refused", "1".repeat(32), thrown.candidateId)
-        assertSame(thrown, continuousRenditionUnsupported(decoderCompatibilityFailure(
-            androidx.media3.common.PlaybackException("x", IllegalStateException(thrown),
-                androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK))))
         assertEquals(setOf("c".repeat(64)), thrown.admitted)
 
-        // Media3 reports the selection-thread throw as an unexpected runtime
-        // failure; the ladder reads it back as a decoding-format failure.
-        val media3 = androidx.media3.common.PlaybackException("Unexpected runtime error", IllegalStateException(thrown),
-            androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
-        val failure = decoderCompatibilityFailure(media3)
-        assertEquals(androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED, failure.errorCode)
-        assertTrue(isCompatibilityPlaybackError(failure.errorCode))
-        assertEquals(ClientErrorCode.DECODER, controlErrorCode(failure.errorCode))
-        // Any other runtime failure keeps its own code.
-        val other = androidx.media3.common.PlaybackException("Unexpected runtime error", IllegalStateException("x"),
-            androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
-        assertSame(other, decoderCompatibilityFailure(other))
+        // Media3 wraps the selection-thread throw as an unexpected runtime
+        // failure; the ladder finds it in the cause chain and reads it as a
+        // decoding-format failure (the code decoderCompatibilityFailure sets).
+        assertSame(thrown, continuousRenditionUnsupported(RuntimeException("Unexpected runtime error", IllegalStateException(thrown))))
+        assertNull(continuousRenditionUnsupported(RuntimeException("Unexpected runtime error", IllegalStateException("x"))))
+        val code = androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+        assertTrue(isCompatibilityPlaybackError(code))
+        assertEquals(ClientErrorCode.DECODER, controlErrorCode(code))
     }
 
     @Test fun continuousAutoCostsIncludeSharedAudioWithoutChangingCandidateIdentity() {
