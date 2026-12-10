@@ -1,0 +1,21 @@
+# A TCL tablet's H.264 Constrained Baseline/High levels travelled without a
+# width, so the server admitted a 2592x1080 scope rung the decoder could not
+# open; Media3 then dropped the reserved track and checkNotNull failed the
+# start. Every caps entry now carries its measured width, and a reserved
+# rendition Media3 refused is a typed compatibility failure.
+[[fixes]]
+id = "android.decoder-caps-measured-width"
+commits = ["c6324d790dd67b7cd28e8759f7037bfd568d8de2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "if (clamped) minOf(width, SOFTWARE_VIDEO_MAX_WIDTH) else width"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun profileLessDecoderEntriesKeepTheirMeasuredWidth()"
+
+[[fixes]]
+id = "android.continuous-rendition-unsupported"
+supplements = "android.decoder-caps-measured-width"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousVideoSelection.kt"
+source_anchor = "throw ContinuousRenditionUnsupported(wanted.renditionId, mapping.values.toSet())"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousVideoSelectionTest.kt"
+test_anchor = "fun aReservedRenditionTheDecoderCannotOpenIsARecoverableCompatibilityFailure()"

@@ -1,0 +1,10 @@
+# VA-API, QSV, libplacebo and tonemapx sessions map HDR to SDR with no peak,
+# and the tone-mapping pill was gated on the peak. It now follows the
+# session's tone_mapped flag.
+[[fixes]]
+id = "android.tone-mapped-pill"
+commits = ["067c01729f933b1cded53b4fcf5bca9e425e0eff"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "val serverMapping = toneMapped ?:"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsTest.kt"
+test_anchor = "fun toneMappingPillFollowsTheSessionFlagWithoutAPeak()"
