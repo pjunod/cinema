@@ -252,7 +252,8 @@ impl TranscodeManager {
                     && (!profile81
                         || entry.dv_profiles.contains(&8)
                         || caps.legacy_blanket_dolby_vision)
-                    && caps.video_geometry_admission(entry, width, height, Some(rate)) != Some(false)
+                    && caps.video_geometry_admission(entry, width, height, Some(rate))
+                        != Some(false)
             }) {
                 match entry.max_bitrate_bps {
                     None => {

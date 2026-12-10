@@ -418,9 +418,8 @@ impl DeviceCaps {
                 .iter()
                 .filter(|other| other.codec == entry.codec)
                 .filter(|other| {
-                    height_claim.is_none_or(|claim| {
-                        other.max_height.is_some_and(|height| height >= claim)
-                    })
+                    height_claim
+                        .is_none_or(|claim| other.max_height.is_some_and(|height| height >= claim))
                 })
                 .filter_map(|other| other.max_width.filter(|limit| *limit > 0))
                 .max();
@@ -1224,7 +1223,10 @@ mod display_geometry_tests {
         }))
         .expect("tablet capabilities");
         let widthless = &scope.video[1];
-        assert_eq!(widthless.geometry_admission(2592, 1080, Some((24, 1))), None);
+        assert_eq!(
+            widthless.geometry_admission(2592, 1080, Some((24, 1))),
+            None
+        );
         assert_eq!(
             scope.video_geometry_admission(widthless, 2592, 1080, Some((24, 1))),
             Some(false)

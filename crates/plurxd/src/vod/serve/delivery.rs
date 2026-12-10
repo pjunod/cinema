@@ -253,9 +253,10 @@ impl VodServe {
                                 },
                             ),
                             observation: Some(observation),
-                            tone_mapped: session.rendition.as_ref().is_some_and(|rendition| {
-                                stream_format::tone_mapped(rendition)
-                            }),
+                            tone_mapped: session
+                                .rendition
+                                .as_ref()
+                                .is_some_and(|rendition| stream_format::tone_mapped(rendition)),
                             id: id.clone(),
                             method: match session.kind {
                                 SessionKind::Copy { .. } => crate::delivery::Method::HlsCopy,
