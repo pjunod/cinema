@@ -5171,3 +5171,61 @@ async fn terminal_producer_failure_names_the_exact_durable_generation() {
         HashMap::from([("original".to_owned(), 1)])
     );
 }
+
+/// A producer that dies with this node's serving authority, or with the
+/// process (the signal that drains it reaches FFmpeg too), is the node loss a
+/// takeover exists for. Neither failure is a verdict on its route, and a
+/// drain also forgets the verdicts already taken.
+#[tokio::test]
+async fn terminal_producer_failure_is_not_taken_without_authority_or_during_drain() {
+    use plurx_core::cluster::migration::status::ReplicationMonitor;
+
+    let fence =
+        crate::serving_fence::ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+    let store: Arc<dyn Store> = Arc::new(
+        plurx_core::store::SqliteStore::open_in_memory().expect("store"),
+    );
+    let work = crate::test_tempdir().expect("work");
+    let manager = TranscodeManager::new(
+        store,
+        work.path().to_owned(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_serving_authority(fence.authority());
+    let dir = crate::test_tempdir().expect("dir");
+    let mut session = test_session(dir.path().to_path_buf());
+    session.retirement_context = Some(manager.rolling_retirement_context());
+    session.recovery = Some(SessionRecoveryIdentity {
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+        incarnation_id: "served".to_owned(),
+        recovery_epoch: String::new(),
+    });
+
+    fence.validation_set_ready(false).await;
+    session.record_terminal_producer_failure();
+    assert!(
+        !manager.rolling_generation_failed_terminally("served", 1),
+        "a failure without serving authority is not this node's verdict"
+    );
+
+    fence.validation_set_ready(true).await;
+    session.record_terminal_producer_failure();
+    assert!(manager.rolling_generation_failed_terminally("served", 1));
+    // A still-renewable worker restarts the clock of its own verdict only.
+    manager.refresh_rolling_terminal_failure("served", 2);
+    manager.refresh_rolling_terminal_failure("served", 1);
+    assert!(manager.rolling_generation_failed_terminally("served", 1));
+
+    manager.begin_process_drain();
+    assert!(
+        !manager.rolling_generation_failed_terminally("served", 1),
+        "a drain forgets the verdicts already taken"
+    );
+    assert!(manager.rolling_terminal_failures().is_empty());
+    session.record_terminal_producer_failure();
+    assert!(
+        manager.rolling_terminal_failures().is_empty(),
+        "and takes no new one"
+    );
+}
