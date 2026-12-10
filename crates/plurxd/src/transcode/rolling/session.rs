@@ -3726,6 +3726,7 @@ mod activity_vod_tests {
             user_name: "viewer".into(),
             client: None,
             target_height: 720,
+            tone_mapped: false,
             started_unix: 1,
             idle_seconds: 0,
             delivered_bytes: 0,

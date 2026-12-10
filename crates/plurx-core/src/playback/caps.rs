@@ -398,10 +398,12 @@ impl DeviceCaps {
     /// read against the whole document. An entry with no measured width (a
     /// legacy claim, or a decoder level whose profile the client could not
     /// name) is bounded by the widest width this document measured for the
-    /// same codec: a decoder that proved 1920x1080 does not admit a 2592x1080
-    /// rung through a sibling entry that only stated its height. With no
-    /// measured width for the codec anywhere, the entry stays as unknown as
-    /// before.
+    /// same codec at a height at least its own: a decoder that proved
+    /// 1920x1080 does not admit a 2592x1080 rung through a sibling entry that
+    /// only stated `max_height=1080`. A shorter sibling (Main10 measured at
+    /// 1920x1080 beside a width-less Main at 2160) says nothing about the
+    /// taller entry's width and bounds nothing. With no such measured width,
+    /// the entry stays as unknown as before.
     pub fn video_geometry_admission(
         &self,
         entry: &VideoCaps,
@@ -410,10 +412,16 @@ impl DeviceCaps {
         rate: Option<(u32, u32)>,
     ) -> Option<bool> {
         if entry.max_width.is_none_or(|limit| limit <= 0) {
+            let height_claim = entry.max_height.filter(|limit| *limit > 0);
             let measured = self
                 .video
                 .iter()
                 .filter(|other| other.codec == entry.codec)
+                .filter(|other| {
+                    height_claim.is_none_or(|claim| {
+                        other.max_height.is_some_and(|height| height >= claim)
+                    })
+                })
                 .filter_map(|other| other.max_width.filter(|limit| *limit > 0))
                 .max();
             if width > 0 && measured.is_some_and(|limit| i64::from(width) > limit) {
@@ -1223,6 +1231,20 @@ mod display_geometry_tests {
         );
         assert_eq!(
             scope.video_geometry_admission(widthless, 1728, 720, Some((24, 1))),
+            None
+        );
+        // A shorter measured sibling bounds nothing: Main10 proved 1920x1080,
+        // Main only stated 2160, and a 3840x2160 Main source stays admitted.
+        let tall: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"hevc","profiles":["main10"],"max_width":1920,"max_height":1080},
+                {"codec":"hevc","profiles":["main"],"max_height":2160}
+            ]
+        }))
+        .expect("Main 4K beside Main10 1080");
+        assert_eq!(
+            tall.video_geometry_admission(&tall.video[1], 3840, 2160, None),
             None
         );
         // No measured width anywhere for the codec: unchanged.

@@ -5411,9 +5411,11 @@ fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {
 
 /// The candidate `/decision` names for Auto. A transcode takes the shared
 /// policy over the Encode rows, and when it gives none (unknown aspect, or no
-/// row playable yet) the create's own fallback at `fallback_height`, so the
-/// named candidate is the one the create will take; a direct method names its
-/// first original-route row.
+/// row playable yet) the create's own fallback rule at `fallback_height`: the
+/// highest decoder-compatible rung at or below it. The create can still differ
+/// where it has inputs the decision does not (the catalog before a Link
+/// verdict narrowed it, a cold-bootstrap ceiling, the HEVC preference). A
+/// direct method names its first original-route row.
 fn decision_quality_candidate_id(
     catalog: &[plurx_core::playback::candidate::QualityCandidate],
     transcode: bool,

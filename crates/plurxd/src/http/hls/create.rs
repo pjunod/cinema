@@ -1548,7 +1548,8 @@ fn candidate_refusal_reason(
 /// candidate at or below `height` does `unnarrowed` answer. The verdict
 /// narrows Auto; it never turns into a `candidate_encode_route_unavailable`
 /// refusal. Among candidates of one height the catalog's own order decides,
-/// as before. `/decision` names the same candidate through this function.
+/// as before. `/decision` applies the same rule through this function, without
+/// the create's Link-verdict and cold-bootstrap inputs.
 pub(crate) fn auto_encode_fallback<'a>(
     catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
     unnarrowed: Option<&'a [plurx_core::playback::candidate::QualityCandidate]>,

@@ -2998,6 +2998,7 @@ mod tests {
             user_name: "Dana".to_owned(),
             client: crate::delivery::client_label_for("AppleCoreMedia/1.0 (Apple TV; tvOS 18.0)"),
             target_height: 1080,
+            tone_mapped: false,
             started_unix: 20,
             idle_seconds: 3,
         };
@@ -3031,6 +3032,7 @@ mod tests {
             user_name: "viewer".to_owned(),
             client: None,
             target_height: 1080,
+            tone_mapped: false,
             started_unix: 20,
             idle_seconds: 3,
         };

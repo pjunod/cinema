@@ -983,6 +983,8 @@ pub struct VodDeliveryInfo {
     /// The creating request's [`crate::delivery::client_label`], if known.
     pub client: Option<&'static str>,
     pub target_height: i64,
+    /// The rendition tone-maps HDR to SDR, on any pipeline.
+    pub tone_mapped: bool,
     pub started_unix: i64,
     pub idle_seconds: u64,
     /// What this delivery has actually handed the viewer.
