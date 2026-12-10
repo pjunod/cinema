@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.decision-declares-start-transport"
+commits = ["4239cc93f23099c72f73e358f6e9cf4421f54206"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "query = [f\"force={force}\", \"transport=mpv\"]"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_dolby_vision_conversion_declares_the_same_transport_in_plan_and_start(self):"

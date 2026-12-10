@@ -2209,6 +2209,25 @@ impl CreateSession {
             self.audio_offset_ms.unwrap_or(0),
             split_requested,
             copy_scope,
+            self.native_fel_eligible(caps),
+        )
+    }
+
+    /// Viewer intent when the client states it; otherwise the old
+    /// wire-presence inference, which is right for every client that has no
+    /// separate quality answer to give.
+    fn automatic(&self) -> bool {
+        self.quality_auto.unwrap_or(self.height.is_none())
+    }
+
+    /// The worker's native FEL admission, asked with this body's normalized
+    /// transport, quality mode and split choice.
+    fn native_fel_eligible(&self, caps: &plurx_core::playback::DeviceCaps) -> bool {
+        crate::transcode::native_fel_eligible(
+            caps,
+            self.transport.as_deref(),
+            self.automatic(),
+            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
         )
     }
 
@@ -2234,13 +2253,19 @@ impl CreateSession {
         for sink in &mut sinks {
             sink.sample_rates_hz.sort_unstable();
         }
-        Some(serde_json::json!([
-            entries,
-            decoders,
-            sinks,
-            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
-            self.transport,
-        ]))
+        let mut intent = vec![
+            serde_json::json!(entries),
+            serde_json::json!(decoders),
+            serde_json::json!(sinks),
+            serde_json::json!(self.split_audio.unwrap_or_else(|| caps.plays_split_av())),
+            serde_json::json!(self.transport),
+        ];
+        // The in-band video entry can change the audio carrier for a Dolby
+        // Vision copy. Keep the prior fingerprint where that claim is absent.
+        if self.preserve_dolby_vision == Some(true) && self.native_fel_eligible(caps) {
+            intent.push(serde_json::json!("hev1"));
+        }
+        Some(serde_json::Value::Array(intent))
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -2265,10 +2290,7 @@ impl CreateSession {
         height: i64,
     ) -> crate::transcode::SessionRequest {
         use crate::transcode::SessionKind;
-        // Viewer intent when the client states it; otherwise the old
-        // wire-presence inference, which is right for every client that has
-        // no separate quality answer to give.
-        let automatic = self.quality_auto.unwrap_or(self.height.is_none());
+        let automatic = self.automatic();
         let kind = if self.copy == Some(true) {
             SessionKind::Copy {
                 aac: self.aac == Some(true),
@@ -2555,16 +2577,24 @@ pub(crate) fn muxed_catalog_audio_claim(
     offset_ms: i64,
     split_requested: bool,
     copy_scope: Option<(bool, bool)>,
+    native_fel: bool,
 ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
     caps.validate_hls_audio()?;
-    // Dolby Vision conversion can negotiate native FEL without the basic
-    // split flag. Decision preview has no per-start transport to prove muxed.
-    if !matches!(copy_scope, Some((_, false))) || split_requested {
-        return AudioClaim::from_caps(caps);
+    // Ordinary split copy never carries Dolby Vision conversion. The only
+    // split option for conversion is native FEL; `native_fel` is the shared
+    // admission (`crate::transcode::native_fel_eligible`) the worker applies.
+    let muxed = match copy_scope {
+        Some((_, true)) => !native_fel,
+        Some((_, false)) => !split_requested,
+        None => false,
+    };
+    if muxed {
+        AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
+    } else {
+        AudioClaim::from_caps(caps)
     }
-    AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
 }
 
 fn selected_copy_audio(
@@ -2605,9 +2635,25 @@ pub(crate) fn reconcile_request_audio(
     source: Option<&MediaFile>,
     request: &mut crate::transcode::SessionRequest,
 ) {
+    use crate::transcode::SessionKind;
     use plurx_core::playback::audio::AudioClaim;
 
-    let copy = matches!(request.kind, crate::transcode::SessionKind::Copy { .. });
+    // A qualified muxed claim for conversion already ruled out native FEL.
+    // Retire the generic split preference before resolving the actual recipe.
+    if matches!(
+        request.kind,
+        SessionKind::Copy {
+            convert_dolby_vision: true,
+            ..
+        }
+    ) && request
+        .audio_claim
+        .as_ref()
+        .is_some_and(|claim| claim.muxed_copy.is_some())
+    {
+        request.split_audio = false;
+    }
+    let copy = matches!(request.kind, SessionKind::Copy { .. });
     if request.split_audio || !copy {
         request.audio_claim = request
             .audio_claim

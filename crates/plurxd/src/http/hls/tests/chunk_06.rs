@@ -7286,13 +7286,15 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
                 &mut retained_caps, &request, claim, Some(index), 0,
             );
             let replacement_claim = muxed_catalog_audio_claim(
-                &source, &retained_caps, Some(index), 0, false, Some((false, false)),
+                &source, &retained_caps, Some(index), 0, false, Some((false, false)), false,
             ).expect("accepted caps").expect("same-track muxed successor");
             assert_eq!(&replacement_claim, claim);
             assert!(retained_caps.audio.iter().any(|name| name == codec));
+            let mut native_fel_caps = caps.clone();
+            native_fel_caps.hls_hevc_sample_entries = Some(vec!["hev1".into()]);
             assert!(muxed_catalog_audio_claim(
-                &source, &caps, Some(index), 0, false, Some((true, true)),
-            ).expect("conversion caps").is_none(), "preview and native conversion keep fallback");
+                &source, &native_fel_caps, Some(index), 0, false, Some((true, true)), true,
+            ).expect("conversion caps").is_none(), "possible native FEL keeps its audio policy");
             super::preparation::retain_prepared_audio_caps(
                 &mut retained_caps, &request, claim, Some(0), 0,
             );
@@ -7327,13 +7329,136 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
 }
 
 #[test]
+fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
+    let mut source = dolby_vision_p7_file();
+    source.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "truehd".into(),
+        channels: Some(8),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    let qualified = caps_v2(r#"{"v":2,"audio":["aac"],
+        "transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1"],
+        "hls_audio_sample_entries":["mlpa"],"hls_audio_sinks":[{
+            "codec":"truehd","max_channels":8,"passthrough":true,"sample_rates_hz":[48000]
+        }]}"#);
+    let mut unqualified = qualified.clone();
+    unqualified.hls_audio_sinks[0].max_channels = 6;
+    let mut native_fel = qualified.clone();
+    native_fel.hls_hevc_sample_entries = Some(vec!["hvc1".into(), "hev1".into()]);
+    // A client that predates the ordinary split token keeps the legacy
+    // native FEL rule, which does not consult the split flag.
+    let mut tokenless = native_fel.clone();
+    tokenless.transports = vec!["hls".into()];
+    assert!(!tokenless.plays_split_av());
+
+    // (caps, transport, quality_auto, split_audio, offset, native FEL, copies)
+    for (caps, transport, quality_auto, split_audio, offset_ms, native, copies) in [
+        (qualified.clone(), None, None, None, 0, false, true),
+        (qualified, None, None, None, 80, false, false),
+        (unqualified, None, None, None, 0, false, false),
+        // The worker starts native FEL only on an effective native transport.
+        (native_fel.clone(), None, None, None, 0, false, true),
+        (native_fel.clone(), Some("Native"), None, None, 0, false, true),
+        (native_fel.clone(), Some("mpv"), None, None, 0, false, true),
+        (native_fel.clone(), Some("native"), None, None, 0, true, false),
+        (native_fel.clone(), Some("native"), None, Some(true), 0, true, false),
+        // A split-capable client's explicit muxed retry.
+        (native_fel.clone(), Some("native"), None, Some(false), 0, false, true),
+        // A manual quality start is never native FEL.
+        (native_fel, Some("native"), Some(false), None, 0, false, true),
+        (tokenless.clone(), Some("native"), None, None, 0, true, false),
+        (tokenless.clone(), Some("native"), None, Some(false), 0, true, false),
+        (tokenless, Some("native"), Some(false), None, 0, false, true),
+    ] {
+        let case = format!("{transport:?} auto={quality_auto:?} split={split_audio:?} \
+            offset={offset_ms} split_token={}", caps.plays_split_av());
+        let review = PlanReview {
+            preserve_dolby_vision: true,
+            convert_dolby_vision: true,
+            ..Default::default()
+        };
+        let body = CreateSession {
+            copy: Some(true),
+            caps: Some(caps.clone()),
+            audio: Some(0),
+            audio_offset_ms: Some(offset_ms),
+            transport: transport.map(str::to_owned),
+            quality_auto,
+            split_audio,
+            ..bare_create()
+        };
+        let scope = body.reviewed_copy_scope(Some(&review));
+        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        assert_eq!(catalog.copy_contract, Some((!copies, true, true)), "{case}");
+        if quality_auto.is_none() && split_audio.is_none() {
+            // The decision preview asks for the automatic default start and
+            // reads an omitted transport as possibly native (stream.rs).
+            let decision_claim = muxed_catalog_audio_claim(
+                &source, &caps, Some(0), offset_ms, caps.plays_split_av(), scope,
+                crate::transcode::native_fel_eligible(
+                    &caps, Some(transport.unwrap_or("native")), true, caps.plays_split_av(),
+                ),
+            ).expect("valid audio caps");
+            if transport.is_some() || !caps.accepts_in_band_hevc_hls() {
+                assert_eq!(decision_claim, catalog.audio_claim, "{case}");
+            }
+            // The preview never promises a copy that create does not plan.
+            assert!(
+                decision_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_none()
+                    || catalog.audio_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_some(),
+                "{case}",
+            );
+        }
+        let split_requested = split_audio.unwrap_or_else(|| caps.plays_split_av());
+        let mut request = body.into_request(source.id, 2160);
+        request.audio_claim = catalog.audio_claim;
+        apply_plan_review(&mut request, review);
+        reconcile_request_audio(Some(&source), &mut request);
+        reconcile_claimless_copy_audio(
+            Some(&source),
+            Some(&plurx_core::playback::DeviceProfile::from_caps_v2(&caps)),
+            &mut request,
+        );
+        assert_eq!(request.kind.copy_contract(), catalog.copy_contract, "{case}");
+        assert_eq!(request.split_audio, split_requested && !copies, "{case}");
+        // The worker's own admission, on the reconciled request, agrees with
+        // the carrier planning chose.
+        assert_eq!(
+            crate::transcode::native_fel_eligible(
+                &caps,
+                request.transport.as_deref(),
+                request.automatic,
+                request.split_audio,
+            ),
+            native,
+            "{case}",
+        );
+        assert_eq!(
+            request.audio_delivery.as_ref().and_then(
+                plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec,
+            ),
+            copies.then_some("truehd"),
+            "{case}",
+        );
+    }
+}
+
+#[test]
 fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
     use plurx_core::playback_principal::PlaybackPrincipal;
     let principal = PlaybackPrincipal::LocalUser { user_id: 1 };
     let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts"],
         "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
         "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#);
-    let make_body = |caps| CreateSession { copy: Some(true), caps: Some(caps), ..bare_create() };
+    let make_body = |caps| CreateSession {
+        copy: Some(true),
+        preserve_dolby_vision: Some(true),
+        caps: Some(caps),
+        transport: Some("native".into()),
+        ..bare_create()
+    };
     let before = make_body(caps.clone()).muxed_audio_intent().expect("client authority");
     let mut equivalent = caps.clone();
     equivalent.hls_audio_sample_entries.reverse();
@@ -7356,6 +7481,18 @@ fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
         fingerprint,
         "a different client track choice remains a different intent",
     );
+    let mut carrier_caps = caps.clone();
+    carrier_caps.hls_hevc_sample_entries = Some(vec!["hvc1".into()]);
+    assert_eq!(make_body(carrier_caps.clone()).muxed_audio_intent(), Some(before));
+    carrier_caps.hls_hevc_sample_entries = Some(vec!["hvc1".into(), "hev1".into()]);
+    let native_fel = make_body(carrier_caps.clone()).muxed_audio_intent().expect("native FEL authority");
+    assert_ne!(
+        request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &native_fel),
+        fingerprint,
+        "an in-band HEVC claim can change which soundtrack carrier is used",
+    );
+    carrier_caps.hls_hevc_sample_entries = Some(vec!["hev1".into(), "hvc1".into()]);
+    assert_eq!(make_body(carrier_caps).muxed_audio_intent(), Some(native_fel));
     let mut changed = caps;
     changed.audio.retain(|codec| codec != "truehd");
     let changed = make_body(changed).muxed_audio_intent().expect("changed authority");

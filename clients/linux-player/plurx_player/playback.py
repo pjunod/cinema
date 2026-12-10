@@ -291,7 +291,7 @@ class Playback:
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
-        query = [f"force={force}"]
+        query = [f"force={force}", "transport=mpv"]
         if self.audio is not None:
             query.append(f"audio={self.audio}")
         if self.subtitle is not None:
