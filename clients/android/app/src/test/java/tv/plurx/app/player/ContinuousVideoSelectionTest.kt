@@ -148,6 +148,62 @@ class ContinuousVideoSelectionTest {
         assertSame(selected, binding.selection(definition))
     }
 
+    /**
+     * The Man with the Bag on a 1080 tablet: the reserved rendition (here the
+     * 720 row) is one Media3 left out of the definition because the decoder
+     * cannot open it. That is a typed compatibility failure the decoder retry
+     * answers, not the `checkNotNull` runtime fault it used to be.
+     */
+    @Test fun aReservedRenditionTheDecoderCannotOpenIsARecoverableCompatibilityFailure() = runBlocking {
+        fun row(height: Int, id: String, candidate: String) = buildJsonObject {
+            put("candidate_id", candidate.repeat(32)); put("rendition_id", id.repeat(64)); put("init_id", "d".repeat(64))
+            put("codec", "avc1.640032"); put("width", if (height == 720) 1280 else 1920); put("height", height)
+            put("timescale", 24); put("frame_ticks", 1); put("segment_ticks", 48); put("peak_bps", 1_000_000)
+            put("playlist", "video/${id.repeat(64)}/index.m3u8")
+        }
+        val family = buildJsonObject {
+            put("version", 1); put("mode", "controlled"); put("family_id", "a".repeat(64)); put("master", "master.m3u8")
+            put("video", JsonArray(listOf(row(720, "b", "1"), row(1080, "c", "2"))))
+        }
+        val pin = buildJsonObject {
+            put("artifact_id", "e".repeat(64)); put("rendition_id", "b".repeat(64)); put("timescale", 24)
+            put("from_tick", 0); put("through_tick", 48); put("byte_length", 1000)
+        }
+        val protocol = ContinuousQualityProtocol(identity, { request ->
+            val response = reply(request)
+            if (request.obj("transition")?.obj("operation")?.text("kind") != "scheduled") response else {
+                val receipt = requireNotNull(response.obj("receipt"))
+                val target = JsonObject(requireNotNull(receipt.obj("transaction")) + mapOf(
+                    "state" to JsonPrimitive("scheduled"), "ready" to JsonArray(listOf(pin)), "reserved" to JsonArray(listOf(pin))))
+                JsonObject(response + mapOf("receipt" to JsonObject(receipt + ("transaction" to target)),
+                    "ledger" to JsonObject(requireNotNull(response.obj("ledger")) + ("transactions" to JsonArray(listOf(target))))))
+            }
+        })
+        val binding = ContinuousVideoSelection(family, protocol)
+        protocol.transition(transaction, operation())
+        protocol.transition(transaction, buildJsonObject { put("kind", "scheduled"); put("intervals", JsonArray(listOf(pin))) })
+        assertTrue(binding.publishReserved(0, automatic = true))
+        val group = TrackGroup(format(720, 1_000_000), format(1080, 2_000_000))
+        // Media3 admitted only the 1080 track; the reserved 720 row is absent.
+        val definition = androidx.media3.exoplayer.trackselection.ExoTrackSelection.Definition(group, 1)
+        val thrown = assertThrows(ContinuousRenditionUnsupported::class.java) { binding.selection(definition) }
+        assertEquals("b".repeat(64), thrown.renditionId)
+        assertEquals(setOf("c".repeat(64)), thrown.admitted)
+
+        // Media3 reports the selection-thread throw as an unexpected runtime
+        // failure; the ladder reads it back as a decoding-format failure.
+        val media3 = androidx.media3.common.PlaybackException("Unexpected runtime error", IllegalStateException(thrown),
+            androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
+        val failure = decoderCompatibilityFailure(media3)
+        assertEquals(androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED, failure.errorCode)
+        assertTrue(isCompatibilityPlaybackError(failure.errorCode))
+        assertEquals(ClientErrorCode.DECODER, controlErrorCode(failure.errorCode))
+        // Any other runtime failure keeps its own code.
+        val other = androidx.media3.common.PlaybackException("Unexpected runtime error", IllegalStateException("x"),
+            androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK)
+        assertSame(other, decoderCompatibilityFailure(other))
+    }
+
     @Test fun continuousAutoCostsIncludeSharedAudioWithoutChangingCandidateIdentity() {
         fun candidate(height: Int, raw: Long): tv.plurx.app.data.QualityCandidate {
             val recipe = List(32) { height % 256 }

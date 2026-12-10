@@ -73,7 +73,12 @@ internal class ContinuousVideoSelection(family: JsonObject, private val protocol
         }
         if (mapping.values.toSet().size != mapping.size) return null
         supported.set(mapping.values.toSet())
-        if (wanted.renditionId !in mapping.values) return null
+        // Media3 leaves out of a definition every track this device's decoder
+        // cannot open. A verified reservation for one of those is the
+        // candidate being decoder-incompatible, not a broken invariant.
+        if (wanted.renditionId !in mapping.values) {
+            throw ContinuousRenditionUnsupported(wanted.renditionId, mapping.values.toSet())
+        }
         val old = selections[group]
         if (old != null && old.matches(definition.tracks, definition.type)) return old
         if (selections.size >= 8 && old == null) return null
@@ -84,6 +89,43 @@ internal class ContinuousVideoSelection(family: JsonObject, private val protocol
     private fun matches(format: Format, row: JsonObject): Boolean = format.sampleMimeType == MimeTypes.VIDEO_H264 &&
         format.codecs == row.text("codec") && format.width.toLong() == row.number("width") &&
         format.height.toLong() == row.number("height") && format.drmInitData == null
+}
+
+/**
+ * The reserved continuous rendition is not among the video tracks Media3
+ * admitted for this device's decoder: the server's candidate was not decodable
+ * here. Thrown on Media3's selection thread, Media3 can only report it as an
+ * unexpected runtime failure, so [decoderCompatibilityFailure] gives it back
+ * its meaning (a decoding-format failure) before the player's recovery ladder
+ * reads it, and the decoder-compatible retry answers it.
+ */
+internal class ContinuousRenditionUnsupported(
+    val renditionId: String,
+    val admitted: Set<String>,
+) : RuntimeException("Reserved continuous rendition $renditionId is not decodable on this device (admitted ${admitted.size})")
+
+/**
+ * The failure the recovery ladder should read: a [ContinuousRenditionUnsupported]
+ * anywhere in [error]'s causes is `ERROR_CODE_DECODING_FORMAT_UNSUPPORTED`
+ * (a compatibility failure that the decoder-compatible retry and the
+ * compatibility rescue both answer) rather than Media3's
+ * `ERROR_CODE_FAILED_RUNTIME_CHECK` / `ERROR_CODE_UNSPECIFIED`. Any other error
+ * is returned as is.
+ */
+internal fun decoderCompatibilityFailure(error: androidx.media3.common.PlaybackException): androidx.media3.common.PlaybackException {
+    var cause: Throwable? = error.cause
+    val seen = java.util.Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    while (cause != null && seen.add(cause)) {
+        if (cause is ContinuousRenditionUnsupported) {
+            return androidx.media3.common.PlaybackException(
+                cause.message,
+                error,
+                androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            )
+        }
+        cause = cause.cause
+    }
+    return error
 }
 
 internal data class ReservedVideoChoice(val renditionId: String, val intentRevision: Long, val transactionId: String, val automatic: Boolean)
@@ -140,6 +182,9 @@ internal class ContinuousTrackSelectionFactory(
         val binding = bindingForPeriod(mediaPeriodId, timeline) ?: return selections
         definitions.forEachIndexed { index, definition ->
             if (definition?.group?.type == C.TRACK_TYPE_VIDEO) {
+                // A reserved rendition this decoder cannot open throws the
+                // typed ContinuousRenditionUnsupported from `selection`; a null
+                // here is a broken protocol invariant.
                 selections[index] = checkNotNull(binding.selection(definition)) {
                     "Continuous video has no verified reserved track group"
                 }

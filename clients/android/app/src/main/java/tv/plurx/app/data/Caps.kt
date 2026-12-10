@@ -307,13 +307,15 @@ object Caps {
                     val admits = media3Admits(info, advertisedType, capabilities, hardware)
                     val sizes = VIDEO_PROBE_SIZES.filter { hardware || it.second <= SOFTWARE_VIDEO_MAX_HEIGHT }
                     val levels = capabilities.profileLevels.toList()
-                    // Preserve unknown profile as unknown, with no new geometry claim.
+                    // Preserve unknown profile as unknown. The measured rectangle
+                    // is still a geometry claim: without its width the server
+                    // reads any width as admissible at this height.
                     if (levels.isEmpty()) {
-                        val height = sizes.firstOrNull { (width, height) ->
+                        val size = sizes.firstOrNull { (width, height) ->
                             runCatching { video.areSizeAndRateSupported(width, height, 30.0) }.getOrDefault(false) &&
                                 admits(width, height, 30.0)
-                        }?.second ?: return@typeLoop
-                        add(VideoDecoderLimit(codec, height, hardware))
+                        } ?: return@typeLoop
+                        add(VideoDecoderLimit(codec, size.second, hardware, maxWidth = size.first))
                     }
                     levels.forEach levelLoop@{ level ->
                         val profile = videoProfileName(codec, level.profile)
@@ -353,10 +355,15 @@ object Caps {
                                 }
                             }.getOrNull()
                         } else { null }
+                        // The width is measured for every level, mapped profile or
+                        // not, rate or not: it bounds the rectangle this decoder
+                        // admits (a 1920x1080 Constrained High level must not admit
+                        // a 2592x1080 scope rung). Only the rate depends on a
+                        // mapped profile.
                         add(VideoDecoderLimit(
                             codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
                             profiles = profile?.let(::listOf).orEmpty(),
-                            maxWidth = size.first.takeIf { rate != null }, maxFrameRate = rate,
+                            maxWidth = size.first, maxFrameRate = rate,
                         ))
                     }
                 }
