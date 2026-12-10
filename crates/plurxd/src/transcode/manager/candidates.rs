@@ -4457,7 +4457,7 @@ mod snapshot_catalog_regression {
                     plan.output_contract().effective_width(),
                     plan.output_contract().effective_height()
                 ),
-                (Some(width), Some(height)),
+                (Some(width), u32::try_from(height).ok()),
                 "fixture: the scope rung keeps the source aspect"
             );
             assert_eq!(

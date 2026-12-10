@@ -254,7 +254,7 @@ impl VodServe {
                             ),
                             observation: Some(observation),
                             tone_mapped: session.rendition.as_ref().is_some_and(|rendition| {
-                                crate::vod::stream_format::tone_mapped(rendition)
+                                stream_format::tone_mapped(rendition)
                             }),
                             id: id.clone(),
                             method: match session.kind {
