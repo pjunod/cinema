@@ -3180,47 +3180,17 @@ async fn decision_for_file(
         .await;
     let display_aspect = state.transcode.quality_display_aspect(&file).await;
     let quality_candidate_id = selection_candidates.as_ref().and_then(|catalog| {
-        if decision.method != playback::PlaybackMethod::Transcode {
-            catalog
-                .iter()
-                .find(|candidate| {
-                    candidate.route != plurx_core::playback::candidate::CandidateRoute::Encode
-                })
-                .map(|candidate| candidate.id)
-        } else {
-            let encoded: Vec<_> = catalog
-                .iter()
-                .filter(|candidate| {
-                    candidate.route == plurx_core::playback::candidate::CandidateRoute::Encode
-                })
-                .cloned()
-                .collect();
-            display_aspect
-                .and_then(|aspect| {
-                    plurx_core::playback::candidate::select_quality_candidate(
-                        &encoded,
-                        aspect,
-                        q.caps_v2.as_ref().and_then(|caps| {
-                            caps.display
-                                .as_ref()
-                                .and_then(|display| display.presentation_target)
-                        }),
-                        None,
-                    )
-                })
-                .map(|candidate| candidate.id)
-                .or_else(|| {
-                    catalog
-                        .iter()
-                        .find(|candidate| {
-                            candidate.route
-                                == plurx_core::playback::candidate::CandidateRoute::Encode
-                                && candidate.target_height == fallback_height as u32
-                                && candidate.decoder_compatible
-                        })
-                        .map(|candidate| candidate.id)
-                })
-        }
+        decision_quality_candidate_id(
+            catalog,
+            decision.method == playback::PlaybackMethod::Transcode,
+            display_aspect,
+            q.caps_v2.as_ref().and_then(|caps| {
+                caps.display
+                    .as_ref()
+                    .and_then(|display| display.presentation_target)
+            }),
+            fallback_height,
+        )
     });
     Ok(DecisionResponse {
         enhancement: direct_enhancement(
@@ -5437,6 +5407,43 @@ fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {
     } else {
         &["-c:a", "copy"]
     }
+}
+
+/// The candidate `/decision` names for Auto. A transcode takes the shared
+/// policy over the Encode rows, and when it gives none (unknown aspect, or no
+/// row playable yet) the create's own fallback at `fallback_height`, so the
+/// named candidate is the one the create will take; a direct method names its
+/// first original-route row.
+fn decision_quality_candidate_id(
+    catalog: &[plurx_core::playback::candidate::QualityCandidate],
+    transcode: bool,
+    display_aspect: Option<plurx_core::playback::geometry::DisplayAspect>,
+    presentation_target: Option<plurx_core::playback::candidate::PresentationTarget>,
+    fallback_height: i64,
+) -> Option<plurx_core::playback::candidate::CandidateId> {
+    use plurx_core::playback::candidate::CandidateRoute;
+    if !transcode {
+        return catalog
+            .iter()
+            .find(|candidate| candidate.route != CandidateRoute::Encode)
+            .map(|candidate| candidate.id);
+    }
+    let encoded: Vec<_> = catalog
+        .iter()
+        .filter(|candidate| candidate.route == CandidateRoute::Encode)
+        .cloned()
+        .collect();
+    display_aspect
+        .and_then(|aspect| {
+            plurx_core::playback::candidate::select_quality_candidate(
+                &encoded,
+                aspect,
+                presentation_target,
+                None,
+            )
+        })
+        .or_else(|| super::hls::auto_encode_fallback(&encoded, None, fallback_height))
+        .map(|candidate| candidate.id)
 }
 
 #[cfg(test)]

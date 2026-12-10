@@ -1529,20 +1529,27 @@ fn candidate_refusal_reason(
     "encode_route_unavailable"
 }
 
-/// Auto's choice when the displayed aspect is unknown, so
-/// `select_quality_candidate` cannot run: the Encode candidate at the resolved
-/// `height`.
+/// Auto's choice when `select_quality_candidate` gives none: the displayed
+/// aspect is unknown, or no row is playable yet (the compatible rungs are
+/// neither cached nor proven sustainable). It is the highest decoder-compatible
+/// Encode candidate at or below the resolved `height`.
+///
+/// `height` is the automatic height: the source height clamped to the encode
+/// ceiling, never to the device's decoder. An exact row at `height` the device
+/// cannot decode (a 2160 rung on a 1080 decoder) therefore yields to the
+/// highest compatible rung below it rather than refusing with
+/// `candidate_decoder_incompatible`; no compatible rung at any height still
+/// refuses.
 ///
 /// `unnarrowed` is the catalog before the measured-Link verdict removed its
 /// starved rungs, and is `Some` only when the verdict removed something.
 /// `height` is resolved without that verdict, so it can name a rung the
-/// narrowed `catalog` no longer holds; the fallback then takes the highest
-/// Encode candidate at or below `height` that the narrowed catalog does hold,
-/// and only when it holds none, the same choice from `unnarrowed`. The verdict
+/// narrowed `catalog` no longer holds; only when the narrowed catalog holds no
+/// candidate at or below `height` does `unnarrowed` answer. The verdict
 /// narrows Auto; it never turns into a `candidate_encode_route_unavailable`
 /// refusal. Among candidates of one height the catalog's own order decides,
-/// as before.
-pub(super) fn auto_encode_fallback<'a>(
+/// as before. `/decision` names the same candidate through this function.
+pub(crate) fn auto_encode_fallback<'a>(
     catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
     unnarrowed: Option<&'a [plurx_core::playback::candidate::QualityCandidate]>,
     height: i64,
@@ -1559,9 +1566,6 @@ pub(super) fn auto_encode_fallback<'a>(
         list.iter()
             .find(|candidate| encode(candidate) && i64::from(candidate.target_height) == height)
     }
-    let Some(unnarrowed) = unnarrowed else {
-        return at_height(catalog, height);
-    };
     let at_or_below = |list: &'a [plurx_core::playback::candidate::QualityCandidate]| {
         list.iter()
             .filter(|candidate| encode(candidate) && i64::from(candidate.target_height) <= height)
@@ -1569,7 +1573,7 @@ pub(super) fn auto_encode_fallback<'a>(
             .max()
             .and_then(|best| at_height(list, best))
     };
-    at_or_below(catalog).or_else(|| at_or_below(unnarrowed))
+    at_or_below(catalog).or_else(|| unnarrowed.and_then(at_or_below))
 }
 
 /// Cold ordinary output may acquire its first bounded window. Processed output
