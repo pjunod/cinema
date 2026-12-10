@@ -132,9 +132,11 @@ BUILD_SPECS = {
     # browser journey to the browser recipe; no native recipe changes.
     # The Store query-efficiency change adds the vendored writer page-cache
     # contract to cluster-wal-check; no native recipe changes.
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
     # The Plex source connector adds the Plex settings Node test to
     # web-unit-check; no native recipe changes.
-    'Makefile': '51004be6b3ab62ddcdf6e080eadea1941915f6eda69e2d67ce0fe8ef4feb9e90',
+    'Makefile': '1541f7024fb016e1b737f7287955f2ce5ddcae63ff4cffb44e1e0a8e361f5436',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

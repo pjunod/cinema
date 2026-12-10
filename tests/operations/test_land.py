@@ -623,6 +623,41 @@ class LandCase(LandFixture):
     def notes(self) -> list[str]:
         return [line for line in self.said if "past #7's base" in line]
 
+    def promotion(self) -> tuple[FakeForge, str]:
+        head = self.repo.branch("effort/the-thing", "feat(thing): the thing",
+                                {"thing.txt": "the thing\n"})
+        forge = FakeForge(self.repo, pull(7, "feat(thing): promote the thing", head, "",
+                                          branch="effort/the-thing"))
+        forge.effort_qualification = lambda number, head_sha, main, root, run_id: {
+            "run": run_id, "job": 6, "tree": "1" * 40, "url": "https://forge.example/runs/5"}
+        return forge, head
+
+    def test_an_effort_promotion_lands_on_its_qualification_with_both_parents_bound(self):
+        forge, head = self.promotion()
+        main = self.repo.git("rev-parse", "main")
+        sha = self.land(forge, head, qualification_run=5)
+        self.assertEqual(self.repo.git("rev-parse", f"{sha}^1", f"{sha}^2").split(), [main, head])
+        self.assertTrue(any(line.startswith("Verified ci / effort qualification: run 5")
+                            for line in self.said))
+
+    def test_an_effort_promotion_without_its_qualification_never_reaches_the_merge(self):
+        forge, head = self.promotion()
+        self.assertIn("names no qualification receipt", self.refused(forge, head))
+
+    def test_main_racing_in_after_the_last_look_is_reported_against_the_exact_tree_proof(self):
+        forge, head = self.promotion()
+        merge = forge.merge
+
+        def raced(*args):
+            self.repo.write("raced.txt", "raced in\n")
+            self.repo.commit("chore: raced in after the last look")
+            merge(*args)
+
+        forge.merge = raced
+        with self.assertRaises(landing.LandedWrong) as raised:
+            self.land(forge, head, qualification_run=5)
+        self.assertIn("not the qualified main", str(raised.exception))
+
     def test_a_green_head_lands_over_a_moved_main_and_is_told_no_re_merge_is_needed(self):
         self.repo.write("other.txt", "someone else landed\n")
         self.repo.commit("chore: main moved")
