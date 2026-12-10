@@ -68,10 +68,10 @@ class TestSupportTest(unittest.TestCase):
                 (src / rel).write_text(textwrap.dedent(body))
             data = inventory(src)
         helpers = {r["helper"]: r for r in data["helpers"]}
-        self.assertEqual(helpers["state::test_dirs"]["used_by"], {"http": 2, "transcode": 1})
+        self.assertEqual(helpers["state" "::test_dirs"]["used_by"], {"http": 2, "transcode": 1})
         self.assertIn("state::AppState::for_test", helpers)
         self.assertIn("state::AppState::seed_fixture", helpers)  # a method call, found by name
-        self.assertNotIn("state::twin", helpers)  # has a cfg(not(test)) twin
+        self.assertNotIn("state" "::twin", helpers)  # has a cfg(not(test)) twin
         self.assertNotIn("state::AppState::live", helpers)  # production code
         self.assertEqual(
             {(p["defined_in"], p["used_by"]) for p in data["pairs"]}, {("state", "http"), ("state", "transcode")}

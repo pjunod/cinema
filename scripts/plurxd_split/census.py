@@ -557,6 +557,14 @@ def git_commit(path: Path):
 
 def run(args) -> int:
     src = Path(args.src)
+    old = json.loads(Path(args.compare).read_text()) if args.compare else None
+    if old is not None and old.get("depth") != args.depth:
+        print(
+            f"census --compare: the baseline was taken at --depth {old.get('depth')}, this run is --depth {args.depth}; "
+            "nodes differ, so the delta would be wrong. Rerun with the baseline's depth.",
+            file=sys.stderr,
+        )
+        return 2
     census = Census(src, depth=args.depth)
     data = census.to_json(git_commit(src))
     out = Path(args.out) if args.out else None
@@ -565,8 +573,7 @@ def run(args) -> int:
         (out / "census.json").write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
         (out / "census.md").write_text(markdown(data, args.item_limit))
         (out / "edges.tsv").write_text(edges_tsv(data))
-    if args.compare:
-        old = json.loads(Path(args.compare).read_text())
+    if old is not None:
         delta = compare(old, data)
         if out:
             (out / "delta.md").write_text(delta)

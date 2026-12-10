@@ -395,8 +395,12 @@ class ModFile:
 class ModuleTree:
     """Every file the crate compiles, with its module path and test status."""
 
-    def __init__(self, src: Path, root: Path | None = None):
+    def __init__(self, src: Path, root: Path | None = None, bins: bool = True, manifest_dir: Path | None = None):
+        """`bins`: also walk `src/bin/*.rs` (a census of the crate's source; not
+        for counting one cargo target). `manifest_dir`: what
+        `env!("CARGO_MANIFEST_DIR")` is (default: the parent of `src`)."""
         self.src = Path(src).resolve()
+        self.manifest_dir = Path(manifest_dir).resolve() if manifest_dir is not None else self.src.parent
         if root is None:
             root = self.src / "lib.rs" if (self.src / "lib.rs").exists() else self.src / "main.rs"
         self.root = Path(root).resolve()
@@ -406,7 +410,7 @@ class ModuleTree:
         self.missing: list = []  # (declaring file, module, candidates)
         self.duplicates: list = []  # files mounted twice
         self._walk(self.root, (), True, False, False, [])
-        if (self.src / "bin").is_dir():
+        if bins and (self.src / "bin").is_dir():
             for f in sorted((self.src / "bin").glob("*.rs")):
                 self._walk(f.resolve(), ("<bin:" + f.stem + ">",), True, False, False, [])
                 self.modules.add(("<bin:" + f.stem + ">",))
@@ -470,7 +474,7 @@ class ModuleTree:
             if lit:
                 target = path.parent / lit.group(1)
             elif env:
-                target = Path(str(self.src.parent) + env.group(1))
+                target = Path(str(self.manifest_dir) + env.group(1))
             else:
                 self.missing.append((str(path), module, ["include!(" + " ".join(arg.split()) + ")"]))
                 continue

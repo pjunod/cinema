@@ -12,10 +12,19 @@ where it compiles, once per target that compiles it:
 * `tests/*.rs` and `tests/*/main.rs` (autotests), and `[[test]]`;
 * benches and examples the same way.
 
-A test is a function carrying `#[test]` or `#[tokio::test…]`; `#[rstest]` and
-`#[test_case]` are counted apart, as are `#[ignore]`d tests, tests written
-inside a `macro_rules!` body (one per expansion at run time, one here), and
-targets with `required-features` (they only run with those features).
+A test is a function carrying `#[test]`, `#[tokio::test…]`, `#[rstest]` or
+`#[test_case(…)]` (a parametrised function counts once, however many cases it
+runs; `other_harness` counts those two apart). Also counted apart: `#[ignore]`d
+tests, tests written inside a `macro_rules!` body (one per expansion at run
+time, one here) and targets with `required-features` (they only run with those
+features). The total covers every target: lib, bins, tests, benches and
+examples.
+
+Each target also lists its tests by name (`module::path::fn` within the
+crate), and `--compare` checks that multiset, not just the total: a test that
+leaves must reappear, in any crate, under the same path or at least the same
+function name (a move into another module). Deleting five tests and adding
+five others fails.
 """
 
 from __future__ import annotations
@@ -80,10 +89,11 @@ def _auto(crate: Path, folder: str):
     return out
 
 
-def count_target(root: Path):
-    tree = ModuleTree(root.parent, root)
+def count_target(root: Path, crate: Path | None = None):
+    tree = ModuleTree(root.parent, root, bins=False, manifest_dir=crate)
     c = collections.Counter()
     per_file = collections.Counter()
+    names = []
     for mf in tree.files:
         syn = mf.syntax
         macro_spans = []
@@ -93,17 +103,20 @@ def count_target(root: Path):
             if not it.test_fn:
                 continue
             bodies = [a.body.strip() for a in it.attrs]
-            kind = "test" if any(re.match(r"(?:tokio\s*::\s*)?test\b", b) for b in bodies) else "other_harness"
-            c[kind] += 1
-            if kind == "test" and any(re.match(r"tokio\s*::\s*test\b", b) for b in bodies):
+            c["test"] += 1
+            if not any(re.match(r"(?:tokio\s*::\s*)?test\b", b) for b in bodies):
+                c["other_harness"] += 1
+            if any(re.match(r"tokio\s*::\s*test\b", b) for b in bodies):
                 c["tokio"] += 1
             if any(re.match(r"ignore\b", b) for b in bodies):
                 c["ignored"] += 1
             if any(a <= it.start < b for a, b in macro_spans):
                 c["in_macro"] += 1
-            per_file[tree.rel(mf.path)] += 1 if kind == "test" else 0
+            per_file[tree.rel(mf.path)] += 1
+            fn = re.match(r"(?:pub\s*(?:\([^)]*\))?\s*)?(?:(?:async|unsafe|const)\s+)*fn\s+(?:r#)?(\w+)", syn.masked[it.start :])
+            names.append("::".join(mf.module_at(it.start) + ((fn.group(1),) if fn else ("?",))))
     c["files"] = len(tree.files)
-    return c, per_file, tree
+    return c, per_file, tree, sorted(names)
 
 
 def workspace_counts(repo: Path):
@@ -121,7 +134,7 @@ def workspace_counts(repo: Path):
         name = manifest.get("package", {}).get("name", crate.name)
         rows = []
         for kind, tname, root, feats in _targets(crate, manifest):
-            c, per_file, tree = count_target(root.resolve())
+            c, per_file, tree, names = count_target(root.resolve(), crate)
             rows.append(
                 {
                     "kind": kind,
@@ -135,11 +148,12 @@ def workspace_counts(repo: Path):
                     "in_macro": c["in_macro"],
                     "files": c["files"],
                     "unresolved": len(tree.missing),
+                    "names": names,
                 }
             )
         crates[name] = {"path": str(crate.relative_to(repo.resolve())), "targets": rows, "tests": sum(r["tests"] for r in rows)}
     total = sum(c["tests"] for c in crates.values())
-    return {"schema": 1, "total": total, "crates": crates}
+    return {"schema": 2, "total": total, "crates": crates}
 
 
 def table(data: dict) -> str:
@@ -157,14 +171,46 @@ def table(data: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+def _names(data: dict):
+    out = collections.Counter()
+    for c in data["crates"].values():
+        for r in c["targets"]:
+            out.update(r.get("names", ()))
+    return out
+
+
 def compare(old: dict, new: dict):
+    """(report, failed): failed when the total drops or a test is gone by name."""
     L = [f"workspace tests: {old['total']} -> {new['total']} ({new['total'] - old['total']:+d})"]
     for name in sorted(set(old["crates"]) | set(new["crates"])):
         o = old["crates"].get(name, {}).get("tests", 0)
         n = new["crates"].get(name, {}).get("tests", 0)
         if o != n:
             L.append(f"  {name}: {o} -> {n} ({n - o:+d})")
-    return "\n".join(L) + "\n", new["total"] < old["total"]
+    failed = new["total"] < old["total"]
+    if not any(r.get("names") is not None for c in old["crates"].values() for r in c["targets"]):
+        L.append("  (the base count has no test names: schema 1; compared by total only)")
+        return "\n".join(L) + "\n", failed
+    on, nn = _names(old), _names(new)
+    gone, came = on - nn, nn - on
+    by_fn = collections.Counter()
+    for k, v in came.items():
+        by_fn[k.rsplit("::", 1)[-1]] += v
+    moved, lost = [], []
+    for k in sorted(gone.elements()):
+        fn = k.rsplit("::", 1)[-1]
+        if by_fn[fn] > 0:
+            by_fn[fn] -= 1
+            moved.append(k)
+        else:
+            lost.append(k)
+    added = sum(by_fn.values())
+    L.append(f"  by name: {len(lost)} gone, {len(moved)} moved to another module, {added} new")
+    for k in lost[:200]:
+        L.append(f"    gone: {k}")
+    if len(lost) > 200:
+        L.append(f"    … and {len(lost) - 200} more")
+    return "\n".join(L) + "\n", failed or bool(lost)
 
 
 def run(args) -> int:
@@ -176,7 +222,7 @@ def run(args) -> int:
         text, dropped = compare(json.loads(Path(args.compare).read_text()), data)
         sys.stdout.write(text)
         if dropped:
-            sys.stdout.write("FAIL: the workspace-wide test count dropped\n")
+            sys.stdout.write("FAIL: the workspace-wide test count dropped, or a test is gone by name\n")
             return 1
         return 0
     sys.stdout.write(json.dumps(data, indent=1, sort_keys=True) + "\n" if args.json else table(data))

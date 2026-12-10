@@ -13,9 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from plurxd_split.registries import moved, scan, summarize  # noqa: E402
+from plurxd_split.registries import covers, moved, scan, summarize  # noqa: E402
 
 SRC = "crates/" "plurxd/src/"  # split so the real registry scan skips these fixtures
+BASE = "crates/" "plurxd-base/src/"
+B = "plurxd_" "base"
 
 
 class RegistriesTest(unittest.TestCase):
@@ -24,20 +26,29 @@ class RegistriesTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
         files = {
-            SRC + "main.rs": "mod copyseg;\nmod http;\n",
-            SRC + "copyseg.rs": '#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_order() {}\n    const T: &str = include_str!("http/fixture.txt");\n}\n',
+            "Cargo.toml": '[workspace]\nmembers = [\n    "crates/plurx-core",\n    "crates/plurxd",\n    "crates/plurxd-base",\n]\n',
+            BASE + "lib.rs": "pub mod logbuf;\n",
+            BASE + "logbuf.rs": "pub fn rotate() {}\n",
+            "scripts/campaign.py": "binary = artifact('plurxd', 'plurxd', 'bin')\nbuild([\"-p\", \"plurxd\", \"--bin\", \"plurxd\"])\n",
+            SRC + "main.rs": "mod fixseg;\nmod http;\n",
+            SRC + "fixseg.rs": '#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_order() {}\n    const T: &str = include_str!("http/fixture.txt");\n}\n',
             SRC + "http/mod.rs": "pub fn route() {}\n",
             SRC + "http/fixture.txt": "x\n",
             "validation/points.toml": textwrap.dedent(
                 f"""\
-                live = "{SRC}copyseg.rs"
+                live = "{SRC}fixseg.rs"
                 glob = "{SRC}**/*.rs"
                 gone = "{SRC}removed.rs"
-                test = "{SRC}copyseg.rs::copyseg::tests::keeps_order"
-                old_test = "{SRC}copyseg.rs::copyseg::tests::renamed_away"
-                filter = "copyseg::tests::keeps"
-                stale_filter = "copyseg::tests::vanished_case"
-                other = "cargo test -p plurx-core copyseg::not_ours"
+                test = "{SRC}fixseg.rs::fixseg::tests::keeps_order"
+                old_test = "{SRC}fixseg.rs::fixseg::tests::renamed_away"
+                filter = "fixseg::tests::keeps"
+                stale_filter = "fixseg::tests::vanished_case"
+                other = "cargo test -p plurx-core fixseg::not_ours"
+                brace = "{SRC}{{fixseg,gone_alt}}.rs"
+                pair = "{SRC}{{fixseg,http/mod}}.rs"
+                base_id = "{B}::logbuf::rotate"
+                base_stale = "{B}::logbuf::vanished"
+                base_path = "{BASE}logbuf.rs"
                 """
             ),
             "validation/points.py": 'POINTS = "validation/points.toml"\n',
@@ -60,18 +71,18 @@ class RegistriesTest(unittest.TestCase):
     def test_staleness_by_form(self):
         stale = self.stale()
         self.assertIn(("validation/points.toml", SRC + "removed.rs"), stale)
-        self.assertIn(("validation/points.toml", SRC + "copyseg.rs::copyseg::tests::renamed_away"), stale)
-        self.assertIn(("validation/points.toml", "copyseg::tests::vanished_case"), stale)
+        self.assertIn(("validation/points.toml", SRC + "fixseg.rs::fixseg::tests::renamed_away"), stale)
+        self.assertIn(("validation/points.toml", "fixseg::tests::vanished_case"), stale)
         live = {(r[0], r[4]) for r in self.refs if r[5]}
-        self.assertIn(("validation/points.toml", SRC + "copyseg.rs"), live)
+        self.assertIn(("validation/points.toml", SRC + "fixseg.rs"), live)
         self.assertIn(("validation/points.toml", SRC + "**/*.rs"), live)
-        self.assertIn(("validation/points.toml", SRC + "copyseg.rs::copyseg::tests::keeps_order"), live)
-        self.assertIn(("validation/points.toml", "copyseg::tests::keeps"), live)  # a filter prefix
-        self.assertNotIn("copyseg::not_ours", {r[4] for r in self.refs})  # another crate's module
+        self.assertIn(("validation/points.toml", SRC + "fixseg.rs::fixseg::tests::keeps_order"), live)
+        self.assertIn(("validation/points.toml", "fixseg::tests::keeps"), live)  # a filter prefix
+        self.assertNotIn("fixseg::not_ours", {r[4] for r in self.refs})  # another crate's module
 
     def test_classes_kinds_and_readers(self):
         kinds = {(r[0], r[3]) for r in self.refs}
-        self.assertIn((SRC + "copyseg.rs", "include"), kinds)
+        self.assertIn((SRC + "fixseg.rs", "include"), kinds)
         self.assertIn(("Makefile", "binary-id"), kinds)
         data = summarize(self.refs, self.repo)
         files = data["registry_files"]
@@ -81,19 +92,44 @@ class RegistriesTest(unittest.TestCase):
         self.assertEqual(files["validation/points.toml"]["readers"], ["validation/points.py"])
 
     def test_moved_rewrites_paths_test_ids_and_module_ids(self):
-        rows = moved(self.refs, [(SRC + "copyseg.rs", "crates/plurxd-base/src/copyseg.rs"), ("copyseg", "plurxd_base::copyseg")])
+        rows = moved(self.refs, [(SRC + "fixseg.rs", BASE + "fixseg.rs"), ("fixseg", B + "::fixseg")])
         got = {(r[0], r[4], r[5]) for r in rows}
-        self.assertIn(("validation/points.toml", SRC + "copyseg.rs", "crates/plurxd-base/src/copyseg.rs"), got)
+        self.assertIn(("validation/points.toml", SRC + "fixseg.rs", BASE + "fixseg.rs"), got)
         self.assertIn(
             (
                 "validation/points.toml",
-                SRC + "copyseg.rs::copyseg::tests::keeps_order",
-                "crates/plurxd-base/src/copyseg.rs::copyseg::tests::keeps_order",
+                SRC + "fixseg.rs::fixseg::tests::keeps_order",
+                BASE + "fixseg.rs::fixseg::tests::keeps_order",
             ),
             got,
         )
-        self.assertIn(("validation/points.toml", "copyseg::tests::keeps", "plurxd_base::copyseg::tests::keeps"), got)
+        self.assertIn(("validation/points.toml", "fixseg::tests::keeps", B + "::fixseg::tests::keeps"), got)
         self.assertFalse(any(r[0] == "validation/merge-errata.toml" for r in rows))  # history is not rewritten
+
+
+    def test_patterns_every_brace_alternative_must_match(self):
+        stale, live = self.stale(), {(r[0], r[4]) for r in self.refs if r[5]}
+        self.assertIn(("validation/points.toml", SRC + "{fixseg,gone_alt}.rs"), stale)
+        self.assertIn(("validation/points.toml", SRC + "{fixseg,http/mod}.rs"), live)
+
+    def test_moved_reports_patterns_that_cover_the_path(self):
+        rows = moved(self.refs, [(SRC + "fixseg.rs", BASE + "fixseg.rs")])
+        got = {(r[4], r[5]) for r in rows if r[0] == "validation/points.toml"}
+        for tok in (SRC + "**/*.rs", SRC + "{fixseg,gone_alt}.rs", SRC + "{fixseg,http/mod}.rs"):
+            self.assertIn((tok, f"pattern covers {SRC}fixseg.rs: make it cover {BASE}fixseg.rs too, or split the entry"), got)
+        self.assertTrue(covers(SRC + "http", SRC + "http/mod.rs"))
+        self.assertFalse(covers(SRC + "{a,b}.rs", SRC + "c.rs"))
+        self.assertFalse(covers(SRC + "*.rs", SRC + "http/mod.rs"))
+
+    def test_binary_ids_in_split_forms(self):
+        found = {r[4] for r in self.refs if r[0] == "scripts/campaign.py" and r[3] == "binary-id"}
+        self.assertEqual(found, {"'plurxd', 'bin'", '"--bin", "plurxd"'})
+
+    def test_every_plurxd_crate_is_a_root(self):
+        stale, live = self.stale(), {(r[0], r[4]) for r in self.refs if r[5]}
+        self.assertIn(("validation/points.toml", B + "::logbuf::rotate"), live)
+        self.assertIn(("validation/points.toml", B + "::logbuf::vanished"), stale)
+        self.assertIn(("validation/points.toml", BASE + "logbuf.rs"), live)
 
 
 if __name__ == "__main__":

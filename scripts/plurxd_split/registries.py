@@ -3,23 +3,36 @@
 A split slice that moves a file under `crates/plurxd/src`, or a module, must
 update every place that names it in the same PR, or the effort gate (or a
 test that reads source by path) fails. This finds those places from the
-tracked files, by the forms they use:
+tracked files, by the forms they use. The plurxd crates are the workspace
+members whose directory starts with `plurxd` (plurxd, and plurxd-base and the
+others the split creates); `crates/<crate>/src` stands for any of them:
 
-* `path`: `crates/plurxd/src/<file, dir, stem or glob>` anywhere;
-* `test-id`: `crates/plurxd/src/<file>.rs::<module path>::<test>` (known-red);
+* `path`: `crates/<crate>/src/<file, dir, stem, glob or {a,b} pattern>`;
+* `test-id`: `crates/<crate>/src/<file>.rs::<module path>::<test>` (known-red);
 * `module-id`: in data and tooling files, a token `a::b::c` whose prefix is a
-  plurxd module and whose last segment is a function there (nextest names,
-  filters, projections): a test or item named by module path;
-* `include`: `include_str!` / `include_bytes!` / `include!` literals in
-  crates/plurxd Rust code, resolved from the file;
-* `crate-relative`: `"src/…"` literals in crates/plurxd Rust code (joined to
-  `CARGO_MANIFEST_DIR` at run time);
-* `binary-id`: `--bin plurxd`, `bin/plurxd`, `plurxd::bin/plurxd` (S0's).
+  module of a plurxd crate (or starts with the crate's name, `plurxd_base::`)
+  and whose last segment is defined there (nextest names, filters,
+  projections): a test or item named by module path;
+* `include`: `include_str!` / `include_bytes!` / `include!` literals in a
+  plurxd crate's Rust code, resolved from the file;
+* `crate-relative`: `"src/…"` literals in a plurxd crate's Rust code (joined
+  to `CARGO_MANIFEST_DIR` at run time);
+* `binary-id`: `--bin plurxd`, `bin/plurxd`, `plurxd::bin/plurxd`, and the
+  split forms `"--bin", "plurxd"` and `('plurxd', 'bin')`.
+
+A path with `*`, `?`, `[…]` or `{a,b}` is a pattern. It is stale when it
+matches nothing, or when one `{…}` alternative matches nothing (the other
+alternatives would hide a file that moved away). `--moved` reports a pattern
+that covers the moved path ("pattern covers"): it cannot be rewritten in
+place, so add the new path or split the pattern.
 
 Each referencing file is classed: `registry` (data: toml/json/yaml/txt/…),
 `tooling` (scripts, Makefile, workflows), `rust`, `docs`, or `historical`
 (merge errata, archive, changelog and status pages: records of the past that
-must not be rewritten). Registries and tooling list the code that reads them.
+must not be rewritten). validation/merge-errata.toml is historical: each
+entry records a past merge, and 13 were already stale before the split, so a
+move does not rewrite it. Registries and tooling list the code that reads
+them.
 
 `--check` exits 1 when a registry, tooling or rust reference is stale (names
 nothing that exists), ignoring those already stale in `--baseline`.
@@ -39,11 +52,15 @@ from pathlib import Path
 
 from .rust import ModuleTree
 
-SRC_PREFIX = "crates/plurxd/src/"
-_PATH = re.compile(r"crates/plurxd/src(?:/[A-Za-z0-9_.*{},\[\]\-/]*)?(?:::[A-Za-z_][\w:]*)?")
+_PATH = re.compile(r"crates/plurxd(?:-[a-z0-9-]+)?/src(?:/[A-Za-z0-9_.*?{},\[\]\-/]*)?(?:::[A-Za-z_][\w:]*)?")
+_SRC_ONLY = re.compile(r"crates/plurxd(?:-[a-z0-9-]+)?/src")
 _INCLUDE = re.compile(r'include(?:_str|_bytes)?!\s*\(\s*"([^"]+)"')
 _CRATE_REL = re.compile(r'"/?(src/[A-Za-z0-9_./\-]+)"')
-_BIN = re.compile(r"--bin[ =]plurxd\b|(?:plurxd::)?bin/plurxd\b")
+_BIN = re.compile(
+    r"--bin[ =]plurxd\b|(?:plurxd::)?bin/plurxd\b"
+    r"|[\"']--bin[\"']\s*,\s*[\"']plurxd[\"']|[\"']plurxd[\"']\s*,\s*[\"']bin[\"']"
+)
+_MEMBERS = re.compile(r"(?ms)^\s*members\s*=\s*\[(.*?)\]")
 _DEF = re.compile(r"\b(fn|struct|enum|trait|type|const|static|mod|union|macro_rules!)\s+(?:r#)?([A-Za-z_]\w*)")
 _OTHER_CRATE = re.compile(r"(?:-p|--package)[ =](?!plurxd\b)[\w-]+|\bplurx[-_](?:core|support|pgs|tray|compat|cluster|desktop|notification|worker)")
 _MODID = re.compile(r"(?<![\w:/.])([a-z_][a-z0-9_]*(?:::[a-z_][a-z0-9_]*)+)(?![\w(])")
@@ -84,60 +101,164 @@ def _expand_braces(pattern: str):
     return out
 
 
+def is_pattern(rel: str) -> bool:
+    return any(c in rel for c in "*?[{")
+
+
+def _glob_re(pattern: str):
+    """A path glob as a regex: `**` crosses directories, `*` and `?` do not."""
+    out, i, n = [], 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                out.append("[" + pattern[i + 1 : j].replace("!", "^", 1) + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out) + r"(?:/.*)?$")
+
+
+def covers(entry: str, path: str) -> bool:
+    """Does a path entry (a file, a directory, a stem, a glob or a {a,b} pattern) cover `path`?"""
+    entry = entry.rstrip("/")
+    for alt in _expand_braces(entry):
+        if is_pattern(alt):
+            if _glob_re(alt).match(path):
+                return True
+        elif path == alt or path.startswith(alt + "/") or path == alt + ".rs":
+            return True
+    return False
+
+
+def crate_roots(repo: Path):
+    """(crate directory, crate name) of every workspace member whose directory starts with plurxd."""
+    out = []
+    try:
+        text = (repo / "Cargo.toml").read_text()
+    except OSError:
+        text = ""
+    m = _MEMBERS.search(text)
+    members = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+    for member in members:
+        for d in sorted(globmod.glob(str(repo / member))) if is_pattern(member) else [str(repo / member)]:
+            rel = str(Path(d).relative_to(repo))
+            if Path(rel).name.startswith("plurxd") and (repo / rel / "src").is_dir():
+                out.append((rel, Path(rel).name.replace("-", "_")))
+    if not out and (repo / "crates/plurxd/src").is_dir():
+        out.append(("crates/plurxd", "plurxd"))
+    return out
+
+
 class Index:
     def __init__(self, repo: Path):
         self.repo = repo
-        self.tree = ModuleTree(repo / "crates/plurxd/src")
-        self.names = collections.defaultdict(set)  # module tuple -> names defined directly in it
+        root = repo.resolve()
+        self.crates = crate_roots(root)
+        self.trees = {}  # crate name -> ModuleTree
+        self.names = collections.defaultdict(set)  # (crate, module tuple) -> names defined directly in it
         self.file_fns = collections.defaultdict(list)  # repo-relative file -> [(fn name, module)]
-        for mf in self.tree.files:
-            rel = str(mf.path.relative_to(repo.resolve())) if mf.path.is_relative_to(repo.resolve()) else str(mf.path)
-            for mt in _DEF.finditer(mf.syntax.masked):
-                mod = mf.module_at(mt.start())
-                self.names[mod].add(mt.group(2))
-                if mt.group(1) == "fn":
-                    self.file_fns[rel].append((mt.group(2), mod))
         self.file_modules = collections.defaultdict(set)  # repo-relative file -> modules it holds
-        for mf in self.tree.files:
-            rel = str(mf.path.relative_to(repo.resolve())) if mf.path.is_relative_to(repo.resolve()) else str(mf.path)
-            self.file_modules[rel].add(mf.module)
-            self.file_modules[rel].update(m for _, _, m, _ in mf.scopes)
-        owner = {}
-        for rel, mods in self.file_modules.items():
-            for m in mods:
-                owner.setdefault(m, rel)
-        for m in self.tree.modules:  # a module declared by `mod x;` in a file counts for that file too
-            if m and m[:-1] in owner:
-                self.file_modules[owner[m[:-1]]].add(m)
+        self.top = collections.defaultdict(set)  # first module segment -> crates that have it
+        for cdir, crate in self.crates:
+            tree = ModuleTree(root / cdir / "src")
+            self.trees[crate] = tree
+            owner = {}
+            for mf in tree.files:
+                rel = str(mf.path.relative_to(root)) if mf.path.is_relative_to(root) else str(mf.path)
+                for mt in _DEF.finditer(mf.syntax.masked):
+                    mod = mf.module_at(mt.start())
+                    self.names[(crate, mod)].add(mt.group(2))
+                    if mt.group(1) == "fn":
+                        self.file_fns[rel].append((mt.group(2), mod))
+                self.file_modules[rel].add(mf.module)
+                self.file_modules[rel].update(m for _, _, m, _ in mf.scopes)
+                for m in [mf.module] + [m for _, _, m, _ in mf.scopes]:
+                    owner.setdefault(m, rel)
+            for m in tree.modules:  # a module declared by `mod x;` in a file counts for that file too
+                if m and m[:-1] in owner:
+                    self.file_modules[owner[m[:-1]]].add(m)
+                if m:
+                    self.top[m[0]].add(crate)
         self._sorted_names = {}
-        self.top = {m[0] for m in self.tree.modules if m}
 
     def path_exists(self, rel: str) -> bool:
+        return not self.dead_alternatives(rel)
+
+    def dead_alternatives(self, rel: str):
+        """The alternatives of a path entry that match nothing (all of them, for a plain path)."""
         rel = rel.rstrip("/")
-        if any(c in rel for c in "*?[{"):
-            return any(globmod.glob(str(self.repo / p), recursive=True) for p in _expand_braces(rel))
-        p = self.repo / rel
-        return p.exists() or Path(str(p) + ".rs").exists()
+        dead = []
+        for alt in _expand_braces(rel):
+            if is_pattern(alt):
+                ok = bool(globmod.glob(str(self.repo / alt), recursive=True))
+            else:
+                p = self.repo / alt
+                ok = p.exists() or Path(str(p) + ".rs").exists()
+            if not ok:
+                dead.append(alt)
+        return dead
+
+    def _resolve(self, parts: tuple):
+        """(crate, module, rest) for the longest module the path names in any plurxd crate."""
+        if parts and parts[0] in self.trees:
+            crate = parts[0]
+            module, rest = self.trees[crate].resolve(parts[1:])
+            return crate, module, rest
+        best = (None, (), parts)
+        for crate in sorted(self.top.get(parts[0], ())) if parts else ():
+            module, rest = self.trees[crate].resolve(parts)
+            if len(module) > len(best[1]):
+                best = (crate, module, rest)
+        return best
 
     def id_exists(self, parts: tuple) -> bool:
         """A module path, or a module path + a name defined in it or below it
-        (re-exports), or a prefix of such a name (a nextest filter)."""
-        module, rest = self.tree.resolve(parts)
-        if not module:
-            return False
-        if not rest:
-            return True
-        if len(rest) > 1:
-            return rest[0] in self._names_below(module)  # Type::method
-        names = self._names_below(module)
-        k = bisect.bisect_left(names, rest[0])
-        return k < len(names) and names[k].startswith(rest[0])
+        (re-exports), or a prefix of such a name (a nextest filter), in any
+        plurxd crate that has the module."""
+        crates = [parts[0]] if parts and parts[0] in self.trees else sorted(self.top.get(parts[0], ())) if parts else []
+        for crate in crates:
+            p = parts[1:] if parts[0] == crate else parts
+            module, rest = self.trees[crate].resolve(p)
+            if not module:
+                continue
+            if not rest:
+                return True
+            names = self._names_below(crate, module)
+            if len(rest) > 1:
+                if rest[0] in names:  # Type::method
+                    return True
+                continue
+            k = bisect.bisect_left(names, rest[0])
+            if k < len(names) and names[k].startswith(rest[0]):
+                return True
+        return False
 
-    def _names_below(self, module: tuple):
-        if module not in self._sorted_names:
+    def _names_below(self, crate: str, module: tuple):
+        key = (crate, module)
+        if key not in self._sorted_names:
             n = len(module)
-            self._sorted_names[module] = sorted({x for m, names in self.names.items() if m[:n] == module for x in names})
-        return self._sorted_names[module]
+            self._sorted_names[key] = sorted(
+                {x for (c, m), names in self.names.items() if c == crate and m[:n] == module for x in names}
+            )
+        return self._sorted_names[key]
 
     def test_id_exists(self, path: str, suffix: str) -> bool:
         """`file.rs::[module::]name`: a fn `name` in that file whose module ends with the given segments."""
@@ -153,12 +274,18 @@ class Index:
     def module_id(self, token: str):
         """(parts) when `token` names a plurxd module path + item, else None."""
         parts = tuple(token.split("::"))
-        if parts[0] not in self.top or len(parts) < 2:
+        if len(parts) < 2 or (parts[0] not in self.top and parts[0] not in self.trees):
             return None
-        module, rest = self.tree.resolve(parts)
-        if len(module) < 1 or len(rest) > 1:
+        crate, module, rest = self._resolve(parts)
+        if crate is None or len(module) < 1 or len(rest) > 1:
             return None
         return parts
+
+    def crate_dir_of(self, rel: str):
+        for cdir, _crate in self.crates:
+            if rel.startswith(cdir + "/"):
+                return cdir
+        return None
 
 
 def scan(repo: Path):
@@ -177,7 +304,7 @@ def scan(repo: Path):
         except (UnicodeDecodeError, OSError):
             continue
         cls = classify_file(rel)
-        in_plurxd_rust = rel.startswith("crates/plurxd/") and rel.endswith(".rs")
+        crate_dir = idx.crate_dir_of(rel) if rel.endswith(".rs") else None
         lines = None
 
         def lineno(pos):
@@ -186,7 +313,7 @@ def scan(repo: Path):
                 lines = [m.start() for m in re.finditer("\n", text)]
             return bisect.bisect_left(lines, pos) + 1
 
-        if "crates/plurxd/src" in text:
+        if "crates/plurxd" in text:
             for mt in _PATH.finditer(text):
                 tok = mt.group().rstrip(".,:;)`'\"")
                 if "::" in tok:
@@ -194,8 +321,9 @@ def scan(repo: Path):
                     ok = idx.test_id_exists(path, mod)
                     refs.append((rel, lineno(mt.start()), cls, "test-id", tok, ok))
                 else:
-                    refs.append((rel, lineno(mt.start()), cls, "path", tok, idx.path_exists(tok) if tok != "crates/plurxd/src" else True))
-        if in_plurxd_rust:
+                    ok = True if _SRC_ONLY.fullmatch(tok) else idx.path_exists(tok)
+                    refs.append((rel, lineno(mt.start()), cls, "path", tok, ok))
+        if crate_dir:
             for mt in _INCLUDE.finditer(text):
                 target = (p.parent / mt.group(1)).resolve()
                 try:
@@ -204,8 +332,9 @@ def scan(repo: Path):
                     shown = str(target)
                 refs.append((rel, lineno(mt.start()), cls, "include", shown, target.exists()))
             for mt in _CRATE_REL.finditer(text):
-                target = repo / "crates/plurxd" / mt.group(1)
-                refs.append((rel, lineno(mt.start()), cls, "crate-relative", "crates/plurxd/" + mt.group(1), target.exists() or bool(globmod.glob(str(target)))))
+                target = repo / crate_dir / mt.group(1)
+                ok = target.exists() or bool(globmod.glob(str(target)))
+                refs.append((rel, lineno(mt.start()), cls, "crate-relative", crate_dir + "/" + mt.group(1), ok))
         if "plurxd" in text:
             for mt in _BIN.finditer(text):
                 refs.append((rel, lineno(mt.start()), cls, "binary-id", mt.group(), True))
@@ -329,7 +458,10 @@ def moved(refs, pairs):
         if cls == "historical":
             continue
         for old, new in pairs:
-            if kind in ("path", "test-id", "include", "crate-relative") and "/" in old:
+            if kind == "path" and "/" in old and (is_pattern(tok) or _rewrite(tok, old, new) is None) and covers(tok, old):
+                # a pattern, or a directory above the moved path: it cannot follow by a rewrite
+                hit = f"pattern covers {old}: make it cover {new} too, or split the entry"
+            elif kind in ("path", "test-id", "include", "crate-relative") and "/" in old:
                 hit = _rewrite(tok, old, new)
             elif kind in ("module-id", "test-id") and "/" not in old:
                 mod = tok.split("::", 1)[1] if kind == "test-id" else tok
@@ -345,7 +477,7 @@ def moved(refs, pairs):
 
 def run(args) -> int:
     repo = Path(args.repo)
-    refs, _ = scan(repo)
+    refs, idx = scan(repo)
     if args.moved:
         pairs = [tuple(m.split("=", 1)) for m in args.moved]
         rows = moved(refs, pairs)
@@ -372,7 +504,8 @@ def run(args) -> int:
             if (f, s["ref"]) not in base
         ]
         for f, s in bad:
-            print(f"stale: {f}:{s['line']} ({s['kind']}) {s['ref']}")
+            dead = idx.dead_alternatives(s["ref"]) if s["kind"] == "path" and "{" in s["ref"] else []
+            print(f"stale: {f}:{s['line']} ({s['kind']}) {s['ref']}" + (f"  [matches nothing: {', '.join(dead)}]" if dead else ""))
         print(f"{len(bad)} stale enforced references" + (f" beyond the baseline's {len(base)}" if args.baseline else ""))
         return 1 if bad else 0
     if not args.out:

@@ -89,6 +89,48 @@ class TestCountTest(unittest.TestCase):
         _, dropped = compare(before, after)
         self.assertTrue(dropped)
 
+    def test_compare_checks_test_names(self):
+        before = self.workspace("")
+        swapped = self.workspace("#[test]\nfn brand_new() {}\n")
+        for r in swapped["crates"]["a"]["targets"]:
+            if r["kind"] == "lib":
+                r["names"].remove("tests::one")  # one test gone, one other test added: same total
+                r["tests"] -= 1
+        swapped["crates"]["a"]["tests"] -= 1
+        swapped["total"] -= 1
+        text, failed = compare(before, swapped)
+        self.assertEqual(swapped["total"], before["total"], text)
+        self.assertTrue(failed, text)
+        self.assertIn("gone: tests::one", text)
+        moved = self.workspace("")
+        for r in moved["crates"]["a"]["targets"]:
+            if r["kind"] == "lib":
+                r["names"][r["names"].index("tests::one")] = "elsewhere::one"  # same fn, new module
+        text, failed = compare(before, moved)
+        self.assertFalse(failed, text)
+
+    def test_bins_counted_once_harnesses_and_manifest_dir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        write(root, "Cargo.toml", '[workspace]\nmembers = ["crates/c"]\n')
+        write(root, "crates/c/Cargo.toml", '[package]\nname = "c"\n')
+        write(root, "crates/c/src/lib.rs", "#[rstest]\nfn param(#[values(1, 2)] x: u8) {}\n")
+        write(root, "crates/c/src/bin/tool.rs", "fn main() {}\n#[test]\nfn tool_test() {}\n")
+        write(
+            root,
+            "crates/c/tests/suite/main.rs",
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/suite/extra.rs"));\n',
+        )
+        write(root, "crates/c/tests/suite/extra.rs", "#[test]\nfn from_extra() {}\n")
+        data = workspace_counts(root)
+        c = {(r["kind"], r["name"]): r for r in data["crates"]["c"]["targets"]}
+        self.assertEqual((c[("lib", "lib")]["tests"], c[("lib", "lib")]["other_harness"]), (1, 1))
+        self.assertEqual(c[("bin", "tool")]["tests"], 1)
+        self.assertEqual(c[("test", "suite")]["tests"], 1)
+        self.assertEqual(c[("test", "suite")]["unresolved"], 0)
+        self.assertEqual(data["total"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
