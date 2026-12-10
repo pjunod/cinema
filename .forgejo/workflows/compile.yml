@@ -288,6 +288,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+      - name: Publish the plurx-plex receipt
+        if: ${{ steps.units.outputs.key_plurx_plex != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurx-plex-${{ steps.units.outputs.key_plurx_plex }}
+          path: target/rust-units/receipts/plurx-plex/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Publish the plurx-support receipt
         if: ${{ steps.units.outputs.key_plurx_support != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
