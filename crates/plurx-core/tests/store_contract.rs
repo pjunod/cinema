@@ -44266,6 +44266,53 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
 }
 
 #[tokio::test]
+async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
+    for_each_backend(|store, backend| async move {
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("empty"),
+            0,
+            "{backend}"
+        );
+        for prefix in ["backfill-depth-a", "backfill-depth-b"] {
+            let id = seed_backfill_file(&store, prefix, &["subrip"]).await;
+            store
+                .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(id), "normal", 10)
+                .await
+                .expect("background enqueue")
+                .expect("request");
+        }
+        let viewer = seed_backfill_file(&store, "backfill-depth-viewer", &["ass"]).await;
+        store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(viewer), "foreground", 10)
+            .await
+            .expect("foreground enqueue")
+            .expect("request");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a viewer's request is not backfill"
+        );
+        let claimed = seed_backfill_file(&store, "backfill-depth-claimed", &["subrip"]).await;
+        let request = store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(claimed), "normal", 10)
+            .await
+            .expect("background enqueue")
+            .expect("request");
+        store
+            .claim_subtitle_fixture(&request.request_id, "node-a", 11, 1000)
+            .await
+            .expect("claim")
+            .expect("running");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a claimed request no longer waits"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn subtitle_backfill_pgs_only_coverage_still_selects_uncovered_text_ordinal() {
     for_each_backend(|store, backend| async move {
         let id =

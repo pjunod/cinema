@@ -10,7 +10,7 @@ use crate::store::fragment_index_cluster::{
 };
 use crate::store::fragment_index_cluster::{ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE};
 use crate::store::fragment_index_cluster::{
-    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
+    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED,
     SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS, SUBTITLE_SOURCE_READY_UNCOVERED,
 };
 use crate::store::{
@@ -369,6 +369,14 @@ impl ClusterFragmentIndexStore for SqliteStore {
                 })
             })
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+        self.with_read(move |conn| {
+            conn.query_row(SUBTITLE_BACKFILL_QUEUED, [], |row| row.get(0))
+                .map_err(Into::into)
         })
         .await
     }

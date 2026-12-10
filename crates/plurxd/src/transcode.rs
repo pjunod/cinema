@@ -1031,6 +1031,10 @@ pub struct TranscodeManager {
     /// Playback qualification demand waiting for the heavy lane. This reclaims
     /// maintenance work without pretending a foreground encoder is waiting.
     playback_qualification_waiters: tokio::sync::watch::Sender<usize>,
+    /// A viewer's caption speech waiting for the heavy lane, which it shares
+    /// with background work. A parked scan holding that lane cancels for it
+    /// ([`Self::background_park_refused`]).
+    progressive_speech_waiters: tokio::sync::watch::Sender<usize>,
     offline_waiting: AtomicBool,
     /// Whether this daemon's ffmpeg can strip a Dolby Vision configuration —
     /// probed at boot ([`crate::ffmpeg::has_dovi_rpu`]).
