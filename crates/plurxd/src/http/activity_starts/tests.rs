@@ -25,6 +25,11 @@ fn row(node: &str, attempt: &str, at: i64, outcome: &str) -> StartRow {
         ttff_ms: None,
         outcome: outcome.to_owned(),
         failure: None,
+        engine: None,
+        encoder: None,
+        rolling_reason: None,
+        rolling_detail: None,
+        start_kind: None,
     }
 }
 
@@ -251,6 +256,26 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
             at_unix_ms: now - 58_000,
             ..PlaybackEvent::default()
         },
+        // What the engine wrote about the slow session, before the create
+        // that started it answered: it is a copy, and it is on the rolling
+        // engine because the title had no index.
+        PlaybackEvent {
+            event: "session_start".to_owned(),
+            session_id: Some(crate::transcode::session_log_id("s-slow")),
+            method: Some("remux".to_owned()),
+            encoder: Some("copy".to_owned()),
+            at_unix_ms: now - 91_000,
+            ..PlaybackEvent::default()
+        },
+        PlaybackEvent {
+            at_unix_ms: now - 91_000,
+            ..crate::transcode::rolling_start_event(
+                "s-slow",
+                9,
+                crate::transcode::LiveRecoveryReason::IndexPending,
+                Some("no fragment index matches this copy recipe"),
+            )
+        },
     ];
     state
         .store
@@ -268,6 +293,23 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
     };
     assert_eq!(by("slow").outcome, "presented");
     assert_eq!(by("slow").ttff_ms, Some(31_000));
+    assert_eq!(by("slow").start_kind.as_deref(), Some("cold-start"));
+    assert_eq!(by("slow").engine.as_deref(), Some("copy"));
+    assert_eq!(by("slow").encoder.as_deref(), Some("copy"));
+    assert_eq!(
+        by("slow").rolling_reason.as_deref(),
+        Some("vod_index_pending"),
+        "the start names the refusal that put it on the rolling engine"
+    );
+    assert_eq!(
+        by("slow").rolling_detail.as_deref(),
+        Some("no fragment index matches this copy recipe")
+    );
+    assert_eq!(
+        by("silent").engine,
+        None,
+        "a session whose engine rows are on another node has none here"
+    );
     assert_eq!(by("failed").outcome, "failed");
     assert_eq!(by("failed").failure.as_deref(), Some("hls_fatal"));
     assert_eq!(by("refused").outcome, "refused");

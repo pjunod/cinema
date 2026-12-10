@@ -72,6 +72,27 @@ pub(crate) struct StartRow {
     pub outcome: String,
     /// The client event that reported the failure, when one did.
     pub failure: Option<String>,
+    /// `copy` or `transcode`: what the session that answered this create
+    /// does to the video. With `route` it names the engine (indexed copy,
+    /// rolling copy, indexed encode, rolling encode). Absent for a refusal,
+    /// a direct or progressive start, a session another node owns, and a row
+    /// from a node that predates the field.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// The session's encoder label as its `session_start` recorded it.
+    #[serde(default)]
+    pub encoder: Option<String>,
+    /// Why a `rolling` start was not served from the index: the VOD refusal
+    /// code that chose the rolling engine, or `requested_live`.
+    #[serde(default)]
+    pub rolling_reason: Option<String>,
+    /// That refusal's own sentence.
+    #[serde(default)]
+    pub rolling_detail: Option<String>,
+    /// What the client said the start was (`cold-start`, `resume`, ...),
+    /// from its first-frame report.
+    #[serde(default)]
+    pub start_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -106,6 +127,7 @@ fn row_from_attempt(
     event: &PlaybackEvent,
     node_id: &str,
     settled: Option<&Settling>,
+    session: Option<&SessionFacts>,
     now_ms: i64,
 ) -> Option<StartRow> {
     let attempt = event.attempt.clone()?;
@@ -160,6 +182,11 @@ fn row_from_attempt(
         ttff_ms: presented,
         outcome: outcome.to_owned(),
         failure,
+        engine: session.and_then(|s| s.engine.clone()),
+        encoder: session.and_then(|s| s.encoder.clone()),
+        rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
+        rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
+        start_kind: settled.and_then(|s| s.start_kind.clone()),
     })
 }
 
@@ -168,7 +195,26 @@ fn row_from_attempt(
 struct Settling {
     presented_ms: Option<i64>,
     failure: Option<String>,
+    start_kind: Option<String>,
 }
+
+/// What the engine recorded about the session a create answered with: its
+/// `session_start` row and, on the rolling engine, its `rolling_start` row.
+/// Both are written by the node that owns the session, so a create this node
+/// handed to another owner has none here.
+#[derive(Default)]
+struct SessionFacts {
+    engine: Option<String>,
+    encoder: Option<String>,
+    rolling_reason: Option<String>,
+    rolling_detail: Option<String>,
+}
+
+/// The engine writes a session's rows while the create is still running, and
+/// the create's own row is written when it answers; a create is bounded by
+/// its startup allowance, so this much before the page's oldest create holds
+/// every session row the page can name.
+const SESSION_ROWS_LEAD_MS: i64 = 120_000;
 
 /// This node's newest-first page of creates older than `before_ms`.
 ///
@@ -231,15 +277,46 @@ pub(crate) async fn local_page(
             .or_default();
         if event.event == "start_presented" {
             entry.presented_ms = entry.presented_ms.or(event.ms);
+            entry.start_kind = entry.start_kind.take().or(event.reason);
         } else {
             entry.failure.get_or_insert(event.event.clone());
+        }
+    }
+    let session_events = store
+        .playback_events(&PlaybackEventQuery {
+            events: vec![
+                "session_start".to_owned(),
+                crate::transcode::ROLLING_START_EVENT.to_owned(),
+            ],
+            since_ms: Some(oldest.saturating_sub(SESSION_ROWS_LEAD_MS)),
+            limit: SETTLING_ROWS,
+            ..PlaybackEventQuery::default()
+        })
+        .await?;
+    let mut sessions: HashMap<String, SessionFacts> = HashMap::new();
+    for event in session_events {
+        let Some(session_id) = event.session_id else {
+            continue;
+        };
+        let facts = sessions.entry(session_id).or_default();
+        if event.event == "session_start" {
+            facts.engine = facts.engine.take().or(match event.method.as_deref() {
+                Some("remux") => Some("copy".to_owned()),
+                Some("transcode") => Some("transcode".to_owned()),
+                _ => None,
+            });
+            facts.encoder = facts.encoder.take().or(event.encoder);
+        } else {
+            facts.rolling_reason = facts.rolling_reason.take().or(event.reason);
+            facts.rolling_detail = facts.rolling_detail.take().or(event.detail);
         }
     }
     Ok(attempts
         .iter()
         .filter_map(|event| {
             let key = (event.attempt.clone()?, event.session_id.clone());
-            row_from_attempt(event, node_id, settled.get(&key), now_ms)
+            let session = event.session_id.as_ref().and_then(|id| sessions.get(id));
+            row_from_attempt(event, node_id, settled.get(&key), session, now_ms)
         })
         .collect())
 }
@@ -588,7 +665,21 @@ async fn index_states(state: &AppState, file_ids: &BTreeSet<i64>) -> HashMap<i64
     out
 }
 
-/// Add titles, user names and each title's index state to the merged rows.
+/// The media kind of a start's file as the catalogue holds it now: what a
+/// reader groups starts by to compare like with like (an SDR H.264 title
+/// against a Dolby Vision one). `hdr` is null for SDR.
+pub(crate) fn source_facts(file: &plurx_core::domain::MediaFile) -> Value {
+    json!({
+        "container": file.container,
+        "video_codec": file.video_codec,
+        "height": file.height,
+        "hdr": file.hdr,
+        "hdr_format": file.hdr_format,
+    })
+}
+
+/// Add titles, user names, each file's media kind and each title's index
+/// state to the merged rows.
 async fn decorate(state: &AppState, body: &mut Value) {
     let Some(rows) = body.get("rows").and_then(Value::as_array) else {
         return;
@@ -602,8 +693,10 @@ async fn decorate(state: &AppState, body: &mut Value) {
         .filter_map(|row| row.get("user_id").and_then(Value::as_i64))
         .collect();
     let mut titles: BTreeMap<i64, String> = BTreeMap::new();
+    let mut sources: BTreeMap<i64, Value> = BTreeMap::new();
     for id in &file_ids {
         if let Ok(Some(file)) = state.catalogue.get_file(*id).await {
+            sources.insert(*id, source_facts(&file));
             if let Ok(Some(item)) = state.catalogue.get_item(file.item_id).await {
                 titles.insert(*id, item.title);
             }
@@ -624,6 +717,7 @@ async fn decorate(state: &AppState, body: &mut Value) {
             let user_id = row.get("user_id").and_then(Value::as_i64);
             row["title"] = json!(file_id.and_then(|id| titles.get(&id)));
             row["user"] = json!(user_id.and_then(|id| users.get(&id)));
+            row["source"] = json!(file_id.and_then(|id| sources.get(&id)));
             row["index"] = file_id
                 .and_then(|id| index.get(&id).cloned())
                 .unwrap_or_else(|| json!({"status": null, "action": {"kind": "unknown"}}));

@@ -1434,6 +1434,15 @@ impl TranscodeManager {
             // before it got here, and no setting was consulted. Counted after
             // the start succeeded, for the same reason as the arm below.
             record_live_recovery(LiveRecoveryReason::RequestedLive);
+            crate::telemetry::emit(
+                Arc::clone(&self.store),
+                rolling_start_event(
+                    &started.session_id,
+                    req.file_id,
+                    LiveRecoveryReason::RequestedLive,
+                    None,
+                ),
+            );
             started
         } else {
             let (vod_lookup_at, vod_settings, live_recovery_enabled) =
@@ -1575,6 +1584,15 @@ impl TranscodeManager {
                                 fallback_interest.transfer(&session);
                             }
                             record_live_recovery(reason);
+                            crate::telemetry::emit(
+                                Arc::clone(&self.store),
+                                rolling_start_event(
+                                    &started.session_id,
+                                    req.file_id,
+                                    reason,
+                                    refusal_detail.as_deref(),
+                                ),
+                            );
                             crate::media_pool::mark_create_phase("rolling");
                             started
                         } else {

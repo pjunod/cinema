@@ -2147,7 +2147,7 @@ fn classify(event: &PlaybackEvent) -> EventClass {
         // one start (G1). They are rare, one per create, and consecutive ones
         // from one session would otherwise be coalesced as samples.
         "ttff" | "session_start" | "stall" | "stall_end" | "stall_recovery" | "suspend"
-        | "resume" | "start_attempt" | "start_presented" => EventClass::Lifecycle,
+        | "resume" | "start_attempt" | "start_presented" | "rolling_start" => EventClass::Lifecycle,
         _ => EventClass::Sample,
     }
 }
