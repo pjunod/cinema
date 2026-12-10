@@ -86,7 +86,22 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.remote.*
 
 /** The toolbar is the first item of the library's grid and rows list. */
-private const val LIBRARY_TOOLBAR_ITEMS = 1
+internal const val LIBRARY_TOOLBAR_ITEMS = 1
+
+/** The lazy item that shows title [titleIndex]: the toolbar comes first. */
+internal fun libraryLazyIndex(titleIndex: Int): Int = titleIndex + LIBRARY_TOOLBAR_ITEMS
+
+/** The last title on screen, from the last lazy item on screen; -1 for none. */
+internal fun libraryLastVisibleTitle(lastLazyIndex: Int?): Int =
+    if (lastLazyIndex == null) -1 else lastLazyIndex - LIBRARY_TOOLBAR_ITEMS
+
+/**
+ * Whether a television moves focus from Back to the first poster now: once,
+ * in the grid, when there is a poster, and only while the viewer is still on
+ * Back where arrival put them.
+ */
+internal fun libraryArrivalFocusOnPoster(television: Boolean, rows: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
+    television && !rows && !arrivalDone && backFocused && hasTitles
 
 internal enum class WatchFilter(val label: String) {
     Everything("Everything"), Unwatched("Unwatched"), InProgress("In progress"), Watched("Watched")
@@ -153,7 +168,7 @@ internal fun LibraryScreen(
     RemoteOrder((listOf("library:back", "choice:Sort", "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map { "item:" + it.id }).distinct().take(16384)) { key ->
         if (!rows) {
             val index = shown.indexOfFirst { "item:" + it.id == key }
-            if (index >= 0) scope.launch { gridState.scrollToItem(index + LIBRARY_TOOLBAR_ITEMS) }
+            if (index >= 0) scope.launch { gridState.scrollToItem(libraryLazyIndex(index)) }
         }
     }
     LaunchedEffect(pager) { pager.ensure(40) }
@@ -162,7 +177,7 @@ internal fun LibraryScreen(
         snapshotFlow {
             val layout = gridState.layoutInfo
             // Lazy indexes count the toolbar item; the pager counts titles.
-            libraryPrefetchExclusive((layout.visibleItemsInfo.maxOfOrNull { it.index } ?: 0) - LIBRARY_TOOLBAR_ITEMS, layout.maxSpan)
+            libraryPrefetchExclusive(libraryLastVisibleTitle(layout.visibleItemsInfo.maxOfOrNull { it.index }), layout.maxSpan)
         }.distinctUntilChanged().collectLatest { pager.ensure(it) }
     }
     LaunchedEffect(pager, filter, query, rows) {
@@ -198,7 +213,7 @@ internal fun LibraryScreen(
     var arrivalDone by rememberSaveable(libraryIds) { mutableStateOf(false) }
     RequestInitialFocus(
         firstPosterFocus,
-        enabled = television && !rows && !arrivalDone && backFocused && shown.isNotEmpty(),
+        enabled = libraryArrivalFocusOnPoster(television, rows, arrivalDone, backFocused, shown.isNotEmpty()),
         reinforce = false,
         onFocusRequested = { arrivalDone = true },
     )
@@ -311,7 +326,7 @@ internal fun LibraryScreen(
                     rowItems(groups, key = { it.key }) { group ->
                         TextButton(
                             // The toolbar is item 0 of the rows list, so group N is item N + 1.
-                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key } + LIBRARY_TOOLBAR_ITEMS) } },
+                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(libraryLazyIndex(groups.indexOfFirst { it.key == group.key })) } },
                             modifier = Modifier.semantics { selected = jumpGroup == group.key },
                         ) { Text(group.label) }
                     }

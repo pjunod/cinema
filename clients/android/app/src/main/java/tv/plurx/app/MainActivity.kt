@@ -329,7 +329,7 @@ internal fun MainNav(
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
-    val chromeVisible = primaryShell && !immersive.active && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
+    val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
     val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
     CompositionLocalProvider(tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard) {
     NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(

@@ -42,6 +42,19 @@ class ImmersiveChrome {
     }
 }
 
+/**
+ * Whether the Meridian or Marquee shell draws its chrome (tab pill, rail or
+ * bar) and reserves its inset. Standard has no shell. Full-screen routes hide
+ * it by name; a screen whose full screen is its own state hides it with an
+ * [ImmersiveChrome] claim.
+ */
+internal fun shellChromeVisible(primaryShell: Boolean, immersive: Boolean, route: String, remoteRoute: String?): Boolean =
+    primaryShell && !immersive &&
+        !(route == "shared-libraries" && remoteRoute in setOf("playback", "tracks")) &&
+        FULL_SCREEN_ROUTE_PREFIXES.none { route.startsWith(it) }
+
+private val FULL_SCREEN_ROUTE_PREFIXES = listOf("player/", "offline/", "reader/", "pdf-reader/", "offline-book/", "photo/")
+
 /** Provided by the shell. The default is a holder no shell reads. */
 val LocalImmersiveChrome = staticCompositionLocalOf { ImmersiveChrome() }
 

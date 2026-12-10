@@ -632,6 +632,21 @@ fun LiveTvGuideGrid(
     }
 }
 
+/** Which surface a programme tile sits on. There is no transparent tile. */
+internal enum class LiveTvTileFill { Upcoming, Airing }
+
+internal data class LiveTvTileStyle(val fill: LiveTvTileFill, val dimmed: Boolean, val watching: Boolean)
+
+/**
+ * A programme's tile: airing tiles one step lighter than upcoming ones, past
+ * titles dimmed, the airing programme on the watched channel marked.
+ */
+internal fun liveTvTileStyle(airing: Boolean, past: Boolean, playing: Boolean): LiveTvTileStyle = LiveTvTileStyle(
+    fill = if (airing) LiveTvTileFill.Airing else LiveTvTileFill.Upcoming,
+    dimmed = past && !airing,
+    watching = playing && airing,
+)
+
 @Composable
 private fun LiveTvGridCellButton(
     cell: LiveTvGridCell,
@@ -650,7 +665,11 @@ private fun LiveTvGridCellButton(
     // transparent and the guide read as floating titles. Airing tiles are one
     // step lighter than upcoming ones; past titles dim. Colours are the
     // palette's roles, so every layout and theme draws its own guide.
-    val fill = if (cell.airing) SurfaceHi else Surface
+    val style = liveTvTileStyle(cell.airing, past, playing)
+    val fill = when (style.fill) {
+        LiveTvTileFill.Airing -> SurfaceHi
+        LiveTvTileFill.Upcoming -> Surface
+    }
     val accent = Accent
     // The cell is positioned by an outer box rather than by the button, so the
     // recording underline can sit at the bottom edge of the drawn cell. The
@@ -678,7 +697,7 @@ private fun LiveTvGridCellButton(
                 .background(fill, shape)
                 .border(1.dp, Outline, shape)
                 .then(
-                    if (playing) {
+                    if (style.watching) {
                         Modifier.drawBehind {
                             val edge = LiveTvGridMetrics.watchingEdge.toPx()
                             val radius = LiveTvGridMetrics.tileRadius.toPx()
@@ -691,7 +710,7 @@ private fun LiveTvGridCellButton(
                     },
                 ),
         ) {
-            if (playing) {
+            if (style.watching) {
                 // Watching is said with a glyph as well as the amber edge, never
                 // colour alone (UI design reference §2, "Status").
                 Icon(
@@ -704,7 +723,7 @@ private fun LiveTvGridCellButton(
             Text(
                 cell.programme.title,
                 style = type.cell,
-                color = if (past) Muted else OnBg,
+                color = if (style.dimmed) Muted else OnBg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
