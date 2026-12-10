@@ -2524,6 +2524,18 @@ across an `#EXT-X-DISCONTINUITY` — and `media_owner_lost` is a 410 rather than
 another 503 so that a client understanding no code at all still reads "gone"
 and stops waiting.
 
+A rolling session whose producer fails for good while its owner is alive and
+serving (before its first publication, or later for want of capacity) is not
+an owner loss, and the owner never takes over its own route. The owner ends the
+durable route once the worker has retired, within a lease tick or two, so
+requests read `media_session_ended` instead of waiting on
+`vod_resurrection_unavailable` for a takeover; the client's fresh create is
+placed again, possibly on another node. A rolling session whose worker is gone
+for any other reason (a restart, a lost lease, lost serving authority, a
+process that is shutting down, a cancelled start) keeps a retryable 503 until a
+survivor claims it or maintenance retires the expired route; it is never
+rebuilt as VOD, because that is not the presentation it was serving.
+
 ### 9.3 `GET /hls/{session}/status`
 
 Registered outside the `{segment}` catch-all: a static path segment wins over

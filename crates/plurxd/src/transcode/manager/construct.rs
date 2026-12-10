@@ -31,6 +31,8 @@ impl TranscodeManager {
             active_session_count: Arc::clone(&self.active_session_count),
             store: Arc::clone(&self.store),
             recent_marker_ambiguities: Arc::clone(&self.recent_marker_ambiguities),
+            terminal_producer_failures: Arc::clone(&self.terminal_producer_failures),
+            serving_authority: self.serving_authority.clone(),
         }
     }
 
@@ -167,6 +169,7 @@ impl TranscodeManager {
             recent_marker_ambiguities: Arc::new(std::sync::Mutex::new(
                 RecentMarkerAmbiguityLedger::default(),
             )),
+            terminal_producer_failures: Arc::default(),
             terminal_controls: std::sync::Mutex::new(HashMap::new()),
             cluster_replacement_gates: Arc::new(ClusterReplacementGates::default()),
             session_release_gates: Arc::new(SessionReleaseGates::default()),

@@ -3143,6 +3143,435 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     let _ = loop_task.await;
 }
 
+/// Regression (Hisense U7, 2026-12-08): a VOD start fell back to the rolling
+/// engine, and its copy producer failed before its first publication. The
+/// worker retired, but nothing ended the durable route. Its recipe was
+/// takeover-eligible, so the owner's lease loop held it active for a
+/// takeover that this live owner never makes and that would only rerun the
+/// same recipe, and every request answered a retryable 503 for as long as the
+/// route stayed in owner transition.
+///
+/// Two takeover-eligible rolling routes this node owns, neither with a
+/// worker. One generation's producer failed terminally; the other's worker is
+/// simply gone, which is what node loss looks like to its owner. Requests on
+/// both keep arriving the whole time, as a retrying client's do, and each one
+/// holds a resurrection marker while it reads the route. The owner's lease
+/// loop must end the failed route, so its requests read `media_session_ended`,
+/// and must leave the other one active for a survivor, with its requests
+/// still answered by the retryable 503 rather than a terminal 410.
+#[tokio::test]
+async fn rolling_terminal_producer_failure_ends_its_route_but_owner_loss_still_waits_for_takeover()
+{
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "unused-rolling-fixture").await;
+    let user = fixture
+        .store
+        .create_user("rolling-failure-viewer", "hash", false)
+        .await
+        .expect("fixture user");
+    let principal =
+        plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
+    let activate = |playback: &'static str| {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let incarnation_id = uuid::Uuid::new_v4().to_string();
+        let recipe_json =
+            crate::media_sessions::takeover_eligible_route(&session_id, &incarnation_id)
+                .recipe_json
+                .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id));
+        let now_ms = unix_ms();
+        let activation = MediaSessionActivation {
+            recovery_epoch: String::new(),
+            expected_desired_revision: None,
+            incarnation_id: incarnation_id.clone(),
+            session_id: session_id.clone(),
+            principal: principal.clone(),
+            playback_id: playback.to_owned(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: false,
+            request_id: None,
+            request_fingerprint: "a".repeat(64),
+            owner_node_id: fixture.state.node_id.clone(),
+            lease_expires_at_ms: now_ms.saturating_add(60_000),
+            recipe_json,
+            response_json: serde_json::json!({
+                "playlist_url": format!("/api/v1/hls/{session_id}/index.m3u8"),
+            })
+            .to_string(),
+            publication_ready_at_ms: 0,
+            media_origin_ms: 0,
+            now_ms,
+        };
+        let store = Arc::clone(&fixture.store);
+        async move { activate_ready(&store, activation).await }
+    };
+    let failed = activate("rolling-terminal-failure").await;
+    let orphaned = activate("rolling-owner-loss").await;
+    // What the prepublication executor records on the actor's Fail decision.
+    fixture
+        .state
+        .transcode
+        .record_rolling_terminal_failure_for_test(&failed.incarnation_id, failed.owner_epoch);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = Arc::new(std::sync::Mutex::new(Vec::<(String, StatusCode, &'static str)>::new()));
+    let requests = {
+        let state = fixture.state.clone();
+        let ids = [failed.session_id.clone(), orphaned.session_id.clone()];
+        let stop = Arc::clone(&stop);
+        let answers = Arc::clone(&answers);
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                for id in &ids {
+                    let answer = continuous_family_local_before(
+                        &state,
+                        id,
+                        Instant::now() + Duration::from_secs(20),
+                    )
+                    .await;
+                    let (status, code) = match answer {
+                        Err(ApiError::Typed { status, code, .. }) => (status, code),
+                        Err(other) => panic!("{id}: unexpected refusal {other:?}"),
+                        Ok(_) => panic!("{id}: a route with no worker served media"),
+                    };
+                    answers
+                        .lock()
+                        .expect("answers")
+                        .push((id.clone(), status, code));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let route_state = |session_id: String| {
+        let store = Arc::clone(&fixture.store);
+        async move {
+            store
+                .media_session_route(&session_id)
+                .await
+                .expect("route read")
+                .expect("route")
+                .state
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while route_state(failed.session_id.clone()).await != "ended" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the owner's lease loop ends a route whose producer failed for good");
+    // One more full lease tick with requests still arriving: owner loss is
+    // not a producer verdict, so that route stays for a survivor to claim.
+    tokio::time::sleep(
+        plurx_core::cluster::timing::media::LEASE_INTERVAL + Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(route_state(orphaned.session_id.clone()).await, "active");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    requests.await.expect("request loop");
+    loop_task.abort();
+    let _ = loop_task.await;
+
+    let answers = answers.lock().expect("answers");
+    let ended_at = answers
+        .iter()
+        .position(|(id, status, code)| {
+            *id == failed.session_id
+                && *status == StatusCode::GONE
+                && *code == "media_session_ended"
+        })
+        .expect("requests on the failed route read its terminal row");
+    for (id, status, code) in &answers[..ended_at] {
+        assert_eq!(
+            (*status, *code),
+            (StatusCode::SERVICE_UNAVAILABLE, "vod_resurrection_unavailable"),
+            "{id}: before its route ends, a rolling route is never rebuilt or refused for good"
+        );
+    }
+    for (id, status, code) in &answers[ended_at..] {
+        let expected = if *id == failed.session_id {
+            (StatusCode::GONE, "media_session_ended")
+        } else {
+            (StatusCode::SERVICE_UNAVAILABLE, "vod_resurrection_unavailable")
+        };
+        assert_eq!((*status, *code), expected, "{id}");
+    }
+    assert!(
+        answers[ended_at..]
+            .iter()
+            .any(|(id, _, _)| *id == orphaned.session_id),
+        "the owner-loss route was asked again after the failed one ended"
+    );
+}
+
+/// Activate a durable route this node owns, with no worker behind it, for
+/// `principal` and the takeover-eligible rolling recipe `edit` adjusts.
+async fn activate_owned_rolling_route(
+    fixture: &HlsDeliveryFixture,
+    principal: &plurx_core::playback_principal::PlaybackPrincipal,
+    session_id: &str,
+    incarnation_id: &str,
+    edit: impl FnOnce(&mut crate::media_sessions::RemoteStartRequest),
+) -> MediaSessionRoute {
+    let mut recipe: crate::media_sessions::RemoteStartRequest = serde_json::from_str(
+        &crate::media_sessions::takeover_eligible_route(session_id, incarnation_id).recipe_json,
+    )
+    .expect("eligible recipe");
+    recipe.principal = principal.clone();
+    edit(&mut recipe);
+    let now_ms = unix_ms();
+    activate_ready(
+        &fixture.store,
+        MediaSessionActivation {
+            recovery_epoch: String::new(),
+            expected_desired_revision: None,
+            incarnation_id: incarnation_id.to_owned(),
+            session_id: session_id.to_owned(),
+            principal: principal.clone(),
+            playback_id: format!("playback-{session_id}"),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: false,
+            request_id: None,
+            request_fingerprint: "a".repeat(64),
+            owner_node_id: fixture.state.node_id.clone(),
+            lease_expires_at_ms: now_ms.saturating_add(60_000),
+            recipe_json: serde_json::to_string(&recipe).expect("serialize recipe"),
+            response_json: serde_json::json!({
+                "playlist_url": format!("/api/v1/hls/{session_id}/index.m3u8"),
+            })
+            .to_string(),
+            publication_ready_at_ms: 0,
+            media_origin_ms: 0,
+            now_ms,
+        },
+    )
+    .await
+}
+
+async fn local_viewer(
+    fixture: &HlsDeliveryFixture,
+    name: &str,
+) -> plurx_core::playback_principal::PlaybackPrincipal {
+    let user = fixture
+        .store
+        .create_user(name, "hash", false)
+        .await
+        .expect("fixture user");
+    plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id }
+}
+
+async fn wait_for_route_state(fixture: &HlsDeliveryFixture, session_id: &str, want: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let state = fixture
+                .store
+                .media_session_route(session_id)
+                .await
+                .expect("route read")
+                .expect("route")
+                .state;
+            if state == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The Hisense U7 shape (2026-12-08): a VOD request that fell back to the
+/// rolling engine, so its durable recipe still says `presentation: vod` but
+/// carries the sealed rolling layout. With its worker gone, a request for it
+/// must not try to rebuild it on the VOD engine (a different presentation
+/// behind the same URL, and a whole VOD preparation per refused request); it
+/// is answered the retryable 503 while the owner's lease settles the route.
+#[tokio::test]
+async fn vod_request_sealed_into_a_rolling_layout_is_never_rebuilt_as_vod() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "unused-rolling-fixture").await;
+    let principal = local_viewer(&fixture, "sealed-layout-viewer").await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let incarnation_id = uuid::Uuid::new_v4().to_string();
+    let route =
+        activate_owned_rolling_route(&fixture, &principal, &session_id, &incarnation_id, |recipe| {
+            recipe.request.presentation = crate::transcode::Presentation::Vod;
+            recipe.request.rolling_hls_layout =
+                Some(crate::transcode::RollingHlsLayout::FragmentedMuxedV1);
+        })
+        .await;
+    let recipe: crate::media_sessions::RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("durable recipe");
+    assert_eq!(
+        recipe.request.presentation,
+        crate::transcode::Presentation::Vod
+    );
+    assert_eq!(
+        recipe.request.delivery_presentation(),
+        crate::transcode::Presentation::Live
+    );
+    assert_eq!(fixture.state.transcode.test_vod_recipe_resurrections(), 0);
+
+    for _ in 0..3 {
+        match continuous_family_local_before(
+            &fixture.state,
+            &session_id,
+            Instant::now() + Duration::from_secs(20),
+        )
+        .await
+        {
+            Err(ApiError::Typed { status, code, .. }) => assert_eq!(
+                (status, code),
+                (StatusCode::SERVICE_UNAVAILABLE, "vod_resurrection_unavailable")
+            ),
+            Err(other) => panic!("unexpected refusal {other:?}"),
+            Ok(_) => panic!("a rolling route with no worker was served"),
+        }
+    }
+    assert_eq!(
+        fixture.state.transcode.test_vod_recipe_resurrections(),
+        0,
+        "a rolling-layout recipe never enters VOD preparation"
+    );
+}
+
+/// A request restoring a route holds a VOD preparation marker for the length
+/// of its route read, and a marker makes the session live for the lease
+/// tick: such a route is put in `active`, has no frontier, and is neither
+/// renewed nor settled. Here the marker is held across every tick, the
+/// limit of a client retrying fast enough. A terminal producer verdict must
+/// still take the route out of `live` and end it.
+#[tokio::test]
+async fn terminal_verdict_ends_its_route_while_a_vod_preparation_marker_names_it() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "unused-rolling-fixture").await;
+    let principal = local_viewer(&fixture, "marked-route-viewer").await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let incarnation_id = uuid::Uuid::new_v4().to_string();
+    let route =
+        activate_owned_rolling_route(&fixture, &principal, &session_id, &incarnation_id, |_| {})
+            .await;
+    let marker = fixture.state.transcode.begin_vod_preparation(&session_id);
+    assert!(fixture
+        .state
+        .transcode
+        .vod_live_or_preparing_session_ids()
+        .await
+        .contains(&session_id));
+    fixture
+        .state
+        .transcode
+        .record_rolling_terminal_failure_for_test(&route.incarnation_id, route.owner_epoch);
+
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let ended = wait_for_route_state(&fixture, &session_id, "ended").await;
+    loop_task.abort();
+    let _ = loop_task.await;
+    drop(marker);
+    assert!(
+        ended,
+        "the verdict ends the route even while a preparation marker names it"
+    );
+}
+
+/// The whole chain on a real rolling generation: its actor decides Fail
+/// before first publication, the real prepublication executor applies it and
+/// records the verdict, the worker retires, and the owner's lease loop ends
+/// the durable route instead of holding its takeover-eligible recipe for a
+/// takeover that never comes.
+#[tokio::test]
+async fn rolling_actor_fail_before_publication_ends_its_durable_route() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let incarnation_id = uuid::Uuid::new_v4().to_string();
+    let mut fixture = HlsDeliveryFixture::publish_actor_managed_route_owner(
+        dir.path(),
+        &session_id,
+        crate::transcode::SessionRecoveryIdentity {
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                user_id: 7,
+            },
+            incarnation_id: incarnation_id.clone(),
+            recovery_epoch: String::new(),
+        },
+    )
+    .await;
+    let principal = local_viewer(&fixture, "failed-producer-viewer").await;
+    let route =
+        activate_owned_rolling_route(&fixture, &principal, &session_id, &incarnation_id, |_| {})
+            .await;
+    assert_eq!(route.owner_epoch, 1, "a started generation's own route");
+    assert!(
+        fixture
+            .state
+            .transcode
+            .rolling_worker_is_renewable(&session_id)
+            .await
+    );
+
+    let manager_publication = fixture.spawn_prepublication_executor(&session_id);
+    let failed_attempt = fixture.control().current_producer_attempt();
+    assert!(
+        fixture
+            .control()
+            .install_producer_decision_for_test(crate::playback_control::ProducerDecision::Fail {
+                decision_sequence: 1,
+                failed_attempt,
+                reason: crate::playback_control::ProducerDecisionReason::Unsupported,
+                proposal: None,
+                cleanup: crate::playback_control::ProducerFailureCleanup {
+                    kind: crate::playback_control::ProducerFailureCleanupKind::ProducerFailureCleanup,
+                    cleanup_policy: crate::playback_control::CleanupPolicy::DiscardPrepublication,
+                },
+            })
+            .await,
+        "the actor takes the Fail decision"
+    );
+    manager_publication
+        .send(())
+        .expect("the executor waits for manager publication");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fixture
+            .state
+            .transcode
+            .rolling_worker_is_renewable(&session_id)
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the executor applies Fail and the worker retires");
+    assert!(
+        fixture
+            .state
+            .transcode
+            .rolling_generation_failed_terminally(&incarnation_id, route.owner_epoch),
+        "applying Fail recorded the verdict for the exact route generation"
+    );
+
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let ended = wait_for_route_state(&fixture, &session_id, "ended").await;
+    // The settlement that ended the route forgets the verdict once its
+    // terminal projection completes, just after the row reads ended.
+    let forgotten = tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture
+            .state
+            .transcode
+            .rolling_generation_failed_terminally(&incarnation_id, route.owner_epoch)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    loop_task.abort();
+    let _ = loop_task.await;
+    assert!(ended, "the owner's lease loop ends the failed generation's route");
+    assert!(forgotten, "the settled verdict is forgotten");
+}
+
 #[test]
 fn effective_processing_report_is_omitted_and_cannot_be_restored_from_wire() {
     let mut wire = serde_json::json!({
