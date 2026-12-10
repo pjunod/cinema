@@ -85,11 +85,12 @@ class MoveProofTest(unittest.TestCase):
         self.write(P + "a.rs", "use crate::b::moving;\n" + a)
         self.write(P + "b.rs", "pub fn other() {}\n\nfn moving(x: u32) -> u32 {\n" + body_lines + "}\n")
 
-    def test_function_moved_with_a_use_shim_is_move_only(self):
+    def test_function_moved_with_a_use_shim_is_move_items(self):
         self.move_fn("    let a = x + 1;\n    let b = a * 2;\n    b\n")
         self.commit("move")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertTrue(v.items, v.report())
         self.assertEqual(v.counts["moved"], 5)
         self.assertEqual(v.counts["wiring"], 1)
 
@@ -152,7 +153,7 @@ class MoveProofTest(unittest.TestCase):
 
     # -- moves that must stay MOVE-ONLY
 
-    def test_inline_test_module_extracted_to_a_file_is_move_only(self):
+    def test_inline_test_module_extracted_to_a_file_is_move_items(self):
         self.write(
             P + "b.rs",
             "pub fn other() {}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
@@ -163,9 +164,10 @@ class MoveProofTest(unittest.TestCase):
         self.write(P + "b/tests.rs", "use super::*;\n\n#[test]\nfn t() {\n    other();\n}\n")
         self.commit("extract tests")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertTrue(v.items, v.report())
 
-    def test_function_moved_to_a_new_mounted_file_is_move_only(self):
+    def test_function_moved_to_a_new_mounted_file_is_move_items(self):
         a = A_RS.replace("fn moving(x: u32) -> u32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n\n", "")
         self.write(P + "a.rs", a)
         self.write(P + "main.rs", "mod a;\nmod b;\nmod c;\n")
@@ -174,14 +176,16 @@ class MoveProofTest(unittest.TestCase):
         )
         self.commit("new file")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertTrue(v.items, v.report())
 
-    def test_items_reordered_at_module_level_are_move_only(self):
+    def test_items_reordered_at_module_level_are_move_items(self):
         a = A_RS.replace("pub const LIMIT: u32 = 7;\n", "")
         self.write(P + "a.rs", a.replace("use std::fmt;\n", "use std::fmt;\n\npub const LIMIT: u32 = 7;\n"))
         self.commit("reorder items")
         v = self.check()
-        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertTrue(v.items, v.report())
 
     # -- finding 1: a reorder inside a body is never MOVE-ONLY
 
@@ -484,6 +488,94 @@ class MoveProofTest(unittest.TestCase):
         v = self.check()
         self.assertEqual(v.verdict, "EDIT", v.report())
         self.assertIn(f"mode {P}b.rs: 100644 -> 100755", v.edits)
+
+    # -- round 3: MOVE-ONLY is narrow by design
+
+    def test_renamed_file_with_super_paths_is_move_items(self):
+        self.write(P + "b.rs", "pub fn other() {\n    super::a::keep();\n}\n")
+        self.commit("b uses super")
+        self.git("mv", P + "b.rs", P + "x.rs")
+        self.write(P + "main.rs", 'mod a;\n#[path = "x.rs"]\nmod b;\n')
+        self.commit("rename b")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertIn("position-dependent", "\n".join(v.items))
+
+    def test_moved_block_comment_end_is_partial(self):
+        self.write(P + "b.rs", "pub fn other() {}\n/* a note\n*/\npub struct S;\n\nimpl Drop for S {\n    fn drop(&mut self) {}\n}\n")
+        self.commit("comment")
+        self.write(P + "b.rs", "pub fn other() {}\n/* a note\npub struct S;\n\nimpl Drop for S {\n    fn drop(&mut self) {}\n}\n*/\n")
+        self.commit("move */")
+        v = self.check()
+        self.assertIn(v.verdict, ("MOVE+PARTIAL", "EDIT"), v.report())
+
+    def test_fn_moved_into_a_file_with_an_inner_cfg_is_partial(self):
+        self.write(P + "b.rs", "#![cfg(test)]\npub fn other() {}\n")
+        self.commit("inner cfg")
+        self.write(P + "a.rs", A_RS.replace(A_RS[A_RS.index("fn moving") : A_RS.index("pub const")], ""))
+        self.write(P + "b.rs", "#![cfg(test)]\npub fn other() {}\n\n" + A_RS[A_RS.index("fn moving") : A_RS.index("pub const")])
+        self.commit("move into cfg(test) file")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+PARTIAL", v.report())
+
+    def test_impl_moved_into_a_nested_tests_file_is_partial(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod fic;\n")
+        drop = "impl Drop for S {\n    fn drop(&mut self) {}\n}\n"
+        self.write(P + "fic.rs", "pub struct S;\n\n" + drop + "\n#[cfg(test)]\nmod tests;\n")
+        self.write(P + "fic/tests.rs", "mod timed;\n")
+        self.write(P + "fic/tests/timed.rs", "pub fn t() {}\n")
+        self.commit("fic")
+        self.write(P + "fic.rs", "pub struct S;\n\n#[cfg(test)]\nmod tests;\n")
+        self.write(P + "fic/tests/timed.rs", "pub fn t() {}\n\n" + drop)
+        self.commit("move impl under tests")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+PARTIAL", v.report())
+
+    def test_use_moved_between_fn_bodies_is_partial(self):
+        self.write(P + "b.rs", "pub fn g() {\n    use crate::a::keep as f;\n    f();\n}\n\npub fn h() {\n    f();\n}\n")
+        self.commit("body use")
+        self.write(P + "b.rs", "pub fn g() {\n    f();\n}\n\npub fn h() {\n    use crate::a::keep as f;\n    f();\n}\n")
+        self.commit("move body use")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+PARTIAL", v.report())
+
+    def test_override_moved_between_same_text_impls_in_two_files_is_partial(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod c;\npub trait Tr {\n    fn w(&self) {}\n}\n")
+        imp = "impl crate::Tr for X {\n    fn w(&self) {\n        println!(\"x\");\n    }\n}\n"
+        self.write(P + "b.rs", "pub struct X;\n\n" + imp)
+        self.write(P + "c.rs", "pub struct X;\n\nimpl crate::Tr for X {\n}\n")
+        self.commit("two X")
+        self.write(P + "b.rs", "pub struct X;\n\nimpl crate::Tr for X {\n}\n")
+        self.write(P + "c.rs", "pub struct X;\n\n" + imp)
+        self.commit("move override")
+        v = self.check()
+        self.assertIn(v.verdict, ("MOVE+PARTIAL", "EDIT"), v.report())
+        self.assertNotIn(v.verdict, ("MOVE-ONLY", "MOVE-ITEMS"))
+
+    def test_path_changed_on_an_inline_mod_is_unproven(self):
+        self.write(P + "main.rs", 'mod a;\nmod b;\n#[path = "p"]\nmod inner {\n    pub mod x;\n}\n')
+        self.write(P + "p/x.rs", "pub fn one() {}\n")
+        self.write(P + "q/x.rs", "pub fn two() {}\n")
+        self.commit("inline path")
+        self.write(P + "main.rs", 'mod a;\nmod b;\n#[path = "q"]\nmod inner {\n    pub mod x;\n}\n')
+        self.commit("retarget inline path")
+        v = self.check()
+        self.assertNotIn(v.verdict, ("MOVE-ONLY", "MOVE-ITEMS", "MOVE+MECHANICAL"), v.report())
+
+    def test_registry_entry_of_an_unmoved_file_rewritten_to_a_new_dir_is_an_edit(self):
+        (self.repo / P / "util").mkdir()
+        self.git("mv", P + "b.rs", P + "util/b.rs")
+        self.write(P + "main.rs", 'mod a;\n#[path = "util/b.rs"]\nmod b;\n')
+        self.write("validation/points.toml", f'path = "{P}util/a.rs"\n')
+        self.commit("move b, retarget a's entry")
+        v = self.check()
+        self.assertEqual(v.verdict, "EDIT", v.report())
+
+    def test_added_empty_file_is_an_edit(self):
+        self.write("scripts/__init__.py", "")
+        self.commit("empty")
+        v = self.check()
+        self.assertEqual(v.verdict, "EDIT", v.report())
 
     # -- finding 13: a merge in a range is not proven
 

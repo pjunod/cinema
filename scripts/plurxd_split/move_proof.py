@@ -1,5 +1,17 @@
 """Prove that a commit only moves code, so review can skip it.
 
+MOVE-ONLY, the one verdict that skips review, is narrow by design: same-crate
+whole-file renames with identical content and mode, plus the `mod`, `use` and
+registry lines that provably follow them (one `mod` line per renamed file,
+attributes and visibility unchanged). A renamed file must not hold a
+construct whose meaning depends on where it sits (`super::`, `pub(super)`,
+`pub(in …)`, `include*!`, `#[path]`, `mod x;`, `file!`, `module_path!`,
+`type_name`, `CARGO_MANIFEST_DIR`, `macro_rules!`, `#[macro_use]`), unless
+its directory and module path stay the same (a crate root renamed in place),
+when only `file!` counts. Every other move that the checks below accept is
+MOVE-ITEMS: the item-level checks approximate Rust name resolution line by
+line, so they are advisory detail for a reviewer, not a proof.
+
 For each commit (one, or every commit of `base..head`) the checker diffs it
 against its first parent (`git diff -M -U0 --histogram`) and accounts for
 every changed line:
@@ -43,23 +55,36 @@ A moved run counts as a move only if:
   under an identical header (attributes included), a module-level item at
   module level, and in both cases under the same chain of attributes on the
   modules around it (the inline `mod` blocks and the `mod` declarations that
-  mount its file, `#[path]` and doc attributes aside);
+  mount its file, `#[path]` and doc attributes aside, and the inner `#![…]`
+  attributes of each file and inline module included); an impl-level item
+  only under the same impl, in the same file (as renamed) and with the same
+  header text;
+* no moved line holds a block-comment delimiter (`/*`, `*/`); a `use` inside
+  a function body is not wiring, so moving it between bodies is partial;
 * no item of the same kind and name leaves the place it lands in, in the same
   commit (a swap).
 
 Anything else that moves is **partial**: how a reorder, a swap or a move under
 another `cfg` shows. Wiring the commit does not prove, and a module file added
-or renamed that no declaration in the commit mounts, is **unproven wiring**. A
-file mode change is an edit.
+or renamed that no declaration in the commit mounts, is **unproven wiring**
+(also any change of `#[path]` on an inline module). A file mode change, and
+an empty file added or deleted, is an edit. A directory rename is applied to
+paths only when no file is left in the old directory; renames apply at path
+boundaries.
 
 Verdicts, per commit, most severe first: `EDIT` (lists every edited line),
-`MOVE+PARTIAL`, `MOVE+WIRING`, `MOVE+MECHANICAL` and `MOVE-ONLY` (moved, proven
-wiring and path-rewrite lines only). Only `MOVE-ONLY` skips review. Exit
+`MOVE+PARTIAL`, `MOVE+WIRING`, `MOVE+MECHANICAL`, `MOVE-ITEMS` (the item-level
+checks pass; advisory) and `MOVE-ONLY` (whole-file renames and the wiring that
+follows them). Only `MOVE-ONLY` skips review. Exit
 status 0 when every commit is `MOVE-ONLY`, 1 otherwise (a merge commit in a
 range is not checked, so it also gives 1), 2 on a usage error.
 
-Limits: two `macro_rules!` of the same name, or two glob imports that shadow
-each other, can swap order unseen. A file mounted by `#[path]` from a parent
+Limits of the advisory item-level detail: two `macro_rules!` of the same name,
+or a move past a second same-name macro or `#[macro_use] mod`, and two glob
+imports that shadow each other, can swap order unseen; a module-level `use`
+moved alone to another file can shadow a glob or prelude name. A dedented
+extraction of an inline module that holds a multi-line literal reads as an
+edit. A file mounted by `#[path]` from a parent
 that is not its standard parent (vod/ from vodserve.rs) has an unknown mount
 chain, so a move into or out of it is partial.
 """
@@ -86,9 +111,26 @@ _ITEM_HEAD = re.compile(
     r"(?![\w])\s*(?:r#)?([A-Za-z_]\w*)?"
 )
 _USE_ITEM = re.compile(r"(?<![\w$])(?:pub\s*(?:\([^)]*\))?\s*)?use\s+")
-_ROOT_FILE = re.compile(r"(?:^|/)(?:src/(?:lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs|build\.rs|"
+_ROOT_FORM = re.compile(r"(?:src/(?:lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs|build\.rs|"
                         r"(?:tests|benches|examples)/[^/]+\.rs|(?:tests|benches|examples)/[^/]+/main\.rs)$")
+
+
+def _is_root(path: str) -> bool:
+    """A cargo target root: lib.rs, main.rs, a bin, build.rs, or a test, bench or example
+    directly under a crate directory (not a file under src/, such as src/x/tests/y.rs)."""
+    for mt in _ROOT_FORM.finditer(path):
+        prefix = path[: mt.start()]
+        if (prefix == "" or prefix.endswith("/")) and not {"src", "tests", "benches", "examples"} & set(prefix.split("/")):
+            return True
+    return False
 _CRATE_SRC = re.compile(r"^(.*?/)?src/")
+# constructs whose meaning depends on where a file sits (masked text: comments and literals blank)
+_POSITIONAL = re.compile(
+    r"\bsuper\s*::|\bpub\s*\(\s*(?:super|in)\b|\binclude(?:_str|_bytes)?\s*!|#\s*\[\s*path\b|\bfile\s*!|"
+    r"\bmodule_path\s*!|\btype_name\b|\bCARGO_MANIFEST_DIR\b|\bmacro_rules\s*!|#\s*\[\s*macro_use\b|"
+    r"(?<![\w])mod\s+\w+\s*;"
+)
+_NAMED = re.compile(r"\bfile\s*!")
 _CONTAINERS = ("mod", "impl", "trait")
 
 
@@ -127,7 +169,9 @@ class FileDiff:
 
 
 def git(*args, cwd=None) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+    """git output as text: undecodable bytes survive (surrogateescape) and a lone CR stays a CR."""
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True).stdout
+    return out.decode("utf-8", "surrogateescape")
 
 
 def parse_diff(text: str):
@@ -229,6 +273,7 @@ class Span:
     last: int = 0
     aligned: bool = False  # nothing else on its first and last lines
     inline: bool = False  # `mod x { … }`
+    inner: tuple = ()  # a container's inner attributes (`#![…]`)
 
 
 def _attr_key(raw: str):
@@ -262,7 +307,7 @@ def _level_items(text: str, masked: str):
             mt = _ATTR_START.match(masked, i)
             if mt and mt.group(1) == "!":
                 e = min(_match_close(masked, mt.end() - 1), stop)
-                out.append(Span(s, e, "attr!", None, level, chain))
+                out.append(Span(s, e, "attr!", None, level, chain, (_ws(text[mt.end() : max(mt.end(), e - 1)]),)))
                 i = e
                 continue
             attrs = []
@@ -313,6 +358,7 @@ class Decl:
     around: list  # names of the inline mods around it
     spans: list  # wiring characters: (a, b, kind) with kind head / close / path / attr
     start: int = 0
+    vis: str = ""  # `pub`, `pub(crate)`, … or ""
     resolved: str | None = None  # the file it names on this side ("inline" for `mod x { }`)
     ok: bool = False
 
@@ -338,6 +384,15 @@ class RustView:
             ls, le = self._line_bounds(sp.first)[0], self._line_bounds(sp.last)[1]
             sp.aligned = not m[ls : sp.start].strip() and not m[sp.end : le].strip()
             self.by_first[sp.first].append(sp)
+        self.inner = tuple(sp.attrs[0] for sp in self.spans if sp.kind == "attr!" and not sp.chain)
+        for sp in self.spans:
+            if sp.kind in _CONTAINERS and sp.end > sp.start:
+                n = len(sp.chain) + 1
+                sp.inner = tuple(
+                    a.attrs[0]
+                    for a in self.spans
+                    if a.kind == "attr!" and len(a.chain) == n and a.chain[:-1] == sp.chain and sp.start < a.start < sp.end
+                )
         self.decls = []
         all_decls = self.syn.mod_decls()
         for name, start, end, inline, item in all_decls:
@@ -355,19 +410,41 @@ class RustView:
             if inline:
                 spans.append((end - 1, end, "close"))
             names = [d[0] for d in around]
+            vis = _ws(re.match(r"(?:pub\s*(?:\([^)]*\))?\s*)?", m[start:]).group())
             self.decls.append(
-                Decl(name, inline, (tuple(names), name), tuple(attrs), _attr_path(item), names, spans, start)
+                Decl(name, inline, (tuple(names), name), tuple(attrs), _attr_path(item), names, spans, start, vis)
             )
-        self.uses = []  # (start, end, [(segs, alias)], module names of inline mods around it)
-        for ut in _USE_ITEM.finditer(m):
-            semi = m.find(";", ut.end())
+        # module-level `use` items only: a `use` in a function body is scoped to that body, so
+        # moving it is a line move, not wiring
+        self.uses = []  # (start, end, [(segs, alias)], module names of inline mods around it, visibility)
+        for sp in self.spans:
+            if sp.kind != "use" or sp.level not in ("file", "mod"):
+                continue
+            ut = _USE_ITEM.search(m, sp.start, sp.end)
+            if not ut:
+                continue
+            semi = m.find(";", ut.end(), sp.end)
             if semi < 0:
                 continue
             leaves, _ = _parse_tree(m[:semi], ut.end())
-            self.uses.append((ut.start(), semi + 1, leaves, self.inline_mods_at(ut.start())))
+            vis = _ws(re.match(r"(?:pub\s*(?:\([^)]*\))?\s*)?", m[ut.start() :]).group())
+            self.uses.append((ut.start(), semi + 1, leaves, self.inline_mods_at(ut.start()), vis))
 
     def inline_mods_at(self, pos: int):
         return [sp.name for sp in self.spans if sp.kind == "mod" and sp.inline and sp.start < pos < sp.end]
+
+    def containers_at(self, start: int, end: int):
+        """Inline mods, impls and traits around [start, end), outermost first."""
+        out = [
+            sp
+            for sp in self.spans
+            if sp.kind in _CONTAINERS and (sp.kind != "mod" or sp.inline) and sp.end > sp.start and sp.start < start and end <= sp.end and (sp.start, sp.end) != (start, end)
+        ]
+        return sorted(out, key=lambda sp: sp.start)
+
+    def cfg_around(self, start: int, end: int):
+        """The attributes (outer and inner) of the inline mods around a position, flattened."""
+        return tuple(a for sp in self.containers_at(start, end) if sp.kind == "mod" for a in sp.attrs + sp.inner)
 
     def _line_bounds(self, line: int):
         a = self.line_starts[line - 1] if line - 1 < len(self.line_starts) else len(self.masked)
@@ -400,7 +477,7 @@ class RustView:
                 if hit:
                     break
             if hit is None:
-                for ui, (x, y, _l, _m) in enumerate(self.uses):
+                for ui, (x, y, _l, _m, _v) in enumerate(self.uses):
                     if x <= j < y:
                         hit = ("use", ui, "use")
                         break
@@ -484,6 +561,7 @@ class Verdict:
     partial: list
     unproven_wiring: list
     edits: list
+    items: list = dataclasses.field(default_factory=list)  # why this is not MOVE-ONLY (MOVE-ITEMS)
 
     def report(self) -> str:
         L = [f"{self.commit[:12]} {self.verdict}  {self.subject}"]
@@ -498,6 +576,7 @@ class Verdict:
             ("partial moved runs (not whole items, another container or cfg, or a swap: review)", self.partial),
             ("unproven wiring", self.unproven_wiring),
             ("edits", self.edits),
+            ("not a whole-file rename (MOVE-ITEMS: the detail below is advisory, not a proof; review)", self.items),
             ("wiring", self.wiring),
             ("path rewrites", self.path_rewrites),
         ):
@@ -556,7 +635,7 @@ class _Tree:
             return self._mount[key]
         self._mount[key] = None  # a cycle reads as unknown
         out = None
-        if _ROOT_FILE.search(path) or posixpath.basename(path) in ("lib.rs", "main.rs"):
+        if _is_root(path):
             out = ((), ())
         else:
             d = posixpath.dirname(path)
@@ -573,17 +652,21 @@ class _Tree:
                     if decl.name == name and not decl.inline and self.resolve(side, v, decl) == path:
                         up = self.mount(side, parent)
                         if up is not None:
-                            around = sorted(
-                                (sp for sp in v.spans if sp.kind == "mod" and sp.inline and sp.start < decl.start < sp.end),
-                                key=lambda sp: sp.start,
-                            )
-                            chain = up[1] + tuple(sp.attrs for sp in around) + (decl.attrs,)
+                            chain = up[1] + (v.inner, v.cfg_around(decl.start, decl.start + 1), decl.attrs)
                             out = (up[0] + tuple(decl.around) + (name,), chain)
                         break
                 if out is not None:
                     break
         self._mount[key] = out
         return out
+
+    def file_cfg(self, side, path):
+        """Every attribute that applies to a file's top level: its mount chain and its own `#![…]`."""
+        mnt = self.mount(side, path)
+        v = self.view(side, path)
+        if mnt is None or v is None:
+            return None
+        return tuple(a for level in mnt[1] for a in level) + v.inner
 
     def crate_of(self, path):
         m = _CRATE_SRC.match(path or "")
@@ -598,8 +681,9 @@ class _Tree:
         return (crate,) + mnt[0]
 
 
-def classify(diff_text: str, new_source, old_source, commit="", subject="") -> Verdict:
-    """`new_source(path)` / `old_source(path)` return file text after / before the commit."""
+def classify(diff_text: str, new_source, old_source, commit="", subject="", new_files=None) -> Verdict:
+    """`new_source(path)` / `old_source(path)` return file text after / before the commit;
+    `new_files` lists every file after it (a directory rename is assumed only when it is given)."""
     files = parse_diff(diff_text)
     tree = _Tree(new_source, old_source)
     view = tree.view
@@ -617,12 +701,19 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
     renamed_to = set(rename_map.values())
     reverse_rename = {n: o for o, n in rename_map.items()}
     # directory renames implied by file renames (a/b/x.rs -> a/c/x.rs gives a/b/ -> a/c/)
+    # (only when no file is left in the old directory: otherwise a rewrite to the new
+    # directory could name an unmoved file)
     dir_map = {}
     for o, n in rename_map.items():
         po, pn = o.rsplit("/", 1), n.rsplit("/", 1)
         if len(po) == 2 and len(pn) == 2 and po[1] == pn[1] and po[0] != pn[0]:
-            dir_map[po[0] + "/"] = pn[0] + "/"
-    subs = sorted(list(rename_map.items()) + list(dir_map.items()), key=lambda kv: -len(kv[0]))
+            d = po[0] + "/"
+            if new_files is not None and not any(x.startswith(d) for x in new_files):
+                dir_map[d] = pn[0] + "/"
+    subs = [
+        (re.compile(r"(?<![\w./-])" + re.escape(o) + ("" if o.endswith("/") else r"(?![\w.-])")), n)
+        for o, n in sorted(list(rename_map.items()) + list(dir_map.items()), key=lambda kv: -len(kv[0]))
+    ]
     stems = []  # module-path spellings of renamed plurxd source files: vod -> vodserve, a::b -> a::c
     for o, n in rename_map.items():
         mo, mn = _CRATE_SRC.match(o), _CRATE_SRC.match(n)
@@ -632,8 +723,8 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
                 stems.append((so.replace("/", "::"), sn.replace("/", "::")))
 
     def rewrite(s: str) -> str:
-        for o, n in subs:
-            s = s.replace(o, n)
+        for pat, n in subs:
+            s = pat.sub(lambda _m, n=n: n, s)
         return s
 
     # --- lines; a line inside a multi-line string literal is compared as it is
@@ -720,7 +811,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
             rn = dn.resolved if dn else None
             if do and dn:
                 if ro == "inline" and rn == "inline":
-                    ok = True
+                    ok = do.explicit == dn.explicit  # #[path] on an inline mod moves its children
                 elif ro == "inline":
                     ok = rn in added_files
                 elif rn == "inline":
@@ -751,13 +842,20 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
                 moved_mods_new.add(mp)
 
     def place(side, line, sp):
-        """Where an item sits: (attribute chain of the modules around it, innermost impl/trait or None)."""
-        mnt = tree.mount(side, line.path)
-        if mnt is None:
+        """Where an item sits: (every attribute on the modules around it, its file's included,
+        and the innermost impl/trait: its file, as an old path, and its exact header)."""
+        v = view(side, line.path)
+        fc = tree.file_cfg(side, line.path)
+        if fc is None or v is None:
             return ("?", line.path)
-        levels = mnt[1] + tuple(e[2] for e in sp.chain if e[0] == "mod")
-        attrs = tuple(a for level in levels for a in level)  # an attribute-free module level changes nothing
-        holder = next((e for e in reversed(sp.chain) if e[0] in ("impl", "trait")), None)
+        attrs = fc + v.cfg_around(sp.start, sp.end)
+        holders = [c for c in v.containers_at(sp.start, sp.end) if c.kind in ("impl", "trait")]
+        holder = None
+        if holders:
+            h = holders[-1]
+            o = v.masked.find("{", h.start)
+            fpath = line.path if side == "old" else reverse_rename.get(line.path, line.path)
+            holder = (fpath, h.attrs, h.inner, _ws(v.syn.text[h.start : o]))
         return (attrs, holder)
 
     def item_path(side, line, sp):
@@ -844,9 +942,9 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
         for side, path in (("old", f.old), ("new", f.new)):
             c = collections.Counter()
             v = view(side, path) if path else None
-            for _a, _b, leaves, mods in (v.uses if v else []):
+            for _a, _b, leaves, mods, vis in (v.uses if v else []):
                 for segs, alias in leaves:
-                    c[(absolute(side, path, segs, alias, mods), "::".join(segs), alias)] += 1
+                    c[(absolute(side, path, segs, alias, mods), "::".join(segs), alias, tuple(mods), vis)] += 1
             per[side] = c
         leaf_diffs.append((f, per["new"] - per["old"], per["old"] - per["new"]))
     all_added = collections.Counter()
@@ -856,9 +954,9 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
         all_removed += rem
     added_abs = collections.Counter()
     removed_abs = collections.Counter()
-    for (ab, _t, al), k in all_added.items():
+    for (ab, _t, al, _sc, _vis), k in all_added.items():
         added_abs[(ab, al)] += k
-    for (ab, _t, al), k in all_removed.items():
+    for (ab, _t, al, _sc, _vis), k in all_removed.items():
         removed_abs[(ab, al)] += k
 
     def under(target, mods):
@@ -866,7 +964,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
 
     def leaf_level(leaf, added: bool):
         """'exact' | 'moved' | 'respelled' | None."""
-        ab, text, alias = leaf
+        ab, text, alias, _scope, _vis = leaf
         if ab is None or ab[0] is None:
             return None
         target = ab[0]
@@ -941,12 +1039,19 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
     moved = 0
     partial = []
     for (rem, add), w in zip(pieces, whole):
-        if w is None and all(wiring_status(x, "old") is True for x in rem) and all(
-            wiring_status(x, "new") is True for x in add
+        if (
+            w is None
+            and all(r.key == a.key for r, a in zip(rem, add))
+            and all(wiring_status(x, "old") is True for x in rem)
+            and all(wiring_status(x, "new") is True for x in add)
         ):
             wiring += [f"~ {a.path}:{a.lineno}: {a.key}" for a in add]
             continue
         head = add[0]
+        delim = next((x for x in list(rem) + list(add) if x.rust and not x.lit and ("/*" in x.text or "*/" in x.text)), None)
+        if delim is not None:
+            partial.append(f"{delim.path}:{delim.lineno} (moves a block-comment delimiter): {delim.key[:80]}")
+            continue
         if w is None:
             where = "outside Rust" if not head.rust else f"not whole items; from {rem[0].path}:{rem[0].lineno}"
             partial.append(f"{head.path}:{head.lineno}+{len(add)} ({where}): {head.key[:80]}")
@@ -982,7 +1087,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
             if v:
                 mounted |= {d.resolved for d in v.decls if d.resolved}
     for f in files:
-        if f.status not in ("A", "R") or not (f.new or "").endswith(".rs") or _ROOT_FILE.search(f.new):
+        if f.status not in ("A", "R") or not (f.new or "").endswith(".rs") or _is_root(f.new):
             continue
         if f.status == "R" and _mount_key(f.old) == _mount_key(f.new):
             continue
@@ -1045,6 +1150,48 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
             edits.append(f"binary {f.old or f.new}")
         if f.mode:
             edits.append(f"mode {f.new or f.old}: {f.mode}")
+        if f.status in ("A", "D") and not f.removed and not f.added:
+            edits.append(f"{'added' if f.status == 'A' else 'deleted'} empty file {f.new or f.old}")
+
+    # MOVE-ONLY is narrow by design: same-crate whole-file renames with identical content
+    # and mode, plus the mod/use/registry lines that follow them. Anything else that the
+    # checks above accept is MOVE-ITEMS: the item-level checks approximate Rust name
+    # resolution line by line, so they are advisory detail for a review, not a proof.
+    items = []
+    if pieces:
+        items.append(f"{len(pieces)} moved run(s) of lines (item-level moves)")
+    if mechanical:
+        items.append("mechanical re-spellings")
+    for f in files:
+        if f.status in ("A", "D") and (f.new or f.old or "").endswith(".rs"):
+            items.append(f"{'added' if f.status == 'A' else 'deleted'} file {f.new or f.old}")
+        elif f.status == "R":
+            if f.removed or f.added:
+                items.append(f"{f.old} -> {f.new}: renamed with changes")
+            if (f.new or "").endswith(".rs") and tree.crate_of(f.old) != tree.crate_of(f.new):
+                items.append(f"{f.old} -> {f.new}: moves to another crate (crate::, edition and dependencies change meaning)")
+            if (f.new or "").endswith(".rs"):
+                t = tree.text("new", f.new) or ""
+                masked = FileSyntax(t).masked
+                mo, mn = tree.module_path("old", f.old), tree.module_path("new", f.new)
+                moved_place = mo is None or mo != mn or posixpath.dirname(f.old) != posixpath.dirname(f.new)
+                pat = _POSITIONAL if moved_place else _NAMED  # same directory and module: only the file name changes
+                found = sorted({re.sub(r"\s+", "", mt.group(0)) for mt in pat.finditer(masked)})
+                if found:
+                    items.append(f"{f.new}: position-dependent constructs: {', '.join(found[:6])}")
+    for o, n in rename_map.items():
+        if not o.endswith(".rs"):
+            continue
+        olds = [(d, v) for ff in files for v in [view("old", ff.old) if ff.old else None] if v for d in v.decls if d.resolved == o]
+        news = [(d, v) for ff in files for v in [view("new", ff.new) if ff.new else None] if v for d in v.decls if d.resolved == n]
+        if _is_root(o) and _is_root(n):
+            continue
+        if len(olds) > 1 or len(news) > 1 or (bool(olds) != bool(news)):
+            items.append(f"{o} -> {n}: not exactly one `mod` line removed and one added in this commit")
+        elif olds and (olds[0][0].attrs, olds[0][0].vis) != (news[0][0].attrs, news[0][0].vis):
+            items.append(f"{o} -> {n}: the `mod` line changes its attributes or visibility")
+    if dir_map:
+        items.append("directory-wide path rewrites")
 
     if edits:
         verdict = "EDIT"
@@ -1054,6 +1201,8 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
         verdict = "MOVE+WIRING"
     elif mechanical:
         verdict = "MOVE+MECHANICAL"
+    elif items:
+        verdict = "MOVE-ITEMS"
     else:
         verdict = "MOVE-ONLY"
     counts = {
@@ -1066,7 +1215,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
         "edit": len(edits),
         "renames": len(renames),
     }
-    return Verdict(commit, subject, verdict, counts, renames, wiring, path_rewrites, mechanical, partial, unproven, edits)
+    return Verdict(commit, subject, verdict, counts, renames, wiring, path_rewrites, mechanical, partial, unproven, edits, items)
 
 
 def check_commit(commit: str, cwd=None) -> Verdict:
@@ -1076,7 +1225,11 @@ def check_commit(commit: str, cwd=None) -> Verdict:
     if len(parents) < 2:
         raise SystemExit(f"{sha}: a root commit has nothing to compare with")
     parent = parents[1]
-    diff = git("diff", "-M", "-U0", "--histogram", "--no-color", "--no-ext-diff", parent, sha, cwd=cwd)
+    top = git("rev-parse", "--show-toplevel", cwd=cwd).strip()
+    diff = git(
+        "diff", "-M", "-U0", "--histogram", "--no-color", "--no-ext-diff", "--no-relative", "--no-textconv", parent, sha, cwd=top
+    )
+    cwd = top
 
     def show(rev):
         def read(path):
@@ -1087,7 +1240,8 @@ def check_commit(commit: str, cwd=None) -> Verdict:
 
         return read
 
-    v = classify(diff, show(sha), show(parent), sha, subject)
+    new_files = git("ls-tree", "-r", "--name-only", "-z", sha, cwd=cwd).split("\0")
+    v = classify(diff, show(sha), show(parent), sha, subject, new_files=[x for x in new_files if x])
     if len(parents) > 2:
         v.verdict = "EDIT"
         v.edits.append("merge commit: compare its result with scripts/land's merge check, not here")
