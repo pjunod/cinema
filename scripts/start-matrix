@@ -25,6 +25,7 @@ unobserved, not as slow.
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -34,15 +35,33 @@ import urllib.request
 
 BUDGET_MS = 3000
 PAGE = 100
-# Builds of the shipped clients. Anything else is a tool (a benchmark, curl, a
-# qualification harness): it opens starts but shows no picture, so it is left
-# out unless asked for.
+# Builds of the shipped clients, as a create that names its client reports
+# them. A direct or progressive start, and a create that names none, carries
+# the request's User-Agent instead, so that is read too.
 CLIENTS = ("web", "tvos", "ios", "android", "linux-player")
+AGENTS = (
+    (("appletv", "tvos"), "tvos"),
+    (("iphone", "ipad"), "ios"),
+    (("android", "okhttp", "exoplayer", "media3", "dalvik"), "android"),
+    (("applecoremedia",), "apple"),
+    (("mozilla",), "web"),
+)
+# A benchmark, curl, a qualification harness: it opens starts but shows no
+# picture, so it is left out unless asked for.
+TOOLS = ("curl", "python", "go-http-client", "wget", "acceptance", "study", "bench", "qualif")
 
 
 def client_of(row):
-    build = (row.get("client_build") or "").split("/", 1)[0].lower()
-    return build if build in CLIENTS else "tool"
+    build = (row.get("client_build") or "unknown").lower()
+    name = build.split("/", 1)[0]
+    if name in CLIENTS:
+        return name
+    if any(tool in build for tool in TOOLS):
+        return "tool"
+    for needles, client in AGENTS:
+        if any(needle in build for needle in needles):
+            return client
+    return "other"
 
 
 def media_of(row):
@@ -75,7 +94,7 @@ def path_of(row):
 def percentile(values, fraction):
     """Nearest-rank percentile of a non-empty list."""
     ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
+    return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
 
 
 def summarize(rows):
@@ -105,7 +124,7 @@ def group(rows, key):
     return {name: summarize(members) for name, members in cells.items()}
 
 
-def build(rows, days, now_ms):
+def build(rows, days, now_ms, all_clients=False):
     """The whole reading: every table, keyed so two readings can be compared."""
     played = [row for row in rows if path_of(row) != "refused"]
     rolling = [row for row in played if row.get("route") == "rolling"]
@@ -113,6 +132,7 @@ def build(rows, days, now_ms):
     return {
         "taken_at_ms": now_ms,
         "days": days,
+        "all_clients": all_clients,
         "budget_ms": BUDGET_MS,
         "starts": len(rows),
         "by_path": group(played, path_of),
@@ -224,11 +244,19 @@ def main(argv=None):
     except (urllib.error.URLError, OSError, ValueError) as error:
         print(f"could not read starts from {args.base}: {error}", file=sys.stderr)
         return 2
-    reading = build(rows, args.days, now_ms)
+    reading = build(rows, args.days, now_ms, args.all_clients)
     previous = None
     if args.compare:
         with open(args.compare, encoding="utf-8") as handle:
             previous = json.load(handle)
+        for key in ("days", "all_clients"):
+            if previous.get(key) != reading[key]:
+                print(
+                    f"{args.compare} was read with {key}={previous.get(key)}, this one with "
+                    f"{reading[key]}: read both the same way to compare them",
+                    file=sys.stderr,
+                )
+                return 2
     print(render(reading, previous))
     if unavailable:
         print(f"\n{len(unavailable)} node(s) did not answer; their starts are missing.")

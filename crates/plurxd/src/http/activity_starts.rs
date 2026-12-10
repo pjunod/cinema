@@ -210,10 +210,11 @@ struct SessionFacts {
     rolling_detail: Option<String>,
 }
 
-/// The engine writes a session's rows while the create is still running, and
-/// the create's own row is written when it answers; a create is bounded by
-/// its startup allowance, so this much before the page's oldest create holds
-/// every session row the page can name.
+/// The engine writes a session's rows while the create is still running, or
+/// from a task that finishes just after it, and the create's own row is
+/// written when it answers; a create is bounded by its startup allowance, so
+/// this much either side of the page's creates holds every session row the
+/// page can name.
 const SESSION_ROWS_LEAD_MS: i64 = 120_000;
 
 /// This node's newest-first page of creates older than `before_ms`.
@@ -255,14 +256,27 @@ pub(crate) async fn local_page(
         attempts.extend(tied);
     }
     // The first-frame rows and the failure beacons that settled these creates
-    // were written after them, so one read from the oldest create onward
-    // holds every one of them; they are matched on (attempt, session).
+    // were written after them and within the start deadline, so one read from
+    // the oldest create to that long after the newest holds every one of
+    // them; they are matched on (attempt, session). The read is bounded above
+    // because the store answers newest first: without the bound an old page
+    // would be handed the newest reports on the node and none of its own.
+    let newest = attempts
+        .iter()
+        .map(|event| event.at_unix_ms)
+        .max()
+        .unwrap_or(oldest);
+    let deadline_ms = i64::try_from(START_DEADLINE.as_millis()).unwrap_or(i64::MAX);
+    let settled_before = newest
+        .saturating_add(deadline_ms)
+        .saturating_add(SESSION_ROWS_LEAD_MS);
     let mut names = vec!["start_presented".to_owned()];
     names.extend(START_FAILURE_EVENTS.iter().map(|name| (*name).to_owned()));
     let settling_events = store
         .playback_events(&PlaybackEventQuery {
             events: names,
             since_ms: Some(oldest),
+            before_ms: Some(settled_before),
             limit: SETTLING_ROWS,
             ..PlaybackEventQuery::default()
         })
@@ -289,6 +303,7 @@ pub(crate) async fn local_page(
                 crate::transcode::ROLLING_START_EVENT.to_owned(),
             ],
             since_ms: Some(oldest.saturating_sub(SESSION_ROWS_LEAD_MS)),
+            before_ms: Some(newest.saturating_add(SESSION_ROWS_LEAD_MS)),
             limit: SETTLING_ROWS,
             ..PlaybackEventQuery::default()
         })

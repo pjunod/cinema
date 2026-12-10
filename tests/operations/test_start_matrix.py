@@ -53,6 +53,16 @@ class PathTests(unittest.TestCase):
     def test_a_harness_is_not_a_client(self):
         self.assertEqual(MATRIX.client_of(start("a")), "tvos")
         self.assertEqual(MATRIX.client_of(start("a", client_build="Python-urllib/3.15")), "tool")
+        self.assertEqual(MATRIX.client_of(start("a", client_build="HDR-Acceptance/1")), "tool")
+
+    def test_a_direct_start_is_placed_by_its_user_agent(self):
+        # A direct or progressive start carries the request's User-Agent.
+        agent = lambda text: MATRIX.client_of(start("a", client_build=text))
+        self.assertEqual(agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap"), "web")
+        self.assertEqual(agent("okhttp/4.12.0"), "android")
+        self.assertEqual(agent("Cinema Android offline"), "android")
+        self.assertEqual(agent("AppleCoreMedia/1.0.0.23K71 (Apple TV; U; CPU OS"), "apple")
+        self.assertEqual(agent("unknown"), "other")
 
 
 class MatrixTests(unittest.TestCase):
@@ -76,7 +86,8 @@ class MatrixTests(unittest.TestCase):
         reading = MATRIX.build(self.rows(), 14, NOW)
         indexed = reading["by_path"]["indexed copy"]
         self.assertEqual((indexed["starts"], indexed["presented"], indexed["unobserved"]), (3, 2, 1))
-        self.assertEqual(indexed["p50_ms"], 4000)
+        self.assertEqual(indexed["p50_ms"], 1500)
+        self.assertEqual(indexed["p90_ms"], 4000)
         self.assertEqual(indexed["over_budget"], 1)
         self.assertNotIn("refused", reading["by_path"])
         self.assertEqual(reading["refusals"], {"startup_timeout": 1})
@@ -86,6 +97,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(reading["rolling_reasons"], {"vod_index_pending": 1, "not recorded": 1})
         self.assertIn("rolling copy | sdr-h264 | tvos", reading["by_path_media_client"])
         self.assertEqual(reading["by_path_start_kind"]["indexed copy | resume"]["p50_ms"], 4000)
+        self.assertEqual(MATRIX.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9), 9)
 
     def test_a_comparison_shows_each_path_against_the_saved_reading(self):
         before = MATRIX.build([start("was", ttff_ms=5000)], 14, NOW)

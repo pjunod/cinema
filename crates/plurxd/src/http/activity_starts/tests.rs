@@ -353,6 +353,93 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
     assert_eq!(first.len() + second.len(), 4);
 }
 
+/// An old page is settled by its own reports. The store answers newest
+/// first, so a read with no upper bound hands a page from last week the
+/// newest reports on the node: every start on it then reads as unobserved
+/// with no engine, however it actually went.
+#[tokio::test]
+async fn an_old_page_is_settled_by_its_own_reports_not_the_newest_on_the_node() {
+    use crate::playstart::{presented_event, StartAttemptRecord};
+
+    let state = crate::http::tests::test_state_without_router();
+    let now = 1_700_900_000_000;
+    let old = now - 86_400_000;
+    let mut events = vec![
+        StartAttemptRecord {
+            at_unix_ms: old,
+            user_id: 1,
+            file_id: 9,
+            attempt: "old".to_owned(),
+            session_id: Some("s-old".to_owned()),
+            route: Some("rolling"),
+            refusal: None,
+            refusal_message: None,
+            client_build: "tvos/300".to_owned(),
+            owner_node: None,
+            phases: String::new(),
+            authority_reads: 0,
+            local_reads: 0,
+            mutations: 0,
+            store_ms: 0,
+            elapsed_ms: 5,
+        }
+        .into_event(),
+        presented_event(
+            "old",
+            (1, 9),
+            Some("s-old"),
+            Some("remux"),
+            Some(21_000),
+            Some("resume"),
+            old + 21_000,
+        ),
+        PlaybackEvent {
+            event: "session_start".to_owned(),
+            session_id: Some(crate::transcode::session_log_id("s-old")),
+            method: Some("remux".to_owned()),
+            encoder: Some("copy".to_owned()),
+            at_unix_ms: old - 500,
+            ..PlaybackEvent::default()
+        },
+    ];
+    // More newer reports and session rows than one read returns.
+    for n in 0..(SETTLING_ROWS + 5) {
+        let session = format!("s-new-{n}");
+        events.push(presented_event(
+            &format!("new-{n}"),
+            (1, 9),
+            Some(&session),
+            Some("remux"),
+            Some(1_000),
+            Some("cold-start"),
+            now - n,
+        ));
+        events.push(PlaybackEvent {
+            event: "session_start".to_owned(),
+            session_id: Some(crate::transcode::session_log_id(&session)),
+            method: Some("transcode".to_owned()),
+            at_unix_ms: now - n,
+            ..PlaybackEvent::default()
+        });
+    }
+    for batch in events.chunks(500) {
+        state
+            .store
+            .record_playback_batch(batch, &[])
+            .await
+            .expect("write");
+    }
+
+    let rows = local_page(&state.store, "node-a", Some(old + 1), 10, now)
+        .await
+        .expect("page");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "presented");
+    assert_eq!(rows[0].ttff_ms, Some(21_000));
+    assert_eq!(rows[0].start_kind.as_deref(), Some("resume"));
+    assert_eq!(rows[0].engine.as_deref(), Some("copy"));
+}
+
 /// Review 2 of G1 (S3): a node's page that ends inside a millisecond it holds
 /// more creates at comes back with all of them, so the next (strictly older)
 /// page loses none.
