@@ -524,36 +524,27 @@ class Campaign:
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
         flags = ['--features', FEATURES] if augmented else []
-        builds = [('-build', ['--workspace', '--tests', '--exclude', EXCLUDED])]
+        cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
             # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs. Only
-            # plurx-core's lib harness is augmented here: plurxd is a lib too
-            # (split S0), and `-p plurx-core -p plurxd --lib` would also build
-            # an instrumented daemon harness that this job never runs. Cargo
-            # cannot scope `--lib` to one package, so the lib harness and the
-            # integration targets are two builds with disjoint executables.
-            tests = ['-p', 'plurx-core', '-p', 'plurxd']
+            # executed by their Store and daemon qualification jobs. One Cargo
+            # invocation keeps feature unification: plurx-core's `fixtures`
+            # features come from plurxd's dev-dependency. Since split S0
+            # plurxd is a lib too, so `--lib` also builds the daemon's
+            # augmented lib harness; this job never runs it, so the object
+            # selection omits it instead of exporting an object without profiles.
+            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
             for _, target, kind, _ in AUGMENTED:
                 if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
-                    tests += ['--test', target]
-            builds = [('-build', ['-p', 'plurx-core', '--lib']), ('-build-tests', tests)]
-            selection = ['--package', 'plurx-core', '--package', 'plurxd']
+                    cargo_targets += ['--test', target]
+            selection = ['--package', 'plurx-core', '--package', 'plurxd',
+                         '--omit-test-lib', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
-        streams = []
-        for suffix, cargo_targets in builds:
-            stream = directory / ('artifacts' + suffix + '.jsonl')
-            self.run(tag + suffix, ['cargo', 'test', '--offline', '--locked', *cargo_targets,
-                     *flags, '--no-run', '--message-format=json'], stdout=stream)
-            streams.append(stream)
-        if len(streams) == 1:
-            streams[0].rename(directory / 'artifacts.jsonl')
-        else:
-            with (directory / 'artifacts.jsonl').open('xb') as merged:
-                for stream in streams:
-                    merged.write(stream.read_bytes())
+        self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
+                 *flags, '--no-run', '--message-format=json'],
+                 stdout=directory / 'artifacts.jsonl')
         objects = directory / ('objects' if augmented else 'objects-default')
         self.run(tag + '-objects', [sys.executable, HERE / 'exact_coverage.py', 'select',
                  '--messages', directory / 'artifacts.jsonl', '--metadata', directory / 'metadata.json',
