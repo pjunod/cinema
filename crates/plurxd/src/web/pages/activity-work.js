@@ -343,7 +343,7 @@ const ACTIVITY_YIELD_REASONS={
   worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",
   source_registration_unavailable:"The source wasn’t registered yet",refit_interrupted:"Dolby Vision refit was interrupted",
   levels_preempted:"Gave way to playback while measuring levels",levels_source_interrupted:"Lost the source while measuring levels",
-  title_interrupted:"Title pass was interrupted",title_source_interrupted:"Lost the source during the title pass",
+  title_interrupted:"Title pass was interrupted",title_yielded_to_probe:"Title pass gave way to a library scan",title_yielded_to_own_playback:"Title pass restarted for a viewer of this title",title_yielded_to_playback_title:"Title pass gave way to a title a viewer is waiting for",title_playback_released:"Its viewer left before the title pass finished",title_source_interrupted:"Lost the source during the title pass",
   m7_fit_changed:"Dolby Vision fit changed; starting again",fel_recipe_pending:"Waiting for the Dolby Vision recipe",
   library_turn_limit:"Gave other libraries a turn",subtitle_admission_busy:"Subtitle work was full",
   reader_to_viewer:"Gave its reader to a viewer",node_draining:"Its node stopped taking new work",shutdown:"Its node was shutting down",paused:"Its group was paused"};

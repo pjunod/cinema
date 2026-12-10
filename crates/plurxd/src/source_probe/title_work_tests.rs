@@ -237,6 +237,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
     let mut task = TitleTask {
         work: Box::pin(std::future::pending()),
         cancel: CancellationToken::new(),
+        yield_reason: Default::default(),
         job_id: title_id.clone(),
         probe_pipeline: "a".repeat(64),
         probe_after: None,
@@ -261,6 +262,11 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .should_yield(&state)
         .await
         .expect("runnable next page preempts"));
+    assert_eq!(
+        interruption_code(&task.yield_reason),
+        "title_yielded_to_probe",
+        "the yielded attempt records which work it gave way to"
+    );
     // Offline/expired coordinators are not runnable, even with readable media.
     store
         .release_lease(&lease, now_ms())
@@ -439,6 +445,7 @@ async fn title_stop_awaits_owned_work_instead_of_dropping_it() {
             false
         }),
         cancel,
+        yield_reason: Default::default(),
         job_id: uuid::Uuid::new_v4().to_string(),
         probe_pipeline: "a".repeat(64),
         probe_after: None,
@@ -810,6 +817,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         job,
         active,
         CancellationToken::new(),
+        Default::default(),
     )
     .await;
     assert!(published, "the title job published");
@@ -1857,3 +1865,4 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
     assert!(jobs.analysis_progress_snapshot().is_empty());
     active.finish().await;
 }
+

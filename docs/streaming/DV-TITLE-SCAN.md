@@ -88,9 +88,11 @@ It runs two ways, with one aggregate:
   - a demand another scanner's job is working on is left to that job.
 
   The demand stays open; the title job finds that generation's aggregate
-  stored and settles without reading the file (and qualifies a FEL title). A
-  fresh title's job waits up to an hour for the node-local pass that reads it
-  anyway.
+  stored and settles without reading the file (and qualifies a FEL title).
+  While a fragment-index request for the same source is queued or running,
+  the maintenance walk does not start a standalone scan of that title: the
+  pass reads the file anyway, and a second whole read from shared storage
+  would only compete with it. A viewer's demand never waits for the pass.
 
 A standalone scan reads through the budgeted source bridge, and a failed read
 there means the scanner saw truncated input, so no aggregate from that run is

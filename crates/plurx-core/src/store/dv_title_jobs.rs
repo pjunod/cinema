@@ -250,6 +250,13 @@ WHERE file.revision>json_extract($1,'$.after') AND file.revision<=json_extract($
  THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END))
  OR NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND (j.state='cancelling' OR (j.state='running' AND j.lease_expires_ms>json_extract($1,'$.now')))
   AND json_extract(j.payload_json,'$.file_id')=file.id))
+ -- A pending fragment-index pass reads this file anyway, and its DvTitleRide
+ -- publishes the same aggregate from the same pages (DV-TITLE-SCAN.md). A
+ -- maintenance scan started meanwhile reads the whole remux a second time
+ -- from shared storage. Wait for the pass; a viewer's demand never waits.
+ AND (json_array_length(file.playback_recipes)>0 OR NOT EXISTS(SELECT 1 FROM analysis_requests ar
+  WHERE ar.component='fragment_index' AND ar.state IN ('queued','running','submitted') AND ar.cancel_requested=0
+  AND ar.file_id=file.id AND ar.source_size=file.size AND ar.source_mtime=file.mtime))
 ORDER BY file.revision LIMIT 128"#
     )
 }

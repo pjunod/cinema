@@ -113,6 +113,9 @@ impl PreparedCursor {
 pub(super) struct TitleTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
+    /// Why the scheduler stopped this attempt, recorded on the yielded job so
+    /// each kind of interruption can be told apart (and its cost measured).
+    yield_reason: YieldReason,
     pub(super) job_id: String,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
@@ -136,6 +139,14 @@ pub(super) struct TitleTask {
     #[cfg(target_os = "linux")]
     requalify: bool,
 }
+/// The reason `should_yield` stopped a title attempt; unset for shutdown and
+/// for a lost claim, which keep the general `title_interrupted` code.
+pub(super) type YieldReason = Arc<std::sync::OnceLock<&'static str>>;
+
+fn interruption_code(reason: &YieldReason) -> &'static str {
+    reason.get().copied().unwrap_or("title_interrupted")
+}
+
 impl TitleTask {
     /// Discovery is bounded by the existing runner tick. Durable demand survives
     /// crashes/queue pressure; the shared request identity suppresses duplicates.
@@ -608,6 +619,7 @@ impl TitleTask {
             )
             .await?;
             let cancel = CancellationToken::new();
+            let yield_reason = YieldReason::default();
             #[cfg(target_os = "linux")]
             let file_id = file.id;
             #[cfg(target_os = "linux")]
@@ -629,11 +641,13 @@ impl TitleTask {
                     job,
                     active,
                     cancel.clone(),
+                    Arc::clone(&yield_reason),
                 )
             });
             return Ok(Some(Self {
                 work,
                 cancel,
+                yield_reason,
                 job_id: id,
                 probe_pipeline,
                 probe_after: None,
@@ -686,7 +700,7 @@ impl TitleTask {
                         return Ok(false);
                     }
                 }
-                return Ok(true);
+                return Ok(self.yielding("title_playback_released"));
             }
             let demands = state
                 .store
@@ -706,7 +720,8 @@ impl TitleTask {
                     continue;
                 }
                 if demand.file_id == self.file_id && demand.probe_revision == self.probe_revision {
-                    return Ok(true); // Promote this already-owned maintenance job.
+                    // Promote this already-owned maintenance job.
+                    return Ok(self.yielding("title_yielded_to_own_playback"));
                 }
                 if let Some(candidate) = demand.queued_job_id.as_deref() {
                     if state
@@ -714,18 +729,25 @@ impl TitleTask {
                         .dv_title_can_preempt(candidate, &self.job_id, &state.node_id, now)
                         .await?
                     {
-                        return Ok(true);
+                        return Ok(self.yielding("title_yielded_to_playback_title"));
                     }
                 }
             }
         }
-        probe_preempts(
+        Ok(probe_preempts(
             state,
             Some(&self.job_id),
             &self.probe_pipeline,
             &mut self.probe_after,
         )
-        .await
+        .await?
+            && self.yielding("title_yielded_to_probe"))
+    }
+
+    /// Record why this attempt is about to be stopped; always true.
+    fn yielding(&self, reason: &'static str) -> bool {
+        let _ = self.yield_reason.set(reason);
+        true
     }
     /// The stale-FEL title this `Requalify` turn measures, if it is one.
     #[cfg(target_os = "linux")]
@@ -1128,6 +1150,7 @@ async fn execute(
     job: plurx_core::store::background_jobs::BackgroundJob,
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
+    yield_reason: YieldReason,
 ) -> bool {
     // One new Arc allocation shares this SAME moved original admission with
     // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
@@ -1235,7 +1258,7 @@ async fn execute(
                 JobSettlement::Yield {
                     error_code: Some(
                         if shutdown.is_cancelled() || cancel.is_cancelled() {
-                            "title_interrupted"
+                            interruption_code(&yield_reason)
                         } else {
                             "title_qualification_continuation"
                         }
@@ -1264,7 +1287,7 @@ async fn execute(
         // so this cannot turn it back into queued work. A scheduler preemption
         // has not: its ordinary Yield retains the same durable demand.
         Some(JobSettlement::Yield {
-            error_code: Some("title_interrupted".into()),
+            error_code: Some(interruption_code(&yield_reason).into()),
             not_before_ms: now_ms().saturating_add(5000),
             checkpoint: None,
         })
