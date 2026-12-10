@@ -114,6 +114,8 @@ static unsigned coded_counts[RUN_MAX], coded_printed[RUN_MAX];
 // for the current window would never inspect cannot refuse it: the first
 // refusal of each later window is kept and applied when that window begins.
 static const char *run_refusals[RUN_MAX];
+// The exit status each kept refusal applies: 1, or DV_EXIT_PAIRING.
+static int run_refusal_exits[RUN_MAX];
 #define coded_window coded_sets[run_current]
 #define coded_count coded_counts[run_current]
 
@@ -152,8 +154,9 @@ static int video_duration_ns(const char *text, int64_t *duration) {
   return 1;
 }
 
-// need()'s exit status. Only --refit-stats changes it, around the checks that
-// refuse the title's content (refit_mode.h); every other refusal is 1.
+// need()'s exit status. --refit-stats changes it around the checks that
+// refuse the title's content (refit_mode.h), and need_pairing() for a pairing
+// refusal in every mode; every other refusal is 1.
 static int refusal_exit = 1;
 static void need(int ok, const char *reason) {
   if (!ok) {
@@ -164,6 +167,20 @@ static void need(int ok, const char *reason) {
     fflush(stdout);
     fflush(stderr);
     _exit(refusal_exit);
+  }
+}
+// need() for a pairing refusal: the base and enhancement layers' pictures do
+// not pair one to one. That is a coded AU without exactly one EL picture,
+// decoded pictures whose PTS or duration differ, or one layer a whole pair
+// window ahead of the other. The same bits refuse the same way every time, so
+// it has its own exit status: the daemon records a typed, durable pairing
+// refusal rather than a generic, retryable failure. Still fail-closed: the
+// refusal discards every output, exactly as need() does.
+#define DV_EXIT_PAIRING 4
+static void need_pairing(int ok, const char *reason) {
+  if (!ok) {
+    refusal_exit = DV_EXIT_PAIRING;
+    need(0, reason);
   }
 }
 static struct rational rational(const char *text) {
@@ -520,16 +537,24 @@ static void print_coded_inputs(void) {
 }
 // Inside inspect_coded_au: refuse the current window exactly as before, or
 // record a later run window's refusal and skip this AU.
-#define CODED_NEED(ok, reason)                                                 \
+// CODED_NEED_CLASS keeps the refusal's exit status with it (1 or
+// DV_EXIT_PAIRING), so a read-ahead pairing refusal is still typed when its
+// window begins.
+#define CODED_NEED_CLASS(ok, reason, exit_status)                              \
   do {                                                                         \
     if (!(ok)) {                                                               \
+      if (run_window <= run_current)                                           \
+        refusal_exit = (exit_status);                                          \
       need(run_window > run_current, reason);                                  \
-      if (!run_refusals[run_window])                                           \
+      if (!run_refusals[run_window]) {                                         \
         run_refusals[run_window] = reason;                                     \
+        run_refusal_exits[run_window] = (exit_status);                         \
+      }                                                                        \
       av_free(base_sha);                                                       \
       return;                                                                  \
     }                                                                          \
   } while (0)
+#define CODED_NEED(ok, reason) CODED_NEED_CLASS(ok, reason, 1)
 // Four-byte hvcC packet framing, one first slice per BL/EL picture and one
 // fresh RPU. This independent coded-stage trace predates either decoder or GPU.
 static void inspect_coded_au(const AVPacket *packet, int run_window,
@@ -543,10 +568,14 @@ static void inspect_coded_au(const AVPacket *packet, int run_window,
       run_window > run_current ? &refusal : NULL);
   CODED_NEED(!refusal, refusal);
   CODED_NEED(picture.bl == 1 && picture.rpus == 1 &&
-                 (base_only ? (source_profile == 7 ? picture.el <= 1
-                                                   : picture.el == 0)
-                            : picture.el == 1),
+                 (!base_only ||
+                  (source_profile == 7 ? picture.el <= 1 : picture.el == 0)),
              "one required source picture and fresh RPU per coded AU");
+  // A composing run needs exactly one EL picture beside each BL picture; an
+  // AU without one (or with two) cannot pair.
+  CODED_NEED_CLASS(base_only || picture.el == 1,
+                   "one enhancement-layer picture per coded AU",
+                   DV_EXIT_PAIRING);
   if (in_window) {
     unsigned *count = &coded_counts[run_window];
     struct coded_input *set = coded_sets[run_window];
@@ -675,6 +704,8 @@ static bool run_advance(int64_t boundary) {
        "next window observations");
   // This window's renderer.jsonl now exists, which tells the daemon the
   // previous window is complete; only then refuse what was read ahead here.
+  if (run_refusals[run_current])
+    refusal_exit = run_refusal_exits[run_current];
   need(!run_refusals[run_current],
        run_refusals[run_current] ? run_refusals[run_current] : "");
   need(fputs(dv_gpu_runtime_line, stdout) >= 0, "window GPU runtime line");
@@ -686,8 +717,9 @@ static void render_pairs(void) {
   while (layers[0].count && (base_only || layers[1].count)) {
     AVFrame *bl = layers[0].queue[0],
             *el = base_only ? bl : layers[1].queue[0];
-    need(bl->pts == el->pts && bl->duration == el->duration && bl->duration > 0,
-         "unmatched or ambiguous BL/EL PTS/duration");
+    need(bl->duration > 0, "positive decoded frame duration");
+    need_pairing(bl->pts == el->pts && bl->duration == el->duration,
+                 "unmatched or ambiguous BL/EL PTS/duration");
     need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts,
          "duplicate/out-of-order paired frame");
     if (window_mode) {
@@ -833,7 +865,12 @@ static void receive(struct layer *layer) {
   need(frame != NULL, "decode frame allocation");
   int result;
   while ((result = avcodec_receive_frame(layer->decoder, frame)) >= 0) {
-    need(layer->count < PAIR_WINDOW, "pair window capacity");
+    // A full queue means the other layer has produced no partner for a whole
+    // pair window: the layers do not pair.
+    if (base_only)
+      need(layer->count < PAIR_WINDOW, "pair window capacity");
+    else
+      need_pairing(layer->count < PAIR_WINDOW, "pair window capacity");
     if (layer->index == 1 && discover_el && expected_w[1] == 0) {
       need(frame->width >= 32 && frame->height >= 32 &&
                frame->width % 2 == 0 && frame->height % 2 == 0 &&
