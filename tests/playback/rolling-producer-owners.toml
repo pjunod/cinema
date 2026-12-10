@@ -3151,13 +3151,18 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
-"crates/plurx-core/src/process/contained_launch.rs" = 1
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 7
 "crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
 # One test collector stays gated after timeout to verify that the waiter joins it.
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 9
 # The spawn-fence test's two threads: one holds a permit, one closes. No process.
 "crates/plurx-core/src/process/lifetime.rs" = 2
+# Native-root PDEATHSIG fix: run_on_owner replaces the moved-command placeholders
+# (two fewer Command::new("")); its unit test adds one caller thread.
+"crates/plurx-core/src/process/mod.rs" = 1
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 2
 "crates/plurx-core/src/scan/mod.rs" = 4
@@ -4867,7 +4872,9 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
-"crates/plurx-core/src/process/contained_launch.rs" = 3
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 4
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
@@ -4962,10 +4969,14 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 # F+ descriptor integration: +1 call to the existing dv_refit::spawn wrapper in the isolated
 # configured-policy regression, not a new task or process owner.
 [module_structures.occurrences]
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 1
 "crates/plurx-core/src/process/contained_launch/linux.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 2
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
-"crates/plurx-core/src/process/mod.rs" = 2
+# Native-root PDEATHSIG fix: spawn_on_owner now calls its closure once, inside run_on_owner.
+"crates/plurx-core/src/process/mod.rs" = 1
 "crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/decode_facts/source_reads.rs" = 1
 "crates/plurxd/src/dv_segment.rs" = 2
@@ -5076,7 +5087,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
-"crates/plurx-core/src/process/contained_launch.rs" = 7
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 9
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 8
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 4
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 3
@@ -7726,7 +7739,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/process/fixed_probe.rs" = 5
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 3
-"crates/plurx-core/src/process/mod.rs" = 9
+# Native-root PDEATHSIG fix: run_on_owner replaces the moved-command placeholders
+# (two fewer Command::new("")); its unit test adds one caller thread.
+"crates/plurx-core/src/process/mod.rs" = 7
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/process/rlimit.rs" = 2
@@ -7885,7 +7900,9 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
-"crates/plurx-core/src/process/contained_launch.rs" = 3
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 4
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
@@ -8929,7 +8946,9 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 7
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
-"crates/plurx-core/src/process/contained_launch.rs" = 7
+# Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
+# the delegated linger test adds one launching thread, two timers and a try_wait.
+"crates/plurx-core/src/process/contained_launch.rs" = 8
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 1
