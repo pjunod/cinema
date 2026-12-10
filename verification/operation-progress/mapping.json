@@ -251,7 +251,7 @@
         "anchor": "Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,",
         "scope": "item",
         "item": "impl JobKind > fn permits_artifact_execution",
-        "item_sha256": "34d09e6d41e4f25fb147eb7fa3101e85f1a2b50c1dfe19a5b5f645bb2170894a"
+        "item_sha256": "afd1eed7253c413ca4101d8e46789ede18fb8bd656a6279bdbe6072b3e5e69c1"
       },
       {
         "table": "31 authority implementation",
@@ -1019,7 +1019,7 @@
         "anchor": "async fn background_work_loop_with_ready(",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop_with_ready",
-        "item_sha256": "fe6bb2094b5741f4ae8373dc6bc796fc430c0c7fbeabc4226601c20ab32808bb"
+        "item_sha256": "34b963ee4673b3ac4d9fab09840b49b736f14bd1b0bdbcdf88c1821bed42c6cd"
       },
       {
         "table": "same-file dependency of step: library_lifecycle.rs fn one",
