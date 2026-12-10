@@ -3143,6 +3143,164 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     let _ = loop_task.await;
 }
 
+/// Regression (Hisense U7, 2026-12-08): a copy producer failed before its
+/// first publication, so the durable recipe kept its `pending` copy layout.
+/// Recovery can never seal that layout, yet each HLS request answered the
+/// retryable `vod_resurrection_unavailable` 503. Each doomed attempt also
+/// renewed the route through its preparation marker. The client retried
+/// forever. The refusal is final for this route, so the answer must be the
+/// terminal reopen 410. Once the client stops asking, the owner's lease loop
+/// ends the route, and later requests read the terminal row.
+#[tokio::test]
+async fn unrestorable_vod_route_answers_reopen_instead_of_endless_retry() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "unused-rolling-fixture").await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let incarnation_id = uuid::Uuid::new_v4().to_string();
+    let user = fixture
+        .store
+        .create_user("pending-layout-viewer", "hash", false)
+        .await
+        .expect("fixture user");
+    let principal =
+        plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
+    let recipe = RemoteStartRequest {
+        retained_output: None,
+        retained_output_receiver: None,
+        candidate_catalog: None,
+        candidate_id: None,
+        presentation_target: None,
+        decoder_caps: None,
+        protocol_version: crate::media_pool::PROTOCOL_VERSION,
+        incarnation_id: incarnation_id.clone(),
+        principal: principal.clone(),
+        source_size: 1,
+        source_mtime: 1,
+        typeless_playlist: false,
+        library_channel: None,
+        request: crate::transcode::SessionRequest {
+            // The owner never sealed its verdict: the producer failed first.
+            split_audio: true,
+            vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
+            rolling_hls_layout: None,
+            source_telemetry: None,
+            speaker_atmos_source: None,
+            dv_processing_destination: None,
+            retain_output: None,
+            dv_refit_digest: None,
+            continuous_media: None,
+            quality_catalog: None,
+            candidate_context: None,
+            accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
+            vod_only: false,
+            passive_vod: false,
+            finite_bitrate_limit_bps: None,
+            control_sequence: None,
+            file_id: fixture.file_id(),
+            playback_id: "pending-layout".to_owned(),
+            request_id: Some(incarnation_id.clone()),
+            automatic: false,
+            previous_session_id: None,
+            reopen_reason: None,
+            kind: crate::transcode::SessionKind::Copy {
+                aac: false,
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+            },
+            start_seconds: 0.0,
+            audio_index: None,
+            audio_delivery: None,
+            audio_claim: None,
+            subtitle_burn: None,
+            audio_offset_ms: 0,
+            hdr10: false,
+            presentation: crate::transcode::Presentation::Vod,
+            block_budget_secs: None,
+            transport: None,
+        },
+    };
+    let now_ms = unix_ms();
+    activate_ready(
+        &fixture.store,
+        MediaSessionActivation {
+            recovery_epoch: String::new(),
+            expected_desired_revision: None,
+            incarnation_id: incarnation_id.clone(),
+            session_id: session_id.clone(),
+            principal,
+            playback_id: "pending-layout".to_owned(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: false,
+            request_id: None,
+            request_fingerprint: "a".repeat(64),
+            owner_node_id: fixture.state.node_id.clone(),
+            lease_expires_at_ms: now_ms.saturating_add(60_000),
+            recipe_json: serde_json::to_string(&recipe).expect("recipe"),
+            response_json: serde_json::json!({
+                "playlist_url": format!("/api/v1/hls/{session_id}/master.m3u8"),
+            })
+            .to_string(),
+            publication_ready_at_ms: 0,
+            media_origin_ms: 0,
+            now_ms,
+        },
+    )
+    .await;
+    let request = || {
+        continuous_family_local_before(
+            &fixture.state,
+            &session_id,
+            // Past the 5 s the handler reserves for response publication.
+            Instant::now() + Duration::from_secs(20),
+        )
+    };
+    for attempt in 0..2 {
+        match request().await {
+            Err(ApiError::TypedDetail {
+                status,
+                code,
+                detail,
+                ..
+            }) => {
+                assert_eq!(status, StatusCode::GONE, "attempt {attempt}");
+                assert_eq!(code, "media_owner_lost", "attempt {attempt}");
+                assert_eq!(detail["reopen_required"], true);
+                assert_eq!(detail["film_position_ms"], 0);
+            }
+            other => panic!("attempt {attempt}: expected the reopen 410, got {other:?}"),
+        }
+    }
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let route = fixture
+                .store
+                .media_session_route(&session_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            if route.state == "ended" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the owner's lease loop ends a route nothing serves");
+    assert!(matches!(
+        request().await,
+        Err(ApiError::Typed {
+            status: StatusCode::GONE,
+            code: "media_session_ended",
+            ..
+        })
+    ));
+    loop_task.abort();
+    let _ = loop_task.await;
+}
+
 #[test]
 fn effective_processing_report_is_omitted_and_cannot_be_restored_from_wire() {
     let mut wire = serde_json::json!({

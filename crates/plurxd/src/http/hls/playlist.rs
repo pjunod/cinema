@@ -539,6 +539,9 @@ pub(super) async fn prepared_video_playlist_local_before(
                 VodResurrection::Absent => return Err(ApiError::NotFound("prepared video")),
                 VodResurrection::Ended => return Err(media_session_ended()),
                 VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
+                VodResurrection::Unrestorable(resume) => {
+                    return Err(media_session_unrestorable(resume))
+                }
                 VodResurrection::Unavailable => return Err(vod_resurrection_unavailable()),
                 VodResurrection::Resurrected => {}
             }
@@ -806,6 +809,9 @@ pub(super) async fn video_playlist_local_before(
                     VodResurrection::Absent => return Err(playlist_error(session, err.error)),
                     VodResurrection::Ended => return Err(media_session_ended()),
                     VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
+                    VodResurrection::Unrestorable(resume) => {
+                        return Err(media_session_unrestorable(resume))
+                    }
                     VodResurrection::Unavailable => return Err(vod_resurrection_unavailable()),
                     VodResurrection::Resurrected => {}
                 }

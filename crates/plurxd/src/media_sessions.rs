@@ -6218,6 +6218,15 @@ fn resume_overlap_ms(kind: Option<&SessionKind>) -> i64 {
         .saturating_add(TAKEOVER_OVERLAP_MARGIN_MS)
 }
 
+/// Where a reopen should land for a route no node can serve again, even
+/// though its owner still holds it: an active local route whose immutable
+/// recipe resurrection refuses for good. The position is the one an owner
+/// loss would give, computed from the same row.
+pub(crate) fn unrestorable_route_resume(route: &MediaSessionRoute) -> OwnerLossResume {
+    let envelope = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json).ok();
+    owner_loss_resume(route, envelope.as_ref().map(|e| &e.request.kind))
+}
+
 fn owner_loss_resume(route: &MediaSessionRoute, kind: Option<&SessionKind>) -> OwnerLossResume {
     let frontier_offset_ms = route
         .fetched_through_ms

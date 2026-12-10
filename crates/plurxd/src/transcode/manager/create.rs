@@ -261,6 +261,62 @@ fn legacy_vod_playlist(response_json: &str) -> LegacyVodPlaylist {
     }
 }
 
+/// What attaching a VOD session from its durable recipe came to.
+///
+/// A refusal is not one thing. Some are about this moment (the request's
+/// deadline, a racing release, a Store read or capacity that frees on its
+/// own) and a later request can succeed. Others are facts of the durable
+/// recipe, the source or the node's VOD policy. The recipe is immutable, so a
+/// later request meets the same refusal. Collapsing both into `false` made
+/// every HLS request on such a route answer the retryable
+/// `vod_resurrection_unavailable` 503, and each doomed attempt also kept the
+/// route renewed: its preparation marker counts as a live session in the
+/// lease tick. The client retried forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VodRecipeOutcome {
+    /// The session is attached and serving again.
+    Attached,
+    /// Not now. A later request may succeed.
+    Retryable,
+    /// No later request on this route can succeed, because the refusal is a
+    /// fact of the recipe, the source or the node's VOD policy. The value
+    /// names the refusal for the log. Only a new playback start can serve
+    /// the viewer, and a start can use the rolling engine, which
+    /// resurrection cannot.
+    Unrestorable(&'static str),
+}
+
+impl VodRecipeOutcome {
+    pub(crate) fn attached(self) -> bool {
+        self == Self::Attached
+    }
+
+    /// Classify a preparation or attachment error from the String seams.
+    /// Only refusals the start path's own tables already call final count as
+    /// unrestorable. Anything those tables do not classify stays retryable,
+    /// as it was before.
+    fn of_refusal(error: &str) -> Self {
+        if let Some((code, _)) = vod_refusal(error) {
+            return match VOD_REFUSAL_CODES.iter().find(|(known, _)| *known == code) {
+                // Only the immutable VOD presentation cannot build this. A
+                // start falls back to the rolling engine. Resurrection can
+                // only rebuild VOD, so it can never succeed here, and only a
+                // reopen reaches that fallback.
+                Some(&(known, VodRefusalClass::LiveRecovery(_))) => Self::Unrestorable(known),
+                // This class mixes "not yet" and capacity answers
+                // (`vod_engine_unattested`, `vod_family_capacity`) with final
+                // ones. The table does not tell them apart, so the safe
+                // answer is still to retry.
+                Some(&(_, VodRefusalClass::Refuse)) | None => Self::Retryable,
+            };
+        }
+        match capacity_refusal(error) {
+            Some((CapacityRefusal::Terminal(code), _)) => Self::Unrestorable(code),
+            _ => Self::Retryable,
+        }
+    }
+}
+
 enum VodRecipeAttachment {
     Recovery {
         speculative: bool,
@@ -6855,7 +6911,8 @@ impl TranscodeManager {
                                 legacy_playlist: legacy_vod_playlist(&route.response_json),
                             },
                         )
-                        .await;
+                        .await
+                        .attached();
                 }
                 let existing_facts = self.vod.hls_facts(session_id).await;
                 if let Some(facts) = existing_facts.as_ref() {
@@ -6911,6 +6968,7 @@ impl TranscodeManager {
                             },
                         )
                         .await
+                        .attached()
                 {
                     return false;
                 }
@@ -7022,9 +7080,9 @@ impl TranscodeManager {
     /// §2.5: sessions are handles, and a handle whose durable route is still
     /// active resurrects instead of failing the viewer). The caller has
     /// already verified the route: this node owns it, it is active, and its
-    /// lease has not expired. `false` when the recipe is not a VOD one or the
-    /// rendition cannot be re-attached — the caller then answers as it always
-    /// has.
+    /// lease has not expired. A refusal says whether a later request can
+    /// succeed ([`VodRecipeOutcome`]), so the caller can tell a client to
+    /// wait or to reopen.
     /// Resurrect within the caller's absolute request deadline. Preparation
     /// may be cancelled before attachment, while VodServe's final reader-graph
     /// and registry swap is synchronous after it owns every affected lock, so
@@ -7042,7 +7100,7 @@ impl TranscodeManager {
         user_id: i64,
         adoption: SessionAdoptionToken,
         deadline: Instant,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = VodRecipeOutcome> + Send + 'a>> {
         Box::pin(self.resurrect_vod_from_recipe_before(
             recipe_json,
             session_id,
@@ -7065,7 +7123,8 @@ impl TranscodeManager {
         adoption: SessionAdoptionToken,
         deadline: Instant,
         purpose: VodRecipeAttachment,
-    ) -> bool {
+    ) -> VodRecipeOutcome {
+        use VodRecipeOutcome::{Attached, Retryable, Unrestorable};
         let legacy_playlist = match &purpose {
             VodRecipeAttachment::Recovery {
                 legacy_playlist, ..
@@ -7098,21 +7157,23 @@ impl TranscodeManager {
         let attachment_owner =
             attachment_owner.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         if Instant::now() >= deadline {
-            return false;
+            return Retryable;
         }
         // Publish VOD intent before the first settings/file/user Store await.
         // Lease loss must close this exact adoption generation even while
         // resurrection is still gathering inputs and no session is attached.
         let _vod_preparing = self.vod.begin_preparing_session(session_id);
         let release_gate = &adoption.gate;
+        // A release in progress ends the route itself; the next request reads
+        // that terminal row rather than this process-local bit.
         if release_gate.released.load(Acquire) {
-            return false;
+            return Retryable;
         }
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             let Ok(mut remote) =
                 serde_json::from_str::<crate::media_sessions::RemoteStartRequest>(recipe_json)
             else {
-                return false;
+                return Unrestorable("recipe_unparseable");
             };
             let processed = remote
                 .candidate_catalog
@@ -7135,31 +7196,40 @@ impl TranscodeManager {
                     Err(error) => {
                         tracing::warn!(target: "plurxd::transcode", %error,
                             "processed upgrade root refused by its successor");
-                        return false;
+                        return Retryable;
                     }
                 }
             } else if processed {
+                // A processed root exists only as the staged predecessor a
+                // first preparation names. Recovery never carries one, so a
+                // processed recipe can never be rebuilt from its route.
                 let Some(predecessor) = processed_predecessor.as_ref() else {
-                    return false;
+                    return Unrestorable("processed_recipe_without_predecessor");
                 };
                 match self
                     .restore_staged_processed_root(&mut remote, predecessor, deadline)
                     .await
                 {
                     Ok(root) => Some(root),
-                    Err(_) => return false,
+                    Err(_) => return Retryable,
                 }
             } else {
-                if self
+                match self
                     .restore_candidate_context_with_deadline(
                         &mut remote,
                         tokio::time::Instant::from_std(deadline),
                         None,
                     )
                     .await
-                    .is_err()
                 {
-                    return false;
+                    Ok(()) => {}
+                    // The recipe's catalog evidence no longer matches the
+                    // source or the planner; restoring it again cannot change
+                    // that.
+                    Err(error) if error.is_incompatible() => {
+                        return Unrestorable("candidate_context_incompatible")
+                    }
+                    Err(_) => return Retryable,
                 }
                 None
             };
@@ -7190,14 +7260,19 @@ impl TranscodeManager {
             {
                 req.split_audio = false;
             }
-            if !req.vod_copy_layout_valid()
-                || !first_capture
-                    && req
-                        .vod_copy_layout
-                        .as_ref()
-                        .is_some_and(VodCopyLayout::pending)
+            if !req.vod_copy_layout_valid() {
+                return Unrestorable("vod_copy_layout_invalid");
+            }
+            // Only a first preparation seals a pending layout. A route whose
+            // producer failed before that seal keeps `pending` for good: the
+            // durable recipe is immutable, so no recovery of it can proceed.
+            if !first_capture
+                && req
+                    .vod_copy_layout
+                    .as_ref()
+                    .is_some_and(VodCopyLayout::pending)
             {
-                return false;
+                return Unrestorable("vod_copy_layout_pending");
             }
             let fresh_reuse = first_owner.as_ref().is_some_and(|owner| {
                 req.candidate_context.as_mut().is_some_and(|context| {
@@ -7205,10 +7280,14 @@ impl TranscodeManager {
                 })
             });
             if req.presentation != Presentation::Vod {
-                return false;
+                return Unrestorable("recipe_not_vod");
             }
-            let Ok(Some(settings)) = self.vod_settings(&req).await else {
-                return false;
+            let settings = match self.vod_settings(&req).await {
+                Ok(Some(settings)) => settings,
+                // The operator switched VOD off. A start falls back to the
+                // rolling engine; only a reopen gets there.
+                Ok(None) => return Unrestorable("vod_disabled"),
+                Err(_) => return Retryable,
             };
             let mut file = if root_admission.is_some() {
                 let Some(snapshot) = req
@@ -7216,17 +7295,20 @@ impl TranscodeManager {
                     .as_ref()
                     .and_then(|context| context.planning_snapshot.as_ref())
                 else {
-                    return false;
+                    return Unrestorable("processed_root_without_planning_snapshot");
                 };
                 snapshot.file.clone()
             } else {
-                let Ok(Some(file)) = self.store.get_file(req.file_id).await else {
-                    return false;
-                };
-                file
+                match self.store.get_file(req.file_id).await {
+                    Ok(Some(file)) => file,
+                    Ok(None) => return Unrestorable("source_file_missing"),
+                    Err(_) => return Retryable,
+                }
             };
+            // The recipe names one source revision; a changed file is a
+            // different one for good.
             if (file.size, file.mtime) != (remote.source_size, remote.source_mtime) {
-                return false;
+                return Unrestorable("source_revision_changed");
             }
             // Recovery only has an ordinal in legacy burn recipes. An embedded
             // stream belongs to the source revision; a downloaded ordinal can
@@ -7240,7 +7322,7 @@ impl TranscodeManager {
                             .any(|track| track.index == index)
                 })
             {
-                return false;
+                return Unrestorable("subtitle_burn_ordinal_unbound");
             }
             if req.vod_copy_layout.is_none()
                 && split_copy_eligible(&req, &file)
@@ -7255,7 +7337,7 @@ impl TranscodeManager {
                 // Historical native/subtitle masters could wrap either copy
                 // layout. Without the owner's verdict it is unsafe to turn
                 // that same public URL into a different family.
-                return false;
+                return Unrestorable("legacy_copy_layout_ambiguous");
             }
             file.audio_offset_ms = if file.audio_streams.is_empty() {
                 0
@@ -7266,17 +7348,19 @@ impl TranscodeManager {
                 Some(root) => Some(Arc::clone(&root.encoding)),
                 None => match self.prepare_vod_encoding(&req, &file).await {
                     Ok(encoding) => encoding,
-                    Err(_) => return false,
+                    Err(error) => return VodRecipeOutcome::of_refusal(&error),
                 },
             };
-            let Ok(soundtrack) = self
+            let soundtrack = match self
                 .prepare_vod_soundtrack(&req, &file, encoding.as_ref())
                 .await
-            else {
-                return false;
+            {
+                Ok(soundtrack) => soundtrack,
+                Err(error) => return VodRecipeOutcome::of_refusal(&error),
             };
-            let Ok(companion) = self.prepare_vod_companion(&req, &file).await else {
-                return false;
+            let companion = match self.prepare_vod_companion(&req, &file).await {
+                Ok(companion) => companion,
+                Err(error) => return VodRecipeOutcome::of_refusal(&error),
             };
             // A resurrected split copy keeps its soundtrack alternates.
             let split_soundtracks = match self
@@ -7290,7 +7374,7 @@ impl TranscodeManager {
                 {
                     Vec::new()
                 }
-                Err(_) => return false,
+                Err(error) => return VodRecipeOutcome::of_refusal(&error),
             };
             let measured_candidate = if first_capture && root_admission.is_none() {
                 match self
@@ -7298,7 +7382,7 @@ impl TranscodeManager {
                     .await
                 {
                     Ok(binding) => binding,
-                    Err(_) => return false,
+                    Err(_) => return Retryable,
                 }
             } else {
                 None
@@ -7403,8 +7487,10 @@ impl TranscodeManager {
                         .expect("first preparation owner")
                         .clone()
                     else {
-                        return false;
+                        return Retryable;
                     };
+                    // A replacement or release raced the attachment. Either
+                    // one settles the route; the next request reads it.
                     if speculative {
                         if !self
                             .vod
@@ -7416,14 +7502,14 @@ impl TranscodeManager {
                             )
                             .await
                         {
-                            return false;
+                            return Retryable;
                         }
                     } else if !self
                         .vod
                         .response_owner_is_live(session_id, &captured_owner)
                         .await
                     {
-                        return false;
+                        return Retryable;
                     }
                     if let Some((work, owner)) = output_enqueue {
                         if !release_gate.released.load(Acquire) {
@@ -7435,7 +7521,7 @@ impl TranscodeManager {
                         session = %session_log_id(session_id),
                         "resurrected a vod session from its durable route"
                     );
-                    true
+                    Attached
                 }
                 Err(error) => {
                     // A refused VOD prerequisite here ends a prepared prime
@@ -7447,12 +7533,12 @@ impl TranscodeManager {
                         error = ?error,
                         "vod session could not be resurrected from its durable route"
                     );
-                    false
+                    VodRecipeOutcome::of_refusal(&error)
                 }
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Retryable)
     }
 
     /// A first prepared attachment already restored the exact source/caps/
