@@ -55,8 +55,9 @@ version = 1
 #
 # `lab3` runs production plurx as the cluster's non-voting learner, so it is
 # not listed: a learner holds no vote, and AGENTS.md sends bounded builds to a
-# learner rather than a voter. It still hosts the forge, so CI on it stays
-# inside a capped slice.
+# learner rather than a voter. It also hosts the forge and the curator
+# service, the most loaded node, so it carries no CI runner (owner,
+# 2026-12-10).
 voter_hosts = ["lab6", "lab4", "media1"]
 
 # Labels that select a heavy replicated-cluster lane. At most one runner per
@@ -332,22 +333,14 @@ os = "Linux"
 arch = "X64"
 labels = ["lab", "baremetal", "ubuntu-26.04", "ci-effort-compile"]
 
-# lab3 is the plurx learner (see `voter_hosts`). Its two idle 10 GiB general
-# guests were stopped on 2026-12-06 and their memory moved to one nonvoter
-# compile carrier with x1e's recipe: `plurx-heavy.slice` caps the runner and
-# its job containers at 20 GiB, no swap, CPUs 0-3 and 4096 tasks, and each job
-# re-checks those bounds. lab3 has 30 GiB; the forge, the fleet collector and
-# the learner keep the rest. (The paused `gha-lab3-effort-compile-01` row above
-# names lab3, but its daemon unit was found on media1 on 2026-12-07, not on
-# lab3; that row needs its own correction.) `fast Rust gate` passed on it in Forgejo run
-# #12809.
-[[runners]]
-name = "gha-lab3-plurx-compile-01"
-host = "lab3"
-os = "Linux"
-arch = "X64"
-implicit_labels = false
-labels = ["ci-nonvoter-compile-amd64"]
+# lab3 is the plurx learner (see `voter_hosts`) and also hosts the forge and
+# the curator service, which makes it the fleet's most loaded node. On
+# 2026-12-10 the owner ruled that it should run the least CI/CD:
+# `gha-lab3-plurx-compile-01` (the 20 GiB `plurx-heavy.slice` compile carrier
+# added 2026-12-06) was drained after its running job and removed. Do not add
+# a CI runner to lab3. (The `gha-lab3-effort-compile-01` row above names lab3,
+# but its daemon unit was found on media1 on 2026-12-07, not on lab3; that row
+# needs its own correction.)
 
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.

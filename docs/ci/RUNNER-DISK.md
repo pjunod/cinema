@@ -50,7 +50,7 @@ general/high-cpu pool while six more measurements waited behind it.
 | `lab4` swap | The existing 8 GiB swap file is activated and restored in fstab; no new disk allocation. |
 | General VM jobs | Runner container options: `--cpus 3 --memory 7g --memory-swap 14g --pids-limit 4096`; one Cargo job and two Rust test threads. Host-mode runner services also have a 7 GiB cgroup cap and 300% CPU quota. |
 | Coverage | Reserved `lab6` second VM, `ci-coverage` label only, two CPUs and 6 GiB memory. Manual dispatch replaces push-triggered coverage. |
-| `lab3` | The plurx learner. Both general runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. One host-mode compile carrier, `gha-lab3-plurx-compile-01`, runs in `plurx-heavy.slice` (20 GiB, no swap, CPUs 0-3, 4096 tasks). Production, the forge and observability retain the rest. |
+| `lab3` | The plurx learner, and host of the forge and the curator service. It carries no CI runner: both general runner VMs are retired (`boot.autostart=false`, in no recovery allowlist), and the host-mode compile carrier `gha-lab3-plurx-compile-01` was removed on 2026-12-10 because lab3 is the most loaded node. |
 | Apple janitor | Fixed 25 GiB job reserve, no reset for a cache below 1 GiB, verified bounded bootstrap retries, unloaded-daemon recovery before cache inspection, five-minute checks. Intentional `launchctl disable` is respected. |
 
 Each active guest has a persistent 4 GiB swap file. Reconciliation creates it
