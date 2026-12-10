@@ -828,10 +828,21 @@ async fn prepared_plan_is_not_reprobed_during_producer_execution() {
         .expect("source after epoch")
         .as_secs() as i64;
 
+    // Every non-version invocation is recorded, so a reprobe is observed
+    // directly rather than inferred from a missed wall-clock budget.
+    let invocations = media.path().join("probe-invocations");
+    let probed = || {
+        std::fs::read_to_string(&invocations)
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    };
     let probe = media.path().join("slow-ffprobe");
     crate::write_test_executable(
             &probe,
-            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  printf '%s\\n' 'ffprobe version neutral-timeout'\n  exit 0\nfi\nsleep 5\nprintf '%s\\n' '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\"}]}'\n",
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  printf '%s\\n' 'ffprobe version neutral-timeout'\n  exit 0\nfi\nprintf '%s\\n' probe >> '{}'\nsleep 5\nprintf '%s\\n' '{{\"streams\":[{{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\"}}]}}'\n",
+                invocations.display()
+            ),
             0o755,
         );
     let probe = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
@@ -860,12 +871,16 @@ async fn prepared_plan_is_not_reprobed_during_producer_execution() {
         ToneMap::None,
         OutputGrade::Sdr,
     );
-    let production_budget = Duration::from_secs(2);
+    // Liveness only: a loaded runner can take well over the old 2 s to
+    // encode the clip. Whether the producer reprobed is read from the
+    // probe's own invocation record below, not from this deadline.
+    let production_budget = Duration::from_secs(60);
     let started = Instant::now();
     let plan = manager
         .resolve_movie_plan(&file, &options, Encoder::Software)
         .await
         .expect("resolve producer plan");
+    let probed_before_production = probed();
     let produced = manager
         .produce_into(
             &output,
@@ -889,6 +904,11 @@ async fn prepared_plan_is_not_reprobed_during_producer_execution() {
         )
         .await
         .expect("legacy producer after neutral observation");
+    assert_eq!(
+        probed(),
+        probed_before_production,
+        "the producer reprobed the source its prepared plan already described"
+    );
     let ProductionProgress::Ready(produced) = produced else {
         panic!("legacy FFmpeg completed inside its retained budget");
     };

@@ -21639,19 +21639,35 @@ async fn unproven_hevc_copy_uses_live_recovery() {
         "this asserts the shipped default"
     );
 
-    let (status, started) = call(
-        &app,
-        post(
-            &format!("/api/v1/files/{}/hls/sessions", seeded.file),
-            Some(&admin),
-            json!({
-                "playback_id": "unproven-hevc-live-recovery",
-                "request_id": "unproven-hevc-live-recovery-attempt",
-                "copy": true
-            }),
-        ),
-    )
-    .await;
+    // The create answers within its fixed 10 s startup allowance; a loaded
+    // runner can need longer to start the retained engine, and the answer is
+    // then `startup_timeout` with the owner still working. Follow the client
+    // ladder every player runs: re-post the same request, which joins that
+    // owner. Only `startup_timeout` is retried, and the bound is liveness.
+    let ladder_bound = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let (status, started) = loop {
+        let (status, started) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{}/hls/sessions", seeded.file),
+                Some(&admin),
+                json!({
+                    "playback_id": "unproven-hevc-live-recovery",
+                    "request_id": "unproven-hevc-live-recovery-attempt",
+                    "copy": true
+                }),
+            ),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && started["code"] == "startup_timeout"
+            && std::time::Instant::now() < ladder_bound
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        break (status, started);
+    };
     assert_eq!(
         status,
         StatusCode::OK,

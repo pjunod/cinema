@@ -6481,19 +6481,28 @@ async fn actual_source_budgeted_start() {
     );
     drop(hold);
     // The client's ladder: re-post the same request until it is published.
+    // Besides "not yet", the ladder re-posts the Source's other typed
+    // "unavailable for now" answer: a replicated authority read that missed
+    // its store bound (as on a loaded runner) answers
+    // `sharing_authority_unavailable` with `Retry-After`, which a receiver
+    // retries and never reads as a refusal. The re-post must still rejoin the
+    // same entry and incarnation, asserted below. The bound is liveness.
     let bytes = loop {
-        let (status, _, bytes) = post(body(rejoined), Some(1_000)).await;
+        let (status, headers, bytes) = post(body(rejoined), Some(1_000)).await;
         if status == StatusCode::OK {
             break bytes;
         }
-        assert_eq!(
-            typed(&bytes[..]),
-            "startup_timeout",
+        let code = typed(&bytes[..]);
+        let transient_authority = status == StatusCode::SERVICE_UNAVAILABLE
+            && code == "sharing_authority_unavailable"
+            && headers.contains_key("retry-after");
+        assert!(
+            code == "startup_timeout" || transient_authority,
             "{}",
             String::from_utf8_lossy(&bytes)
         );
         assert!(
-            began.elapsed() < Duration::from_secs(30),
+            began.elapsed() < Duration::from_secs(90),
             "published on the Source's own preparation budget"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;

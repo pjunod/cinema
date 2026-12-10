@@ -46,7 +46,10 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2318 adds the Marquee registry and contrast Node tests to
 # web-unit-check and the Marquee browser journey to the browser recipe.
 # The standalone storage and Store query changes add Rust checks.
-MAKEFILE_SHA256 = 'd55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c'
+# The Store query-efficiency change adds only a cluster-wal-check run.
+# plurx#1988 renames the docker-up image helper to scripts/shared-image and
+# rewords its comment; no web command changes.
+MAKEFILE_SHA256 = 'ca811c3bf5b3998604e6a76367d509c48058d38aeaaa0a879678bbbba41cdf00'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

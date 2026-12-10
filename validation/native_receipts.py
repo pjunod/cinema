@@ -131,7 +131,11 @@ BUILD_SPECS = {
     # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
     # browser journey to the browser recipe; no native recipe changes.
     # The standalone storage and Store query changes add Rust checks.
-    'Makefile': 'd55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c',
+    # The Store query-efficiency change adds the vendored writer page-cache
+    # contract to cluster-wal-check; no native recipe changes.
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
+    'Makefile': 'ca811c3bf5b3998604e6a76367d509c48058d38aeaaa0a879678bbbba41cdf00',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

@@ -2691,6 +2691,12 @@ fn every_vod_refusal_code_is_classified() {
             }
         }
     }
+    // Codes passed as named constants, which the literal walk cannot see.
+    for code in [plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE] {
+        if vod_refusal_class(code).is_none() {
+            unclassified.push(format!("constant: {code}"));
+        }
+    }
     assert!(
         unclassified.is_empty(),
         "classify each new VOD refusal code in VOD_REFUSAL_CODES: {unclassified:?}"

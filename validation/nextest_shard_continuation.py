@@ -162,14 +162,18 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  '.github/workflows/rust-units.yml': '43b818d2c41422787abbe5c38ca49e65a584822df76d2392e29281c975f85f6d',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
+ 'validation/rust_units.py': '6cb12fb4370670c63d8c4a0be59da2f3eb1dbf837461bd0280241733cea3c112'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
 # fan-out above); the pin follows those bytes.
-RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
+# #2379 re-reviewed both pins: rust_units.py gains the development-check receipts
+# (compile.yml, exact-input and workspace-key adoption) and the manifest's harness
+# names compile.yml, the validation import closure and the cargo-cache helpers. The
+# select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
+RELOCATED_RUST_INPUTS_SHA256 = '12e6a5c91a8de5e838f5b9607655b94164c168ffb93a584d66981a4ae2decea6'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
