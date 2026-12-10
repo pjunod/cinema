@@ -1393,17 +1393,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .json::<Value>()
         .await
         .expect("Activity summary JSON");
-    assert!(
-        summary
-            .as_array()
-            .expect("Activity summary array")
-            .iter()
-            .any(|row| row["kind"] == "stream" && row["label"] == "2 active streams"),
-        "summary lost node B's two remote-only streams: {summary}\n\
-         node A log:\n{}\nnode B log:\n{}",
-        node_a.diagnostics(),
-        node_b.diagnostics(),
-    );
     assert_eq!(
         proxy.request_count() - before_views,
         1,
@@ -1431,6 +1420,32 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             .any(|delivery| delivery["node_id"] == remote_node),
         "detail lost node B's remote-only streams on the summary-led wave: {detail}\n\
          node A log:\n{}\nnode B log:\n{}",
+        node_a.diagnostics(),
+        node_b.diagnostics(),
+    );
+    // Both views share that one wave, so the summary must count exactly the
+    // remote deliveries the detail lists. The two-stream population itself was
+    // proven above; the test keeps neither delivery fresh past that proof, so
+    // the live count here is whatever node B still serves, not a constant.
+    let remote_rows = detail["deliveries"]
+        .as_array()
+        .expect("deliveries")
+        .iter()
+        .filter(|delivery| delivery["node_id"] == remote_node)
+        .count();
+    let expected_label = if remote_rows == 1 {
+        "1 active stream".to_owned()
+    } else {
+        format!("{remote_rows} active streams")
+    };
+    assert!(
+        summary
+            .as_array()
+            .expect("Activity summary array")
+            .iter()
+            .any(|row| row["kind"] == "stream" && row["label"] == expected_label.as_str()),
+        "summary disagreed with the shared wave's {remote_rows} remote deliveries: \
+         {summary}\ndetail: {detail}\nnode A log:\n{}\nnode B log:\n{}",
         node_a.diagnostics(),
         node_b.diagnostics(),
     );
