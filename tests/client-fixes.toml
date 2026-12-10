@@ -9217,7 +9217,7 @@ id = "android.tone-mapping-pill-active-processing-evidence"
 commits = []
 supplements = "web.tone-mapping-pill-current-processing-evidence"
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
-source_anchor = "val cpuMapping = (toneMapPeakNits ?: 0) > 0 &&"
+source_anchor = "if (serverMapping || effectiveMapping) {"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsTest.kt"
 test_anchor = "fun toneMappingPillRequiresActiveProcessingEvidence()"
 
