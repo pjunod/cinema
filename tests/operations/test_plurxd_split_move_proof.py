@@ -613,6 +613,30 @@ class MoveProofTest(unittest.TestCase):
         v = self.check()
         self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
 
+    def namesake_elsewhere(self, path):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.write(path, "use helpers::*;\nfn t() {\n    ringlog::rotate();\n}\n")
+        self.commit("a use site outside src/")
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\n")
+        self.commit("rename logbuf")
+        return self.check()
+
+    def test_namesake_in_an_integration_test_is_not_move_only(self):
+        self.assertEqual(self.namesake_elsewhere("crates/plurxd/tests/t.rs").verdict, "MOVE-ITEMS")
+
+    def test_namesake_in_another_crate_is_not_move_only(self):
+        self.assertEqual(self.namesake_elsewhere("crates/plurx-core/tests/shared.rs").verdict, "MOVE-ITEMS")
+
+    def test_namesake_in_an_included_non_rust_file_is_not_move_only(self):
+        self.assertEqual(self.namesake_elsewhere("crates/plurxd/src/gen.inc").verdict, "MOVE-ITEMS")
+
+    def test_git_diff_opts_in_the_environment_are_ignored(self):
+        os.environ["GIT_DIFF_OPTS"] = "--unified=5"
+        self.addCleanup(os.environ.pop, "GIT_DIFF_OPTS", None)
+        self.test_mod_line_moved_elsewhere_is_not_move_only()
+
     def test_bin_and_lib_root_renames_are_not_move_only(self):
         self.write(P + "bin/tool.rs", "fn main() {}\n")
         self.commit("bin")

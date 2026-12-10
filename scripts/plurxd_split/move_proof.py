@@ -20,6 +20,11 @@ where it sits (`super::`, `pub(super)`, `pub(in …)`, `include*!`, `#[path]`,
 same (main.rs -> lib.rs), when only `file!` counts. The diff is pinned against
 git config (no inter-hunk context, submodules shown).
 
+The namesake search covers every tracked .rs file of the repository and every
+file under the crate, on both sides; names made by `paste!` or proc macros,
+files generated into OUT_DIR, and doctests are out of its reach. git runs
+without the caller's GIT_* variables and global or system config.
+
 A MOVE-ONLY commit still needs `registries --moved OLD=NEW` (with no "pattern
 covers" row) and `registries --check` to pass: a glob a file leaves, test
 names and log targets (`module_path!`) change with a rename. Every other move
@@ -110,6 +115,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
 import posixpath
 import re
 import subprocess
@@ -186,9 +192,17 @@ class FileDiff:
     hunks: list = dataclasses.field(default_factory=list)  # per hunk: (removed lines, added lines)
 
 
+def _git_env():
+    """The caller's environment without git's own variables (GIT_DIFF_OPTS, GIT_CONFIG_*,
+    …) and without global or system config, so the user's settings cannot change a diff."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
 def git(*args, cwd=None) -> str:
     """git output as text: undecodable bytes survive (surrogateescape) and a lone CR stays a CR."""
-    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True).stdout
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True, env=_git_env()).stdout
     return out.decode("utf-8", "surrogateescape")
 
 
@@ -221,7 +235,7 @@ class _GitTree:
 class _Batch:
     def __init__(self, cwd):
         self.proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            ["git", "cat-file", "--batch"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_git_env()
         )
 
     def read(self, sha):
@@ -765,12 +779,16 @@ def _name_still_used(tree, files_of, crate, old_name, new_name):
     for side, name in (("new", old_name), ("old", new_name)):
         pat = re.compile(r"(?<![\w])(?:r#)?" + re.escape(name) + r"(?![\w])")
         for path in files_of[side]:
-            if not (path.startswith(crate + "src/") and path.endswith(".rs")):
+            # every Rust file of the repository (integration tests, other crates and
+            # #[path]-mounted files reach the module too), and every file of the crate
+            # (include!d sources need not end in .rs)
+            rust = path.endswith(".rs")
+            if not (rust or path.startswith(crate)):
                 continue
             t = tree.text(side, path)
             if not t or not pat.search(t):
                 continue
-            if pat.search(FileSyntax(t).masked):
+            if not rust or pat.search(FileSyntax(t).masked):
                 when = "after" if side == "new" else "before"
                 return f"`{name}` is an identifier in {path} {when} the commit; a namesake could capture the renamed module's path"
     return None
