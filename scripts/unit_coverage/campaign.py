@@ -524,21 +524,36 @@ class Campaign:
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
         flags = ['--features', FEATURES] if augmented else []
-        cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
+        builds = [('-build', ['--workspace', '--tests', '--exclude', EXCLUDED])]
         selection = []
         if augmented and self.qualification:
             # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs.
-            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+            # executed by their Store and daemon qualification jobs. Only
+            # plurx-core's lib harness is augmented here: plurxd is a lib too
+            # (split S0), and `-p plurx-core -p plurxd --lib` would also build
+            # an instrumented daemon harness that this job never runs. Cargo
+            # cannot scope `--lib` to one package, so the lib harness and the
+            # integration targets are two builds with disjoint executables.
+            tests = ['-p', 'plurx-core', '-p', 'plurxd']
             for _, target, kind, _ in AUGMENTED:
                 if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
-                    cargo_targets += ['--test', target]
+                    tests += ['--test', target]
+            builds = [('-build', ['-p', 'plurx-core', '--lib']), ('-build-tests', tests)]
             selection = ['--package', 'plurx-core', '--package', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
-        self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
-                 *flags, '--no-run', '--message-format=json'],
-                 stdout=directory / 'artifacts.jsonl')
+        streams = []
+        for suffix, cargo_targets in builds:
+            stream = directory / ('artifacts' + suffix + '.jsonl')
+            self.run(tag + suffix, ['cargo', 'test', '--offline', '--locked', *cargo_targets,
+                     *flags, '--no-run', '--message-format=json'], stdout=stream)
+            streams.append(stream)
+        if len(streams) == 1:
+            streams[0].rename(directory / 'artifacts.jsonl')
+        else:
+            with (directory / 'artifacts.jsonl').open('xb') as merged:
+                for stream in streams:
+                    merged.write(stream.read_bytes())
         objects = directory / ('objects' if augmented else 'objects-default')
         self.run(tag + '-objects', [sys.executable, HERE / 'exact_coverage.py', 'select',
                  '--messages', directory / 'artifacts.jsonl', '--metadata', directory / 'metadata.json',
@@ -579,7 +594,7 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'bin')
+        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'lib')
         available = self.names('daemon-preflight', binary, directories['plurxd'])
         required = {
             'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial',
@@ -603,7 +618,7 @@ class Campaign:
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
         failed = False
-        for target, kind, filters in [('plurxd', 'bin', ('sharing_',)),
+        for target, kind, filters in [('plurxd', 'lib', ('sharing_',)),
                                        ('sharing_daemon_restart', 'test', ())]:
             binary = self.artifact(receipt, 'plurxd', target, kind)
             names = self.names('sharing-' + target, binary, directories['plurxd'],
@@ -660,7 +675,7 @@ class Campaign:
         env['PLURX_TEST_NAMESPACE_BOOTSTRAP'] = self.artifact(receipt, 'plurxd', 'plurxd', 'bin', False)
         failed = False
         for index, (package, name, bound) in enumerate(NATIVE):
-            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'bin')
+            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'lib')
             binary = self.artifact(receipt, package, target, kind)
             tag = 'native-' + str(index)
             names = self.names(tag, binary, directories[package], ignored=True,
