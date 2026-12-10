@@ -13,7 +13,7 @@ use super::containment::OwnedNativeDomain;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -802,6 +802,21 @@ fn launch_borrowed(
     launch_prepared(domain, EntryProgram::Finite(spec, class))
 }
 
+/// A prepared root handed to the child-owner thread for its fork only.
+struct OwnerFork<'child, 'spec>(&'child linux::PreparedChild<'spec>);
+
+// SAFETY: `PreparedChild` holds raw descriptors and pointers into argument,
+// environment, sandbox and probe data that the caller owns and keeps alive and
+// unchanged for the whole blocking `run_on_owner` call. `spawn` only reads it
+// to fork; nothing in it is tied to the thread that prepared it.
+unsafe impl Send for OwnerFork<'_, '_> {}
+
+impl OwnerFork<'_, '_> {
+    fn spawn(self, domain: BorrowedFd<'_>) -> io::Result<(libc::pid_t, OwnedFd)> {
+        self.0.spawn(domain)
+    }
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "The original inline domain remains owned if any preparation fails."
@@ -856,7 +871,12 @@ fn launch_prepared(
             });
         }
     };
-    let result = child.spawn(seed.directory_fd());
+    // The root installs PDEATHSIG, which Linux binds to the forking thread:
+    // fork on the process-lifetime owner thread, never a retiring worker.
+    let fork = OwnerFork(&child);
+    let directory = seed.directory_fd();
+    let result = crate::process::run_on_owner(move || fork.spawn(directory))
+        .and_then(|spawned| spawned);
     scratch.close_uncertain |= seed.close_original().is_err();
     domain.seal_entry();
     match result {
@@ -1172,7 +1192,43 @@ mod tests {
             unsafe {
                 libc::_exit(0);
             }
+        } else if mode == "linger" {
+            use std::io::Write;
+            println!("contained-lingering");
+            std::io::stdout().flush().unwrap();
+            loop {
+                unsafe {
+                    libc::pause();
+                }
+            }
         }
+    }
+
+    #[test]
+    #[ignore = "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread"]
+    fn delegated_root_outlives_the_thread_that_launched_it() {
+        // PDEATHSIG follows the forking thread. A root launched from a thread
+        // that then exits (as an idle Tokio blocking worker does) must live on.
+        let mut child = std::thread::spawn(|| delegated_child("linger", 64 * 1024 * 1024, 8))
+            .join()
+            .expect("launching thread");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = String::new();
+        while !output.contains("contained-lingering") {
+            match child.stdout().unwrap().read_to_string(&mut output) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("private output: {error}"),
+            }
+            assert!(Instant::now() < deadline, "lingering root start deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "the root must not die with the thread that launched it"
+        );
     }
 
     #[test]
