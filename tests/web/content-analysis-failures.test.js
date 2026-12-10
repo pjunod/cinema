@@ -27,7 +27,7 @@ const esc = (value) => String(value)
   .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 
 test("content analysis failures retain distinct truthful operator guidance", () => {
-  const info = new Function(`${shippedFunction("analysisErrorInfo")} return analysisErrorInfo;`)();
+  const info = new Function(`${shippedFunction("analysisErrorInfo")}\nreturn analysisErrorInfo;`)();
   const timeout = info("index_budget_exceeded");
   const unverified = info("index_completion_unverified");
   const shortfall = info("index_video_shortfall");
@@ -45,7 +45,7 @@ test("content analysis failures retain distinct truthful operator guidance", () 
 test("Analysis settings offer no analysis switch: Activity's pause is the one control", () => {
   const card = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "presetOpts", "analysisSummaryCard", "subtitleBackfillCard",
-    `${shippedFunction("analysisSettingsPanel")} return analysisSettingsPanel;`,
+    `${shippedFunction("analysisSettingsPanel")}\nreturn analysisSettingsPanel;`,
   )(
     () => "", (html) => html, () => "",
     (id, title, detail, checked) => `<input id="${id}" type="checkbox"${checked ? " checked" : ""}>`,

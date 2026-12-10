@@ -17,10 +17,10 @@ function activityStripHtml(d){
   const running=o?o.groups.reduce((n,g)=>n+g.running,0):null,queued=o?o.groups.reduce((n,g)=>n+g.queued,0):null,blocked=o?o.groups.reduce((n,g)=>n+g.blocked,0):0;
   const clustered=activityClustered(d),ids=activityNodeIds(d),missing=activityNodeFailures(d);
   const cell=(k,v,s)=>`<div><div class="act-k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`;
-  const nextRec=DVR_SHARED.overview&&DVR_SHARED.overview.next;
+  const nextRec=DVR_SHARED.overview&&DVR_SHARED.overview.next,recUnknown=activityDvrUnknown();
   return `<div class="act-strip" data-key="strip">
     ${cell("Watching",String(w.length),w.length?[titles?actPlural(titles,"title"):"",live?actPlural(live,"live channel"):""].filter(Boolean).join(" · "):"nobody right now")}
-    ${cell("Recording",String(rec.length),rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):(nextRec?`next at ${liveTvClock(nextRec.capture_start||nextRec.airing_start)}`:"nothing now"))}
+    ${cell("Recording",recUnknown&&!rec.length?"—":String(rec.length),recUnknown?"status unavailable":rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):(nextRec?`next at ${liveTvClock(nextRec.capture_start||nextRec.airing_start)}`:"nothing now"))}
     ${cell("Background work",running==null?"—":running?`${running} <span class="s">running</span>`:(queued?"0 <span class=\"s\">running</span>":"Idle"),running==null?(ACTIVITY_DATA.overviewError?"unknown: "+ACTIVITY_DATA.overviewError:activityAdmin()?"reading the queue…":"—"):`${actNum(queued)} queued${blocked?` · ${blocked} blocked`:""}`)}
     ${cell("Needs attention",attn.length?`<span class="act-dot warn"></span>${attn.length}`:`<span class="act-dot good"></span>Nothing`,attn.length?(newest?`newest ${actAgo(newest)}`:"see below"):"all clear")}
     ${clustered?cell("Nodes",`<span class="act-dot ${missing.length?"warn":"good"}"></span>${ids.length-missing.length} of ${ids.length}`,missing.length?`${missing.map(n=>activityNodeName(n.node_id)||"directory").join(", ")} did not answer`:`all answered${d.leader_node_id?` · leader ${activityNodeName(d.leader_node_id)}`:""}`):""}
@@ -108,18 +108,25 @@ function activityWatchRow(x,d){
 function activityStreamDetailHtml(de,se,stop,names){
   const proc=(se&&se.vod_observation&&se.vod_observation.processing)||(de.vod_observation&&de.vod_observation.processing);
   const encoder=se&&se.encoder||de.encoder,height=se&&se.target_height||de.target_height;
-  const how=[activityMethodLabel(de.method,encoder),height?`to ${height}p`:"",proc?`${proc.delivered} · ${proc.work}`:""].filter(Boolean).join(", ");
+  const how=[activityMethodLabel(de.method,encoder),height?`to ${height}p`:"",proc?`${proc.delivered} · ${proc.work}${proc.fel_composed?" · FEL composed":""}`:""].filter(Boolean).join(", ");
   const why=proc?proc.reason:de.source_processed?de.source_processed.reason:de.receiver_processed?de.receiver_processed.reason:de.why||({direct:"The device plays this file as it is",remux:"The container changes; the streams play as they are","hls-copy":"The streams play as they are, delivered as HLS",transcode:"The device can’t play the original at this bitrate"})[de.method]||"—";
   const start=ACTIVITY_DATA.starts&&(ACTIVITY_DATA.starts.rows||[]).find(r=>r.session_id&&r.session_id===de.session_id);
   const started=`${de.started_unix?esc(new Date(de.started_unix*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})):"—"}${start&&start.ttff_ms!=null?` · <a href="#/activity" onclick="ACTIVITY_UI.open.add('start:${esc(start.attempt)}');activitySetTab('starts');return false">first frame in ${esc(activityStartsMs(start.ttff_ms))} →</a>`:""}`;
   const using=[se&&se.pid?`ffmpeg pid ${se.pid}`:"",encoder&&encoder!=="cached"&&de.method==="transcode"?`${encoder} encoder`:"",de.method==="direct"?"No encoder":""].filter(Boolean).join(" · ")||"—";
-  const facts=actFacts([["Viewer",esc([de.user,de.client].filter(Boolean).join(" · ")||"Unavailable")],["How",esc(how||"—")],["Why",esc(why)],["Started",started],["Using",esc(using)]]);
+  const rcv=de.receiver_processed;
+  const facts=actFacts([["Viewer",esc([de.user,de.client].filter(Boolean).join(" · ")||"Unavailable")],["How",esc(how||"—")],["Why",esc(why)],["Started",started],["Using",esc(using)],
+    ...(rcv?[["Source",esc(`${rcv.source_name||"Shared library"}${rcv.source_server_id?` (${activityNodeName(rcv.source_server_id)||rcv.source_server_id})`:""}`)]]:[])]);
   const details=activityStreamDetails(se);
   const pick=label=>{const r=details.find(([k])=>k===label);return r?esc(r[1]):"—";};
   const meters=activityStreamMeters(de,se),dw=meters.find(m=>m.k==="Demand window");
   const delivery=se&&se.presentation!==undefined||se&&se.lease_mode?actSection("Delivery",activityStreamState(se)?activityStreamState(se).label.toLowerCase():"",[["Demand window","22%"],["Suspends","10%","mono"],["Encode speed","12%","mono"],["Lease","20%"],["Producer","18%"],["Published segment","18%","mono"]],
     [[dw?actPbar(dw.bar==null?0:dw.bar*100,`${dw.v}${dw.of?` ${dw.of}`:""}`):"—",esc(String(se.suspend_count||0)),pick("Encode speed"),pick("Lease"),[se.producer_attempt!=null?`attempt ${se.producer_attempt}`:"",se.producer_state?String(se.producer_state).replace(/_/g," "):"",se.suspended&&se.hold_reason?`held (${se.hold_reason})`:""].filter(Boolean).map(esc).join(" · ")||"—",se.published_segment!=null?esc(`${se.published_segment}${se.next_media_sequence!=null?` · next ${se.next_media_sequence}`:""}`):"—"]],""):"";
-  const path=activityRoute(de)?actSection("Cluster path",activityViaLabel(activityRoute(de),names),[["Viewer’s node","25%"],["Worker","25%"],["Why this worker","50%"]],[[esc(activityRoute(de).ingressKnown?activityNodeName(activityRoute(de).ingress):"—"),esc(activityNodeName(activityRoute(de).worker)),esc(activityWhyWorker(activityRoute(de),names)||"First node asked took it")]],""):"";
+  const route=activityRoute(de),relayed=route&&route.ingressKnown&&route.ingress!==route.worker;
+  // The path, the nodes the coordinator asked on the way (each with its own
+  // answer), and where quality and seek requests go when the stream is relayed.
+  const path=route?actSection("Cluster path",activityViaLabel(route,names),[["Viewer’s node","25%"],["Worker","25%"],["Why this worker","50%"]],[[esc(route.ingressKnown?activityNodeName(route.ingress):"—"),esc(activityNodeName(route.worker)),esc(activityWhyWorker(route,names)||"First node asked took it")]],"")
+    +(relayed?`<div class="act-pad muted" data-key="control">Control: quality and seek requests relay ${esc(activityNodeName(route.ingress))} → ${esc(activityNodeName(route.worker))}.</div>`:"")
+    +((route.attempts||[]).length?actSection("Placement","asked in order",[["When","14%","mono"],["Asked","26%"],["Answer","60%"]],route.attempts.map(a=>[esc(a.unix?actClock(a.unix*1000):"—"),esc(activityNodeName(a.node_id)),esc(`${activityPlacementOutcome(a.outcome)}${a.detail?`, ${a.detail}`:""}`)]),""):""):"";
   const techKey="tech:"+(de.node_id||"")+":"+(de.session_id||de.request_id||de.title||"");
   // Open/closed is view state like a row's: kept in ACTIVITY_UI, so a refresh or a tab switch never closes it.
   const tech=details.length?`<details class="act-techd" data-detail-key="${esc(techKey)}"${activityIsOpen(techKey)?" open":""} ontoggle='activityDetailToggle(this)'><summary class="act-pad" style="display:block">Technical details</summary><div class="act-tech">${details.map(([k,v])=>`<div><b>${esc(k)}</b>${esc(v)}</div>`).join("")}</div></details>`:"";
@@ -134,11 +141,9 @@ function activityProcessedLabel(row){
   if(!row)return "";
   return /dolby vision/i.test(String(row.reason||""))?"Dolby Vision upgrade":"Processed upgrade";
 }
-// The pre-transcode pass is stopped by a route that acts on the node serving
-// this page only, so Stop pass is offered for that node's producer alone;
-// Skip this title is addressed to the producer's own node wherever it runs.
+// Stop pass and Skip this title both go to the node that runs the pass, which
+// the server signs and forwards when it is not the node serving this page.
 function activityProducerActs(p,inDetail){
-  // Both controls go to the node that runs the pass (signed and forwarded).
   const node=String(p.node_id||""),arg=esc(JSON.stringify(node));
   const skip=`<button${activityBusy("producer-skip:"+node)} onclick='activitySkipProducer(${arg})'>Skip this title</button>`;
   const stop=`<button${activityBusy("producer:"+node)} onclick='activityStopProducer(${arg})'>Stop pass</button>`;
@@ -155,23 +160,64 @@ function activityStopHandle(de,worker){
 }
 
 // ---- recordings -----------------------------------------------------------------
+// Unknown, never "nothing now": the overview errored, is missing, or is too old
+// to trust. The reason, or "" when the recorder's status is current.
+function activityDvrUnknown(){
+  if(!ACTIVITY_DVR.loaded)return "";
+  if(ACTIVITY_DVR.error)return ACTIVITY_DVR.error;
+  const ov=DVR_SHARED.overview;
+  if(!ov)return "the recorder has not reported";
+  return dvrOverviewFresh(ov,DVR_SHARED.receivedAt)?"":ov.availability==="unavailable"?"the recorder did not answer":"waiting for a fresh update from the recorder";
+}
 function activityRecRow(row){
   const p=dvrRowPresentation(row),id=row.recording_id||row.id,admin=activityAdmin();
   const now=liveTvNowSeconds(),dur=Math.max(1,row.capture_end-row.capture_start),pct=Math.round(Math.max(0,Math.min(dur,now-row.capture_start))/dur*100);
   const stop=row.can_stop&&!row.stop_requested_at_ms?`<button class="danger" onclick='activityStopRecording(${esc(JSON.stringify(id))},${esc(JSON.stringify(row.title))})'>Stop…</button>`:"";
   const tone=p.label==="Recording"?"bad":p.tone==="warning"?"warn":"";
   const owner=row.observation&&row.observation.owner_node_id;
-  return actRow({key:"rec:"+id,icon:"rec",t:row.title,d:`${[row.guide_number,row.channel_name].filter(Boolean).join(" ")} · ${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`,
+  return actRow({key:"rec:"+id,icon:"rec",t:row.title,d:`${[row.episode_title,[row.guide_number,row.channel_name].filter(Boolean).join(" ")].filter(Boolean).join(" · ")} · ${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`,
     mid:actProgress(pct,`${pct}% of the capture window${row.gap_s>0?` · ${actSpan(row.gap_s*1000)} missed`:""} · ${p.bytes}`,"rec"),where:actNode(activityNodeName(owner)),state:actState(tone,p.label),acts:stop,
     det:()=>{
-      const obs=row.observation||{},ev=ACTIVITY_DATA.recEvents.get(String(id));
-      const rows=(ev&&ev.rows||[]).map(e=>[esc(actClock(e.occurred_at_ms)),esc(dvrEventLabel(e.kind)),esc(e.reason_code?e.reason_code.replace(/_/g," "):"")]);
-      return actBox(actFacts([["Channel",esc([row.guide_number,row.channel_name].filter(Boolean).join(" "))],["Airing",esc(`${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`)],["Capture window",esc(`${liveTvClock(row.capture_start)}–${liveTvClock(row.capture_end)}`)],["Gaps",row.gap_s>0?`<span class="warn">${esc(actSpan(row.gap_s*1000))} missed</span>`:"None"],["Last write",esc(p.fresh&&obs.last_write_age_ms!=null?`${Math.round(obs.last_write_age_ms/1000)} s ago`:"—")],["Write rate",esc(p.fresh&&obs.write_bps!=null?fmtMbps(obs.write_bps*8):"—")],["Gaps",row.gap_s?`<span class="warn">${esc(row.gap_count||"")} ${row.gap_count?"· ":""}${esc(row.gap_s)} s missed</span>`:"None"]])
-        +actSection("Timeline",ev?actPlural(rows.length,"event"):"loading…",[["When","12%","mono"],["Event","22%"],["Detail","66%"]],rows,ev&&ev.error?ev.error:"No events collected yet.")
-        +actFoot(p.detail||"What was written before each gap is kept.",`${admin?stop.replace(">Stop…<",">Stop recording…<"):""}<a class="ghost sm" href="#/recordings">Open in Recordings →</a>`));
+      const obs=row.observation||{};
+      const facts=[["Channel",esc([row.guide_number,row.channel_name].filter(Boolean).join(" "))],["Airing",esc(`${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`)],["Capture window",esc(`${liveTvClock(row.capture_start)}–${liveTvClock(row.capture_end)}`)],
+        ["Gaps",row.gap_s>0?`<span class="warn">${esc(row.gap_count?`${row.gap_count} · `:"")}${esc(actSpan(row.gap_s*1000))} missed</span>`:"None"],["Last write",esc(p.fresh&&obs.last_write_age_ms!=null?`${Math.round(obs.last_write_age_ms/1000)} s ago`:"—")],["Write rate",esc(p.fresh&&obs.write_bps!=null?fmtMbps(obs.write_bps*8):"—")],["Attempts",esc(String(obs.attempt||row.attempt||1))]];
+      if(row.episode_title)facts.unshift(["Episode",esc(row.episode_title)]);
+      // The owner's runtime view is for those who may see diagnostics; the age
+      // counts the time since this page received it.
+      const clientAge=DVR_SHARED.receivedAt?Math.max(0,performance.now()-DVR_SHARED.receivedAt):0;
+      const tech=[["Late start",`${row.late_start_s||0} s`],...(row.can_view_diagnostics&&obs.phase?[["Runtime phase",String(obs.phase).replace(/_/g," ")],["Observation age",`${Math.floor((Number(obs.observation_age_ms||0)+clientAge)/1000)} s`]]:[])];
+      const ov=DVR_SHARED.overview,shown=(ACTIVITY_DVR.rows||[]).length;
+      const more=ov&&ov.active_truncated&&ov.active_total>shown?`<a class="ghost sm" href="#/recordings">${esc(actPlural(ov.active_total-shown,"more active capture"))} →</a>`:"";
+      return actBox(actFacts(facts)+activityRecTimelineHtml(id)+activityTechHtml("tech:rec:"+id,tech)
+        +actFoot(p.detail||"What was written before each gap is kept.",`${admin?stop.replace(">Stop…<",">Stop recording…<"):""}${more}<a class="ghost sm" href="#/recordings">Open in Recordings →</a>`));
     }});
 }
-
+// A recording's timeline, newest first as the server sends it, with the older
+// pages a click away.
+function activityRecTimelineHtml(id){
+  const ev=ACTIVITY_DATA.recEvents.get(String(id));
+  const rows=(ev&&ev.rows||[]).map(e=>[esc(actClock(e.occurred_at_ms)),esc(dvrEventLabel(e.kind)),esc(e.reason_code?e.reason_code.replace(/_/g," "):"")]);
+  const older=ev&&ev.next?`<button class="quiet"${ev.busy?" disabled":""} onclick='activityRecOlder(${esc(JSON.stringify(String(id)))})'>Load older events</button>`:"";
+  return actSection("Timeline",ev?`${actPlural(rows.length,"event")}${ev.next?" so far":""}`:"loading…",[["When","12%","mono"],["Event","22%"],["Detail","66%"]],rows,ev&&ev.error?ev.error:"No events collected yet.")
+    +(older?`<div class="act-pad" data-key="older:${esc(id)}">${older}</div>`:"");
+}
+// Technical details as a disclosure whose open state is view state.
+function activityTechHtml(key,pairs){
+  if(!pairs.length)return "";
+  return `<details class="act-techd" data-detail-key="${esc(key)}"${activityIsOpen(key)?" open":""} ontoggle='activityDetailToggle(this)'><summary class="act-pad" style="display:block">Technical details</summary><div class="act-tech">${pairs.map(([k,v])=>`<div><b>${esc(k)}</b>${esc(v)}</div>`).join("")}</div></details>`;
+}
+// A recording that just finished opens in place for its timeline and what can
+// be done with it now: play it, mark it reviewed when it needs review, delete it.
+function activityRecDoneRow(r){
+  const attention=(ACTIVITY_DVR.attention||[]).find(raw=>raw.recording&&raw.recording.id===r.id);
+  const through=attention&&attention.latest_attention_sequence!=null?attention.latest_attention_sequence:0;
+  const title=esc(JSON.stringify(r.title||"this recording")),rid=esc(JSON.stringify(r.id));
+  const acts=[r.item_id&&r.file_id?`<a class="act-btn" href="#/item/${esc(r.item_id)}">Play</a>`:"",attention?`<button onclick='reviewDvrRecording(${Number(through)||0},${rid})'>Mark reviewed</button>`:"",["done","partial"].includes(r.state)?`<button class="danger" onclick='liveTvDeleteRecording(${rid},${title})'>Delete…</button>`:""].join("");
+  const missed=r.gap_s>0?`saved, ${actSpan(r.gap_s*1000)} missed`:r.late_start_s>0?`saved, started ${actSpan(r.late_start_s*1000)} late`:"saved, no gaps";
+  return actRow({key:"recdone:"+r.id,icon:"done",t:r.title,d:`Recording · ${[r.guide_number,r.channel_name].filter(Boolean).join(" ")||"Live TV"} · ${missed}`,mid:`<div class="d">${esc([r.airing_end>r.airing_start?actSpan((r.airing_end-r.airing_start)*1000):"",fmtBytes(r.bytes)||""].filter(Boolean).join(" · "))}</div>`,where:"",state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(r.airing_end*1000))}</span>`,
+    det:()=>actBox(actFacts([["Channel",esc([r.guide_number,r.channel_name].filter(Boolean).join(" ")||"Live TV")],["Airing",esc(`${liveTvClock(r.airing_start)}–${liveTvClock(r.airing_end)}`)],["Saved",esc(dvrSavedLabel(r))],["Gaps",r.gap_s>0?`<span class="warn">${esc(actSpan(r.gap_s*1000))} missed</span>`:"None"],["Late start",esc(r.late_start_s?actSpan(r.late_start_s*1000):"None")]])
+      +activityRecTimelineHtml(r.id)+actFoot(r.state_reason||"",`${acts}<a class="ghost sm" href="#/recordings">Open in Recordings →</a>`))});
+}
 // ---- needs attention ---------------------------------------------------------------
 // One list: what is wrong, where, and one or two actions. Built from every
 // source that used to have its own warning box.
@@ -190,20 +236,25 @@ function activitySourceRecovery(d){
     &&holder.lease_expires_at_ms<=observed-180000);
 }
 function activityAttentionItems(d){
-  /** @type {Array<{key:string,tone:string,t:string,s:string,acts:string,at?:number,node?:string}>} */
+  /** @type {Array<{key:string,tone:string,t:string,s:string,acts:string,at?:number,node?:string,det?:()=>string}>} */
   const items=[];
   const admin=activityAdmin(),o=ACTIVITY_DATA.overview,names=activityNames();
   for(const n of activityNodeFailures(d))items.push({key:"attn:node:"+(n.node_id||"dir"),node:n.node_id||undefined,tone:"bad",t:n.node_id?`${activityNodeName(n.node_id)} did not answer`:"The cluster directory could not be read",s:`${activityNodeStatusText(n.status)}. Streams, recordings and work on ${n.node_id?"it":"other nodes"} may be missing from this page.`,acts:""});
   if(o&&admin){
     for(const c of (o.causes||[]).slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
-      acts:`<button onclick='activityShowCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Show them</button>${c.retryable?`<button${activityBusy(`cause:${c.group}:${c.code}`)} onclick='activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Retry all ${actNum(c.count)}</button>`:""}`});
+      acts:activityCauseShowButton(c,"Show them")+activityCauseRetryButton(c)});
     for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${j.refused_by?` on ${activityNodeName(j.refused_by)}`:""}`,s:j.reason||"It can’t start as things are.",
       acts:`${j.library_id!=null?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
+    // The analysis queue's own verdict, when it says the queue is not producing
+    // or is struggling; the counts behind it are on Work › Analysis.
+    const said=analysisVerdictSaid(d&&d.analysis);
+    if(said&&(d.analysis.health.verdict==="dead"||d.analysis.health.verdict==="degraded"))items.push({key:"attn:analysis-health",tone:said[0]==="bad"?"bad":"warn",t:said[1],s:said[2],acts:`<button onclick="activityShowWork('analysis','all')">Open Analysis</button>`});
     if(o.overdue_manual)items.push({key:"attn:manual",tone:"warn",t:`${actPlural(o.overdue_manual,"manual library job")} waiting more than 5 minutes`,s:"A request you made has not started. Check the node that should run it and its source readers.",acts:`<button onclick="activityShowWork('library','queued')">Show them</button>`});
   }
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
   for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
-  if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:`They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running. ${holders.slice(0,3).map(h=>`${h.origin_job_kind?String(h.origin_job_kind).replace(/_/g," ")+" ":""}${h.work_id}${h.origin_node_id?` on ${activityNodeName(h.origin_node_id)}`:""}`).join("; ")}${holders.length>3?"; …":""}`,acts:`<button onclick="activityShowWork('all','running')">Show the work</button>`});}
+  if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:"They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running.",
+    acts:`<button aria-expanded="${activityIsOpen("attn:leases")}" onclick="activityToggle('attn:leases')">${activityIsOpen("attn:leases")?"Hide them":"Show them"}</button>`,det:()=>activityLeasesHtml(d,holders)});}
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
     if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:`attn:scan:${sc.node_id||""}:${sc.library_id}`,node:sc.node_id||undefined,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(sc.node_id)||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""});
   return items.filter(i=>!ACTIVITY_UI.scope||!i.node||i.node===ACTIVITY_UI.scope);
@@ -216,8 +267,19 @@ function activityRunOnButtons(j){
     :`<button${activityBusy("job:"+j.id)} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(JSON.stringify(j.id))},node))'>Run on…</button>`;
 }
 function activityOpenRow(key){ACTIVITY_UI.open.add(key);activityRepaint();const el=document.querySelector(`[data-open-key="${CSS.escape(key)}"]`);if(el)el.scrollIntoView({block:"nearest"});}
-function activityShowCause(group,code){Object.assign(ACTIVITY_UI.work,{group,state:"failed",q:"cause:"+code});activitySetTab("work");}
-function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,state,q:""});activitySetTab("work");}
+// Show a failure cause's jobs: the Work list filtered by the cause's code, with
+// a removable chip, kept through refreshes like any other filter.
+function activityShowCause(group,code){Object.assign(ACTIVITY_UI.work,{group,state:"failed",q:"",cause:{group,code}});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
+function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,state,q:"",cause:null});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
+// Every uncollected lease, each with its job's state, what it reads and how
+// long ago it lapsed, at the store's own observation time.
+function activityLeasesHtml(d,holders){
+  const a=d.analysis||{},roots=a.source_capacity&&a.source_capacity.roots||[],at=a.now_ms;
+  const rows=holders.map(h=>[h.origin_job_kind&&h.work_id?`<a href="#/activity" onclick='activityOpenJob(${esc(JSON.stringify(String(h.work_id)))});return false'>${esc(String(h.origin_job_kind).replace(/_/g," "))}</a>`:esc(String(h.kind||"source read").replace(/_/g," ")),
+    esc(h.origin_job_state?String(h.origin_job_state).replace(/_/g," "):"no job"),esc(analysisSourceResourceLabel(h.resource_key,roots)),esc(activityNodeName(h.origin_node_id)||"—"),esc(`${actSpan(at-h.lease_expires_at_ms)} ago`)]);
+  return actBox(actSection("Uncollected leases",actPlural(rows.length,"lease"),[["Work","22%"],["Job state","14%"],["Reads","34%"],["Node","14%"],["Lapsed","16%","mono"]],rows,"")
+    +actFoot("Nothing waits on them. They stay in the store until its sweep runs again.",""));
+}
 
 // When the next scheduled library scan is due: the server starts a library's
 // scan once its interval has passed since the last one (schedule.rs `due`),
@@ -267,11 +329,17 @@ function activityBackgroundHtml(d){
   for(const [id,label] of ACTIVITY_GROUPS){
     const list=rows.get(id),c=counts(id);
     if(!list.length&&!(c&&c.queued)){idle.push(id==="housekeeping"&&c&&c.last_finished_ms?`${label} (ran ${actAgo(c.last_finished_ms)})`:label);continue;}
-    const n=[`${list.length} running`,c&&c.queued?`${actNum(c.queued)} queued`:"",c&&c.blocked?`${c.blocked} blocked`:"",c?activityPaceText(c):"",id==="prep"&&activityNodeWork(d,"offline").length?actPlural(activityNodeWork(d,"offline").length,"download"):""].filter(Boolean).join(" · ");
+    const n=[`${Math.max(list.length,Number(c&&c.running)||0)} running`,c&&c.queued?`${actNum(c.queued)} queued`:"",c&&c.blocked?`${c.blocked} blocked`:"",c?activityPaceText(c):"",id==="prep"&&activityNodeWork(d,"offline").length?actPlural(activityNodeWork(d,"offline").length,"download"):""].filter(Boolean).join(" · ");
     // Pause stops a group from starting more work, so it is offered where work is
-    // waiting; Resume shows whenever the group is paused.
-    const pause=admin&&c&&(c.paused||c.queued>0)?`<button${activityBusy("pause:"+id)} onclick='activityPauseGroup(${esc(JSON.stringify(id))},${!c.paused})'>${c.paused?"Resume":"Pause"}</button>`:"";
-    lanes.push(`<div class="act-sub" data-key="sub:${id}">${esc(label)}<span class="n">${esc(n)}${c&&c.paused?" · paused":""}</span><span class="sp"></span>${pause}</div>${list.join("")||'<div class="act-idle">Nothing running; queued work waits for a free slot.</div>'}`);
+    // waiting; Resume shows whenever the group is paused or draining. Drain is
+    // on the Work tab with the group's other controls.
+    const state=activityGroupState(c),arg=esc(JSON.stringify(id));
+    const pause=!admin||!c?"":state&&state!=="running"?`<button${activityBusy("state:"+id)} onclick='activitySetGroupState(${arg},"running")'>Resume</button>`:c.queued>0?`<button${activityBusy("state:"+id)} onclick='activitySetGroupState(${arg},"paused")'>Pause</button>`:"";
+    // The overview lists a bounded sample of running jobs; the group's count is
+    // the whole truth, so the lane says when it shows fewer.
+    const shown=(o&&o.running||[]).filter(j=>j.group===id).length,hidden=c&&!ACTIVITY_UI.scope?Math.max(0,(Number(c.running)||0)-shown):0;
+    const partial=hidden?`<div class="act-idle" data-key="partial:${id}">${esc(actPlural(hidden,"more job"))} running, not listed here. <a href="#/activity" onclick='activityShowWork(${arg},"running");return false'>Show all running →</a></div>`:"";
+    lanes.push(`<div class="act-sub" data-key="sub:${id}">${esc(label)}<span class="n">${esc(n)}${state&&state!=="running"?` · ${esc(state)}`:""}</span><span class="sp"></span>${pause}</div>${list.join("")||(hidden?"":'<div class="act-idle">Nothing running; queued work waits for a free slot.</div>')}${partial}`);
   }
   const t=d.trakt||{};
   const trakt=t.configured&&t.linked?(t.syncing?"":`Trakt (synced ${t.linked.last_sync_at?fmtAgo(t.linked.last_sync_at):"not yet"} as ${t.linked.trakt_username||"?"})`):"";
@@ -287,13 +355,13 @@ function activityOfflineRow(ow,admin){
   const stop=admin?`<button${activityBusy("offline:"+ow.id)} onclick='activityStopOffline(${esc(JSON.stringify(ow.node_id||""))},${esc(JSON.stringify(ow.id))})'>Stop</button>`:"";
   return actRow({key:"offline:"+ow.id,icon:"dl",t:ow.title,d:`Offline download · ${ow.user}${ow.device?`’s ${ow.device}`:""} · ${ow.target_height}p`,mid:actProgress(pct,text),where:actNode(activityNodeName(ow.node_id||activityLocalNode())),state:actState("acc",send?"Sending":ow.state==="queued"?"Queued":"Preparing"),acts:stop,
     det:()=>actBox(actFacts([["Requested by",esc(ow.user)],["Priority","Background"],["Runs on",esc(activityNodeName(ow.node_id||activityLocalNode())||"This server")],["Since requested",esc(fmtAgo(ow.started_unix))],["Profile",esc(`${ow.target_height}p`)]])
-      +actSection("Stage",send?"sending":ow.state||"",[["Stage","30%"],["Progress","40%","mono"],["Started","30%","mono"]],[[esc(send?"Sending to device":(ow.phase||"preparing").replace(/_/g," ")),esc(text),esc(ow.started_unix?new Date(ow.started_unix*1000).toLocaleTimeString():"—")]],"")+actFoot("",stop))});
+      +actSection("Stage",send?"sending":ow.state||"",[["Stage","30%"],["Progress","40%","mono"],["Started","30%","mono"]],[[esc(send?"Sending to device":(ow.phase||"preparing").replace(/_/g," ")),esc(text),esc(ow.started_unix?new Date(ow.started_unix*1000).toLocaleTimeString():"—")]],"")+actFoot("",`${stop}${ow.item_id!=null?`<a class="ghost sm" href="#/item/${esc(ow.item_id)}">Open title →</a>`:""}`))});
 }
 
 function activityRecentHtml(d){
   const o=ACTIVITY_DATA.overview,rows=[];
   for(const f of (o&&o.finished||[]))rows.push(actRow({fixedKey:`done:${f.group}:${f.kind}`,icon:"done",t:f.count===1&&f.title?f.title:`${actNum(f.count)} ${activityKindLabel(f.kind)} ${f.count===1?"job":"jobs"}`,d:`${activityGroupLabel(f.group)} · ${f.failed?`${f.succeeded} succeeded, ${f.failed} failed`:"all succeeded"}`,mid:`<div class="d">${esc(f.took_ms?`${f.count>1?"Together took":"Took"} ${actSpan(f.took_ms)}`:"")}</div>`,where:actNode(f.nodes>1?`${f.nodes} nodes`:activityNodeName(f.node_id)),state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(f.last_ms))}</span>`}));
-  for(const r of (ACTIVITY_DVR.recent||[]).filter(r=>r.state==="done"&&r.airing_end*1000>Date.now()-1800000))rows.push(actRow({fixedKey:"done:rec:"+r.id,icon:"done",t:r.title,d:`Recording · ${[r.guide_number,r.channel_name].filter(Boolean).join(" ")||"Live TV"} · ${r.gap_s>0?`saved, ${actSpan(r.gap_s*1000)} missed`:"saved, no gaps"}`,mid:`<div class="d">${esc([r.airing_end>r.airing_start?actSpan((r.airing_end-r.airing_start)*1000):"",fmtBytes(r.bytes)||""].filter(Boolean).join(" · "))}</div>`,where:"",state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(r.airing_end*1000))}</span>`}));
+  for(const r of (ACTIVITY_DVR.recent||[]).filter(r=>["done","partial"].includes(r.state)&&r.airing_end*1000>Date.now()-1800000))rows.push(activityRecDoneRow(r));
   if(!rows.length)return "";
   return actLane("lane:done","Just finished","last 30 minutes",rows.join(""),activityAdmin()?`<a href="#/activity" onclick="activityShowWork('all','finished');return false">All finished work →</a>`:"");
 }
@@ -301,13 +369,14 @@ function activityRecentHtml(d){
 function activityNowHtml(){
   const d=ACTIVITY_DATA.detail,admin=activityAdmin();
   const attn=activityAttentionItems(d);
-  const attnLane=attn.length?actLane("lane:attn","Needs attention",actPlural(attn.length,"thing"),attn.map(a=>`<div class="act-attn" data-key="${esc(a.key)}"><span class="act-dot ${a.tone}"></span><div class="b"><b>${esc(a.t)}</b><span>${esc(a.s)}</span></div><div class="acts">${a.acts}</div></div>`).join(""),"","attn"):"";
+  const attnLane=attn.length?actLane("lane:attn","Needs attention",actPlural(attn.length,"thing"),attn.map(a=>`<div class="act-attn" data-key="${esc(a.key)}"><span class="act-dot ${a.tone}"></span><div class="b"><b>${esc(a.t)}</b><span>${esc(a.s)}</span></div><div class="acts">${a.acts}</div></div>${a.det&&activityIsOpen(a.key)?`<div data-key="${esc(a.key)}:det">${a.det()}</div>`:""}`).join(""),"","attn"):"";
   const watchers=activityWatchers(d);
   const nodes=new Set(watchers.map(x=>x.live?x.live.owner_node_id:(activityRoute(x.de)?.worker||x.de.node_id)).filter(Boolean));
   const watching=actLane("lane:watch","Watching",watchers.length?`${actPlural(watchers.length,"viewer")}${activityClustered(d)&&nodes.size?` on ${actPlural(nodes.size,"node")}`:""}`:"nobody",watchers.length?watchers.map(x=>activityWatchRow(x,d)).join(""):'<div class="act-idle">Nothing is playing.</div>');
   const rec=(ACTIVITY_DVR.rows||[]).filter(r=>activityInScope(r.observation&&r.observation.owner_node_id));
   const next=DVR_SHARED.overview&&DVR_SHARED.overview.next;
-  const recording=actLane("lane:rec","Recording",rec.length?actPlural(rec.length,"capture"):"nothing now",rec.length?rec.map(activityRecRow).join(""):`<div class="act-idle">${next?`Next: <b style="color:var(--text)">${esc(next.title)}</b> at ${esc(liveTvClock(next.capture_start||next.airing_start))}${next.channel_name?` on ${esc(next.channel_name)}`:""}.`:"Nothing recording."}</div>`,'<a href="#/recordings/upcoming">Upcoming and saved →</a>');
+  const unknown=activityDvrUnknown();
+  const recording=actLane("lane:rec","Recording",rec.length?actPlural(rec.length,"capture")+(unknown?" · status unavailable":""):unknown?"unknown":"nothing now",rec.length?rec.map(activityRecRow).join(""):unknown?`<div class="act-idle"><span class="warn">Recording status unavailable:</span> ${esc(unknown)}. A capture may be running; this lane says so when the recorder answers.</div>`:`<div class="act-idle">${next?`Next: <b style="color:var(--text)">${esc(next.title)}</b> at ${esc(liveTvClock(next.capture_start||next.airing_start))}${next.channel_name?` on ${esc(next.channel_name)}`:""}.`:"Nothing recording."}</div>`,'<a href="#/recordings/upcoming">Upcoming and saved →</a>');
   const openable=watchers.length||rec.length||(ACTIVITY_DATA.overview?.groups||[]).some(g=>g.running||g.queued);
   return `${openable?`<div class="act-xbar" data-key="xbar">${actXall()}</div>`:""}${attnLane}${watching}${recording}${activityBackgroundHtml(d)}${activityRecentHtml(d)}`;
 }

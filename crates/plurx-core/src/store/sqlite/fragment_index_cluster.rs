@@ -602,6 +602,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
         }
         let live = super::super::live_engines_param(live_engines);
         let stranded = super::super::fragment_index_cluster::analysis_request_stranded_sql("?18");
+        let draining =
+            super::super::background_jobs_observation::analysis_lane_draining_sql("?9", "?10");
         let request = request.clone();
         let semantic_fingerprint = crate::segplan::argv_fingerprint(&[
             "timeline-annotations".to_owned(),
@@ -648,6 +650,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                         NULL, 0, ?15, ?15
                   WHERE EXISTS (SELECT 1 FROM files
                                  WHERE id = ?2 AND size = ?3 AND mtime = ?4)
+                    -- A draining analysis group takes no new request.
+                    AND NOT {draining}
                     AND (?8 NOT LIKE 'predict:%' OR EXISTS (
                     SELECT 1 FROM background_predictions prediction WHERE prediction.request_id = ?1
                       AND prediction.state = 'pending' AND prediction.expires_ms > ?15
