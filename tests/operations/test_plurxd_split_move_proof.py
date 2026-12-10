@@ -137,11 +137,13 @@ class MoveProofTest(unittest.TestCase):
         self.assertEqual(v.verdict, "EDIT", v.report())
 
     def test_file_rename_with_registry_update_is_move_only(self):
-        self.write(P + "a.rs", A_RS.replace("use std::fmt;\n", ""))
-        self.commit("no imports")
-        self.git("mv", P + "a.rs", P + "a_mod.rs")
-        self.write(P + "main.rs", "mod a_mod;\nmod b;\n")
-        self.write("validation/points.toml", f'path = "{P}a_mod.rs"\n')
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.write("validation/points.toml", f'path = "{P}logbuf.rs"\n')
+        self.commit("logbuf")
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\n")
+        self.write("validation/points.toml", f'path = "{P}ringlog.rs"\n')
         self.commit("rename")
         v = self.check()
         self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
@@ -589,10 +591,44 @@ class MoveProofTest(unittest.TestCase):
         self.write(P + "main.rs", main_after)
 
     def test_rename_with_its_mod_line_replaced_in_place_is_move_only(self):
-        self.rename_b_to_x("mod a;\nmod x;\n")
-        self.commit("rename b")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.commit("logbuf")
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\n")
+        self.commit("rename logbuf")
         v = self.check()
         self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+
+    # -- round 5
+
+    def test_old_module_name_still_used_after_the_rename_is_not_move_only(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\nmod helpers;\nuse helpers::*;\npub fn go() {\n    logbuf::rotate();\n}\n")
+        self.write(P + "helpers.rs", "pub mod logbuf {\n    pub fn rotate() {}\n}\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.commit("glob namesake")
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\nmod helpers;\nuse helpers::*;\npub fn go() {\n    logbuf::rotate();\n}\n")
+        self.commit("rename: logbuf:: now resolves through the glob")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+
+    def test_bin_and_lib_root_renames_are_not_move_only(self):
+        self.write(P + "bin/tool.rs", "fn main() {}\n")
+        self.commit("bin")
+        self.git("mv", P + "bin/tool.rs", P + "bin/tool2.rs")
+        self.commit("rename the binary")
+        self.assertEqual(self.check().verdict, "MOVE-ITEMS")
+        self.git("mv", P + "main.rs", P + "lib.rs")
+        self.commit("main -> lib")
+        self.assertEqual(self.check().verdict, "MOVE-ONLY")
+        self.git("mv", P + "lib.rs", P + "main.rs")
+        self.commit("lib -> main")
+        self.assertEqual(self.check().verdict, "MOVE-ITEMS")
+
+    def test_inter_hunk_context_config_does_not_fuse_pairs(self):
+        self.git("config", "diff.interHunkContext", "10")
+        self.test_mod_line_moved_elsewhere_is_not_move_only()
 
     def test_call_moved_between_functions_beside_a_rename_is_not_move_only(self):
         self.write(P + "main.rs", "mod a;\nmod b;\nfn foo() {\n    b::other();\n}\nfn bar() {\n}\n")

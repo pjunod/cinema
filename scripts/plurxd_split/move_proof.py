@@ -2,22 +2,28 @@
 
 MOVE-ONLY, the one verdict that skips review, is a positive allow-list. Every
 rename is an identical `.rs` file inside one crate's src/ (a Cargo.toml on both
-sides), mode 100644 on both sides, not a target root (except a root renamed in
-place, like main.rs -> lib.rs), and mounted under the same cfg chain on both
-sides. Its mounting `mod` line is replaced in place, in the same hunk, with
-only the name changed and no `#[path]`, or is untouched because the module
-path stays the same. Every other changed line is the i-th removed and i-th
-added line of one hunk, equal once full repo paths of the renamed files are
-substituted (a registry entry following its file). No file is added or
-deleted, and no `use` line or module-stem rewrite in code is part of it: those
-need name resolution, so they are MOVE-ITEMS. A renamed file must not hold a
-construct whose meaning depends on where it sits (`super::`, `pub(super)`,
-`pub(in …)`, `include*!`, `#[path]`, `mod x;`, `file!`, `module_path!`,
-`type_name`, `CARGO_MANIFEST_DIR`, `macro_rules!`, `#[macro_use]`), unless
-its directory and module path stay the same (a crate root renamed in place),
-when only `file!` counts. (`module_path!`, and so log and tracing targets,
-change with every rename; a reviewer of a MOVE-ITEMS commit should check
-target filters.) Every other move that the checks below accept is
+sides), mode 100644 on both sides and mounted under the same cfg chain on both
+sides; the only target-root rename allowed is src/main.rs -> src/lib.rs. Its
+mounting `mod` line is replaced in place, in the same hunk, with only the name
+changed and no `#[path]`, or is untouched because the module path stays the
+same. A module renamed to a new name must leave no other use of either name
+as an identifier in the crate (a glob-imported namesake could capture the
+path). Every other changed line is the i-th removed and i-th added line of
+one hunk, equal once full repo paths of the renamed files are substituted (a
+registry entry following its file). No file is added or deleted, and no `use`
+line or module-stem rewrite in code is part of it: those need name
+resolution, so they are MOVE-ITEMS, and so is a renamed directory module
+(x/mod.rs). A renamed file must not hold a construct whose meaning depends on
+where it sits (`super::`, `pub(super)`, `pub(in …)`, `include*!`, `#[path]`,
+`mod x;`, `file!`, `module_path!`, `type_name`, `CARGO_MANIFEST_DIR`,
+`macro_rules!`, `#[macro_use]`), unless its directory and module path stay the
+same (main.rs -> lib.rs), when only `file!` counts. The diff is pinned against
+git config (no inter-hunk context, submodules shown).
+
+A MOVE-ONLY commit still needs `registries --moved OLD=NEW` (with no "pattern
+covers" row) and `registries --check` to pass: a glob a file leaves, test
+names and log targets (`module_path!`) change with a rename. Every other move
+that the checks below accept is
 MOVE-ITEMS: the item-level checks approximate Rust name resolution line by
 line, so they are advisory detail for a reviewer, not a proof.
 
@@ -304,7 +310,9 @@ def parse_diff(text: str):
                 hunk[1].append(run_a[-1])
                 an += 1
                 aleft -= 1
-            else:  # context (absent with -U0) ends a run
+            else:  # context (absent with -U0) ends a run and a replacement pair
+                hunk = ([], [])
+                cur.hunks.append(hunk)
                 if run_r:
                     cur.removed.append(run_r)
                 if run_a:
@@ -748,7 +756,27 @@ class _Tree:
 _MOD_LINE = re.compile(r"^(\s*(?:pub\s*(?:\([^)]*\))?\s+)?mod\s+)(?:r#)?([A-Za-z_]\w*)(\s*;\s*)$")
 
 
-def _move_only_allowlist(files, tree, rename_map, modes):
+def _name_still_used(tree, files_of, crate, old_name, new_name):
+    """Why a module rename could re-resolve an untouched path, or None: the old name
+    still appears as an identifier in the crate's code after the commit, or the new
+    name already did before it (a glob-imported namesake could capture it)."""
+    if files_of is None:
+        return "the crate's other files are unknown, so a namesake cannot be ruled out"
+    for side, name in (("new", old_name), ("old", new_name)):
+        pat = re.compile(r"(?<![\w])(?:r#)?" + re.escape(name) + r"(?![\w])")
+        for path in files_of[side]:
+            if not (path.startswith(crate + "src/") and path.endswith(".rs")):
+                continue
+            t = tree.text(side, path)
+            if not t or not pat.search(t):
+                continue
+            if pat.search(FileSyntax(t).masked):
+                when = "after" if side == "new" else "before"
+                return f"`{name}` is an identifier in {path} {when} the commit; a namesake could capture the renamed module's path"
+    return None
+
+
+def _move_only_allowlist(files, tree, rename_map, modes, files_of=None):
     """Reasons a commit is not MOVE-ONLY under the positive allow-list, or [].
 
     MOVE-ONLY holds only when every rename is a `.rs` file inside one crate's
@@ -816,8 +844,8 @@ def _move_only_allowlist(files, tree, rename_map, modes):
             continue
         ro, rn = _is_root(o), _is_root(n)
         if ro or rn:
-            if not (ro and rn and posixpath.dirname(o) == posixpath.dirname(n)):
-                why.append(f"{label}: a target root, not renamed in place")
+            if not (o == co + "src/main.rs" and n == cn + "src/lib.rs"):
+                why.append(f"{label}: renames a target root (only src/main.rs -> src/lib.rs is allowed)")
             continue
         fo, fn = tree.file_cfg("old", o), tree.file_cfg("new", n)
         if fo is None or fn is None or fo != fn:
@@ -825,17 +853,25 @@ def _move_only_allowlist(files, tree, rename_map, modes):
             continue
         k = mod_pairs.get((o, n), 0)
         mo, mn = tree.mount("old", o), tree.mount("new", n)
+        if mo is not None and mn is not None and mo[0] and mn[0] and mo[0][-1] != mn[0][-1]:
+            hit = _name_still_used(tree, files_of, co, mo[0][-1], mn[0][-1])
+            if hit:
+                why.append(f"{label}: {hit}")
+                continue
         if k == 1 or (k == 0 and mo is not None and mn is not None and mo[0] == mn[0]):
             continue
         why.append(f"{label}: its `mod` line is not replaced in place, in the same hunk, with only the name changed")
     return why
 
 
-def classify(diff_text: str, new_source, old_source, commit="", subject="", new_files=None, modes=None) -> Verdict:
+def classify(
+    diff_text: str, new_source, old_source, commit="", subject="", new_files=None, modes=None, old_files=None
+) -> Verdict:
     """`new_source(path)` / `old_source(path)` return file text after / before the commit;
     `new_files` lists every file after it (a directory rename is assumed only when it is given)."""
     files = parse_diff(diff_text)
     tree = _Tree(new_source, old_source)
+    files_of = {"new": new_files, "old": old_files} if new_files is not None and old_files is not None else None
     view = tree.view
     renames = []
     rename_map = {}
@@ -1360,7 +1396,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="", new_
     else:
         verdict = "MOVE-ONLY"
     if verdict == "MOVE-ONLY":
-        why = _move_only_allowlist(files, tree, rename_map, modes)
+        why = _move_only_allowlist(files, tree, rename_map, modes, files_of)
         if why:
             verdict = "MOVE-ITEMS"
             items += why
@@ -1387,7 +1423,8 @@ def check_commit(commit: str, cwd=None) -> Verdict:
     top = git("rev-parse", "--show-toplevel", cwd=cwd).strip()
     diff = git(
         "-c", "core.quotePath=false", "diff", "-M", "-U0", "--histogram", "--no-color", "--no-ext-diff",
-        "--no-relative", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", parent, sha, cwd=top,
+        "--no-relative", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--inter-hunk-context=0",
+        "--ignore-submodules=none", "--submodule=short", parent, sha, cwd=top,
     )
     batch = _Batch(top)
     try:
@@ -1395,6 +1432,7 @@ def check_commit(commit: str, cwd=None) -> Verdict:
         v = classify(
             diff, new_tree.read, old_tree.read, sha, subject,
             new_files=list(new_tree.entries), modes={"old": old_tree.mode, "new": new_tree.mode},
+            old_files=list(old_tree.entries),
         )
     finally:
         batch.close()
