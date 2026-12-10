@@ -1651,6 +1651,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         encoder: "qsv",
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: false,
         started_unix: 0,
         idle_seconds: 0,
         last_request: "segment",

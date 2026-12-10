@@ -366,6 +366,15 @@ test('Tone mapping pill follows current server telemetry and confirmed display m
     p.health=health;
     assert.doesNotMatch(context.playerFactBadges(),/>Tone mapping<\/span>/);
   }
+  // VA-API/QSV/libplacebo map HDR to SDR with no peak: the session's flag
+  // awards the pill, and its false is not overruled by a peak.
+  p.health={id:'active',tone_mapped:true};
+  assert.equal(context.playerToneMapping(p),true,'tone_mapped without a peak');
+  p.health={id:'active',tone_mapped:false,tone_map_peak_nits:1000,tone_map_peak_source:'cll'};
+  assert.equal(context.playerToneMapping(p),false,'the flag decides when present');
+  p.health={id:'retired',tone_mapped:true};
+  assert.equal(context.playerToneMapping(p),false,'another session\'s flag');
+  p.health=null;
   p.deliveredRange='sdr';
   assert.equal(context.playerToneMapping(p),false,'HDR source and SDR delivery alone do not award the pill');
   p.deliveredRange='hdr10';p.effectiveProcessing=report();

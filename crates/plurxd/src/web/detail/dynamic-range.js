@@ -437,11 +437,17 @@ function playbackAudioChip(a){
 }
 // Session telemetry proves ordinary HDR-to-SDR mapping; a current execution
 // report also proves Dolby display-target mapping, including HDR-to-HDR.
+// `tone_mapped` is the session's own word on every pipeline (VA-API, QSV and
+// libplacebo expose no peak); a server too old to send it is read from the
+// peak it does send.
 function playerToneMapping(p){
   if(!p) return false;
   const h=p.health;
-  if(p.sessionId&&h?.id===p.sessionId&&Number.isFinite(h.tone_map_peak_nits)
-    &&h.tone_map_peak_nits>0&&['cll','mdcv','default'].includes(h.tone_map_peak_source)) return true;
+  if(p.sessionId&&h?.id===p.sessionId){
+    if(typeof h.tone_mapped==='boolean'){ if(h.tone_mapped) return true; }
+    else if(Number.isFinite(h.tone_map_peak_nits)&&h.tone_map_peak_nits>0
+      &&['cll','mdcv','default'].includes(h.tone_map_peak_source)) return true;
+  }
   const report=playerEffectiveProcessing(p);
   // A Dolby Vision carrier is never display targeted: every report names the
   // reconstruction's own TargetMapping, and the display maps the picture.

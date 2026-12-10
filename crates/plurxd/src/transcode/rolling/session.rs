@@ -254,6 +254,9 @@ pub(super) struct Session {
     /// copy delivery and GPU graphs, which do not consume this CPU-chain fact.
     pub(super) tone_map_peak_nits: Option<u32>,
     pub(super) tone_map_peak_source: Option<&'static str>,
+    /// HDR input delivered as SDR on whatever graph runs; see
+    /// `SessionInfo::tone_mapped`.
+    pub(super) tone_mapped: bool,
     /// The encoder actually running *now*. Mutable because the
     /// hardware->software fallback replaces the process inside one session,
     /// and an activity page still naming the hardware encoder after that is
@@ -3446,6 +3449,7 @@ pub(super) async fn session_info_owned(
         encoder: *s.encoder_label.lock().await,
         tone_map_peak_nits: s.tone_map_peak_nits,
         tone_map_peak_source: s.tone_map_peak_source,
+        tone_mapped: s.tone_mapped,
         started_unix: s.started_unix,
         idle_seconds,
         last_request: last_request_kind,
@@ -3601,6 +3605,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         encoder: "vod",
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: info.tone_mapped,
         started_unix: info.started_unix,
         idle_seconds: info.idle_seconds,
         last_request: "vod",

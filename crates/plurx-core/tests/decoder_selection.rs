@@ -1687,6 +1687,76 @@ fn operator_software_requirement_replaces_a_vendor_surface_graph() {
     }
 }
 
+/// Bad Boys: Ride or Die on a VA-API node: HDR10 delivered as SDR through the
+/// VA-API (or QSV) tone-map graph, which takes no explicit peak option, so the
+/// session reported no peak and clients showed no tone-mapping pill. The plan
+/// still says it tone-maps, and that is what session status reports as
+/// `tone_mapped`; SDR input never does.
+#[test]
+fn hardware_tone_map_graphs_without_a_peak_option_still_report_tone_mapping() {
+    let input = facts(video(
+        0,
+        Some("hevc"),
+        Some("main 10"),
+        3840,
+        2160,
+        Some("yuv420p10le"),
+        "24/1",
+        "24/1",
+        Some("smpte2084"),
+    ));
+    for (encoder, pipeline, backend) in [
+        (Encoder::Vaapi, Pipeline::TonemapVaapi, DecodeBackend::Vaapi),
+        (Encoder::Qsv, Pipeline::VppQsv, DecodeBackend::Qsv),
+    ] {
+        let plan = resolve(
+            encoder,
+            pipeline,
+            &input,
+            &capabilities(vec![capability(
+                backend,
+                "hevc",
+                None,
+                None,
+                CapabilityStatus::Advertised,
+            )]),
+            DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+        )
+        .expect("hardware tone-map plan");
+        assert_eq!(plan.options().pipeline, pipeline);
+        assert_eq!(plan.output_contract().output_grade(), OutputGrade::Sdr);
+        assert_eq!(
+            plan.options().pipeline.tone_map_peak_option(
+                plan.routing_dynamic_range(),
+                plan.options().tone_map_peak_nits
+            ),
+            None,
+            "fixture: {pipeline:?} exposes no peak, so the peak cannot gate the pill"
+        );
+        assert!(plan.tone_maps_to_sdr(), "{pipeline:?}");
+    }
+    let sdr = facts(video(
+        0,
+        Some("hevc"),
+        Some("main"),
+        1920,
+        1080,
+        Some("yuv420p"),
+        "24/1",
+        "24/1",
+        Some("bt709"),
+    ));
+    let plan = resolve(
+        Encoder::Software,
+        Pipeline::Cpu,
+        &sdr,
+        &unqualified_software_capabilities("hevc"),
+        DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+    )
+    .expect("SDR plan");
+    assert!(!plan.tone_maps_to_sdr());
+}
+
 #[test]
 fn cuda_tone_map_keeps_hardware_frames_until_a_subtitle_composite() {
     let input = facts(video(

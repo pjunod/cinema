@@ -1080,6 +1080,7 @@ impl VodServe {
                 encoder: "vod",
                 tone_map_peak_nits: tone_map_peak.map(|(nits, _)| nits),
                 tone_map_peak_source: tone_map_peak.map(|(_, source)| source),
+                tone_mapped: stream_format::tone_mapped(&rendition),
                 playlist_shape: "vod",
                 producer_state,
                 producer_hold,

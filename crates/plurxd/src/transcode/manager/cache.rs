@@ -990,6 +990,7 @@ impl TranscodeManager {
                 .then_some(plan.options().tone_map_peak_nits),
             tone_map_peak_source: (plan.options().tone_map == ToneMap::Zscale)
                 .then_some(plan.options().tone_map_peak_source.name()),
+            tone_mapped: plan.tone_maps_to_sdr(),
             encoder_label: Mutex::new("cached"),
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

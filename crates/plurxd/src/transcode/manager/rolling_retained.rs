@@ -180,6 +180,7 @@ impl TranscodeManager {
             target_height: height,
             tone_map_peak_nits: None,
             tone_map_peak_source: None,
+            tone_mapped: plurx_core::transcode::routing_hdr(&file).is_some() && grade == OutputGrade::Sdr,
             encoder_label: Mutex::new("retained"),
             started_unix: unix_ms() / 1000,
             failed,

@@ -54,6 +54,10 @@ pub struct SessionInfo {
     /// chain. `default` is the documented policy assumption, not source truth.
     pub tone_map_peak_nits: Option<u32>,
     pub tone_map_peak_source: Option<&'static str>,
+    /// The delivered picture is tone-mapped: HDR input, SDR output, on any
+    /// pipeline. The peak above is optional detail that only some graphs
+    /// expose; clients show tone mapping from this flag.
+    pub tone_mapped: bool,
     pub started_unix: i64,
     pub idle_seconds: u64,
     /// Last capability-authenticated resource this viewer requested. A stalled

@@ -984,6 +984,7 @@ fn test_session_with_optional_child(
         target_height: 720,
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: false,
         encoder_label: Mutex::new("test"),
         started_unix: 0,
         failed: Arc::new(AtomicBool::new(false)),
