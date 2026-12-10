@@ -168,6 +168,9 @@ class KnownRedContractTest(unittest.TestCase):
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_vod_retires_original_and_reuses_capacity":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/process/contained_launch.rs::"
+            "process::contained_launch::tests::delegated_root_outlives_the_thread_that_launched_it":
+                "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread",
+            "crates/plurx-core/src/process/contained_launch.rs::"
             "process::contained_launch::tests::private_contained_child_entry":
                 "private child executable entry; invoked only by delegated cgroup test",
             "crates/plurx-core/src/process/contained_launch.rs::"
