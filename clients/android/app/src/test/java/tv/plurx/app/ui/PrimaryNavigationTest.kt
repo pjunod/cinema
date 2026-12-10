@@ -21,7 +21,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class PrimaryNavigationTest {
-    private val primaries = listOf("home", "libraries", "search", "shared-libraries", "settings")
+    private val primaries = listOf("home", "libraries", "live-tv", "search", "shared-libraries", "settings")
 
     private fun controller(): NavHostController {
         val owner = object : LifecycleOwner {
@@ -88,6 +88,19 @@ class PrimaryNavigationTest {
         nav.navigate("shared-libraries")
         nav.navigatePrimary("settings", primaries)
         assertEquals("settings", nav.route)
+    }
+
+    @Test
+    fun pressingLiveTvOpenedFromHomeKeepsThatScreen() {
+        // A second Live TV screen would restart playback and take a second tuner lease.
+        val nav = controller()
+        nav.navigate("live-tv")
+        val watching = nav.currentBackStackEntry?.id
+        nav.navigatePrimary("live-tv", primaries)
+        assertEquals("live-tv", nav.route)
+        assertEquals(watching, nav.currentBackStackEntry?.id)
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
     }
 
     @Test
