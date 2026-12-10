@@ -5,8 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -85,16 +85,6 @@ import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.remote.*
 
-/** The toolbar is the first item of the library's grid and rows list. */
-internal const val LIBRARY_TOOLBAR_ITEMS = 1
-
-/** The lazy item that shows title [titleIndex]: the toolbar comes first. */
-internal fun libraryLazyIndex(titleIndex: Int): Int = titleIndex + LIBRARY_TOOLBAR_ITEMS
-
-/** The last title on screen, from the last lazy item on screen; -1 for none. */
-internal fun libraryLastVisibleTitle(lastLazyIndex: Int?): Int =
-    if (lastLazyIndex == null) -1 else lastLazyIndex - LIBRARY_TOOLBAR_ITEMS
-
 /**
  * Whether a television moves focus from Back to the first poster now: once,
  * in the grid, when there is a poster, and only while the viewer is still on
@@ -168,7 +158,7 @@ internal fun LibraryScreen(
     RemoteOrder((listOf("library:back", "choice:Sort", "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map { "item:" + it.id }).distinct().take(16384)) { key ->
         if (!rows) {
             val index = shown.indexOfFirst { "item:" + it.id == key }
-            if (index >= 0) scope.launch { gridState.scrollToItem(libraryLazyIndex(index)) }
+            if (index >= 0) scope.launch { gridState.scrollToItem(index) }
         }
     }
     LaunchedEffect(pager) { pager.ensure(40) }
@@ -176,8 +166,7 @@ internal fun LibraryScreen(
         if (rows) return@LaunchedEffect
         snapshotFlow {
             val layout = gridState.layoutInfo
-            // Lazy indexes count the toolbar item; the pager counts titles.
-            libraryPrefetchExclusive(libraryLastVisibleTitle(layout.visibleItemsInfo.maxOfOrNull { it.index }), layout.maxSpan)
+            libraryPrefetchExclusive(layout.visibleItemsInfo.maxOfOrNull { it.index } ?: -1, layout.maxSpan)
         }.distinctUntilChanged().collectLatest { pager.ensure(it) }
     }
     LaunchedEffect(pager, filter, query, rows) {
@@ -201,7 +190,10 @@ internal fun LibraryScreen(
     // press was spent finding a stop instead of moving between them. Back is
     // the one control that is always composed here.
     val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // Back's request settles after its 80 ms reinforce; asking for the poster
+    // before then let that reinforce pull focus back to Back.
+    var backSettled by remember { mutableStateOf(false) }
+    RequestInitialFocus(backFocus, onFocusRequested = { backSettled = true })
     // Back is only the stop focus waits on while titles load. Once the grid
     // has a poster, a television starts on it (UI design reference §3, focus
     // rule 1: "the first item of the first row"), unless the viewer has
@@ -213,7 +205,7 @@ internal fun LibraryScreen(
     var arrivalDone by rememberSaveable(libraryIds) { mutableStateOf(false) }
     RequestInitialFocus(
         firstPosterFocus,
-        enabled = libraryArrivalFocusOnPoster(television, rows, arrivalDone, backFocused, shown.isNotEmpty()),
+        enabled = libraryArrivalFocusOnPoster(television, rows, arrivalDone, backFocused && backSettled, shown.isNotEmpty()),
         reinforce = false,
         onFocusRequested = { arrivalDone = true },
     )
@@ -262,18 +254,30 @@ internal fun LibraryScreen(
         }, compact = true)
     }
 
-    // One toolbar row — title and count, search, then the choices as chips —
-    // drawn as the first item of the page's one scroll container, so it scrolls
-    // away with the titles. It used to be a fixed stack of a title row, three
-    // full-width pickers, a search field and a second picker row above the
-    // grid: most of a television screen before the first poster (UI design
-    // reference §3 "One scroll container per page", §4 Library).
-    val toolbar: @Composable (inGrid: Boolean) -> Unit = { inGrid ->
-        val start = if (inGrid) 0.dp else side - 12.dp
-        val end = if (inGrid) 0.dp else side
+    // One toolbar — Back, title and count, search, then the choices as chips
+    // in a row that scrolls sideways — pinned above the titles. It used to be
+    // a fixed stack of a title row, three full-width pickers, a search field
+    // and a second picker row: most of a television screen before the first
+    // poster (UI design reference §4 Library). It is one instance whatever
+    // the titles below are doing, so the focused chip or search field
+    // survives a sort, a search with no matches and the first page arriving.
+    val chipRow: @Composable (Modifier) -> Unit = { modifier ->
+        Row(
+            modifier.horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) { choices() }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .navigationBarsPadding(),
+    ) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
-                Modifier.fillMaxWidth().padding(start = start, end = end),
+                Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -297,7 +301,9 @@ internal fun LibraryScreen(
                         Icon(Icons.Filled.Close, contentDescription = "Close search")
                     }
                 } else {
-                    Column(Modifier.weight(1f)) {
+                    // Beside the chips the title takes what it needs up to a
+                    // cap, and the chips scroll in the rest of the width.
+                    Column(if (compact) Modifier.weight(1f) else Modifier.widthIn(max = 280.dp)) {
                         Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (load.error == null) {
                             Text("${load.loadedCount} of ${load.total} loaded · ${shown.size} match", color = Muted, style = MaterialTheme.typography.labelMedium, maxLines = 1)
@@ -306,58 +312,40 @@ internal fun LibraryScreen(
                     TvIconButton(onClick = { searching = true }) {
                         Icon(Icons.Filled.Search, contentDescription = "Find a title")
                     }
-                    if (!compact) choices()
+                    if (!compact) chipRow(Modifier.weight(1f))
                 }
             }
-            if (compact) {
-                // A phone has no width for the chips beside the title: they get
-                // one row that scrolls sideways.
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = side),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) { choices() }
-            }
+            // A phone has no width for the chips beside the title: they get
+            // their own row.
+            if (compact) chipRow(Modifier.fillMaxWidth().padding(horizontal = side))
             if (rows && groups.isNotEmpty()) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().testTag("library-group-index"),
-                    contentPadding = PaddingValues(horizontal = if (inGrid) 0.dp else side), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     rowItems(groups, key = { it.key }) { group ->
                         TextButton(
-                            // The toolbar is item 0 of the rows list, so group N is item N + 1.
-                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(libraryLazyIndex(groups.indexOfFirst { it.key == group.key })) } },
+                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) } },
                             modifier = Modifier.semantics { selected = jumpGroup == group.key },
                         ) { Text(group.label) }
                     }
                 }
             }
-            LibraryLoadError(load.error, Modifier.padding(horizontal = if (inGrid) 0.dp else side), retry)
+            LibraryLoadError(load.error, Modifier.padding(horizontal = side), retry)
         }
-    }
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .navigationBarsPadding(),
-    ) {
         when {
-            load.loadedCount == 0 && !load.complete && load.error == null -> { toolbar(false); LoadingBox() }
+            load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
             load.error != null && load.decided.isEmpty() -> {
-                toolbar(false)
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(load.error.orEmpty(), color = MaterialTheme.colorScheme.error)
                 }
             }
             shown.isEmpty() -> {
-                toolbar(false)
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
                 }
             }
             rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp)) {
-                item(key = "library-toolbar", contentType = "library-toolbar") { toolbar(false) }
                 rowItems(groups, key = { it.key }) { group ->
                     MediaRow(
                         title = "${group.label} · ${group.items.size}${if (load.complete) "" else " loaded"}",
@@ -370,11 +358,10 @@ internal fun LibraryScreen(
             else -> LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                item(key = "library-toolbar", span = { GridItemSpan(maxLineSpan) }, contentType = "library-toolbar") { toolbar(true) }
                 itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
                     PosterCard(item, modifier = if (index == 0) Modifier.focusRequester(firstPosterFocus) else Modifier, width = posterWidth) { onOpenItem(item.id) }
                 }

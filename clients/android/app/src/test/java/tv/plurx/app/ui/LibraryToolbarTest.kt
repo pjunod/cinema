@@ -1,24 +1,34 @@
 package tv.plurx.app.ui
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The library's controls are the first item of its one scroll container, and a TV lands on the first poster. */
+/** The library's controls are one pinned toolbar row, and a TV lands on the first poster. */
 class LibraryToolbarTest {
-    @Test fun titlesSitAfterTheToolbarItem() {
-        assertEquals(1, LIBRARY_TOOLBAR_ITEMS)
-        assertEquals(1, libraryLazyIndex(0))
-        assertEquals(41, libraryLazyIndex(40))
+    private val screen: String = listOf(
+        File("app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"),
+        File("src/main/java/tv/plurx/app/ui/LibraryScreen.kt"),
+        File("clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"),
+    ).firstOrNull(File::isFile)?.readText() ?: error("LibraryScreen.kt source not found")
+
+    @Test fun theToolbarIsOneInstanceOutsideTheTitles() {
+        // A toolbar drawn per content state was rebuilt when the titles changed
+        // state, dropping the focused chip or search field; one drawn as a lazy
+        // item left composition, with Back and the group index, once scrolled.
+        assertEquals(1, Regex("""remoteAction\("library:back"""").findAll(screen).count())
+        assertFalse(screen.contains("\"library-toolbar\""))
+        val toolbar = screen.indexOf("remoteAction(\"library:back\"")
+        assertTrue(toolbar < screen.indexOf("LazyVerticalGrid("))
+        assertTrue(toolbar < screen.indexOf("rows -> LazyColumn("))
     }
 
-    @Test fun prefetchCountsTitlesNotTheToolbar() {
-        assertEquals(-1, libraryLastVisibleTitle(null))
-        assertEquals(-1, libraryLastVisibleTitle(0))
-        assertEquals(17, libraryLastVisibleTitle(18))
-        assertEquals(libraryPrefetchExclusive(17, 6), libraryPrefetchExclusive(libraryLastVisibleTitle(18), 6))
-        assertEquals(0, libraryPrefetchExclusive(libraryLastVisibleTitle(0), 6))
+    @Test fun theChipsScrollSidewaysOnEveryFormFactor() {
+        assertTrue(screen.contains("modifier.horizontalScroll(rememberScrollState())"))
+        assertTrue(screen.contains("if (!compact) chipRow(Modifier.weight(1f))"))
+        assertTrue(screen.contains("if (compact) chipRow("))
     }
 
     @Test fun televisionArrivalMovesFromBackToTheFirstPosterOnce() {
