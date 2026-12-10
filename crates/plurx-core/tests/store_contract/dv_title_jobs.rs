@@ -2056,7 +2056,7 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             request: recipe.clone(),
             measure_if_missing: false,
             now_ms,
-            deadline_ms: now_ms + 120_000,
+            deadline_ms: Some(now_ms + 120_000),
         };
         assert!(
             !store
@@ -2238,6 +2238,108 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             ),
             q::VerdictState::Missing
         ));
+    })
+    .await;
+}
+
+/// The stale-verdict sweep's reopen has no deadline: it is this node's
+/// maintenance work and waits for a source reader as long as it takes. On
+/// 2026-12-10 every 30-minute sweep reopen on one live node lapsed unclaimed
+/// behind the per-root reader cap. Only the target claims it; a removed target
+/// releases the title to the other nodes' walks.
+#[tokio::test]
+async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
+    use plurx_core::transcode::dv_fel_qualification as q;
+
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-fel-durable").await;
+        let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+        let recipe = playback_recipe(&settled);
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+                .await
+                .expect("settle original title scan"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let sweep = FelHeadRequest {
+            file_id: file.id,
+            node: "title-node".into(),
+            scanner_digest: scanner.clone(),
+            request: recipe.clone(),
+            measure_if_missing: true,
+            now_ms: 1_002,
+            deadline_ms: None,
+        };
+        assert!(
+            store
+                .request_dv_fel_head(sweep.clone())
+                .await
+                .expect("durable sweep reopen"),
+            "{backend}"
+        );
+        assert!(!store
+            .request_dv_fel_head(sweep)
+            .await
+            .expect("deduplicated sweep reopen"));
+        // Well past any viewer deadline, and after queue upkeep has run.
+        let later = 1_002 + 6 * 60 * 60 * 1000;
+        store.maintain_jobs(later).await.expect("queue upkeep");
+        let open = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, later)
+            .await
+            .expect("read the reopened title")
+            .expect("the reopen has not lapsed");
+        assert_eq!(
+            open.fel_head_target.as_deref(),
+            Some("title-node"),
+            "{backend}"
+        );
+        assert_eq!(
+            open.fel_head_recipe.as_deref(),
+            Some(recipe.identity.as_str())
+        );
+        let id = open.active_job_id.clone().expect("queued sweep job");
+        let queued = store
+            .background_job(&id)
+            .await
+            .expect("read the sweep job")
+            .expect("the sweep job remains");
+        assert_eq!(queued.state, JobState::Queued, "{backend}");
+        let wrong_node = store
+            .claim_job(ClaimJob {
+                job_id: id.clone(),
+                expected_revision: queued.revision,
+                node_id: "other-node".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::DvTitleScan,
+                payload_version: 1,
+                now_ms: later,
+                dispatched_at_ms: later,
+            })
+            .await
+            .expect("authoritative claim");
+        assert!(
+            !matches!(wrong_node, ClaimOutcome::Claimed { .. }),
+            "{backend}"
+        );
+        let running = claim(&store, &id, later + 1).await;
+        assert_eq!(running.state, JobState::Running, "{backend}");
+
+        // Removing the target releases the title from its reopen.
+        store
+            .put_setting("internal.cluster_job_owner_removed.title-node", "1")
+            .await
+            .expect("remove the target node");
+        let released = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, later + 2)
+            .await
+            .expect("read the released title")
+            .expect("the title is still open");
+        assert_eq!(released.fel_head_target, None, "{backend}");
+        assert_eq!(released.active_job_id.as_deref(), Some(id.as_str()));
     })
     .await;
 }

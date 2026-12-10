@@ -1051,7 +1051,9 @@ impl TranscodeManager {
                 request,
                 measure_if_missing: true,
                 now_ms,
-                deadline_ms: now_ms.saturating_add(30 * 60 * 1000),
+                // The play target lapses with its viewer; the sweep's reopen
+                // is this node's maintenance work and waits for a reader.
+                deadline_ms: render_admitted.then(|| now_ms.saturating_add(30 * 60 * 1000)),
             })
             .await
             .map_err(|error| error.to_string())

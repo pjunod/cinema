@@ -291,10 +291,11 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
-            // The request and its claim in one turn: a request left for the
-            // maintenance walk lapses at its waiter deadline behind the
-            // backlog. The measurement only, on the existing aggregate (a
-            // non-prewarm target renders no head and runs no M7).
+            // The request and its claim in one turn. The reopen has no
+            // deadline and only this node claims it, so a claim refused for
+            // a source reader is retried after the backoff, not lost. The
+            // measurement only, on the existing aggregate (a non-prewarm
+            // target renders no head and runs no M7).
             #[cfg(target_os = "linux")]
             TitleDispatch::Requalify(file_id) => {
                 match state
@@ -321,20 +322,18 @@ impl TitleTask {
                     .store
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?;
-                if open.is_none() {
-                    // Nothing reopened on any node: the request's own
-                    // preconditions rule this title out for now.
+                let ours = open.filter(|demand| {
+                    demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
+                });
+                if ours.is_none() {
+                    // Nothing reopened for this node: the request's own
+                    // preconditions rule the title out for now, or other
+                    // work (another node's reopen, an ordinary title scan)
+                    // holds its job until it settles. Either waits the long
+                    // retry, not the turn backoff.
                     state.transcode.fel_requalification_unrequestable(file_id);
                 }
-                // Another node's reopen holds the title's job until it
-                // settles; the stale listing drops the title meanwhile.
-                let demands = open
-                    .into_iter()
-                    .filter(|demand| {
-                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
-                    })
-                    .collect();
-                (demands, None)
+                (ours.into_iter().collect(), None)
             }
             // Targeted like the prewarm, without its FEL head request.
             TitleDispatch::Prepared(file_id) => {

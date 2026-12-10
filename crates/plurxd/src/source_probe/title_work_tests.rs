@@ -906,8 +906,9 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
 
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
 /// for the measurement (never the prewarm's rendered head) and takes only the
-/// demand reopened for this node. A request left for the maintenance walk
-/// lapsed at its waiter deadline behind the title backlog.
+/// demand reopened for this node. A title reopened only for other work
+/// (another node's reopen, an ordinary title scan) or not at all waits the
+/// long retry instead of re-running the turn every backoff.
 #[cfg(target_os = "linux")]
 #[test]
 fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
@@ -938,12 +939,17 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
     );
     assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
-    // Nothing reopened anywhere: the long retry, not the turn backoff.
+    // Nothing reopened for this node: the long retry, not the turn backoff.
     let unrequestable = arm
         .find("fel_requalification_unrequestable(file_id)")
         .expect("an unrequestable title waits the long retry");
     assert!(lookup < unrequestable);
-    assert!(arm[lookup..unrequestable].contains("open.is_none()"));
+    assert!(arm[lookup..unrequestable].contains("ours.is_none()"));
+    // The sweep's reopen (render_admitted false) carries no deadline; only
+    // the play target's lapses with its viewer.
+    let native = include_str!("../transcode/manager/native_fel.rs");
+    assert!(native
+        .contains("deadline_ms: render_admitted.then(|| now_ms.saturating_add(30 * 60 * 1000)),"));
     // The stale pass lists titles; it issues no request of its own, and
     // honours both switches the request checks.
     let pass = source

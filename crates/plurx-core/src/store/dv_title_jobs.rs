@@ -134,7 +134,10 @@ pub struct FelHeadRequest {
     pub request: crate::transcode::dv_fel_qualification::FelRecipeRequest,
     pub measure_if_missing: bool,
     pub now_ms: i64,
-    pub deadline_ms: i64,
+    /// A play target's reopen lapses with its viewer (at most 30 minutes).
+    /// `None`: the stale-verdict sweep's reopen, durable maintenance work for
+    /// this node that waits its turn for a source reader instead of lapsing.
+    pub deadline_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,8 +194,10 @@ WITH candidates AS (
  SELECT d.revision,d.terminal,d.scanner_digest,d.scanner_generation,d.aggregate_revision,file.id,file.size,file.mtime,file.probe_json,
  (SELECT json_object('node',w.target_node_id,'recipe',w.request_digest)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
-  WHERE w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now')
+  WHERE w.consumer_kind='native_fel_head'
+    AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now'))
     AND w.state IN ('pending','awaiting_hydration')
+    AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||w.target_node_id)
     AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
     AND json_extract(j.payload_json,'$.file_id')=file.id
     AND json_extract(j.payload_json,'$.source_size')=file.size
@@ -368,7 +373,7 @@ FROM dv_title_jobs_demand d WHERE revision=json_extract($1,'$.revision')
       SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
        AND w.consumer_kind IN ('playback_qualification','native_fel_head')
        AND w.state IN ('pending','awaiting_hydration')
-       AND w.deadline_ms>json_extract($1,'$.now_ms'))))))
+       AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))))))
 RETURNING result_json
 "#.into(),encode(&body)?,true,true).await?;
     #[derive(Deserialize)]
@@ -851,7 +856,9 @@ pub(super) async fn request_fel_head<T: QueueSql>(
         || !digest(&input.scanner_digest)
         || !input.request.valid()
         || input.now_ms < 0
-        || !(1..=30 * 60 * 1000).contains(&input.deadline_ms.saturating_sub(input.now_ms))
+        || input.deadline_ms.is_some_and(|deadline| {
+            !(1..=30 * 60 * 1000).contains(&deadline.saturating_sub(input.now_ms))
+        })
     {
         return Err(StoreError::Task("invalid native FEL head demand".into()));
     }
@@ -900,7 +907,7 @@ WHERE file_id=json_extract($1,'$.file_id')
             consumer_kind: "native_fel_head".into(),
             consumer_ref: input.file_id.to_string(),
             target_node_id: Some(input.node),
-            deadline_ms: Some(input.deadline_ms),
+            deadline_ms: input.deadline_ms,
             retain_identity: false,
         },
     };
@@ -930,7 +937,7 @@ WHERE d.file_id=json_extract($1,'$.payload.file_id')
    AND w.request_digest=json_extract($1,'$.request.request_digest') AND w.consumer_kind='native_fel_head'
    AND w.consumer_ref=json_extract($1,'$.request.consumer_ref') AND w.state='pending'
    AND w.target_node_id=json_extract($1,'$.request.target_node_id')
-   AND w.deadline_ms=json_extract($1,'$.request.deadline_ms'))
+   AND w.deadline_ms IS json_extract($1,'$.request.deadline_ms'))
 "#
                 .to_owned(),
                 body,

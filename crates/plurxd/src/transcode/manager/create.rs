@@ -2779,8 +2779,7 @@ impl TranscodeManager {
     /// for this node, so the next `Requalify` turn claims it first.
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_requalification_yielded(&self, file_id: i64) {
-        self.fel_requalification_queue()
-            .yielded(file_id, std::time::Instant::now());
+        self.fel_requalification_queue().yielded(file_id);
     }
 
     #[cfg(target_os = "linux")]
