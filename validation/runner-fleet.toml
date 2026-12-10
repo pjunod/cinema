@@ -223,10 +223,16 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # (Forgejo runner id 61); its worker adds `--oom-score-adj=500` so lab5's
 # `plurxd` outlives a CI container under memory pressure.
 #
-# Paused since 2026-12-06: lab5's runner bounds added up to about 39 GiB on a
-# 30 GiB host and an OOM followed. lab5 is kept for Dolby Vision testing
-# first; this carrier returns only as a measured smaller compile class, never
-# as a second 20 GiB slot beside the host's own workloads.
+# Paused 2026-12-06 to 2026-12-10 after an OOM (lab5's runner bounds added up
+# to about 39 GiB on a 30 GiB host) while lab5 was held for Dolby Vision
+# testing. lab5 is no longer DV-reserved (owner, 2026-12-10). The carrier is
+# back as lab5's single 20 GiB slot, never a second one beside it.
+#
+# Since 2026-12-10 it is also a heavy pool carrier. Its service runs in
+# `rogg16heavy.slice` (20 GiB, no swap, 400% CPU, cpus 0-3, 4096 tasks), the
+# contract slice under which `gha-rogg16-plurx-heavy-01` ran the heavy lane
+# classes on this host until 2026-12-02. That registration is gone; this
+# runner (Forgejo id 61) took its place, so lab5 still has one heavy slot.
 #
 # Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
 # no-swap box but answer different questions:
@@ -241,8 +247,7 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
 #   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
 #   lanes. Any qualified carrier gives them the same reproducible box, so a
-#   held host no longer starves every heavy lane. lab1 is its only carrier
-#   today.
+#   held host no longer starves every heavy lane. Carriers: lab1 and lab5.
 #
 # How a host joins the heavy pool: a non-voter, Linux X64 runner with
 # `implicit_labels = false`, whose runner service runs inside a systemd slice
@@ -258,7 +263,7 @@ host = "lab5"
 os = "Linux"
 arch = "X64"
 implicit_labels = false
-labels = ["ci-nonvoter-compile-amd64"]
+labels = ["ci-nonvoter-compile-amd64", "ci-nonvoter-heavy-amd64"]
 
 [[runners]]
 name = "gha-lab5-general-01"
