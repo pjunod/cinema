@@ -29,6 +29,13 @@ def main(argv=None) -> int:
     t.add_argument("--out", help="also write the JSON here")
     t.add_argument("--compare", help="a baseline JSON: print the delta, exit 1 if the workspace total dropped")
 
+    r = sub.add_parser("registries", help="path-keyed references to plurxd source; stale ones; what a move must rewrite")
+    r.add_argument("--repo", default=str(REPO))
+    r.add_argument("--out", help="write registries.json and registries.md here")
+    r.add_argument("--check", action="store_true", help="exit 1 on a stale registry/tooling/rust reference")
+    r.add_argument("--baseline", help="registries.json whose stale references --check ignores")
+    r.add_argument("--moved", action="append", metavar="OLD=NEW", help="list references a move must rewrite (repeatable)")
+
     args = p.parse_args(argv)
     if args.command == "census":
         from . import census
@@ -42,5 +49,9 @@ def main(argv=None) -> int:
         from . import test_count
 
         return test_count.run(args)
+    if args.command == "registries":
+        from . import registries
+
+        return registries.run(args)
     p.error(f"unknown command {args.command}")
     return 2

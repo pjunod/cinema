@@ -20,6 +20,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from plurxd_split.move_proof import check_commit  # noqa: E402
 
+# split so the registry scan does not read these fixture paths as real references
+P = "crates/" "plurxd/src/"
+
 A_RS = """\
 use std::fmt;
 
@@ -45,10 +48,10 @@ class MoveProofTest(unittest.TestCase):
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
         self.env = env
         self.git("init", "-q")
-        self.write("crates/plurxd/src/main.rs", "mod a;\nmod b;\n")
-        self.write("crates/plurxd/src/a.rs", A_RS)
-        self.write("crates/plurxd/src/b.rs", "pub fn other() {}\n")
-        self.write("validation/points.toml", 'path = "crates/plurxd/src/a.rs"\n')
+        self.write(P + "main.rs", "mod a;\nmod b;\n")
+        self.write(P + "a.rs", A_RS)
+        self.write(P + "b.rs", "pub fn other() {}\n")
+        self.write("validation/points.toml", f'path = "{P}a.rs"\n')
         self.commit("base")
 
     def git(self, *args):
@@ -76,8 +79,8 @@ class MoveProofTest(unittest.TestCase):
         a = A_RS.replace(
             "fn moving(x: u32) -> u32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n\n", ""
         )
-        self.write("crates/plurxd/src/a.rs", "use crate::b::moving;\n" + a)
-        self.write("crates/plurxd/src/b.rs", "pub fn other() {}\n\nfn moving(x: u32) -> u32 {\n" + body_lines + "}\n")
+        self.write(P + "a.rs", "use crate::b::moving;\n" + a)
+        self.write(P + "b.rs", "pub fn other() {}\n\nfn moving(x: u32) -> u32 {\n" + body_lines + "}\n")
 
     def test_function_moved_with_a_use_shim_is_move_only(self):
         self.move_fn("    let a = x + 1;\n    let b = a * 2;\n    b\n")
@@ -89,9 +92,9 @@ class MoveProofTest(unittest.TestCase):
 
     def test_reindented_move_into_an_inline_module_is_move_only(self):
         a = A_RS.replace("fn moving(x: u32) -> u32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n\n", "")
-        self.write("crates/plurxd/src/a.rs", a)
+        self.write(P + "a.rs", a)
         self.write(
-            "crates/plurxd/src/b.rs",
+            P + "b.rs",
             "pub fn other() {}\n\nmod inner {\n    fn moving(x: u32) -> u32 {\n        let a = x + 1;\n"
             "        let b = a * 2;\n        b\n    }\n}\n",
         )
@@ -101,8 +104,8 @@ class MoveProofTest(unittest.TestCase):
 
     def test_opening_visibility_is_mechanical(self):
         self.move_fn("    let a = x + 1;\n    let b = a * 2;\n    b\n")
-        b = (self.repo / "crates/plurxd/src/b.rs").read_text().replace("fn moving", "pub(crate) fn moving")
-        self.write("crates/plurxd/src/b.rs", b)
+        b = (self.repo / (P + "b.rs")).read_text().replace("fn moving", "pub(crate) fn moving")
+        self.write(P + "b.rs", b)
         self.commit("move + open")
         v = self.check()
         self.assertEqual(v.verdict, "MOVE+MECHANICAL", v.report())
@@ -122,15 +125,15 @@ class MoveProofTest(unittest.TestCase):
         self.assertTrue(any("x + 2" in e for e in v.edits))
 
     def test_deleted_line_is_an_edit(self):
-        self.write("crates/plurxd/src/a.rs", A_RS.replace("pub const LIMIT: u32 = 7;\n", ""))
+        self.write(P + "a.rs", A_RS.replace("pub const LIMIT: u32 = 7;\n", ""))
         self.commit("delete")
         v = self.check()
         self.assertEqual(v.verdict, "EDIT", v.report())
 
     def test_file_rename_with_registry_update_is_move_only(self):
-        self.git("mv", "crates/plurxd/src/a.rs", "crates/plurxd/src/a_mod.rs")
-        self.write("crates/plurxd/src/main.rs", '#[path = "a_mod.rs"]\nmod a;\nmod b;\n')
-        self.write("validation/points.toml", 'path = "crates/plurxd/src/a_mod.rs"\n')
+        self.git("mv", P + "a.rs", P + "a_mod.rs")
+        self.write(P + "main.rs", '#[path = "a_mod.rs"]\nmod a;\nmod b;\n')
+        self.write("validation/points.toml", f'path = "{P}a_mod.rs"\n')
         self.commit("rename")
         v = self.check()
         self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
@@ -138,7 +141,7 @@ class MoveProofTest(unittest.TestCase):
         self.assertEqual(v.counts["path_rewrite"], 1)
 
     def test_unrelated_registry_edit_is_an_edit(self):
-        self.write("validation/points.toml", 'path = "crates/plurxd/src/a.rs"\nweight = 3\n')
+        self.write("validation/points.toml", f'path = "{P}a.rs"\nweight = 3\n')
         self.commit("registry edit")
         v = self.check()
         self.assertEqual(v.verdict, "EDIT", v.report())

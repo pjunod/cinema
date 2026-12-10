@@ -1,0 +1,100 @@
+"""scripts/plurxd-split registries: reference forms, staleness and move rewrites."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from plurxd_split.registries import moved, scan, summarize  # noqa: E402
+
+SRC = "crates/" "plurxd/src/"  # split so the real registry scan skips these fixtures
+
+
+class RegistriesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        files = {
+            SRC + "main.rs": "mod copyseg;\nmod http;\n",
+            SRC + "copyseg.rs": '#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_order() {}\n    const T: &str = include_str!("http/fixture.txt");\n}\n',
+            SRC + "http/mod.rs": "pub fn route() {}\n",
+            SRC + "http/fixture.txt": "x\n",
+            "validation/points.toml": textwrap.dedent(
+                f"""\
+                live = "{SRC}copyseg.rs"
+                glob = "{SRC}**/*.rs"
+                gone = "{SRC}removed.rs"
+                test = "{SRC}copyseg.rs::copyseg::tests::keeps_order"
+                old_test = "{SRC}copyseg.rs::copyseg::tests::renamed_away"
+                filter = "copyseg::tests::keeps"
+                stale_filter = "copyseg::tests::vanished_case"
+                other = "cargo test -p plurx-core copyseg::not_ours"
+                """
+            ),
+            "validation/points.py": 'POINTS = "validation/points.toml"\n',
+            "validation/merge-errata.toml": f'reason = "fixed in {SRC}removed.rs"\n',
+            "docs/NOTES.md": f"See `{SRC}also_removed.rs`.\n",
+            "Makefile": "test:\n\tcargo test -p plurxd --bin plurxd\n",
+        }
+        for rel, body in files.items():
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+            subprocess.run(["git", *cmd], cwd=self.repo, env=env, check=True)
+        self.refs, _ = scan(self.repo)
+
+    def stale(self):
+        return {(r[0], r[4]) for r in self.refs if not r[5]}
+
+    def test_staleness_by_form(self):
+        stale = self.stale()
+        self.assertIn(("validation/points.toml", SRC + "removed.rs"), stale)
+        self.assertIn(("validation/points.toml", SRC + "copyseg.rs::copyseg::tests::renamed_away"), stale)
+        self.assertIn(("validation/points.toml", "copyseg::tests::vanished_case"), stale)
+        live = {(r[0], r[4]) for r in self.refs if r[5]}
+        self.assertIn(("validation/points.toml", SRC + "copyseg.rs"), live)
+        self.assertIn(("validation/points.toml", SRC + "**/*.rs"), live)
+        self.assertIn(("validation/points.toml", SRC + "copyseg.rs::copyseg::tests::keeps_order"), live)
+        self.assertIn(("validation/points.toml", "copyseg::tests::keeps"), live)  # a filter prefix
+        self.assertNotIn("copyseg::not_ours", {r[4] for r in self.refs})  # another crate's module
+
+    def test_classes_kinds_and_readers(self):
+        kinds = {(r[0], r[3]) for r in self.refs}
+        self.assertIn((SRC + "copyseg.rs", "include"), kinds)
+        self.assertIn(("Makefile", "binary-id"), kinds)
+        data = summarize(self.refs, self.repo)
+        files = data["registry_files"]
+        self.assertEqual(files["validation/merge-errata.toml"]["class"], "historical")
+        self.assertEqual(files["docs/NOTES.md"]["class"], "docs")
+        self.assertEqual(files["validation/points.toml"]["class"], "registry")
+        self.assertEqual(files["validation/points.toml"]["readers"], ["validation/points.py"])
+
+    def test_moved_rewrites_paths_test_ids_and_module_ids(self):
+        rows = moved(self.refs, [(SRC + "copyseg.rs", "crates/plurxd-base/src/copyseg.rs"), ("copyseg", "plurxd_base::copyseg")])
+        got = {(r[0], r[4], r[5]) for r in rows}
+        self.assertIn(("validation/points.toml", SRC + "copyseg.rs", "crates/plurxd-base/src/copyseg.rs"), got)
+        self.assertIn(
+            (
+                "validation/points.toml",
+                SRC + "copyseg.rs::copyseg::tests::keeps_order",
+                "crates/plurxd-base/src/copyseg.rs::copyseg::tests::keeps_order",
+            ),
+            got,
+        )
+        self.assertIn(("validation/points.toml", "copyseg::tests::keeps", "plurxd_base::copyseg::tests::keeps"), got)
+        self.assertFalse(any(r[0] == "validation/merge-errata.toml" for r in rows))  # history is not rewritten
+
+
+if __name__ == "__main__":
+    unittest.main()

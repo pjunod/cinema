@@ -206,7 +206,7 @@ def classify(diff_text: str, new_source, old_source, commit="", subject="") -> V
             dir_map[po[0] + "/"] = pn[0] + "/"
     subs = sorted(list(rename_map.items()) + list(dir_map.items()), key=lambda kv: -len(kv[0]))
     stems = {}
-    for o, n in rename_map.items():  # crates/plurxd/src/a/b.rs -> a/b  (paths written without src/ or .rs)
+    for o, n in rename_map.items():  # a plurxd source path also appears without its src/ prefix and .rs suffix
         for prefix in ("crates/plurxd/src/",):
             if o.startswith(prefix) and n.startswith(prefix) and o.endswith(".rs") and n.endswith(".rs"):
                 stems[o[len(prefix) : -3]] = n[len(prefix) : -3]
