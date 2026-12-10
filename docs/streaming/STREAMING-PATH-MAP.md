@@ -153,11 +153,31 @@ Ordered by measured cost.
    answering. So on a native client the server owns about 9 s, of which the wider window
    is about 4 s and the rest is common to both policies (a create of about 2 s, then the
    first segments). The remaining 12 s of the Apple TV figure is spent after the playlist
-   exists and is not yet explained. A sixth native start (HEVC) published nothing in
-   90 s, which is a failed start and is not yet diagnosed. A second start of the same title shortly after the first published in
+   exists and is not yet explained. A second start of the same title shortly after the first published in
    about one second from retained output, so only first starts are counted here. Nine
-   starts is a small sample; the server's time to first publication belongs on every
-   rolling start row.
+   starts is a small sample, so each rolling start row now carries the server's share
+   (`first_publication_ms`, the startup window, and the bytes and media the first
+   playlist held).
+
+   **A source read below 1.6 times its bitrate cannot start on a native client at all.**
+   A sixth native start, a 69 Mbit/s 4K HDR title, failed: the producer had 15 s of media
+   after 24 s (about 6 MB/s read), and the 30 s producer startup budget
+   (`PRODUCER_STARTUP_BUDGET`, crates/plurxd/src/playback_control.rs:100) retired the
+   session with `StartupDeadline` before the 48 s window could fill. 48 s of media in 30 s
+   needs the source at 1.6 times real time, so the window and the budget together refuse
+   any title its storage cannot deliver that fast. The same start on the 16 s window
+   would have published.
+
+   **One library mount is that slow for every title on it.** The server's own storage
+   probe (`POST /api/v1/system/storage?sustained=5`), run on three nodes on 2026-12-10,
+   read one shared mount at a sustained median of 52-74 Mbit/s (317 ms median seek on the
+   node that holds the disk) against 330 and about 2,150 Mbit/s for its two neighbours.
+   At that rate a native start of an 8 Mbit/s title takes about 8 s to fill its window and
+   anything over about 40 Mbit/s fails. Four Dolby Vision title scans, one per node, were
+   reading full 4K files at the time; whether they or the device are the cause is not
+   settled, because host access to the node was refused while it ran CI jobs. Nothing
+   in the start path reads the probe (`storage.ran` was false on every node), and
+   the scan on the node that served the failed start ran straight through it.
 
 2. **The index does not exist for most of the library at first play.** 58 of the titles
    started in the window were served only or first by the rolling writer. Plan lanes A1
