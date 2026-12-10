@@ -73,9 +73,12 @@ pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Their representations are versioned in `refit_topleft.h` and `m7_sample_v1.h`.
 /// Re-pinned without a bump for the EL pairing exit status (4): a run prints
 /// the same statistics, and only the class of an existing refusal changed.
+/// Re-pinned again without a bump when an access unit with no EL picture
+/// became that pairing refusal: such a run already refused, later, as a
+/// generic decode error; every run that completes prints the same lines.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "252d87b339b4ac80120a5d5faaaa3023c070e9eadfc330429da7f00f2cb2fcc9";
+    "a80466a47244d67af1d31ddd22cb748785e72ead52e778ec887493874bef78ae";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-bilinear` reconstruction `segment_decode_render` exports and the
@@ -108,9 +111,11 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Re-pinned again without a bump: send_layer now counts what it hands the
+/// decoder, for the F+ pass's EL-picture check; a window renders as before.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "04d3e7450d8ff6c3b8d337174443471247a742c165c34e4d6d2740fcdaeaefe9";
+    "8ddeb55aa4963c7d7b3fc168007e51a2ab4653f66b6d6b7937f05a8d9f31a24e";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

@@ -63,8 +63,12 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
         # The bundle build, then the active-area, libdovi unknown-level,
-        # scanner segment-endpoint and base-renderer controls.
-        self.assertEqual(len(build), 5)
+        # scanner segment-endpoint, refit pairing-exit and base-renderer
+        # controls.
+        self.assertEqual(len(build), 6)
+        pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
+        self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
+        self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
         self.assertIn("COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/", helpers)
         libdovi = next(line for line in build if "test_libdovi_unknown_levels" in line)
         self.assertIn("/opt/dv-dependencies/lib/libdovi.a", libdovi)

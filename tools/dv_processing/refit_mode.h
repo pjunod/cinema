@@ -821,8 +821,14 @@ static int refit_main(int argc, char **argv) {
           inspect_coded_au(packet, run_current, true, false);
       }
       send_layer(&layers[0], packet);
+      // A composing run needs one EL picture beside each BL picture. An AU
+      // the split hands the EL decoder nothing for has none: a pairing
+      // refusal, typed here. Left to the decoder, it would surface later as
+      // a generic decode error on the next EL picture, whose reference it
+      // removed. (A window run refuses the same AU in inspect_coded_au.)
       if (!window_done && !base_only)
-        send_layer(&layers[1], packet);
+        need_pairing(send_layer(&layers[1], packet) > 0 || window_done,
+                     "one enhancement-layer picture per coded AU");
     }
     av_packet_unref(packet);
   }

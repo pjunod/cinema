@@ -994,7 +994,11 @@ static struct layer open_layer(AVStream *stream, int index) {
        "bounded frame-only decoder workers");
   return out;
 }
-static void send_layer(struct layer *layer, AVPacket *packet) {
+// Returns how many packets the split handed the layer's decoder for this
+// coded AU: dovi_split hands the EL decoder nothing for an AU with no
+// enhancement-layer picture.
+static unsigned send_layer(struct layer *layer, AVPacket *packet) {
+  unsigned sent = 0;
   AVPacket *copy = av_packet_clone(packet);
   need(copy && av_bsf_send_packet(layer->split, copy) >= 0, "split send");
   av_packet_free(&copy);
@@ -1005,6 +1009,7 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
     need(out->pts != AV_NOPTS_VALUE &&
              avcodec_send_packet(layer->decoder, out) >= 0,
          "actual split PTS and decoder send");
+    sent++;
     receive(layer);
     av_packet_unref(out);
     if (window_done)
@@ -1013,6 +1018,7 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
   need(window_done || result == AVERROR(EAGAIN) || result == AVERROR_EOF,
        "split receive");
   av_packet_free(&out);
+  return sent;
 }
 #include "refit_mode.h"
 int main(int argc, char **argv) {
