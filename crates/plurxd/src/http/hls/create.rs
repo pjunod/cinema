@@ -2332,6 +2332,8 @@ impl CreateSession {
             source_telemetry: self
                 .source_telemetry
                 .filter(|value| *value == crate::transcode::SourceTelemetry::FilmV1),
+            // Pinned by create from its own source fence, never the body.
+            speaker_atmos_source: None,
         }
     }
 }
@@ -5639,6 +5641,48 @@ async fn create_with_purpose_inner(
     .await
 }
 
+/// Pin the create's single source fence for speaker-sidecar eligibility
+/// (`SessionRequest::speaker_atmos_source`). Only a source with an object
+/// soundtrack can have a speaker render, so no other create pays for the
+/// fence. A missing identity, a fence miss or a deadline leaves the request
+/// unpinned: the session then has no speaker sidecar, and playback is
+/// otherwise unchanged. The processed candidate's ordinary request carries the
+/// same pin, so a degraded dispatch keeps it.
+pub(super) async fn pin_speaker_atmos_source(
+    request: &mut crate::transcode::SessionRequest,
+    identity: Option<&crate::telemetry::NetworkIdentity>,
+    source: Option<&MediaFile>,
+) {
+    let (Some(identity), Some(source)) = (identity, source) else {
+        return;
+    };
+    if !source
+        .audio_streams
+        .iter()
+        .any(|audio| matches!(audio.codec.as_str(), "eac3" | "truehd"))
+    {
+        return;
+    }
+    let deadline = link_receipts::advisory_deadline();
+    let Ok(Some(fence)) = tokio::time::timeout_at(
+        deadline,
+        link_receipts::SourceLinkIdentity::for_request(identity, source),
+    )
+    .await
+    else {
+        return;
+    };
+    let version = fence.source_object_version().to_owned();
+    if let Some(ordinary) = request
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.ordinary_request.as_mut())
+    {
+        ordinary.speaker_atmos_source = Some(version.clone());
+    }
+    request.speaker_atmos_source = Some(version);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_with_purpose_attempt(
     user: plurx_core::domain::User,
@@ -5931,6 +5975,7 @@ async fn create_with_purpose_attempt(
     let _candidate_cost_proof = resolved.candidate_cost_proof;
     let mut quality_catalog = resolved.quality_catalog;
     let mut request = resolved.request;
+    pin_speaker_atmos_source(&mut request, identity.as_ref(), source.as_ref()).await;
     // Capture before start and compare again after acceptance. A replacement
     // source must not turn an older completed output into a new-source proof.
     // The pre-start half reuses the source fence this create's advisory reads
@@ -10643,6 +10688,7 @@ mod funded_origin_response_tests {
                 dv_processing_destination: None,
                 dv_refit_digest: None,
                 source_telemetry: None,
+                speaker_atmos_source: None,
                 retain_output: None,
                 continuous_media: None,
                 quality_catalog: None,
