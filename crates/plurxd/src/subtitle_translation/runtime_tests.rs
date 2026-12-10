@@ -1289,6 +1289,19 @@ async fn promoted_to(f: &Fixture, state: &AppState, expected: &str) {
     }
 }
 
+/// Wait for the running background promotion, if any, to settle and release
+/// its admission.
+async fn promotion_idle(state: &AppState) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while super::super::promotion::running(state) {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn file_sha256(f: &Fixture) -> String {
     hex::encode(Sha256::digest(
         std::fs::read(&f.file.path).expect("source bytes"),
@@ -1586,6 +1599,11 @@ async fn promotion_survives_a_same_boot_retry_and_a_lost_queue() {
         super::super::promotion::queued(&f.state).contains(&asset)
             || operation_row(&f).await["content_sha256"].is_string()
     );
+    // The pass may have started this boot's background hash, which holds a
+    // read-attestation thread until it settles. `prepare` admits speech
+    // without waiting (a viewer's preparation queues for capacity instead),
+    // so let the hash release its thread first.
+    promotion_idle(&f.state).await;
     assert!(
         prepare(&mut f).await,
         "the same boot re-binds its own proof"
