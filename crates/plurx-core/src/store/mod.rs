@@ -139,6 +139,11 @@ mod fragment_prune_tests;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_classification;
 pub(crate) mod plex_accounts;
+/// The published Plex adjunct tables, for the contract fixture that tells
+/// these always-present Local adjuncts apart from gated Sharing lineage.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[doc(hidden)]
+pub use plex_accounts::PLEX_ADJUNCT_TABLES as VALIDATION_PLEX_ADJUNCT_TABLES;
 mod quality_cancellation;
 mod quality_ledger;
 pub use continuous_family::{

@@ -13152,7 +13152,51 @@ async fn drop_baseline_sharing_schema(client: &Client) {
         1,
         "published Local dispatch assertion is one exact table"
     );
+    // The Plex adjunct tables are ungated Local adjuncts every store
+    // provisions; two of them carry `sharing_` names. Like the dispatch
+    // assertion they are not Sharing lineage: require their exact published
+    // empty shapes, retain them, and judge the rest on its own.
+    let plex_witness = rusqlite::Connection::open_in_memory().expect("Plex adjunct shape witness");
+    for statement in plurx_core::store::VALIDATION_PLEX_ADJUNCT_TABLES {
+        plex_witness
+            .execute_batch(statement)
+            .expect("published Plex adjunct shape");
+    }
+    let plex_adjunct = plex_witness
+        .prepare(
+            "SELECT json_array(type,name,tbl_name,sql) FROM sqlite_master \
+         WHERE sql IS NOT NULL AND (name GLOB 'sharing_*' OR tbl_name GLOB 'sharing_*') \
+         ORDER BY type,name",
+        )
+        .expect("published Plex adjunct inventory")
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("published Plex adjunct objects")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("complete published Plex adjunct inventory");
     let actual = actual.into_iter().map(|row| row.value).collect::<Vec<_>>();
+    for shape in &plex_adjunct {
+        assert!(
+            actual.contains(shape),
+            "every store provisions the exact published Plex adjunct: {shape}"
+        );
+    }
+    let actual = actual
+        .into_iter()
+        .filter(|shape| !plex_adjunct.contains(shape))
+        .collect::<Vec<_>>();
+    for table in ["sharing_plex_imports", "sharing_plex_sessions"] {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                format!("SELECT COUNT(*) AS value FROM {table}"),
+                hiqlite::params!(),
+            )
+            .await
+            .expect("read the retained Plex adjunct");
+        assert!(
+            matches!(rows.as_slice(), [row] if row.value == 0),
+            "a disposable baseline holds no Plex rows in {table}"
+        );
+    }
     let sharing_absent = actual == guard_only;
     let complete = expected
         .into_iter()
