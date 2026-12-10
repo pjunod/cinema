@@ -3543,7 +3543,10 @@ mod tests {
             detail.starts_with("Probe failed: bounded decoder-derived base metadata mapping; helper log: [matroska,webm"),
             "{detail}"
         );
-        assert!(detail.contains("sample format | Consider"), "lines stay apart: {detail}");
+        assert!(
+            detail.contains("sample format | Consider"),
+            "lines stay apart: {detail}"
+        );
         assert_eq!(
             helper_failure_detail("Segment refused: not FEL\n"),
             "Segment refused: not FEL"
