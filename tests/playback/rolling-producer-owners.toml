@@ -3168,21 +3168,25 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Settings UI batch (#2259): +3 Maintenance Run-now tasks in maintenance_runs.rs.
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
-# Plex source (effort/plex-source): +14. Test-only (+7): fake plex.tv/PMS
+# Plex source (effort/plex-source): +15. Test-only (+7): fake plex.tv/PMS
 # axum listeners in http/sharing.rs, plex_account.rs, flow_tests.rs,
 # flow_tests/accounts.rs and test_support.rs, scoped to the test runtime;
-# flow_tests.rs's two racing Start tasks are awaited. Owned production (+2):
+# flow_tests.rs's two racing Start tasks are awaited. Owned production (+3):
 # main.rs's Plex sweep loop exits on background_shutdown like its neighbours;
 # plex_account.rs's link poller is held in its Attempt, aborted on replace,
-# unlink or delete, and ends at the pin's life (at most 30 min).
-# DETACHED production (+5, JoinHandle dropped, not joined at shutdown, flagged
-# for owner review): playback.rs's session actor `run` ends on the session's
-# own `ending` token and settles through the lease-bounded End (the sweep
-# settles what a stopped node leaves); playback.rs `abandon` runs that End;
-# successor.rs's successor Start is bounded only by the HTTP client timeouts
-# (its slot is withdrawn at the 60 s deadline); scrobble.rs's per-mark sync
-# runs MARK_BOUND-bounded passes under a 256-key cap; users.rs's post-delete
-# task waits at most END_WAIT then signs out of plex.tv. None holds a process.
+# unlink or delete, and ends at the pin's life (at most 30 min); scrobble.rs's
+# per-mark sync stops at its next pass on `state.shutdown`, runs passes bounded
+# by MARK_BOUND under a 256-key cap, and its guard frees the key on any exit.
+# Detached by design, each bounded (+5): playback.rs's session actor `run` ends
+# on the session's own `ending` token and settles through the lease-bounded End,
+# and `abandon` runs that End (durable rows and the sweep settle what a stopped
+# node leaves); successor.rs's successor Start runs launch's phase limits and
+# the PMS/plex.tv client timeouts, and its slot is withdrawn at the 60 s
+# deadline (an outer timeout would cancel it after Plex started a transcode);
+# users.rs's post-delete task waits at most END_WAIT, then signs out of plex.tv
+# best-effort, as the plan records; account.rs's `settle_by` spawns each
+# library-access check bounded by the 8 s access budget and, by its contract,
+# lets a late one finish detached. None holds a process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3362,6 +3366,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/playback_control/tests.rs" = 53
 "crates/plurxd/src/playstart.rs" = 1
 "crates/plurxd/src/plex_account.rs" = 2
+"crates/plurxd/src/plex_source/account.rs" = 1
 "crates/plurxd/src/plex_source/playback.rs" = 2
 "crates/plurxd/src/plex_source/playback/flow_tests.rs" = 3
 "crates/plurxd/src/plex_source/playback/flow_tests/accounts.rs" = 1

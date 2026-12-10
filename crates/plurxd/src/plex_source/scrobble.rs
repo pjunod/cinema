@@ -293,7 +293,12 @@ impl PlexMarks {
             let key = guard.key.clone();
             let mut wanted = requested;
             loop {
-                tokio::time::sleep(MARK_SETTLE).await;
+                // A stopping node sends no further passes; the guard frees
+                // the key so nothing is left marked pending.
+                tokio::select! {
+                    () = tokio::time::sleep(MARK_SETTLE) => {}
+                    () = state.shutdown.cancelled() => return,
+                }
                 if let Some(Some(again)) =
                     state.sharing.plex_marks.pending().insert(key.clone(), None)
                 {
