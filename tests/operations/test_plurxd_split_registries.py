@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from plurxd_split.registries import covers, moved, scan, summarize  # noqa: E402
+from plurxd_split.registries import covers, moved, run, scan, summarize  # noqa: E402
 
 SRC = "crates/" "plurxd/src/"  # split so the real registry scan skips these fixtures
 BASE = "crates/" "plurxd-base/src/"
@@ -49,6 +49,7 @@ class RegistriesTest(unittest.TestCase):
                 base_id = "{B}::logbuf::rotate"
                 base_stale = "{B}::logbuf::vanished"
                 base_path = "{BASE}logbuf.rs"
+                whole = "{SRC}"
                 """
             ),
             "validation/points.py": 'POINTS = "validation/points.toml"\n',
@@ -120,6 +121,31 @@ class RegistriesTest(unittest.TestCase):
         self.assertTrue(covers(SRC + "http", SRC + "http/mod.rs"))
         self.assertFalse(covers(SRC + "{a,b}.rs", SRC + "c.rs"))
         self.assertFalse(covers(SRC + "*.rs", SRC + "http/mod.rs"))
+
+    def test_moved_leaves_the_whole_src_tree_out(self):
+        rows = moved(self.refs, [(SRC + "fixseg.rs", BASE + "fixseg.rs")])
+        self.assertFalse(any(r[4] == SRC for r in rows))
+        self.assertEqual(moved.whole_src, 1)
+
+    def test_baseline_keys_each_dead_alternative(self):
+        import argparse
+        import contextlib
+        import io
+        import json
+
+        refs, idx = scan(self.repo)
+        baseline = self.repo.parent / (self.repo.name + "-baseline.json")
+        self.addCleanup(lambda: baseline.unlink(missing_ok=True))
+        baseline.write_text(json.dumps(summarize(refs, self.repo, with_readers=False, idx=idx)))
+        args = argparse.Namespace(repo=str(self.repo), moved=None, out=None, check=True, baseline=str(baseline))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 0, out.getvalue())
+        # a second alternative of the already-stale pattern dies: that is new
+        (self.repo / (SRC + "fixseg.rs")).unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1, out.getvalue())
+        line = next(x for x in out.getvalue().splitlines() if "gone_alt" in x)
+        self.assertTrue(line.endswith("[matches nothing: " + SRC + "fixseg.rs]"), out.getvalue())
 
     def test_binary_ids_in_split_forms(self):
         found = {r[4] for r in self.refs if r[0] == "scripts/campaign.py" and r[3] == "binary-id"}

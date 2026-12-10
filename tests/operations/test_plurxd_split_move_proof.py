@@ -245,7 +245,7 @@ class MoveProofTest(unittest.TestCase):
         self.commit("c")
         self.wiring(main='mod a;\n#[path = "c.rs"]\nmod b;\n')
 
-    def test_use_retargeted_without_a_move_is_unproven(self):
+    def test_use_retargeted_without_a_move_is_reviewed(self):
         self.write(P + "b.rs", "pub fn resolve() {}\n")
         self.write(P + "c.rs", "pub fn resolve() {}\n")
         self.write(P + "main.rs", "mod a;\nmod b;\nmod c;\n")
@@ -300,6 +300,190 @@ class MoveProofTest(unittest.TestCase):
         v = self.check()
         self.assertEqual(v.verdict, "EDIT", v.report())
         self.assertTrue(any("++ x" in e for e in v.edits), v.report())
+
+    # -- second review, N1: string literals are compared as they are
+
+    def literal_case(self, before, after):
+        self.write(P + "b.rs", before)
+        self.commit("literal")
+        self.write(P + "b.rs", after)
+        self.commit("literal change")
+        v = self.check()
+        self.assertNotEqual(v.verdict, "MOVE-ONLY", v.report())
+        return v
+
+    def test_lines_swapped_inside_a_string_are_not_a_move(self):
+        self.literal_case(
+            'pub const SQL: &str = "\nDELETE FROM t;\nINSERT INTO t VALUES (1);\n";\n',
+            'pub const SQL: &str = "\nINSERT INTO t VALUES (1);\nDELETE FROM t;\n";\n',
+        )
+
+    def test_line_moved_between_strings_is_not_a_move(self):
+        self.literal_case(
+            'pub const A: &str = "\nx=1\ny=2\n";\npub const B: &str = "\nz=3\n";\n',
+            'pub const A: &str = "\nx=1\n";\npub const B: &str = "\ny=2\nz=3\n";\n',
+        )
+
+    def test_reindent_inside_a_string_is_an_edit(self):
+        v = self.literal_case('pub const Y: &str = "\na:\n  b: 1\n";\n', 'pub const Y: &str = "\na:\nb: 1\n";\n')
+        self.assertEqual(v.verdict, "EDIT", v.report())
+
+    def test_blank_line_inside_a_string_is_an_edit(self):
+        v = self.literal_case(
+            'pub const H: &str = "GET / HTTP/1.1\nHost: x\n\nbody";\n', 'pub const H: &str = "GET / HTTP/1.1\nHost: x\nbody";\n'
+        )
+        self.assertEqual(v.verdict, "EDIT", v.report())
+
+    # -- N2: the place an item lands in
+
+    def test_methods_swapped_between_impls_are_partial(self):
+        before = "pub trait Tr { fn v(&self) -> u8; }\npub struct A;\npub struct B;\n\nimpl Tr for A {\n    fn v(&self) -> u8 {\n        1\n    }\n}\n\nimpl Tr for B {\n    fn v(&self) -> u8 {\n        2\n    }\n}\n"
+        after = before.replace("        1\n", "        @\n").replace("        2\n", "        1\n").replace("        @\n", "        2\n")
+        self.reordered(before, after)
+
+    def test_override_moved_to_another_impl_is_partial(self):
+        head = "pub trait Tr { fn v(&self) -> u8 { 0 } fn w(&self) {} }\npub struct A;\npub struct B;\n\n"
+        method = "    fn v(&self) -> u8 {\n        1\n    }\n"
+        before = head + "impl Tr for A {\n" + method + "    fn w(&self) {}\n}\n\nimpl Tr for B {\n    fn w(&self) {}\n}\n"
+        after = head + "impl Tr for A {\n    fn w(&self) {}\n}\n\nimpl Tr for B {\n    fn w(&self) {}\n" + method + "}\n"
+        v = self.reordered(before, after)
+        self.assertTrue(any("another impl" in p for p in v.partial), v.report())
+
+    def test_functions_swapped_between_files_are_partial(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod d;\n")
+        one, two = "pub fn f() -> u8 {\n    1\n}\n", "pub fn f() -> u8 {\n    2\n}\n"
+        self.write(P + "b.rs", one + "\npub fn keep_b() {}\n")
+        self.write(P + "d.rs", two + "\npub fn keep_d() {}\n")
+        self.commit("two f")
+        self.write(P + "b.rs", "pub fn keep_b() {}\n\n" + two)
+        self.write(P + "d.rs", "pub fn keep_d() {}\n\n" + one)
+        self.commit("swap")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+PARTIAL", v.report())
+        self.assertTrue(all("a swap" in p for p in v.partial), v.report())
+
+    def test_fn_moved_out_of_a_cfg_mod_is_partial(self):
+        before = '#[cfg(unix)]\nmod native {\n    #[no_mangle]\n    pub extern "C" fn hook() {}\n}\n'
+        after = '#[cfg(unix)]\nmod native {\n}\n\n#[no_mangle]\npub extern "C" fn hook() {}\n'
+        self.reordered(before, after)
+
+    def test_test_moved_into_a_dead_mod_is_partial(self):
+        # the dead module is a file, mounted by `#[cfg(any())] mod dead;`: the mount chain counts
+        test = "#[test]\nfn t() {\n    assert!(false);\n}\n"
+        self.write(P + "main.rs", "mod a;\nmod b;\n#[cfg(any())]\nmod dead;\n")
+        self.write(P + "dead.rs", "pub fn x() {}\n")
+        self.write(P + "b.rs", "pub fn other() {}\n\n" + test)
+        self.commit("dead file")
+        self.write(P + "b.rs", "pub fn other() {}\n")
+        self.write(P + "dead.rs", "pub fn x() {}\n\n" + test)
+        self.commit("into the dead module")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+PARTIAL", v.report())
+        self.assertTrue(any("module cfg" in p for p in v.partial), v.report())
+
+    # -- N3: a mod line follows its own file
+
+    def test_path_to_an_unrelated_renamed_file_is_unproven(self):
+        self.write(P + "z.rs", "pub fn f() -> u8 {\n    2\n}\n")
+        self.commit("z")
+        self.git("mv", P + "z.rs", P + "c.rs")
+        self.wiring(main='mod a;\n#[path = "c.rs"]\nmod b;\n')
+
+    def test_crossed_path_lines_are_unproven(self):
+        self.write(P + "main.rs", 'mod a;\n#[path = "b.rs"]\nmod b;\n#[path = "d.rs"]\nmod d;\n')
+        self.write(P + "d.rs", "pub fn g() {}\n")
+        self.commit("two paths")
+        self.git("mv", P + "b.rs", P + "x.rs")
+        self.git("mv", P + "d.rs", P + "y.rs")
+        self.wiring(main='mod a;\n#[path = "y.rs"]\nmod b;\n#[path = "x.rs"]\nmod d;\n')
+
+    def test_whole_file_moved_with_its_path_is_move_only(self):
+        self.git("mv", P + "b.rs", P + "x.rs")
+        self.write(P + "main.rs", 'mod a;\n#[path = "x.rs"]\nmod b;\n')
+        self.commit("rename b")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+
+    def test_whole_file_moved_to_another_crate_is_mechanical_only_for_pub(self):
+        base = "crates/" "plurxd-base/src/"
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.write(P + "a.rs", "use crate::logbuf::rotate;\n" + A_RS)
+        self.write(base + "lib.rs", "pub mod other;\n")
+        self.write(base + "other.rs", "")
+        self.write("validation/points.toml", f'path = "{P}a.rs"\nalso = "{P}logbuf.rs"\n')
+        self.commit("two crates")
+        self.git("mv", P + "logbuf.rs", base + "logbuf.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\n")
+        self.write(base + "lib.rs", "pub mod other;\npub mod logbuf;\n")
+        self.write(P + "a.rs", "use plurxd_base::logbuf::rotate;\n" + A_RS)
+        self.write("validation/points.toml", f'path = "{P}a.rs"\nalso = "{base}logbuf.rs"\n')
+        self.commit("cross-crate move")
+        v = self.check()
+        # `mod logbuf;` -> `pub mod logbuf;` is the one reviewed line; the import and registry follow
+        self.assertEqual(v.verdict, "MOVE+MECHANICAL", v.report())
+        self.assertEqual(len(v.mechanical), 1, v.report())
+        self.assertEqual((v.counts["wiring"], v.counts["path_rewrite"]), (2, 1), v.report())
+
+    # -- N4: imports
+
+    def test_use_respelled_to_the_same_target_is_mechanical(self):
+        self.write(P + "b.rs", "pub fn resolve() {}\n")
+        self.write(P + "a.rs", "use super::b::resolve;\n" + A_RS)
+        self.commit("super use")
+        self.write(P + "a.rs", "use crate::b::resolve;\n" + A_RS)
+        self.commit("crate use")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE+MECHANICAL", v.report())
+
+    def test_use_retargeted_when_an_unrelated_namesake_moves_is_reviewed(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod c;\nmod x;\nmod y;\n")
+        self.write(P + "b.rs", "pub fn resolve() {}\n")
+        self.write(P + "c.rs", "pub fn resolve() {}\n")
+        self.write(P + "x.rs", "pub fn resolve() -> u8 {\n    9\n}\n")
+        self.write(P + "y.rs", "pub fn other_y() {}\n")
+        self.write(P + "a.rs", "use crate::b::resolve;\n" + A_RS)
+        self.commit("namesakes")
+        self.write(P + "x.rs", "")
+        self.write(P + "y.rs", "pub fn other_y() {}\n\npub fn resolve() -> u8 {\n    9\n}\n")
+        self.wiring(a="use crate::c::resolve;\n" + A_RS)
+
+    def test_cfg_added_above_a_use_is_not_wiring(self):
+        self.write(P + "a.rs", "use crate::b::*;\n" + A_RS)
+        self.commit("glob")
+        self.wiring(a="#[cfg(windows)]\nuse crate::b::*;\n" + A_RS)
+
+    # -- N5: a renamed module's name in a string is not a path
+
+    def test_string_renamed_with_its_module_is_an_edit(self):
+        self.write(P + "main.rs", 'mod a;\nmod b;\nmod vod;\npub const NAME: &str = "vod";\n')
+        self.write(P + "vod.rs", "pub fn v() {}\n")
+        self.commit("vod")
+        self.git("mv", P + "vod.rs", P + "vodserve.rs")
+        self.write(P + "main.rs", 'mod a;\nmod b;\nmod vodserve;\npub const NAME: &str = "vodserve";\n')
+        self.commit("rename vod")
+        v = self.check()
+        self.assertEqual(v.verdict, "EDIT", v.report())
+        self.assertTrue(any('"vodserve"' in e for e in v.edits), v.report())
+
+    def test_module_renamed_in_code_paths_is_a_path_rewrite(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod vod;\npub fn go() {\n    vod::v();\n}\n")
+        self.write(P + "vod.rs", "pub fn v() {}\n")
+        self.commit("vod")
+        self.git("mv", P + "vod.rs", P + "vodserve.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod vodserve;\npub fn go() {\n    vodserve::v();\n}\n")
+        self.commit("rename vod")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ONLY", v.report())
+
+    # -- N6: a mode change is an edit
+
+    def test_mode_change_is_an_edit(self):
+        self.git("update-index", "--chmod=+x", P + "b.rs")
+        self.git("commit", "-q", "-m", "chmod")
+        v = self.check()
+        self.assertEqual(v.verdict, "EDIT", v.report())
+        self.assertIn(f"mode {P}b.rs: 100644 -> 100755", v.edits)
 
     # -- finding 13: a merge in a range is not proven
 

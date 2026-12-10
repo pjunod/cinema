@@ -24,7 +24,9 @@ Each target also lists its tests by name (`module::path::fn` within the
 crate), and `--compare` checks that multiset, not just the total: a test that
 leaves must reappear, in any crate, under the same path or at least the same
 function name (a move into another module). Deleting five tests and adding
-five others fails.
+five others fails. Limits: a deleted test is hidden by any new test with the
+same function name anywhere; a renamed test always fails; tests under a cfg
+that is off (`cfg(any())`, a feature not enabled) are counted.
 """
 
 from __future__ import annotations

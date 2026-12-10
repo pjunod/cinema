@@ -32,8 +32,11 @@ from pathlib import Path
 _SPECIAL = re.compile(r'/[/*]|"|\'|(?<![A-Za-z0-9_])[bc]?r#*"')
 
 
-def mask(text: str) -> str:
-    """Return `text` with comments and literal contents blanked; same length."""
+def mask(text: str, literals: list | None = None) -> str:
+    """Return `text` with comments and literal contents blanked; same length.
+
+    `literals`, when given, receives the (start, end) of every string
+    literal's contents (plain and raw strings)."""
     out = list(text)
     n = len(text)
 
@@ -70,6 +73,8 @@ def mask(text: str) -> str:
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
             blank(i + 1, j)
+            if literals is not None:
+                literals.append((i + 1, j))
             i = j + 1
         elif tok == "'":
             if i + 1 < n and text[i + 1] == "\\":
@@ -88,6 +93,8 @@ def mask(text: str) -> str:
             end = text.find(close, mt.end())
             end = n if end < 0 else end
             blank(mt.end(), end)
+            if literals is not None:
+                literals.append((mt.end(), end))
             i = end + len(close)
     return "".join(out)
 
@@ -232,7 +239,8 @@ class FileSyntax:
 
     def __init__(self, text: str):
         self.text = text
-        self.masked = mask(text)
+        self.literals: list = []  # (start, end) of every string literal's contents
+        self.masked = mask(text, self.literals)
         self._newlines = [m.start() for m in re.finditer("\n", text)]
         self.attrs = self._attributes()
         self.items = self._items()

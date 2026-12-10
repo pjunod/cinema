@@ -380,14 +380,17 @@ def readers(repo: Path, rels):
     return out
 
 
-def summarize(refs, repo: Path, with_readers=True):
+def summarize(refs, repo: Path, with_readers=True, idx=None):
     per = collections.defaultdict(lambda: {"class": "", "kinds": collections.Counter(), "stale": []})
     for rel, line, cls, kind, tok, ok in refs:
         e = per[rel]
         e["class"] = cls
         e["kinds"][kind] += 1
         if not ok:
-            e["stale"].append({"line": line, "kind": kind, "ref": tok})
+            entry = {"line": line, "kind": kind, "ref": tok}
+            if idx is not None and kind == "path" and is_pattern(tok):
+                entry["dead"] = idx.dead_alternatives(tok)  # what matches nothing, for the baseline
+            e["stale"].append(entry)
     rd = readers(repo, [r for r, e in per.items() if e["class"] in ("registry",)]) if with_readers else {}
     files = {}
     for rel, e in sorted(per.items()):
@@ -452,13 +455,21 @@ def _rewrite(tok: str, old: str, new: str):
 
 
 def moved(refs, pairs):
-    """References a move from OLD to NEW must rewrite: file paths, or module paths (a::b)."""
+    """References a move from OLD to NEW must rewrite: file paths, or module paths (a::b).
+
+    A bare `crates/<crate>/src` entry covers every file; it is not listed, and
+    `moved.whole_src` counts them."""
     out = []
+    whole_src = [0]
     for rel, line, cls, kind, tok, ok in refs:
         if cls == "historical":
             continue
         for old, new in pairs:
-            if kind == "path" and "/" in old and (is_pattern(tok) or _rewrite(tok, old, new) is None) and covers(tok, old):
+            if kind == "path" and _SRC_ONLY.fullmatch(tok.rstrip("/")):
+                hit = None  # the whole src tree: counted apart, not listed (it covers every move)
+                if covers(tok, old):
+                    whole_src[0] += 1
+            elif kind == "path" and "/" in old and (is_pattern(tok) or _rewrite(tok, old, new) is None) and covers(tok, old):
                 # a pattern, or a directory above the moved path: it cannot follow by a rewrite
                 hit = f"pattern covers {old}: make it cover {new} too, or split the entry"
             elif kind in ("path", "test-id", "include", "crate-relative") and "/" in old:
@@ -472,6 +483,7 @@ def moved(refs, pairs):
                 hit = None
             if hit is not None:
                 out.append((rel, line, cls, kind, tok, hit))
+    moved.whole_src = whole_src[0]
     return out
 
 
@@ -483,30 +495,44 @@ def run(args) -> int:
         rows = moved(refs, pairs)
         for rel, line, cls, kind, tok, new in rows:
             print(f"{rel}:{line}\t{cls}\t{kind}\t{tok}\t-> {new}")
-        print(f"{len(rows)} references to rewrite", file=sys.stderr)
+        print(
+            f"{len(rows)} references to rewrite; {moved.whole_src} more name the whole src tree (not listed)",
+            file=sys.stderr,
+        )
         return 0
-    data = summarize(refs, repo, with_readers=not args.check)
+    data = summarize(refs, repo, with_readers=not args.check, idx=idx)
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         (out / "registries.json").write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
         (out / "registries.md").write_text(markdown(data))
     if args.check:
-        base = set()
+        # the baseline is keyed by (file, entry), and for a pattern by each alternative that
+        # matches nothing: a second alternative dying in an already-stale pattern still fails
+        base, base_dead = set(), set()
         if args.baseline:
             b = json.loads(Path(args.baseline).read_text())
-            base = {(f, s["ref"]) for f, e in b["registry_files"].items() for s in e["stale"]}
-        bad = [
-            (f, s)
-            for f, e in data["registry_files"].items()
-            if e["class"] in ("registry", "tooling", "rust")
-            for s in e["stale"]
-            if (f, s["ref"]) not in base
-        ]
-        for f, s in bad:
-            dead = idx.dead_alternatives(s["ref"]) if s["kind"] == "path" and "{" in s["ref"] else []
+            for f, e in b["registry_files"].items():
+                for s in e["stale"]:
+                    if "dead" in s:
+                        base_dead.update((f, s["ref"], d) for d in s["dead"])
+                    else:
+                        base.add((f, s["ref"]))
+        bad = []
+        for f, e in data["registry_files"].items():
+            if e["class"] not in ("registry", "tooling", "rust"):
+                continue
+            for s in e["stale"]:
+                if (f, s["ref"]) in base:
+                    continue
+                new_dead = [d for d in s.get("dead", []) if (f, s["ref"], d) not in base_dead]
+                if "dead" in s and not new_dead:
+                    continue
+                bad.append((f, s, new_dead))
+        for f, s, dead in bad:
             print(f"stale: {f}:{s['line']} ({s['kind']}) {s['ref']}" + (f"  [matches nothing: {', '.join(dead)}]" if dead else ""))
-        print(f"{len(bad)} stale enforced references" + (f" beyond the baseline's {len(base)}" if args.baseline else ""))
+        n_base = len(base) + len(base_dead)
+        print(f"{len(bad)} stale enforced references" + (f" beyond the baseline's {n_base}" if args.baseline else ""))
         return 1 if bad else 0
     if not args.out:
         sys.stdout.write(markdown(data))
