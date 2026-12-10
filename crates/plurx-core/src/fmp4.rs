@@ -7521,20 +7521,29 @@ impl Segmenter {
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
         let mut fragment = fragment;
+        // The admitted copy reservation is a ceiling like the byte and time
+        // ceilings, not a property of the stream. `frag_keyframe` emits one
+        // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
+        // point reaches the reserved slots long before the 15 s time ceiling.
+        // Publish what is pending in front of the fragment that would not
+        // fit; refuse only a fragment that cannot fit even on its own.
+        let mut reservation_full = false;
         if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
-            if self
-                .pending
-                .len()
-                .checked_add(1)
-                .is_none_or(|count| count > max_fragments)
-                || self
-                    .pending_bytes
-                    .checked_add(fragment.len())
-                    .is_none_or(|bytes| bytes > max_bytes)
-            {
-                return Err(Fmp4Error::Unsupported(
-                    "copy pending fragments exceed admitted reservation".into(),
-                ));
+            let exceeds = |count: usize, bytes: usize| {
+                count
+                    .checked_add(1)
+                    .is_none_or(|count| count > max_fragments)
+                    || bytes
+                        .checked_add(fragment.len())
+                        .is_none_or(|bytes| bytes > max_bytes)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) {
+                if self.pending.is_empty() || self.boundaries.is_some() || exceeds(0, 0) {
+                    return Err(Fmp4Error::Unsupported(
+                        "copy pending fragments exceed admitted reservation".into(),
+                    ));
+                }
+                reservation_full = true;
             }
         }
         if let Some(limits) = self.finite_limits {
@@ -7553,7 +7562,14 @@ impl Segmenter {
         if class == CutClass::Unparseable {
             self.counts.unparseable += 1;
         }
-        let published = match self.cut_before(&fragment, class)? {
+        let cut = self.cut_before(&fragment, class)?.or_else(|| {
+            reservation_full.then_some(if class.is_clean() {
+                CutReason::Clean
+            } else {
+                CutReason::ByteCeiling
+            })
+        });
+        let published = match cut {
             Some(reason) => {
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");

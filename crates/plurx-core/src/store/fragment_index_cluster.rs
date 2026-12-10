@@ -2515,12 +2515,6 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// Fold terminal fragment-index results into submitted operator requests.
     async fn settle_analysis_requests(&self, now_ms: i64) -> Result<u64, StoreError>;
 
-    async fn prune_analysis_requests(
-        &self,
-        older_than_ms: i64,
-        limit: i64,
-    ) -> Result<u64, StoreError>;
-
     async fn analysis_requests(&self, limit: i64) -> Result<Vec<AnalysisRequest>, StoreError>;
 
     /// For each of `file_ids` (at most [`MAX_FILE_REQUEST_LOOKUP`]), the

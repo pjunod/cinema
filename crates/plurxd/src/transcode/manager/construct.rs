@@ -139,7 +139,7 @@ impl TranscodeManager {
             #[cfg(target_os = "linux")]
             reconstruction_qualification: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
-            fel_requalification_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fel_requalification: std::sync::Mutex::new(Default::default()),
             #[cfg(target_os = "linux")]
             fel_stale_pass_at: std::sync::Mutex::new(None),
             pipeline,

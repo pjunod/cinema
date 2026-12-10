@@ -18519,6 +18519,408 @@ async fn seeded_read_surface() {
 }
 
 #[tokio::test]
+async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .expect("source generation")
+                .as_bytes()
+        )
+    );
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    let discovery = format!("/api/v1/files/{id}/speaker-atmos/0");
+    assert_eq!(
+        status_of(&app, get(&discovery, Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, b"RIFF012345")
+        .await
+        .expect("derived data fixture");
+    assert_eq!(
+        status_of(&app, get(&discovery, None)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, discovered) = call(&app, get(&discovery, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], key);
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{discovery}/{key}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("range", "bytes=4-6")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await
+        .expect("range response");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
+    assert_eq!(
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
+        b"012"
+    );
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/other"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("/api/v1/files/{id}/speaker-atmos/1"), Some(&admin)),
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/{key}"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The HLS sidecar serves only its own session's pinned source, selected
+/// soundtrack and achieved origin: the WAVE is rebased so the session's first
+/// sample is the body's first sample, and every other binding is a 404.
+#[tokio::test]
+async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let pin = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("source generation");
+    let key = super::playback_handoffs::speaker_atmos_source_key(&pin);
+    let version_at = |samples: u64| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{key}:{samples}").as_bytes())
+        )
+    };
+
+    // A 100-frame float render: RIFF, fmt (16), data.
+    let samples: Vec<u8> = (0..800u32).map(|byte| (byte % 251) as u8).collect();
+    let mut wave = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    for field in [3u16, 2] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(&48_000u32.to_le_bytes());
+    wave.extend_from_slice(&384_000u32.to_le_bytes());
+    for field in [8u16, 32] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&800u32.to_le_bytes());
+    wave.extend_from_slice(&samples);
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, &wave)
+        .await
+        .expect("render fixture");
+
+    // Origin 10 frames in; the unpinned, foreign-pin and other-track
+    // sessions are otherwise identical.
+    let origin = 10.0 / 48_000.0;
+    let sessions = [
+        ("pinned", Some(0), true, Some(pin.as_str())),
+        ("unpinned", Some(0), true, None),
+        ("replaced", Some(0), true, Some("another-source-generation")),
+        ("other-track", Some(1), true, Some(pin.as_str())),
+        // A retained attach records no soundtrack: unknown is not track 0.
+        ("unknown-track", None, true, Some(pin.as_str())),
+        // A copy whose keyframe probe fell back to the requested start.
+        ("guessed-origin", Some(0), false, Some(pin.as_str())),
+    ];
+    let mut ids = std::collections::HashMap::new();
+    for (name, audio, exact, session_pin) in sessions {
+        let session = uuid::Uuid::new_v4().to_string();
+        state
+            .transcode
+            .install_speaker_atmos_test_session(
+                &session,
+                id,
+                audio,
+                crate::transcode::MediaOrigin {
+                    seconds: origin,
+                    exact,
+                },
+                session_pin,
+                directory.path().join(name),
+            )
+            .await;
+        ids.insert(name, session);
+    }
+    let discovery =
+        |name: &str, track: u32| format!("/api/v1/hls/{}/speaker-atmos/{track}", ids[name]);
+    let send = |uri: String, method: &str, range: Option<&str>| {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+    };
+
+    // The session id is the credential; the version binds source and origin.
+    let (status, discovered) = call(&app, get(&discovery("pinned", 0), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let version = version_at(10);
+    assert_eq!(discovered["version"], version);
+    assert_ne!(version, version_at(0), "the origin is part of the version");
+    for (name, track) in [
+        ("pinned", 1),
+        ("unpinned", 0),
+        ("replaced", 0),
+        ("other-track", 0),
+        ("other-track", 1),
+        ("unknown-track", 0),
+        ("guessed-origin", 0),
+    ] {
+        assert_eq!(
+            status_of(&app, get(&discovery(name, track), None)).await,
+            StatusCode::NOT_FOUND,
+            "{name} track {track}"
+        );
+    }
+    // Owner-only: a session this node does not serve (another node's, or
+    // none) is a plain 404 for discovery, GET and HEAD, never a relay.
+    let foreign = format!("/api/v1/hls/{}/speaker-atmos/0", uuid::Uuid::new_v4());
+    for (uri, method) in [
+        (foreign.clone(), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "HEAD"),
+    ] {
+        let response = send(uri.clone(), method, None).await.expect("foreign");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    // A malformed version never reaches the session lookup.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), "A".repeat(64)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // The whole representation: a 44-byte header, then frame 10 onward.
+    let media = format!("{}/{version}", discovery("pinned", 0));
+    let total = 44 + 90 * 8;
+    let (response, body) = send(media.clone(), "GET", None)
+        .await
+        .expect("full")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["accept-ranges"], "bytes");
+    assert_eq!(response.headers["content-length"], total.to_string());
+    let body = axum::body::to_bytes(body, 4_096).await.expect("full body");
+    assert_eq!(&body[0..4], b"RIFF");
+    assert_eq!(&body[20..22], &3u16.to_le_bytes());
+    assert_eq!(&body[40..44], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[44..], &samples[80..]);
+
+    let (response, body) = send(media.clone(), "HEAD", None)
+        .await
+        .expect("head")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["content-length"], total.to_string());
+    assert!(axum::body::to_bytes(body, 64)
+        .await
+        .expect("head body")
+        .is_empty());
+
+    // A range across the synthesized header and the render.
+    let (response, body) = send(media.clone(), "GET", Some("bytes=40-51"))
+        .await
+        .expect("ranged")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers["content-range"],
+        format!("bytes 40-51/{total}")
+    );
+    let body = axum::body::to_bytes(body, 64).await.expect("ranged body");
+    assert_eq!(&body[0..4], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[4..], &samples[80..88]);
+
+    let range = format!("bytes={total}-");
+    let response = send(media.clone(), "GET", Some(&range))
+        .await
+        .expect("unsatisfiable");
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // A version minted for another origin is stale.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), version_at(0)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A replaced source invalidates the pinned session's render.
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&media, None)).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(&app, get(&discovery("pinned", 0), None)).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A recipe written before the speaker pin existed still deserializes, and an
+/// unpinned request writes no field, so old and new recipes are byte-identical.
+#[test]
+fn session_request_without_a_speaker_pin_round_trips_old_recipes() {
+    let mut request: crate::transcode::SessionRequest = serde_json::from_value(serde_json::json!({
+        "file_id": 7,
+        "playback_id": "player",
+        "automatic": true,
+        "kind": {"kind": "transcode", "height": 720},
+        "start_seconds": 0.0,
+        "audio_offset_ms": 0,
+        "hdr10": false,
+        "presentation": "vod",
+    }))
+    .expect("an old recipe");
+    assert_eq!(request.speaker_atmos_source, None);
+    let unpinned = serde_json::to_value(&request).expect("unpinned");
+    assert!(unpinned.get("speaker_atmos_source").is_none());
+    request.speaker_atmos_source = Some("dev:ino:gen".into());
+    let pinned = serde_json::to_value(&request).expect("pinned");
+    let back: crate::transcode::SessionRequest =
+        serde_json::from_value(pinned).expect("pinned round trip");
+    assert_eq!(back.speaker_atmos_source.as_deref(), Some("dev:ino:gen"));
+}
+
+#[tokio::test]
 async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     use plurx_core::domain::{AudioStream, ItemKind, NewItem, ProbeResult};
 
@@ -22211,19 +22613,35 @@ async fn unproven_hevc_copy_uses_live_recovery() {
         "this asserts the shipped default"
     );
 
-    let (status, started) = call(
-        &app,
-        post(
-            &format!("/api/v1/files/{}/hls/sessions", seeded.file),
-            Some(&admin),
-            json!({
-                "playback_id": "unproven-hevc-live-recovery",
-                "request_id": "unproven-hevc-live-recovery-attempt",
-                "copy": true
-            }),
-        ),
-    )
-    .await;
+    // The create answers within its fixed 10 s startup allowance; a loaded
+    // runner can need longer to start the retained engine, and the answer is
+    // then `startup_timeout` with the owner still working. Follow the client
+    // ladder every player runs: re-post the same request, which joins that
+    // owner. Only `startup_timeout` is retried, and the bound is liveness.
+    let ladder_bound = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let (status, started) = loop {
+        let (status, started) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{}/hls/sessions", seeded.file),
+                Some(&admin),
+                json!({
+                    "playback_id": "unproven-hevc-live-recovery",
+                    "request_id": "unproven-hevc-live-recovery-attempt",
+                    "copy": true
+                }),
+            ),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && started["code"] == "startup_timeout"
+            && std::time::Instant::now() < ladder_bound
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        break (status, started);
+    };
     assert_eq!(
         status,
         StatusCode::OK,

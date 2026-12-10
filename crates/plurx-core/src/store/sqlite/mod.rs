@@ -1430,7 +1430,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v157: AI subtitles bind a node-local provisional source proof that a
     // later complete content digest promotes.
     super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
-    // v158: indexes for the Activity view's later-run lookups.
+    // v158: the terminal history sweep carries the whole retention rule; the
+    // hourly prune that ranked all terminal history is gone.
+    super::analysis_history_sweep::MIGRATION_V2,
+    // v159: indexes for the Activity view's later-run lookups.
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
 ];
 

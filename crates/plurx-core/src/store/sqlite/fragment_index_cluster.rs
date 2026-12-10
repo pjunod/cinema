@@ -1410,48 +1410,6 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
-    async fn prune_analysis_requests(
-        &self,
-        older_than_ms: i64,
-        limit: i64,
-    ) -> Result<u64, StoreError> {
-        let limit = limit.clamp(1, MAX_ANALYSIS_REQUESTS);
-        self.with_conn(move |conn| {
-            let changed = conn.execute(
-                "WITH ranked AS (
-                   SELECT request_id, updated_at_ms, file_id, source_size, source_mtime,
-                          force_rebuild,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, component, target_node_id
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS generation_rank,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, component, target_node_id, force_rebuild
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS priority_generation_rank,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY file_id, source_size, source_mtime, component,
-                                         pipeline_version, requested_generation,
-                                         target_node_id, force_rebuild
-                            ORDER BY updated_at_ms DESC, request_id DESC) AS identity_rank
-                     FROM analysis_requests
-                    WHERE state IN ('ready', 'failed', 'cancelled')
-                 )
-                 DELETE FROM analysis_requests WHERE request_id IN (
-                   SELECT request_id FROM ranked
-                    WHERE (updated_at_ms < ?1 OR generation_rank > 20)
-                      AND (force_rebuild = 1 OR identity_rank > 1
-                        OR priority_generation_rank > 1
-                        OR NOT EXISTS (SELECT 1 FROM files
-                             WHERE files.id = ranked.file_id
-                               AND files.size = ranked.source_size
-                               AND files.mtime = ranked.source_mtime))
-                    ORDER BY updated_at_ms, request_id LIMIT ?2)",
-                params![older_than_ms, limit],
-            )?;
-            Ok(changed as u64)
-        })
-        .await
-    }
-
     async fn analysis_requests(&self, limit: i64) -> Result<Vec<AnalysisRequest>, StoreError> {
         let limit = limit.clamp(1, MAX_LIST_ROWS);
         self.with_read(move |conn| {
