@@ -724,11 +724,14 @@ pub(crate) async fn scan_title(
         loop {
             let mut filled = 0;
             while filled < frame_bytes {
+                // Each read has its stall time, counting only time the scan
+                // was let run: a pause for playback is not a slow disk.
+                let nothing = std::sync::atomic::AtomicU64::new(0);
                 let read = tokio::select! {
-                    read = tokio::time::timeout(PIXEL_READ_STALL, stdout.read(&mut frame[filled..])) => match read {
-                        Ok(read) => read.map_err(|e| transient(e.to_string()))?,
-                        Err(_) => return Err(ScanError::Starved("the pixel read stalled".into())),
-                    },
+                    read = stdout.read(&mut frame[filled..]) => read.map_err(|e| transient(e.to_string()))?,
+                    _ = crate::ffmpeg::quiet_while_running(PIXEL_READ_STALL, None, &nothing) => {
+                        return Err(ScanError::Starved("the pixel read stalled".into()));
+                    }
                     _ = cancel.cancelled() => return Err(transient("cancelled")),
                 };
                 if read == 0 {

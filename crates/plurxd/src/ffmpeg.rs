@@ -4385,32 +4385,108 @@ async fn overrun(
             ))
         }
         Deadline::Progress { stall, ceiling } => {
-            let stalled = async {
-                let tick = stall / 4;
-                let mut seen = delivered.load(std::sync::atomic::Ordering::Relaxed);
-                let mut quiet_since = tokio::time::Instant::now();
-                loop {
-                    tokio::time::sleep(tick).await;
-                    let now = delivered.load(std::sync::atomic::Ordering::Relaxed);
-                    if now != seen {
-                        seen = now;
-                        quiet_since = tokio::time::Instant::now();
-                    } else if quiet_since.elapsed() >= stall {
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
-                () = stalled => CaptureStop::Starved(format!(
+            match quiet_while_running(stall, Some(ceiling), delivered).await {
+                Quiet::Stalled => CaptureStop::Starved(format!(
                     "{label} stalled: no output for {} seconds",
                     stall.as_secs()
                 )),
-                () = tokio::time::sleep(ceiling) => CaptureStop::Starved(format!(
+                Quiet::Ceiling => CaptureStop::Starved(format!(
                     "{label} overran its ceiling of {} seconds",
                     ceiling.as_secs()
                 )),
             }
         }
+    }
+}
+
+/// How a running read ran out of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quiet {
+    /// Nothing was delivered for the stall time.
+    Stalled,
+    /// It ran for its whole ceiling.
+    Ceiling,
+}
+
+/// Resolves when a read has run `stall` with nothing added to `delivered`,
+/// or `ceiling` in all, counting only time it was let run.
+///
+/// A source scan's owner pauses it when playback or pacing needs the disk
+/// (`source_probe::run_source_admitted_probe`): its child is stopped, or its
+/// input holds back reads, so it delivers nothing. That silence is the
+/// owner's doing, not the disk's, and must not read as a starved disk. Only
+/// a stretch between two looks at the owner, in which it neither asked for
+/// a pause nor paused and resumed, counts. Outside an owner's scope every
+/// stretch counts.
+pub(crate) async fn quiet_while_running(
+    stall: Duration,
+    ceiling: Option<Duration>,
+    delivered: &std::sync::atomic::AtomicU64,
+) -> Quiet {
+    let mut clock = RunningClock::new();
+    let tick = stall / 4;
+    let mut seen = delivered.load(std::sync::atomic::Ordering::Relaxed);
+    let mut quiet_from = clock.advance();
+    loop {
+        tokio::time::sleep(tick).await;
+        let running = clock.advance();
+        let now = delivered.load(std::sync::atomic::Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            quiet_from = running;
+        } else if running.saturating_sub(quiet_from) >= stall {
+            return Quiet::Stalled;
+        }
+        if ceiling.is_some_and(|ceiling| running >= ceiling) {
+            return Quiet::Ceiling;
+        }
+    }
+}
+
+/// The time a read in a source owner's scope has been let run: wall time
+/// less every stretch the owner spent asking for, or in, a pause.
+struct RunningClock {
+    owner: Option<plurx_core::process::bounded::SourcePauseController>,
+    at: tokio::time::Instant,
+    revision: u64,
+    running: bool,
+    total: Duration,
+}
+
+impl RunningClock {
+    fn new() -> Self {
+        let owner = plurx_core::process::bounded::source_pause_controller();
+        let (revision, running) = Self::look(owner.as_ref());
+        Self {
+            owner,
+            at: tokio::time::Instant::now(),
+            revision,
+            running,
+            total: Duration::ZERO,
+        }
+    }
+
+    fn look(owner: Option<&plurx_core::process::bounded::SourcePauseController>) -> (u64, bool) {
+        owner.map_or((0, true), |owner| {
+            let seen = owner.observation();
+            (
+                seen.revision,
+                seen.phase == plurx_core::process::bounded::SourcePausePhase::Running,
+            )
+        })
+    }
+
+    /// Count the stretch since the last look if the owner let the read run
+    /// throughout it: running at both ends, with no pause asked in between
+    /// (each request is a new revision). Returns the running total.
+    fn advance(&mut self) -> Duration {
+        let at = tokio::time::Instant::now();
+        let (revision, running) = Self::look(self.owner.as_ref());
+        if self.running && running && revision == self.revision {
+            self.total = self.total.saturating_add(at.duration_since(self.at));
+        }
+        (self.at, self.revision, self.running) = (at, revision, running);
+        self.total
     }
 }
 

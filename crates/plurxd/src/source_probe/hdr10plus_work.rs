@@ -36,8 +36,6 @@ use crate::state::AppState;
 /// day.
 const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
-/// A starved title is tried again when its device is.
-const STARVED_RETRY: Duration = Duration::from_secs(30 * 60);
 /// Titles inspected a maintenance tick before the lane gives up for now.
 const PAGE: i64 = 16;
 
@@ -419,13 +417,17 @@ async fn run(
         }
         Err(ScanError::Starved(why)) => {
             // The disk, not the title: leave the device alone on this node,
-            // and try the title again when the device is.
+            // and try the title again when the device is. The device's
+            // back-off alone decides when: this node skips the title before
+            // claiming it while the back-off holds, and an operator's "Retry
+            // now" (`release_disk`) ends it. A job-level delay as well would
+            // outlast that release.
             tracing::warn!(file_id = file.id, %disk, %why, "HDR10+ generation: the title's storage starved the scan");
             crate::hdr10plus_generation::back_off_device(device, &disk, &why);
             Err(JobSettlement::Yield {
                 error_code: Some("hdr10plus_storage_starved".into()),
                 checkpoint: None,
-                not_before_ms: now.saturating_add(STARVED_RETRY.as_millis() as i64),
+                not_before_ms: now,
             })
         }
         Err(ScanError::Transient(why)) if job.failed_attempts + 1 >= job.attempt_limit => {
