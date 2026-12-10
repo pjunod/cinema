@@ -218,6 +218,9 @@ internal fun MainNav(
     // Both alternative layouts own primary destinations through selectPrimary;
     // Standard keeps its original Home navigation.
     val primaryShell = meridian || marquee
+    // A screen showing full-bleed video claims this; the chrome below hides
+    // while it is held (see ImmersiveChrome).
+    val immersive = remember { tv.plurx.app.ui.ImmersiveChrome() }
     var selectedPrimary by rememberSaveable { mutableStateOf("home") }
     var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceNotice by rememberSaveable { mutableStateOf<String?>(null) }
@@ -325,8 +328,8 @@ internal fun MainNav(
         onReminderChannelUsed()
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
-    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope) {
-    val chromeVisible = primaryShell && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
+    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
+    val chromeVisible = primaryShell && !immersive.active && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
     val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
     CompositionLocalProvider(tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard) {
     NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(
