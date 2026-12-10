@@ -16,6 +16,6 @@ id = "android.continuous-rendition-unsupported"
 supplements = "android.decoder-caps-measured-width"
 commits = []
 source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousVideoSelection.kt"
-source_anchor = "throw ContinuousRenditionUnsupported(wanted.renditionId, mapping.values.toSet())"
+source_anchor = "throw ContinuousRenditionUnsupported(wanted.renditionId, candidate, mapping.values.toSet())"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousVideoSelectionTest.kt"
 test_anchor = "fun aReservedRenditionTheDecoderCannotOpenIsARecoverableCompatibilityFailure()"
