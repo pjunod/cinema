@@ -1835,18 +1835,21 @@ mod tests {
             // v157 adds the provisional source proof columns; the source-tail
             // rewind drops them while no local proof exists.
             "ADD COLUMN promoted_sha256",
-            // v158–v160: the Plex accounts and the Plex import/session
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159–v161: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v161: Plex server epochs, also dropped while empty.
+            // v162: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v162: the Plex session player key, dropped with its table.
+            // v163: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v163: the Plex session predecessor, dropped with its table.
+            // v164: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v164: the Plex session's playing account, dropped with its table.
+            // v165: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

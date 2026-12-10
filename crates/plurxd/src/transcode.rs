@@ -128,6 +128,9 @@ mod adaptive_planning;
 #[cfg(target_os = "linux")]
 #[path = "transcode/background_static.rs"]
 mod background_static;
+#[cfg(target_os = "linux")]
+#[path = "transcode/fel_requalification.rs"]
+pub(crate) mod fel_requalification;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "transcode/planner_worker.rs"]
 pub(crate) mod planner_worker;
@@ -583,13 +586,8 @@ pub(crate) enum FelGate {
     Measure,
 }
 
-/// How often one node may ask for the same title's FEL qualification.
-#[cfg(target_os = "linux")]
-pub(crate) const FEL_REQUALIFICATION_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(6 * 60 * 60);
-
-/// How often one node runs its stale-FEL pass (retire pre-v4 rows, then ask
-/// for a bounded batch of stale titles) from the title maintenance loop.
+/// How often one node runs its stale-FEL pass (retire pre-v4 rows, then
+/// list the stale titles its title loop dispatches) from title maintenance.
 /// The pass runs whatever the title-scan backlog, so it is time-bounded
 /// instead of waiting for an empty maintenance page that a rebuilt backlog
 /// never yields.
@@ -876,10 +874,9 @@ pub struct TranscodeManager {
     #[cfg(target_os = "linux")]
     pub(crate) reconstruction_qualification:
         Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
-    /// Titles this node asked to have FEL-qualified, and when.
+    /// This node's stale-FEL titles, dispatched one targeted turn at a time.
     #[cfg(target_os = "linux")]
-    fel_requalification_requests:
-        std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    fel_requalification: std::sync::Mutex<fel_requalification::FelRequalification>,
     /// When this node last ran its stale-FEL pass.
     #[cfg(target_os = "linux")]
     fel_stale_pass_at: std::sync::Mutex<Option<std::time::Instant>>,

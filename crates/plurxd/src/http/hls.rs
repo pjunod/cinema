@@ -183,6 +183,11 @@ mod subtitle_playlist;
 pub use subtitle_playlist::*;
 // split: end hls-subtitle-playlist
 
+// The session-scoped speaker-Atmos sidecar, rebased to the session origin.
+#[path = "hls/speaker_atmos.rs"]
+mod speaker_atmos;
+pub use speaker_atmos::*;
+
 // split: begin hls-context
 #[path = "hls/context.rs"]
 mod context;
