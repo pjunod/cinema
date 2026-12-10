@@ -1131,7 +1131,7 @@ mod tests {
 
     /// A real census on this host, through the production spawn seam, for a
     /// manual smoke run: `PLURX_CENSUS_SMOKE=vaapi|qsv|software cargo test -p
-    /// plurxd --bin plurxd census_smoke -- --ignored --nocapture`. Prints the
+    /// plurxd --lib census_smoke -- --ignored --nocapture`. Prints the
     /// stored result. Never part of CI: it needs a GPU and real ffmpeg.
     #[tokio::test]
     #[ignore = "needs real ffmpeg and, for a hardware encoder, a GPU"]

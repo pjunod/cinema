@@ -58,7 +58,7 @@ obligation = "bind original rolling output to canonical argv without issuing a s
 [[surfaces]]
 id = "process.settings_ffmpeg_version"
 kind = "support_process"
-source = "crates/plurxd/src/main.rs"
+source = "crates/plurxd/src/lib.rs"
 anchor = "async fn ffmpeg_version("
 obligation = "show the probed binary version as readiness evidence without treating it as qualification"
 

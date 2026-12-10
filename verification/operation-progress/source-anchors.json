@@ -259,7 +259,7 @@
   },
   {
     "table": "44 main worker spawn no shutdown arg",
-    "source": "crates/plurxd/src/main.rs",
+    "source": "crates/plurxd/src/lib.rs",
     "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
     "sha256": "80022135847b7f1ee24b1db2a742951688ff94dc0d1300f706873b9fd7a6ea6c"
   },

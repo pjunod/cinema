@@ -113,7 +113,7 @@ def web_body_script() -> str:
         if row not in WEB_SIDECARS
     )
 WEB_SETTINGS_TEST = ROOT / "tests/web/settings-sections.test.js"
-DAEMON_MAIN = ROOT / "crates/plurxd/src/main.rs"
+DAEMON_MAIN = ROOT / "crates/plurxd/src/lib.rs"
 HTTP_HLS = ROOT / "crates/plurxd/src/http/hls.rs"
 DAEMON_TRANSCODE_TESTS = ROOT / "crates/plurxd/src/transcode/tests"
 HTTP_HLS_TESTS = ROOT / "crates/plurxd/src/http/hls/tests"

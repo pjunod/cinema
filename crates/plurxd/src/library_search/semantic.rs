@@ -737,7 +737,7 @@ mod tests {
     ///
     /// ```text
     /// PLURX_TEST_MINILM_DIR=<verified model dir> cargo test --locked -p plurxd \
-    ///   --bin plurxd --config 'profile.dev.package."*".opt-level=3' \
+    ///   --lib --config 'profile.dev.package."*".opt-level=3' \
     ///   embed_thread_scaling -- --ignored --nocapture
     /// ```
     #[test]

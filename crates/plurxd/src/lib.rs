@@ -673,8 +673,9 @@ fn cli_exit(code: i32, message: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
+/// The daemon's process entry point; `src/main.rs` only calls this.
 #[cfg(not(plurx_dv_segment_probe))]
-fn main() -> anyhow::Result<()> {
+pub fn main() -> anyhow::Result<()> {
     // First: nothing may be spawned while the launch lock is still inheritable.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     desktop_control::confine_launch_lock()?;
@@ -693,7 +694,7 @@ fn main() -> anyhow::Result<()> {
 // unrelated unit bodies. No public command, server listener or qualification.
 #[cfg(all(unix, plurx_dv_segment_probe))]
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+pub async fn main() -> anyhow::Result<()> {
     dv_segment::physical_probe().await;
     Ok(())
 }
