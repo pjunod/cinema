@@ -5,7 +5,7 @@
 # rendition Media3 refused is a typed compatibility failure.
 [[fixes]]
 id = "android.decoder-caps-measured-width"
-commits = ["c6324d790dd67b7cd28e8759f7037bfd568d8de2"]
+commits = ["c6324d790dd67b7cd28e8759f7037bfd568d8de2", "92d48f892e4b4c47f2d01d042712f01903634a38"]
 source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
 source_anchor = "if (clamped) minOf(width, SOFTWARE_VIDEO_MAX_WIDTH) else width"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
