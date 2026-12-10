@@ -126,15 +126,19 @@ internal fun playerMediaFacts(
     selectedCodecMime: String? = null,
     toneMapPeakNits: Long? = null,
     toneMapPeakSource: String? = null,
+    toneMapped: Boolean? = null,
 ): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
     dynamicRangeFact(file, delivered, rendered, deliveredDolbyVisionProfile, effectiveProcessing, activeGeneration)?.let(::add)
     addAll(enhancementFacts(enhancement?.shown(effectiveProcessing, activeGeneration, delivered, rendered, selectedCodecMime)))
-    val cpuMapping = (toneMapPeakNits ?: 0) > 0 &&
-        toneMapPeakSource?.lowercase(java.util.Locale.US) in setOf("cll", "mdcv", "default")
+    // The session's own word decides: every pipeline that maps HDR to SDR sets
+    // it, while only some graphs expose a peak. A server too old to send it
+    // is read from the peak it does send.
+    val serverMapping = toneMapped ?: ((toneMapPeakNits ?: 0) > 0 &&
+        toneMapPeakSource?.lowercase(java.util.Locale.US) in setOf("cll", "mdcv", "default"))
     val effectiveMapping = effectiveProcessing?.takeIf { it.matches(activeGeneration, delivered) }
         ?.appliedOperations?.any { it == "TargetMapping" || it.startsWith("DisplayTargetMapping:") } == true
-    if (cpuMapping || effectiveMapping) {
+    if (serverMapping || effectiveMapping) {
         add(MediaFact(MediaFactKind.ToneMapping, "Tone mapping", "Cinema tone mapping active", FactState.Active))
     }
 

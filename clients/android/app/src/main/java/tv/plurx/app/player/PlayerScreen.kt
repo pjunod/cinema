@@ -1800,6 +1800,7 @@ private fun PlayerContent(
                     selectedCodecMime = controller.selectedVideoCodecMime,
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
+                    toneMapped = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_mapped,
                 ),
                 enhancementStatus = controller.enhancementStatus,
                 onViewJob = { enhancementJob = EnhancementJobRef(it) },
