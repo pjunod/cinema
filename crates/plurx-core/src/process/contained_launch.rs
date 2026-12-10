@@ -1209,9 +1209,17 @@ mod tests {
     fn delegated_root_outlives_the_thread_that_launched_it() {
         // PDEATHSIG follows the forking thread. A root launched from a thread
         // that then exits (as an idle Tokio blocking worker does) must live on.
-        let mut child = std::thread::spawn(|| delegated_child("linger", 64 * 1024 * 1024, 8))
-            .join()
-            .expect("launching thread");
+        // Background is a production class: the root installs PDEATHSIG.
+        let mut child = std::thread::spawn(|| {
+            delegated_child_as(
+                "linger",
+                64 * 1024 * 1024,
+                8,
+                Some(crate::process::priority::ChildClass::Background),
+            )
+        })
+        .join()
+        .expect("launching thread");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = String::new();
         while !output.contains("contained-lingering") {
@@ -1549,6 +1557,16 @@ mod tests {
     }
 
     fn delegated_child(mode: &str, memory: u64, tasks: u32) -> OwnedContainedChild {
+        delegated_child_as(mode, memory, tasks, None)
+    }
+
+    /// `class` selects the production priority setup, which installs PDEATHSIG.
+    fn delegated_child_as(
+        mode: &str,
+        memory: u64,
+        tasks: u32,
+        class: Option<crate::process::priority::ChildClass>,
+    ) -> OwnedContainedChild {
         let root =
             std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
         let root = NativeDomainRoot::open(Path::new(&root)).unwrap();
@@ -1574,7 +1592,8 @@ mod tests {
                 &mode,
             ],
         );
-        match launch(domain, spec) {
+        prepare_reaper().expect("bounded reaper");
+        match launch_borrowed(domain, &spec, class) {
             Ok(child) => child,
             Err(failure) => panic!(
                 "actual delegated launch required: {}",
