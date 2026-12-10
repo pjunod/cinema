@@ -1865,6 +1865,16 @@ impl TranscodeManager {
                 .lock()
                 .await
                 .bind_startup_transport(req.transport.as_deref());
+            // Within the bound the session's metadata reserved for it.
+            if let Some(version) = req
+                .speaker_atmos_source
+                .as_ref()
+                .filter(|version| version.len() <= crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES)
+            {
+                let _ = session
+                    .speaker_atmos_source
+                    .set(version.as_str().to_owned());
+            }
         }
         started.degraded_processing = degraded_processing;
         Ok(started)
@@ -2729,23 +2739,57 @@ impl TranscodeManager {
         "waiting for this title and reconstruction recipe's quality measurement (queued or running)"
     }
 
-    /// Whether this node may ask for `file_id`'s FEL measurement now: at most
-    /// once per title per six hours, so a sweep that finds a title still
-    /// unmeasured (queued behind other work, or its measurement deferred)
-    /// does not re-request it on every pass.
+    /// Replace this node's stale-FEL listing with the stale pass's.
     #[cfg(target_os = "linux")]
-    pub(crate) fn fel_requalification_due(&self, file_id: i64) -> bool {
-        let mut requests = self
-            .fel_requalification_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn list_stale_fel_titles(&self, titles: Vec<i64>) {
+        self.fel_requalification_queue()
+            .replace(titles, std::time::Instant::now());
+    }
+
+    /// The next stale-FEL title for a targeted `Requalify` turn, if any.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn next_fel_requalification(&self) -> Option<i64> {
+        self.fel_requalification_queue()
+            .next(std::time::Instant::now())
+    }
+
+    /// Record how `file_id`'s `Requalify` turn went: started (its
+    /// measurement runs) or not (it waits a short backoff).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_turn(&self, file_id: i64, started: bool) {
+        let mut queue = self.fel_requalification_queue();
         let now = std::time::Instant::now();
-        requests.retain(|_, at| now.duration_since(*at) < FEL_REQUALIFICATION_INTERVAL);
-        if requests.contains_key(&file_id) {
-            return false;
+        if started {
+            queue.attempted(file_id, now);
+        } else {
+            queue.defer(file_id, now);
         }
-        requests.insert(file_id, now);
-        true
+    }
+
+    /// `file_id`'s request reopened nothing on any node: the request's own
+    /// preconditions (conversion off, the file unreadable here) rule it out
+    /// for now, so it waits the long retry, not the turn backoff.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_unrequestable(&self, file_id: i64) {
+        self.fel_requalification_queue()
+            .attempted(file_id, std::time::Instant::now());
+    }
+
+    /// `file_id`'s measurement yielded the lane; its reopen stays queued
+    /// for this node, so the next `Requalify` turn claims it first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_requalification_yielded(&self, file_id: i64) {
+        self.fel_requalification_queue()
+            .yielded(file_id, std::time::Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fel_requalification_queue(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::transcode::fel_requalification::FelRequalification> {
+        self.fel_requalification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether this node's stale-FEL pass is due: at most once per
@@ -4767,9 +4811,12 @@ impl TranscodeManager {
                         .and_then(|value| u32::try_from(value).ok()).ok_or("held native raster unavailable");
                     let native_bl = (dimension("width")?, dimension("height")?);
                     let source = Arc::new(source);
-                    let mode = if file.dolby_vision.profile == Some(7) && file.dolby_vision.el_present != Some(false) {
-                        plurx_core::transcode::dv_processing::DvProcessingMode::Fel
-                    } else { plurx_core::transcode::dv_processing::DvProcessingMode::BaseRpu };
+                    // A title the complete-title scan settled as MEL runs as
+                    // base plus RPU: its layer adds no picture detail.
+                    let mode = plurx_core::transcode::dv_processing::DvProcessingMode::for_source(
+                        &file.dolby_vision,
+                        plurx_core::scan::dv_title::title_el_kind_from_probe(planning.probe_json.as_deref()),
+                    );
                     // One live FEL reconstruction per worker. A second play falls
                     // back to its ordinary route with this reason.
                     let reconstruction_slot = if let Some(deadline) = processing_deadline.filter(|_| processed_cutoff.is_some()) {
@@ -4987,9 +5034,12 @@ impl TranscodeManager {
                         // Waiting answers stay recognisable to the upgrade:
                         // a pending measurement, another play's slot, or an
                         // adaptive capacity refusal a peer may still take.
+                        // An EL pairing refusal keeps its classification for
+                        // the viewer's status.
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
-                            || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity") { return Err(reason); }
+                            || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
                 }

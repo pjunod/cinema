@@ -50,7 +50,8 @@ class Http:
     status = 200
     range_status = 200
 
-    def request(self, method, path, timeout):
+    def request(self, method, path, timeout, auth=True):
+        assert auth
         if method == "HEAD":
             assert path == "/api/v1/files/7/speaker-atmos/0/" + "a" * 64
             return self.range_status, None
@@ -157,6 +158,111 @@ class SpeakerRouteTests(unittest.TestCase):
         self.prepare()
         self.atmos.follow(self.speakers)
         self.assertEqual(self.mpv.aid, 1)
+
+
+class SessionPlayer(Player):
+    """mpv over a muxed HLS session: one internal track, the delivered codec."""
+
+    def __init__(self, codec="eac3"):
+        super().__init__()
+        self.codec = codec
+
+    def get(self, name):
+        tracks = super().get(name)
+        if name == "track-list":
+            tracks[0]["codec"] = self.codec
+        return tracks
+
+
+class SessionHttp:
+    def __init__(self):
+        self.status, self.range_status = 200, 200
+        self.versions = {"s-1": "b" * 64, "s-2": "c" * 64}
+        self.calls = []
+
+    def request(self, method, path, timeout, auth=True):
+        self.calls.append((method, path, auth))
+        assert not auth and timeout == (2.0 if method == "HEAD" else 0.5)
+        if method == "HEAD":
+            return self.range_status, None
+        session = path.split("/")[4]
+        assert path == f"/api/v1/hls/{session}/speaker-atmos/0"
+        return self.status, {"version": self.versions[session]}
+
+    def url(self, path):
+        return "http://fixture.invalid" + path
+
+
+class SpeakerSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.mpv, self.http = SessionPlayer(), SessionHttp()
+        self.atmos = SpeakerAtmos(self.mpv, self.http, 7, lambda _: None)
+        self.speakers = Route(SINK, 2, speaker_atmos_sink=SINK)
+        self.decision = {"audio": [{"index": 0, "codec": "truehd"}]}
+
+    def session(self, sid="s-1", codec="eac3", kind="copy"):
+        return {"session_id": sid, "delivered_audio": {"action": {"kind": kind, "codec": codec}}}
+
+    def load(self, session, route=None):
+        """What Playback.load does for every session it plays."""
+        self.assertTrue(self.atmos.detach())
+        self.atmos.reset()
+        self.atmos.prepare_session(route or self.speakers, self.decision, 0, session)
+
+    def test_session_render_is_selected_against_the_delivered_track(self):
+        self.load(self.session())
+        self.assertEqual(self.atmos.asset, "/api/v1/hls/s-1/speaker-atmos/0/" + "b" * 64)
+        self.assertIsNone(self.atmos.pin)
+        self.atmos.follow(self.speakers)
+        self.assertEqual(self.mpv.aid, 2)
+        self.assertEqual(self.mpv.commands[0][1], "http://fixture.invalid" + self.atmos.asset)
+        self.atmos.seek()
+        self.assertEqual(self.http.calls[-1], ("HEAD", self.atmos.asset, False))
+        self.assertEqual(self.mpv.aid, 2)
+
+    def test_session_needs_an_object_source_and_a_known_delivery(self):
+        self.load(self.session(), route=Route("hdmi", 8))
+        self.load(self.session(kind="none"))
+        self.decision = {"audio": [{"index": 0, "codec": "aac"}]}
+        self.load(self.session())
+        self.assertIsNone(self.atmos.asset)
+        self.assertEqual(self.http.calls, [])
+
+    def test_encoded_session_matches_its_delivered_codec_only(self):
+        self.mpv.codec = "aac"
+        self.load(self.session(codec="aac", kind="encode"))
+        self.atmos.follow(self.speakers)
+        self.assertEqual(self.mpv.aid, 2)
+        self.load(self.session(codec="eac3"))
+        self.atmos.follow(self.speakers)
+        self.assertEqual(self.mpv.aid, 1)
+        self.assertIsNone(self.mpv.render)
+
+    def test_session_404_keeps_ordinary_audio(self):
+        self.http.status = 404
+        self.load(self.session())
+        self.assertIsNone(self.atmos.asset)
+        self.atmos.follow(self.speakers)
+        self.assertEqual((self.mpv.aid, self.mpv.commands), (1, []))
+
+    def test_stale_version_at_seek_falls_back(self):
+        self.load(self.session())
+        self.atmos.follow(self.speakers)
+        self.http.range_status = 404
+        self.atmos.seek()
+        self.assertEqual(self.mpv.aid, 1)
+        self.assertIsNone(self.mpv.render)
+
+    def test_replacement_rebinds_its_own_version(self):
+        self.load(self.session("s-1"))
+        self.atmos.follow(self.speakers)
+        self.assertEqual(self.mpv.aid, 2)
+        self.load(self.session("s-2"))
+        self.assertEqual((self.mpv.aid, self.mpv.render), (1, None))
+        self.assertEqual(self.atmos.asset, "/api/v1/hls/s-2/speaker-atmos/0/" + "c" * 64)
+        self.atmos.follow(self.speakers)
+        self.assertEqual(self.mpv.aid, 2)
+        self.assertEqual(self.mpv.render["external-filename"], "http://fixture.invalid" + self.atmos.asset)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,11 @@ pub(super) enum TitleDispatch<'a> {
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// One title the stale-FEL pass listed: its measurement for this node's
+    /// FEL identity is requested and claimed in the same turn, under
+    /// maintenance's ordinary admission. Linux only, like the prewarm.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Requalify(i64),
     /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
     /// title like the prewarm, under maintenance's ordinary admission.
     Prepared(i64),
@@ -127,6 +132,9 @@ pub(super) struct TitleTask {
     playback_recipe: Option<String>,
     #[cfg(target_os = "linux")]
     live_after: i64,
+    /// A `Requalify` turn: a yield keeps its reopen for the next turn.
+    #[cfg(target_os = "linux")]
+    requalify: bool,
 }
 impl TitleTask {
     /// Discovery is bounded by the existing runner tick. Durable demand survives
@@ -140,6 +148,8 @@ impl TitleTask {
     ) -> Result<Option<Self>, StoreError> {
         let playback_only = dispatch.viewer();
         let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
+        #[cfg(target_os = "linux")]
+        let requalify = matches!(dispatch, TitleDispatch::Requalify(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -260,7 +270,9 @@ impl TitleTask {
             // Viewer-requested and prewarm work is dispatched only on Linux;
             // other hosts walk maintenance pages.
             #[cfg(not(target_os = "linux"))]
-            TitleDispatch::Playback | TitleDispatch::NativePrewarm(_) => (Vec::new(), None),
+            TitleDispatch::Playback
+            | TitleDispatch::NativePrewarm(_)
+            | TitleDispatch::Requalify(_) => (Vec::new(), None),
             #[cfg(target_os = "linux")]
             TitleDispatch::NativePrewarm(file_id) => {
                 if let Err(error) = state
@@ -276,6 +288,51 @@ impl TitleTask {
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?
                     .into_iter()
+                    .collect();
+                (demands, None)
+            }
+            // The request and its claim in one turn: a request left for the
+            // maintenance walk lapses at its waiter deadline behind the
+            // backlog. The measurement only, on the existing aggregate (a
+            // non-prewarm target renders no head and runs no M7).
+            #[cfg(target_os = "linux")]
+            TitleDispatch::Requalify(file_id) => {
+                match state
+                    .transcode
+                    .request_native_fel_measurement(
+                        file_id,
+                        &state.node_id,
+                        &tools,
+                        &scanner,
+                        now_ms(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        tracing::info!(target: "plurxd::dv", file_id, "FEL measurement requested for a stale verdict")
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
+                    }
+                }
+                let open = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?;
+                if open.is_none() {
+                    // Nothing reopened on any node: the request's own
+                    // preconditions rule this title out for now.
+                    state.transcode.fel_requalification_unrequestable(file_id);
+                }
+                // Another node's reopen holds the title's job until it
+                // settles; the stale listing drops the title meanwhile.
+                let demands = open
+                    .into_iter()
+                    .filter(|demand| {
+                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
+                    })
                     .collect();
                 (demands, None)
             }
@@ -321,7 +378,7 @@ impl TitleTask {
         // title backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
         if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
-            requalify_stale_fel_titles(state, &tools, &scanner).await;
+            stale_fel_pass(state, &tools, &scanner).await;
         }
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
             reopen_stale_m7_titles(state, &tools).await;
@@ -594,6 +651,8 @@ impl TitleTask {
                 playback_recipe,
                 #[cfg(target_os = "linux")]
                 live_after: 0,
+                #[cfg(target_os = "linux")]
+                requalify,
             }));
         }
         Ok(None)
@@ -667,6 +726,11 @@ impl TitleTask {
             &mut self.probe_after,
         )
         .await
+    }
+    /// The stale-FEL title this `Requalify` turn measures, if it is one.
+    #[cfg(target_os = "linux")]
+    pub(super) fn requalified_title(&self) -> Option<i64> {
+        self.requalify.then_some(self.file_id)
     }
     pub(super) async fn stop(mut self) -> bool {
         self.cancel.cancel();
@@ -866,16 +930,31 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 /// measured under the old identity. Once per stale-FEL interval, whatever
 /// title work waits: retire the pre-v4 verdicts, requests and v1 verdicts no
 /// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
-/// then, only while FEL re-encoding is on, ask for a bounded batch of the
-/// stale titles to be measured on their existing aggregate: no rescan. Each
-/// title is asked at most once per throttle interval on this node; a title
-/// still waiting keeps its queued job and is not listed again.
+/// then list the stale titles for this node's `Requalify` turns, which
+/// request and claim one title's measurement at a time on its existing
+/// aggregate: no rescan. With FEL re-encoding off, or no FEL backend, the
+/// listing is emptied.
 #[cfg(target_os = "linux")]
-async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
-    const REQUESTS_PER_PASS: usize = 16;
+async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
+    const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
+    let titles = stale_fel_listing(state, tools, scanner, STALE_LISTING).await;
+    state.transcode.list_stale_fel_titles(titles);
+}
+
+/// The titles this node's `Requalify` turns should measure: none while FEL
+/// re-encoding or DV conversion is off, with no FEL backend, or when the
+/// pass cannot read its inputs (the request would refuse them all).
+#[cfg(target_os = "linux")]
+async fn stale_fel_listing(
+    state: &AppState,
+    tools: &ToolSet,
+    scanner: &str,
+    limit: u32,
+) -> Vec<i64> {
+    use plurx_core::store::{keys, stored_switch};
     if !state.transcode.fel_qualification_capable() {
-        return;
+        return Vec::new();
     }
     let identity = match state
         .transcode
@@ -885,60 +964,29 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
-            return;
+            return Vec::new();
         }
     };
-    match state
-        .store
-        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
-        .await
-    {
-        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
-        Ok(_) => return,
-        Err(error) => {
-            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
-            return;
+    // The same switches and defaults the measurement request applies.
+    for (key, default) in [(keys::DV_FEL_REENCODE, false), (keys::DV_CONVERT, true)] {
+        match state.store.get_setting(key).await {
+            Ok(value) if stored_switch(value.as_deref(), default) => {}
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, key, "reading a DV setting for FEL re-qualification");
+                return Vec::new();
+            }
         }
     }
-    let titles = match state
+    match state
         .store
-        .dv_fel_stale_titles(&identity, scanner, 128)
+        .dv_fel_stale_titles(&identity, scanner, limit)
         .await
     {
         Ok(titles) => titles,
         Err(error) => {
             tracing::warn!(%error, "listing FEL titles to re-qualify");
-            return;
-        }
-    };
-    let mut requested = 0;
-    for file_id in titles {
-        if requested == REQUESTS_PER_PASS {
-            break;
-        }
-        if !state.transcode.fel_requalification_due(file_id) {
-            continue;
-        }
-        match state
-            .transcode
-            .request_native_fel_measurement(
-                file_id,
-                &state.node_id,
-                tools,
-                scanner,
-                now_ms(),
-                false,
-            )
-            .await
-        {
-            Ok(true) => {
-                requested += 1;
-                tracing::info!(target: "plurxd::dv", file_id, %identity, "FEL measurement requested for a stale verdict");
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
-            }
+            Vec::new()
         }
     }
 }

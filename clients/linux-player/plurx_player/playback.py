@@ -265,7 +265,7 @@ class Playback:
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)
-        if self.mode == "direct" and current.speaker_atmos_sink is not None:
+        if current.speaker_atmos_sink is not None:
             self.speaker_atmos.follow(current)
 
     def follow_route_claim(self):
@@ -490,6 +490,10 @@ class Playback:
         self.apply_audio_route(route)
         if self.mode == "direct" and not self.speaker_atmos_unpinned:
             url = self.speaker_atmos.prepare_direct(url, route, self.decision, self.audio)
+        elif self.session is not None:
+            # Every session load (start, re-create, replacement or rollback)
+            # binds that session's own render: its origin may differ.
+            self.speaker_atmos.prepare_session(route, self.decision, self.audio, self.session)
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -579,7 +583,7 @@ class Playback:
                 indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
                 if self.audio in indices:
                     self.mpv.set("aid", indices.index(self.audio) + 1)
-            if self.mode == "direct" and self.routes is not None:
+            if self.routes is not None:
                 self.speaker_atmos.follow(self.routes.current)
             self.observe_split_audio()
         except MpvError as error:

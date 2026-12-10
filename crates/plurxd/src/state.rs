@@ -2089,9 +2089,6 @@ pub struct JobManager {
     dv_disk_working: std::sync::atomic::AtomicBool,
     /// Boot-time availability of the two pinned destructive-media tools.
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
-    /// Throttle bounded, replicated analysis-history pruning so an idle queue
-    /// does not produce a Raft write on every scheduler tick.
-    last_analysis_prune_ms: AtomicI64,
     /// The peer activity inventory (shared with `AppState`'s client, so one
     /// fan-out serves both) that carries each worker's engine digest.
     peer_activity: Option<crate::http::internal_activity::PeerActivityClient>,
@@ -4451,7 +4448,6 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
-            last_analysis_prune_ms: AtomicI64::new(0),
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
             last_analysis_reconcile_ms: AtomicI64::new(0),
@@ -5330,7 +5326,13 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                if self.store.dv_refit_curves(file_id).await?.is_some() {
+                let table = self.store.dv_refit_curves(file_id).await?;
+                if table
+                    .as_ref()
+                    .is_some_and(|table| refit_keeps_el(&table.title))
+                {
+                    Ok(Some(EL_PAIRING_KEEPS_EL))
+                } else if table.is_some() {
                     Ok(Some(
                         "Waiting for conversion slot and current F+ fit verification",
                     ))
@@ -5421,11 +5423,15 @@ impl JobManager {
         {
             return Err("waiting for a current F+ fit for this source, stream and helper".into());
         }
+        if refit_keeps_el(&table.title) {
+            return Err(EL_PAIRING_KEEPS_EL.into());
+        }
         if table.title.verdict == RefitVerdict::Fitted {
             Ok(Some((table, tools)))
         } else {
-            // Identity and content refusal are terminal fit outcomes. The
-            // existing dovi_tool conversion stays correct for both.
+            // Identity and a content refusal are terminal fit outcomes, and
+            // the existing dovi_tool conversion stays correct for both. A
+            // pairing refusal is not one of them (`refit_keeps_el`).
             Ok(None)
         }
     }
@@ -10434,31 +10440,6 @@ impl JobManager {
                 tracing::warn!(%error, "settling analysis requests");
             }
         }
-        const ANALYSIS_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1_000;
-        const ANALYSIS_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
-        let last_prune = self.last_analysis_prune_ms.load(Ordering::Relaxed);
-        if may_produce
-            && now.saturating_sub(last_prune) >= ANALYSIS_PRUNE_INTERVAL_MS
-            && self
-                .last_analysis_prune_ms
-                .compare_exchange(last_prune, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            match self
-                .store
-                .prune_analysis_requests(now.saturating_sub(ANALYSIS_RETENTION_MS), 256)
-                .await
-            {
-                Ok(removed) if removed > 0 => {
-                    tracing::info!(removed, "pruned analysis request history")
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.last_analysis_prune_ms.store(0, Ordering::Relaxed);
-                    tracing::warn!(%error, "pruning analysis request history");
-                }
-            }
-        }
         if fragment_engine_current {
             const RECONCILE_ROWS_PER_PASS: usize = 400;
             self.reconcile_retired_analysis_requests(RECONCILE_ROWS_PER_PASS, !may_produce)
@@ -14786,6 +14767,25 @@ fn error_status(message: &str) -> ScanStatus {
         error: Some(message.to_owned()),
         ..Default::default()
     }
+}
+
+/// Why a queued disk conversion of a FEL title keeps waiting after its F+
+/// pass refused it because the layers do not pair.
+const EL_PAIRING_KEEPS_EL: &str =
+    "F+ fit refused: base and enhancement layers do not pair frame for frame; the enhancement layer is kept";
+
+/// Whether a stored F+ verdict forbids discarding the enhancement layer. A
+/// pairing refusal (`dv_el_pairing_refused`) says nothing was measured about
+/// the EL's content, and it may depend on where a run started, so it never
+/// licenses the plain conversion that drops the EL: the request stays queued
+/// until a later helper identity fits the title or refuses its content.
+fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool {
+    title.verdict == plurx_core::store::dv_refit_jobs::RefitVerdict::Refused
+        && title
+            .reason
+            .as_deref()
+            .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
+            .is_some()
 }
 
 #[cfg(test)]

@@ -5544,7 +5544,7 @@ impl HiqliteAuthStore {
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
         let version = super::analysis_history_sweep::version(&shape)?;
-        if version == Some(1) {
+        if let Some(version) = version {
             let rows = self
                 .client()
                 // authority: admission must observe the committed marker and cursor paired with the shape.
@@ -5554,7 +5554,7 @@ impl HiqliteAuthStore {
                     params!(),
                 )
                 .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            if !matches!(rows.as_slice(), [row] if row.count == version) {
                 return Err(StoreError::Migration(
                     "terminal history sweep marker or cursor missing".into(),
                 ));
@@ -5565,22 +5565,25 @@ impl HiqliteAuthStore {
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name.
+    /// the same name; version 2 carries the whole retention rule.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
-        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+        let current = self.analysis_history_sweep_schema_version().await?;
+        if current == Some(super::analysis_history_sweep::VERSION) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::statements()
+        let statements = super::analysis_history_sweep::migration_statements(current)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+        if self.analysis_history_sweep_schema_version().await?
+            == Some(super::analysis_history_sweep::VERSION)
+        {
             return Ok(());
         }
         result?;

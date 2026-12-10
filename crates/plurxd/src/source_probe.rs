@@ -190,6 +190,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut prioritized_after = String::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut prefer_prioritized = true;
+    // A stale-FEL title turn alternates with the maintenance walk, so an
+    // encoder-class change (every FEL title stale) cannot starve the backlog.
+    #[cfg(target_os = "linux")]
+    let mut prefer_requalify = true;
     // The F+ fit shares the title lane: it starts only when no title scan
     // does, and either one yields to ordinary probes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -228,7 +232,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             match work.should_yield(&state).await {
                 Ok(true) => {
                     if let Some(work) = title.take() {
+                        #[cfg(target_os = "linux")]
+                        let requalified = work.requalified_title();
                         work.stop().await;
+                        // Its reopen is queued again for this node: the next
+                        // Requalify turn claims it before it lapses.
+                        #[cfg(target_os = "linux")]
+                        if let Some(file_id) = requalified {
+                            state.transcode.fel_requalification_yielded(file_id);
+                        }
                     }
                     // Revisit ordinary priority order after the child is reaped.
                     cursor = None;
@@ -436,6 +448,39 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            // A stale-FEL title the stale pass listed: requested and claimed
+            // in one turn, alternating with the maintenance walk so neither
+            // starves the other. A turn that cannot start falls through.
+            #[cfg(target_os = "linux")]
+            if title.is_none() && refit.is_none() {
+                if !prefer_requalify {
+                    prefer_requalify = true;
+                } else if let Some(file_id) = state.transcode.next_fel_requalification() {
+                    match box_background_work(|| {
+                        title_work::TitleTask::start(
+                            &state,
+                            &boot,
+                            &mut title_cursor,
+                            &mut live_title_after,
+                            title_work::TitleDispatch::Requalify(file_id),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(work) => {
+                            state
+                                .transcode
+                                .fel_requalification_turn(file_id, work.is_some());
+                            prefer_requalify = work.is_none();
+                            title = work;
+                        }
+                        Err(error) => {
+                            state.transcode.fel_requalification_turn(file_id, false);
+                            tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                        }
+                    }
+                }
+            }
             if title.is_none() && refit.is_none() {
                 match box_background_work(|| {
                     title_work::TitleTask::start(

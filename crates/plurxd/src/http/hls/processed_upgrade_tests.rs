@@ -77,6 +77,7 @@ pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
@@ -386,6 +387,34 @@ fn a_skipped_upgrade_explains_only_its_own_generation_until_release_or_replaceme
     run.skipped("a cancelled run must not republish a reason");
     drop(run);
     assert!(processing_skip(&session, &generation).is_none());
+}
+
+/// An EL pairing refusal reaches the viewer's status typed: its own reason
+/// code and the readable sentence, not the generic decline.
+#[test]
+fn a_pairing_refusal_declines_with_its_own_reason_code() {
+    use plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE;
+    let (_, session, generation) = waiting(91);
+    let (_, run) = take_on_first_frame(91, &session).expect("first frame");
+    run.skipped(&crate::transcode::vod_refusal_error(
+        EL_PAIRING_REFUSAL_CODE,
+        "renderer could not pair the base and enhancement layers frame for frame",
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some(EL_PAIRING_REFUSAL_CODE));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("renderer could not pair the base and enhancement layers frame for frame")
+    );
+
+    let (_, session, generation) = waiting(92);
+    let (_, run) = take_on_first_frame(92, &session).expect("first frame");
+    run.skipped("the title is being measured");
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
 }
 
 #[test]

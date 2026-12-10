@@ -169,6 +169,11 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         // retries it on an eligible peer; a rolling fallback would serve a
         // different picture than the trial was asked to qualify.
         ("processed_worker_capacity", Refuse),
+        // The DV helper could not pair the base and enhancement layers frame
+        // for frame (`EL_PAIRING_REFUSAL_CODE`). The same source refuses the
+        // same way again, and the processed upgrade declines with this code
+        // while the stream it upgrades keeps playing.
+        ("dv_el_pairing_refused", Refuse),
         ("vod_family_catalog_missing", Refuse),
         // The selected track does not exist in the source.
         ("vod_audio_track_missing", Refuse),
