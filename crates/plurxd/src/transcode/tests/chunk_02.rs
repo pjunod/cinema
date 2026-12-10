@@ -17,6 +17,7 @@ fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces() {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -648,6 +649,7 @@ async fn effective_qvbr_identity_matches_live_speculative_and_offline_paths() {
 
 fn d1_sink(codec: &str, channels: u8) -> plurx_core::playback::audio::AudioSink {
     plurx_core::playback::audio::AudioSink {
+        evidence: None,
         codec: codec.to_owned(),
         max_channels: channels,
         passthrough: false,

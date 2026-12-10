@@ -27,6 +27,19 @@ use tokio::io::AsyncReadExt;
 
 #[cfg(target_os = "macos")]
 mod macos_wasm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod native_version;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod planner_document;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::fixed_planning_engine::native::RawProbePlanner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use native_version::{
+    document_containment_projection, version_containment_projection, VersionNativeLaunch,
+};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[doc(hidden)]
+pub use planner_document::run_raw_planner_document_worker;
 #[cfg(target_os = "linux")]
 mod pi_namespace;
 mod source_service;
@@ -70,6 +83,8 @@ const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_PROBE_STDERR_BYTES: usize = 16 * 1024;
 const MAX_SOURCE_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROBE_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const NATIVE_VERSION_SUPERVISOR_STACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_VERSION_BYTES: usize = 64 * 1024;
 #[cfg_attr(
     not(target_os = "linux"),
@@ -88,6 +103,7 @@ pub(crate) struct FixedProbeNativeProfile {
     pub max_version_stdout_bytes: u64,
     pub max_document_stdout_bytes: u64,
     pub max_document_stderr_bytes: u64,
+    pub max_refinement_output_bytes: u64,
     /// Bounded Rust custody allocation apart from the image and output buffers.
     pub retained_custody_bytes: u64,
 }
@@ -98,10 +114,10 @@ pub(crate) struct FixedProbeNativeProfile {
         reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
     )
 )]
-pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
-    // The admitted collector pre-registers exactly two original command
-    // slots. Count each Arc allocation's two counters and aligned payload;
-    // the image bytes and command output buffers have separate limits above.
+pub(crate) fn fixed_probe_native_profile(arm_hevc_configuration: bool) -> FixedProbeNativeProfile {
+    // Count each command slot's Arc counters and aligned payload. The sealed
+    // image and output buffers have their own bounds.
+    let refinement_slots = u64::from(arm_hevc_configuration);
     #[cfg(target_os = "linux")]
     let custody = {
         use std::mem::{align_of, size_of};
@@ -110,7 +126,7 @@ pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
             (size_of::<T>() + 2 * size_of::<AtomicUsize>() + 2 * align_of::<T>()) as u64
         }
         arc_bytes::<std::sync::Mutex<ProbeAdmittedCustody>>()
-            + 2 * arc_bytes::<std::sync::Mutex<ProbeOriginalOwners>>()
+            + (2 + refinement_slots) * arc_bytes::<std::sync::Mutex<ProbeOriginalOwners>>()
             + arc_bytes::<std::fs::File>()
             + arc_bytes::<ExecutableSnapshot>()
             + size_of::<AdmittedProbeNativeFailure>() as u64
@@ -120,15 +136,17 @@ pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
     #[cfg(not(target_os = "linux"))]
     let custody = 0;
     FixedProbeNativeProfile {
-        original_roots: 2,
+        original_roots: 2 + refinement_slots,
         retained_parent_files: 1,
         sealed_image_files: 2,
-        inherited_child_files: 1,
-        pipe_readers: 3,
+        inherited_child_files: 1 + refinement_slots,
+        pipe_readers: 3 + 2 * refinement_slots,
         max_image_bytes: MAX_PROBE_EXECUTABLE_BYTES,
         max_version_stdout_bytes: MAX_VERSION_BYTES as u64,
         max_document_stdout_bytes: MAX_SOURCE_DOCUMENT_BYTES as u64,
         max_document_stderr_bytes: MAX_PROBE_STDERR_BYTES as u64,
+        max_refinement_output_bytes: refinement_slots
+            * (MAX_PROBE_STDOUT_BYTES as u64 + MAX_PROBE_STDERR_BYTES as u64),
         retained_custody_bytes: custody,
     }
 }
@@ -1048,27 +1066,56 @@ pub struct DecodeProbeIdentity {
     admitted_custody: Option<Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
 }
 
-fn check_admitted_continuous_deadline(
-    custody: Option<&Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
-) -> Result<(), DecodeFactError> {
-    if let Some(custody) = custody {
-        let held = custody
-            .lock()
-            .map_err(|_| DecodeFactError::CacheInvariant)?;
-        if held
-            .continuous_entry_deadline
-            .as_ref()
-            .is_some_and(|limit| limit.entry_remaining().is_err())
-        {
+#[derive(Clone, Default)]
+struct ProbeEntryCutoff {
+    deadline: Option<std::time::Instant>,
+    continuous: Option<crate::cluster::clock::ContinuousDeadline>,
+}
+
+impl ProbeEntryCutoff {
+    fn budget(&self, phase_limit: Duration) -> Result<Duration, DecodeFactError> {
+        let mut remaining = phase_limit;
+        if let Some(deadline) = self.deadline {
+            remaining =
+                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+        if let Some(continuous) = self.continuous.as_ref() {
+            remaining = remaining.min(
+                continuous
+                    .entry_remaining()
+                    .map_err(|_| DecodeFactError::Deadline)?,
+            );
+        }
+        if remaining.is_zero() {
             return Err(DecodeFactError::Deadline);
         }
+        Ok(remaining)
     }
-    Ok(())
+}
+
+fn admitted_probe_budget(
+    custody: Option<&Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
+    phase_limit: Duration,
+) -> Result<Duration, DecodeFactError> {
+    match custody {
+        Some(custody) => custody
+            .lock()
+            .map_err(|_| DecodeFactError::CacheInvariant)?
+            .cutoff
+            .budget(phase_limit),
+        None => Ok(phase_limit),
+    }
 }
 
 #[derive(Default)]
 struct ProbeAdmittedCustody {
-    continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+    cutoff: ProbeEntryCutoff,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    native_version: Option<VersionNativeLaunch>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    raw_probe_planner: Option<RawProbePlanner>,
+    #[cfg(target_os = "linux")]
+    refinement_close_operation_id: Option<uuid::Uuid>,
     configured_image: Option<Arc<std::fs::File>>,
     sealed_snapshot: Option<Arc<ExecutableSnapshot>>,
     #[cfg_attr(
@@ -1096,7 +1143,7 @@ struct ProbeAdmittedCustody {
     )]
     uncertain_image_close: bool,
     #[cfg(target_os = "linux")]
-    original: [Option<Arc<std::sync::Mutex<ProbeOriginalOwners>>>; 2],
+    original: [Option<Arc<std::sync::Mutex<ProbeOriginalOwners>>>; 3],
 }
 impl std::fmt::Debug for ProbeAdmittedCustody {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1123,6 +1170,7 @@ pub(crate) struct AdmittedProbeNativeFailure {
     // Retain original witnesses with the failed owner; they do not grant success.
     _version_root: Option<FixedProbeRootClosed>,
     _document_root: Option<FixedProbeRootClosed>,
+    _refinement: Option<FixedProbeRefinementClosed>,
 }
 impl AdmittedProbeNativeFailure {
     #[cfg_attr(
@@ -1138,6 +1186,7 @@ impl AdmittedProbeNativeFailure {
             custody: Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody::default())),
             _version_root: None,
             _document_root: None,
+            _refinement: None,
         }
     }
     #[cfg_attr(
@@ -1158,7 +1207,14 @@ impl AdmittedProbeNativeFailure {
             custody,
             _version_root: version_root,
             _document_root: document_root,
+            _refinement: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retaining_refinement(mut self, refinement: Option<FixedProbeRefinementClosed>) -> Self {
+        self._refinement = refinement;
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -1174,6 +1230,9 @@ impl AdmittedProbeNativeFailure {
             custody.original.clone()
         };
         for slot in slots.into_iter().flatten() {
+            finish_abandoned_probe_spawn(&slot, deadline).await?;
+            #[cfg(target_arch = "x86_64")]
+            native_version::finish_abandoned(&slot, deadline).await?;
             let mut owner = ProbeRetryOwner::take(slot)?;
             owner.owners.retry_cleanup(deadline).await?;
         }
@@ -1233,10 +1292,18 @@ impl AdmittedProbeNativeFailure {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct ProbeOriginalOwners {
-    continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+    cutoff: ProbeEntryCutoff,
+    #[cfg(target_arch = "x86_64")]
+    pending_version_launch: Option<native_version::PendingLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    native_version: native_version::VersionOwners,
     child: Option<tokio::process::Child>,
     job: Option<crate::process::ChildJob>,
     supervisor: Option<ProbeExecutionSupervisor>,
+    source_offset: Option<ProbeSourceOffset>,
+    pause: Option<crate::process::bounded::ChildPauseGuard>,
+    pending_spawn: Option<tokio::task::JoinHandle<ProbeSpawnResult>>,
+    spawn_uncertain: bool,
     anchor: Option<ProbeExitAnchor>,
     unregistered_pidfd: Option<(Arc<std::os::fd::OwnedFd>, uuid::Uuid)>,
     stdout: Option<BoundProbePipe<tokio::process::ChildStdout>>,
@@ -1252,9 +1319,17 @@ struct ProbeOriginalOwners {
 #[cfg(target_os = "linux")]
 impl ProbeOriginalOwners {
     fn has_original_owner(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.pending_version_launch.is_some() || self.native_version.occupied() {
+            return true;
+        }
         self.child.is_some()
             || self.job.is_some()
             || self.supervisor.is_some()
+            || self.source_offset.is_some()
+            || self.pause.is_some()
+            || self.pending_spawn.is_some()
+            || self.spawn_uncertain
             || self.anchor.is_some()
             || self.unregistered_pidfd.is_some()
             || self.stdout.is_some()
@@ -1262,6 +1337,12 @@ impl ProbeOriginalOwners {
     }
 
     async fn retry_cleanup(&mut self, deadline: std::time::Instant) -> std::io::Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some((supervisor, reaped)) = self.native_version.retry_cleanup(deadline).await? {
+            self.supervisor = Some(supervisor);
+            self.reaped_status = reaped;
+            self.original_group_absent = reaped.is_some();
+        }
         // A child the failed collector already killed and reaped (its deadline
         // path ran `terminate_probe_session`) reports no pid. Its process group
         // is gone and its number may be reused, so it must not be signalled
@@ -1364,12 +1445,78 @@ impl ProbeOriginalOwners {
         if let Some(supervisor) = self.supervisor.as_mut() {
             supervisor.try_finish_nonblocking()?;
             self.supervisor_finished = true;
-            self.supervisor.take();
+        }
+        if let Some(offset) = self.source_offset.as_mut() {
+            offset.restore()?;
+        }
+        if let Some(mut supervisor) = self.supervisor.take() {
+            if self.reaped_status.is_some() && self.original_group_absent {
+                supervisor.mark_original_source_joined();
+            }
         }
         drop(self.child.take());
         drop(self.job.take());
+        drop(self.pause.take());
+        drop(self.source_offset.take());
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn finish_abandoned_probe_spawn(
+    slot: &Arc<std::sync::Mutex<ProbeOriginalOwners>>,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    let pending = {
+        let mut owners = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners.spawn_uncertain {
+            return Err(std::io::Error::other(
+                "original FFprobe launch is uncertain",
+            ));
+        }
+        owners.pending_spawn.take()
+    };
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    let mut pending =
+        CapturedProbeOwner::new(pending, Some(Arc::clone(slot)), |owners, pending| {
+            owners.pending_spawn = Some(pending)
+        });
+    let result = tokio::time::timeout_at(deadline.into(), &mut *pending)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "original FFprobe launch did not join",
+            )
+        })?;
+    pending.release();
+    let mut owners = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match result {
+        Ok(Ok((child, job, supervisor))) => {
+            // The waiter never extracted this result. A successful spawn
+            // has no other path that installs these owners into the slot.
+            debug_assert!(
+                owners.child.is_none() && owners.job.is_none() && owners.supervisor.is_none()
+            );
+            owners.child = Some(child);
+            owners.job = Some(job);
+            owners.supervisor = Some(supervisor);
+        }
+        Ok(Err(_)) => {} // The original spawn recorded any partial owners.
+        Err(_) => {
+            owners.spawn_uncertain = true;
+            return Err(std::io::Error::other(
+                "original FFprobe launch is uncertain",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1387,9 +1534,13 @@ fn register_probe_command_slot(
     command
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .continuous_entry_deadline = held.continuous_entry_deadline.clone();
-    let slot = held
-        .original
+        .cutoff = held.cutoff.clone();
+    let reserved_slots = if held.refinement_close_operation_id.is_some() {
+        3
+    } else {
+        2
+    };
+    let slot = held.original[..reserved_slots]
         .iter_mut()
         .find(|slot| slot.is_none())
         .ok_or(DecodeFactError::CacheInvariant)?;
@@ -1529,6 +1680,7 @@ pub(crate) struct FixedProbeRootClosed {
 enum FixedProbeRootOutput {
     Version,
     SourceDocument,
+    HevcConfiguration,
 }
 
 #[cfg(target_os = "linux")]
@@ -1543,6 +1695,35 @@ struct ProbePidfdClosed {
 }
 #[cfg(not(target_os = "linux"))]
 struct ProbePidfdClosed;
+
+/// The original collector either reaped its selected-stream child, or proved
+/// it never entered the separately armed slot. A failed collection supplies
+/// neither disposition.
+pub(crate) struct FixedProbeRefinementClosed(ProbeRefinementOutcome);
+
+enum ProbeRefinementOutcome {
+    #[cfg(target_os = "linux")]
+    Joined(FixedProbeRootClosed),
+    NeverEntered(uuid::Uuid),
+}
+
+impl FixedProbeRefinementClosed {
+    pub(crate) fn close_operation_id(&self) -> uuid::Uuid {
+        match &self.0 {
+            #[cfg(target_os = "linux")]
+            ProbeRefinementOutcome::Joined(root) => root.close_operation_id(),
+            ProbeRefinementOutcome::NeverEntered(id) => *id,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn joined_root(&self) -> Option<&FixedProbeRootClosed> {
+        match &self.0 {
+            ProbeRefinementOutcome::Joined(root) => Some(root),
+            ProbeRefinementOutcome::NeverEntered(_) => None,
+        }
+    }
+}
 
 /// The two original admitted image Files have each had one checked close.
 /// It is constructed only after the descriptor aliases from the original P
@@ -1581,6 +1762,8 @@ enum ProbeSessionClosed {
     /// Killed, and every remaining member is an unreaped zombie.
     KilledOriginalGroupAndObservedDead,
     OriginalGroupAlreadyAbsent,
+    #[cfg(target_arch = "x86_64")]
+    OriginalNativeLeafRemoved(crate::process::containment::NativeDomainIdentity),
 }
 #[cfg(not(target_os = "linux"))]
 enum ProbeSessionClosed {}
@@ -1615,18 +1798,31 @@ impl FixedProbeRootClosed {
         self.exit_status.success()
             && self.identity.pid != 0
             && self.identity.start_marker != 0
-            && matches!(
-                self.session_closed,
+            && match self.session_closed {
                 ProbeSessionClosed::KilledOriginalGroupAndObservedAbsent
-                    | ProbeSessionClosed::KilledOriginalGroupAndObservedDead
-                    | ProbeSessionClosed::OriginalGroupAlreadyAbsent
-            )
+                | ProbeSessionClosed::KilledOriginalGroupAndObservedDead
+                | ProbeSessionClosed::OriginalGroupAlreadyAbsent => true,
+                #[cfg(target_arch = "x86_64")]
+                ProbeSessionClosed::OriginalNativeLeafRemoved(domain) => {
+                    domain.inode != 0
+                        && domain.cgroup_namespace_inode != 0
+                        && matches!(
+                            self.stdout_projection,
+                            FixedProbeRootOutput::Version
+                                | FixedProbeRootOutput::SourceDocument
+                                | FixedProbeRootOutput::HevcConfiguration
+                        )
+                }
+            }
             && match self.stdout_projection {
                 FixedProbeRootOutput::Version => {
                     !self.inherited_source && self.drained_stdout_bytes <= MAX_VERSION_BYTES
                 }
                 FixedProbeRootOutput::SourceDocument => {
                     self.inherited_source && self.drained_stdout_bytes <= MAX_SOURCE_DOCUMENT_BYTES
+                }
+                FixedProbeRootOutput::HevcConfiguration => {
+                    self.inherited_source && self.drained_stdout_bytes <= MAX_PROBE_STDOUT_BYTES
                 }
             }
             && self.drained_stderr_bytes <= MAX_PROBE_STDERR_BYTES
@@ -1664,6 +1860,7 @@ pub(crate) struct AdmittedProbeCompletion {
     build_digest: String,
     version_root: FixedProbeRootClosed,
     document_root: FixedProbeRootClosed,
+    refinement: Option<FixedProbeRefinementClosed>,
     image_closed: FixedProbeImageClosed,
 }
 
@@ -1685,6 +1882,7 @@ pub(crate) type AdmittedProbeParts = (
     String,
     FixedProbeRootClosed,
     FixedProbeRootClosed,
+    Option<FixedProbeRefinementClosed>,
     FixedProbeImageClosed,
 );
 
@@ -1717,6 +1915,22 @@ impl AdmittedProbeCompletion {
     pub(crate) fn image_closed(&self) -> &FixedProbeImageClosed {
         &self.image_closed
     }
+    pub(crate) fn matches_refinement_arm(&self, expected: Option<uuid::Uuid>) -> bool {
+        let observed = self.refinement.as_ref();
+        if observed.map(FixedProbeRefinementClosed::close_operation_id) != expected {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = observed.and_then(FixedProbeRefinementClosed::joined_root) {
+            return root.original_native_close_verified()
+                && root.inherited_source()
+                && matches!(
+                    root.stdout_projection,
+                    FixedProbeRootOutput::HevcConfiguration
+                );
+        }
+        true
+    }
     pub(crate) fn into_parts(self) -> AdmittedProbeParts {
         (
             self.output,
@@ -1728,6 +1942,7 @@ impl AdmittedProbeCompletion {
             self.build_digest,
             self.version_root,
             self.document_root,
+            self.refinement,
             self.image_closed,
         )
     }
@@ -1760,8 +1975,13 @@ impl AdmittedProbeImage {
             .ok_or_else(|| {
                 AdmittedProbeNativeFailure::before_entry(DecodeFactError::CacheInvariant)
             })?;
+        let refinement_close_operation_id = custody
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refinement_close_operation_id;
         if document_close_operation_id.is_nil()
             || document_close_operation_id == self.version_root.close_operation_id()
+            || refinement_close_operation_id == Some(document_close_operation_id)
         {
             return Err(AdmittedProbeNativeFailure::with_custody(
                 DecodeFactError::CacheInvariant,
@@ -1775,6 +1995,13 @@ impl AdmittedProbeImage {
             configured_locator,
             version_root,
         } = self;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let native_document_required = custody
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .native_version
+            .as_ref()
+            .is_some_and(|native| native.document_limits.is_some());
         let held_source = Arc::clone(&source.handle);
         let collected = cache
             .admitted_source_document_and_refine(
@@ -1784,20 +2011,48 @@ impl AdmittedProbeImage {
                 selected_stream,
                 purpose,
                 budget,
-                document_close_operation_id,
+                ProbeSourceArms {
+                    document: document_close_operation_id,
+                    hevc_configuration: refinement_close_operation_id,
+                },
             )
             .await;
-        let (output, document_root) = match collected {
+        let (output, document_root, refinement) = match collected {
             Ok(value) => value,
-            Err(error) => {
+            Err((error, document_root)) => {
                 return Err(AdmittedProbeNativeFailure::with_custody(
                     error,
                     custody,
                     Some(version_root),
-                    None,
+                    document_root,
                 ))
             }
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if (native_document_required
+            != matches!(
+                document_root.session_closed,
+                ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+            ))
+            || refinement
+                .as_ref()
+                .and_then(FixedProbeRefinementClosed::joined_root)
+                .is_some_and(|root| {
+                    native_document_required
+                        != matches!(
+                            root.session_closed,
+                            ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+                        )
+                })
+        {
+            return Err(AdmittedProbeNativeFailure::with_custody(
+                DecodeFactError::CacheInvariant,
+                custody,
+                Some(version_root),
+                Some(document_root),
+            )
+            .retaining_refinement(refinement));
+        }
         let source_metadata = match held_source.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -1806,7 +2061,8 @@ impl AdmittedProbeImage {
                     custody,
                     Some(version_root),
                     Some(document_root),
-                ))
+                )
+                .retaining_refinement(refinement))
             }
         };
         let observed_source_version =
@@ -1817,7 +2073,8 @@ impl AdmittedProbeImage {
                 custody,
                 Some(version_root),
                 Some(document_root),
-            ));
+            )
+            .retaining_refinement(refinement));
         }
         drop(held_source);
         let executable = identity.executable.clone();
@@ -1832,7 +2089,8 @@ impl AdmittedProbeImage {
                     custody,
                     Some(version_root),
                     Some(document_root),
-                ))
+                )
+                .retaining_refinement(refinement))
             }
         };
         let completion = AdmittedProbeCompletion {
@@ -1845,6 +2103,7 @@ impl AdmittedProbeImage {
             build_digest,
             version_root,
             document_root,
+            refinement,
             image_closed,
         };
         Ok(completion)
@@ -1992,16 +2251,42 @@ impl DecodeProbeIdentity {
     pub(crate) async fn discover_admitted(
         bin: &str,
         version_close_operation_id: uuid::Uuid,
+        refinement_close_operation_id: Option<uuid::Uuid>,
+        deadline: std::time::Instant,
         continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] native_version: Option<
+            VersionNativeLaunch,
+        >,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] raw_probe_planner: Option<
+            RawProbePlanner,
+        >,
     ) -> Result<AdmittedProbeImage, AdmittedProbeNativeFailure> {
-        if version_close_operation_id.is_nil() {
+        if version_close_operation_id.is_nil()
+            || refinement_close_operation_id
+                .is_some_and(|id| id.is_nil() || id == version_close_operation_id)
+        {
             return Err(AdmittedProbeNativeFailure::before_entry(
                 DecodeFactError::CacheInvariant,
             ));
         }
+        let cutoff = ProbeEntryCutoff {
+            deadline: Some(deadline),
+            continuous: continuous_entry_deadline,
+        };
+        cutoff
+            .budget(Duration::MAX)
+            .map_err(AdmittedProbeNativeFailure::before_entry)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let native_version_required = native_version.is_some();
         let root = Arc::new(std::sync::Mutex::new(None));
         let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
-            continuous_entry_deadline,
+            cutoff,
+            #[cfg(target_os = "linux")]
+            refinement_close_operation_id,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            native_version,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            raw_probe_planner,
             ..ProbeAdmittedCustody::default()
         }));
         let result = Self::discover_with_mode_recording(
@@ -2011,24 +2296,30 @@ impl DecodeProbeIdentity {
             Some(Arc::clone(&custody)),
         )
         .await;
-        let identity = identity_gate().acquire_owned().await.map_err(|_| {
-            AdmittedProbeNativeFailure::with_custody(
-                DecodeFactError::CacheInvariant,
-                Arc::clone(&custody),
-                None,
-                None,
-            )
-        })?;
-        let version = version_gate().acquire_owned().await.map_err(|_| {
-            AdmittedProbeNativeFailure::with_custody(
-                DecodeFactError::CacheInvariant,
-                Arc::clone(&custody),
-                None,
-                None,
-            )
-        })?;
-        drop(version);
-        drop(identity);
+        // Each successful identity and version operation already joined its
+        // worker. Only an error can leave an original worker in either lane.
+        // Waiting again on success can queue this completed P behind an unrelated
+        // background probe within the original remote cutoff.
+        if result.is_err() {
+            let identity = identity_gate().acquire_owned().await.map_err(|_| {
+                AdmittedProbeNativeFailure::with_custody(
+                    DecodeFactError::CacheInvariant,
+                    Arc::clone(&custody),
+                    None,
+                    None,
+                )
+            })?;
+            let version = version_gate().acquire_owned().await.map_err(|_| {
+                AdmittedProbeNativeFailure::with_custody(
+                    DecodeFactError::CacheInvariant,
+                    Arc::clone(&custody),
+                    None,
+                    None,
+                )
+            })?;
+            drop(version);
+            drop(identity);
+        }
         let version_root = root
             .lock()
             .map_err(|_| {
@@ -2059,6 +2350,20 @@ impl DecodeProbeIdentity {
                 None,
             )
         })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if native_version_required
+            != matches!(
+                version_root.session_closed,
+                ProbeSessionClosed::OriginalNativeLeafRemoved(_)
+            )
+        {
+            return Err(AdmittedProbeNativeFailure::with_custody(
+                DecodeFactError::CacheInvariant,
+                custody,
+                Some(version_root),
+                None,
+            ));
+        }
         Ok(AdmittedProbeImage {
             identity,
             configured_locator: bin.to_owned(),
@@ -2097,7 +2402,7 @@ impl DecodeProbeIdentity {
             .acquire_owned()
             .await
             .map_err(|_| DecodeFactError::CacheInvariant)?;
-        check_admitted_continuous_deadline(admitted_custody.as_ref())?;
+        admitted_probe_budget(admitted_custody.as_ref(), Duration::MAX)?;
         let executable = resolve_executable(bin)?;
         #[cfg(target_os = "macos")]
         let executable = if launch_mode.is_production() {
@@ -2127,14 +2432,15 @@ impl DecodeProbeIdentity {
                 .map_err(|_| DecodeFactError::CacheInvariant)?
                 .configured_image = Some(Arc::clone(&executable_file));
         }
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let before =
-            held_probe_file_identity_within(Arc::clone(&executable_file), IDENTITY_DEADLINE, None)
-                .await?;
+            held_probe_file_identity_within(Arc::clone(&executable_file), budget, None).await?;
         let snapshot_source = Arc::clone(&executable_file);
         let snapshot_custody = admitted_custody.clone();
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let executable_snapshot = Arc::new(
-            run_bounded_identity_task(IDENTITY_DEADLINE, None, move || {
-                check_admitted_continuous_deadline(snapshot_custody.as_ref())?;
+            run_bounded_identity_task(budget, None, move || {
+                admitted_probe_budget(snapshot_custody.as_ref(), Duration::MAX)?;
                 snapshot_executable(&snapshot_source)
             })
             .await?,
@@ -2145,6 +2451,7 @@ impl DecodeProbeIdentity {
                 .map_err(|_| DecodeFactError::CacheInvariant)?
                 .sealed_snapshot = Some(Arc::clone(&executable_snapshot));
         }
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
         let snapshot_file = held_probe_file_identity_within(
             Arc::new(
                 executable_snapshot
@@ -2152,7 +2459,7 @@ impl DecodeProbeIdentity {
                     .try_clone()
                     .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?,
             ),
-            IDENTITY_DEADLINE,
+            budget,
             None,
         )
         .await?;
@@ -2165,9 +2472,11 @@ impl DecodeProbeIdentity {
             {
                 let snapshot = Arc::clone(&executable_snapshot);
                 let expected_digest = before.content_digest.clone();
+                let compile_budget =
+                    admitted_probe_budget(admitted_custody.as_ref(), COLD_PARSER_COMPILE_DEADLINE)?;
                 let compile_custody = admitted_custody.clone();
-                run_bounded_identity_task(COLD_PARSER_COMPILE_DEADLINE, None, move || {
-                    check_admitted_continuous_deadline(compile_custody.as_ref())?;
+                run_bounded_identity_task(compile_budget, None, move || {
+                    admitted_probe_budget(compile_custody.as_ref(), Duration::MAX)?;
                     compile_macos_parser(&snapshot, &expected_digest)
                 })
                 .await?;
@@ -2182,7 +2491,9 @@ impl DecodeProbeIdentity {
         )
         .await?;
         let after_path = executable.clone();
-        let after = path_probe_file_identity_within(after_path, IDENTITY_DEADLINE, None).await?;
+        let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
+        let after = path_probe_file_identity_within(after_path, budget, None).await?;
+        admitted_probe_budget(admitted_custody.as_ref(), Duration::MAX)?;
         if before != after {
             return Err(DecodeFactError::ProbeChanged);
         }
@@ -3712,6 +4023,7 @@ struct LinuxProbeExecSupervisor {
     child_sender_fd: std::os::fd::RawFd,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    source_spawn_refused: bool,
     read_cancel: tokio_util::sync::CancellationToken,
     source_failure: Arc<std::sync::Mutex<Option<DecodeFactError>>>,
     #[cfg(any(test, feature = "fixtures"))]
@@ -3723,6 +4035,7 @@ impl LinuxProbeExecSupervisor {
     fn start(
         launch_mode: ProbeLaunchMode,
         launch_deadline: std::time::Instant,
+        stack_size: Option<usize>,
     ) -> std::io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -3772,21 +4085,24 @@ impl LinuxProbeExecSupervisor {
         let paused_before = pause
             .as_ref()
             .map_or(Duration::ZERO, |control| control.paused_duration());
-        let worker = std::thread::Builder::new()
-            .name("plurx-probe-exec".to_owned())
-            .spawn(move || {
-                supervise_linux_probe_execs(
-                    worker_receiver,
-                    worker_stop,
-                    launch_mode,
-                    launch_deadline,
-                    read_permission,
-                    worker_read_cancel,
-                    worker_source_failure,
-                    pause,
-                    paused_before,
-                )
-            })?;
+        let builder = std::thread::Builder::new().name("plurx-probe-exec".to_owned());
+        let builder = match stack_size {
+            Some(bytes) => builder.stack_size(bytes),
+            None => builder,
+        };
+        let worker = builder.spawn(move || {
+            supervise_linux_probe_execs(
+                worker_receiver,
+                worker_stop,
+                launch_mode,
+                launch_deadline,
+                read_permission,
+                worker_read_cancel,
+                worker_source_failure,
+                pause,
+                paused_before,
+            )
+        })?;
         #[cfg(any(test, feature = "fixtures"))]
         let test_counter = launch_mode.supervisor_test_counter();
         #[cfg(any(test, feature = "fixtures"))]
@@ -3799,6 +4115,7 @@ impl LinuxProbeExecSupervisor {
             child_sender_fd,
             stop,
             worker: Some(worker),
+            source_spawn_refused: false,
             read_cancel,
             source_failure,
             #[cfg(any(test, feature = "fixtures"))]
@@ -3830,9 +4147,20 @@ impl LinuxProbeExecSupervisor {
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
-        worker
+        match worker
             .join()
             .map_err(|_| std::io::Error::other("probe seccomp supervisor panicked"))?
+        {
+            Err(error)
+                if self.source_spawn_refused
+                    && error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                // The original authority never called the spawn closure, so
+                // no child could send the handshake this worker waited for.
+                Ok(())
+            }
+            outcome => outcome,
+        }
     }
 }
 
@@ -3917,6 +4245,8 @@ struct ProbeExecutionSupervisor {
     #[cfg(target_os = "linux")]
     retirement: Option<Box<dyn RawProbeRetirement>>,
     #[cfg(target_os = "linux")]
+    retain_retirement_until_source_restored: bool,
+    #[cfg(target_os = "linux")]
     linux: Option<LinuxProbeExecSupervisor>,
 }
 
@@ -3928,6 +4258,8 @@ impl ProbeExecutionSupervisor {
             #[cfg(target_os = "linux")]
             retirement: None,
             #[cfg(target_os = "linux")]
+            retain_retirement_until_source_restored: false,
+            #[cfg(target_os = "linux")]
             linux: None,
         }
     }
@@ -3938,6 +4270,7 @@ impl ProbeExecutionSupervisor {
             descriptors: None,
             #[cfg(target_os = "linux")]
             retirement: None,
+            retain_retirement_until_source_restored: false,
             linux: Some(supervisor),
         }
     }
@@ -3949,6 +4282,28 @@ impl ProbeExecutionSupervisor {
         }
     }
 
+    fn declare_source_spawn<T>(&self, spawn: impl FnOnce() -> T) -> Result<T, DecodeFactError> {
+        #[cfg(target_os = "linux")]
+        if let Some(retirement) = self.retirement.as_ref() {
+            let mut spawn = Some(spawn);
+            let mut result = None;
+            retirement.declare_spawn(&mut || {
+                if let Some(spawn) = spawn.take() {
+                    result = Some(spawn());
+                }
+            });
+            return result.ok_or(DecodeFactError::CacheInvariant);
+        }
+        Ok(spawn())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_source_spawn_refused(&mut self) {
+        if let Some(supervisor) = self.linux.as_mut() {
+            supervisor.source_spawn_refused = true;
+        }
+    }
+
     // Only call after the child/namespace exit route has reaped. A supervisor
     // Drop or an exec error cannot assert that physical reader completion.
     fn finish_joined(&mut self) -> Result<(), DecodeFactError> {
@@ -3956,10 +4311,17 @@ impl ProbeExecutionSupervisor {
         // That semantic error does not undo this caller's physical reap/join.
         let result = self.finish();
         #[cfg(target_os = "linux")]
+        if !self.retain_retirement_until_source_restored {
+            self.mark_original_source_joined();
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_original_source_joined(&mut self) {
         if let Some(retirement) = self.retirement.take() {
             retirement.joined();
         }
-        result
     }
 
     fn finish(&mut self) -> Result<(), DecodeFactError> {
@@ -4010,6 +4372,16 @@ const TEST_FACT_WORK: crate::process::ChildWork =
     crate::process::ChildWork::background("decode-fact test probe");
 
 #[cfg(unix)]
+type ProbeSpawnResult = Result<
+    (
+        tokio::process::Child,
+        crate::process::ChildJob,
+        ProbeExecutionSupervisor,
+    ),
+    DecodeFactError,
+>;
+
+#[cfg(unix)]
 async fn spawn_configured_probe(
     mut command: tokio::process::Command,
     mut supervisor: ProbeExecutionSupervisor,
@@ -4025,21 +4397,26 @@ async fn spawn_configured_probe(
     ),
     DecodeFactError,
 > {
-    let (child, job, supervisor) = tokio::task::spawn_blocking(move || {
+    #[cfg(target_os = "linux")]
+    let saved_slot = command_slot.as_ref().map(Arc::clone);
+    #[cfg(target_os = "linux")]
+    let mut pause = CapturedProbeOwner::new(
+        pause,
+        saved_slot.as_ref().map(Arc::clone),
+        |owners, pause| owners.pause = pause,
+    );
+    let pending = tokio::task::spawn_blocking(move || -> ProbeSpawnResult {
         // `configure_probe_execution` already registered the priority ahead
         // of its own exec-from-`pre_exec`; the launcher's second registration
         // lands after that closure and never runs.
         #[cfg(target_os = "linux")]
         if let Some(slot) = command_slot.as_ref() {
-            let deadline = slot
+            let cutoff = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .continuous_entry_deadline
+                .cutoff
                 .clone();
-            if deadline
-                .as_ref()
-                .is_some_and(|limit| limit.entry_remaining().is_err())
-            {
+            if cutoff.budget(Duration::MAX).is_err() {
                 // configure_probe_execution may already own its supervisor.
                 // Retain that SAME owner in the original command slot; this
                 // refusal is not NeverEntered and cannot refund its charge.
@@ -4050,15 +4427,7 @@ async fn spawn_configured_probe(
             }
         }
         let launch = |command: &mut tokio::process::Command| {
-            #[cfg(target_os = "linux")]
-            if let Some(retirement) = supervisor.retirement.as_ref() {
-                let mut result = None;
-                retirement.declare_spawn(&mut || {
-                    result = Some(crate::process::spawn_job_custodied(command, work));
-                });
-                return result.ok_or(DecodeFactError::CacheInvariant);
-            }
-            Ok(crate::process::spawn_job_custodied(command, work))
+            supervisor.declare_source_spawn(|| crate::process::spawn_job_custodied(command, work))
         };
         let spawned = if let Some(manifest) = supervisor.descriptors.as_ref() {
             manifest
@@ -4069,12 +4438,27 @@ async fn spawn_configured_probe(
             })
         } else {
             launch(&mut command)
-        }?;
+        };
         // The child has its own copies. Release the parent's descriptor pins
         // before waiting for control-socket EOF and the original worker.
         drop(command);
         supervisor.descriptors.take();
         supervisor.parent_after_spawn();
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                #[cfg(target_os = "linux")]
+                {
+                    supervisor.note_source_spawn_refused();
+                    if let Some(slot) = command_slot.as_ref() {
+                        slot.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .supervisor = Some(supervisor);
+                    }
+                }
+                return Err(error);
+            }
+        };
         match spawned {
             Ok((child, job)) => Ok((child, job, supervisor)),
             Err(failure) => {
@@ -4095,9 +4479,29 @@ async fn spawn_configured_probe(
                 Err(error)
             }
         }
-    })
-    .await
-    .map_err(|error| DecodeFactError::Spawn(error.to_string()))??;
+    });
+    #[cfg(target_os = "linux")]
+    let joined = {
+        let mut pending = CapturedProbeOwner::new(
+            pending,
+            saved_slot.as_ref().map(Arc::clone),
+            |owners, pending| owners.pending_spawn = Some(pending),
+        );
+        let result = (&mut *pending).await;
+        pending.release();
+        if let Some(slot) = saved_slot.filter(|_| result.is_err()) {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .spawn_uncertain = true;
+        }
+        result
+    };
+    #[cfg(not(target_os = "linux"))]
+    let joined = pending.await;
+    let (child, job, supervisor) =
+        joined.map_err(|error| DecodeFactError::Spawn(error.to_string()))??;
+    #[cfg(target_os = "linux")]
+    let pause = pause.take();
     Ok((child, job, supervisor, pause))
 }
 
@@ -4151,10 +4555,10 @@ async fn run_probe_process<T>(
 
 #[cfg(target_os = "linux")]
 fn spawned_probe_identity(
-    child: &tokio::process::Child,
+    pid: Option<u32>,
 ) -> Option<crate::process::observation::ProcessIdentity> {
     use crate::process::observation::{Metric, ProcessObserver};
-    let pid = child.id()?;
+    let pid = pid?;
     match ProcessObserver::new(pid)
         .snapshot(std::time::Instant::now())
         .counters
@@ -4195,11 +4599,6 @@ impl LinuxExecveArguments {
     fn new(arg0: &OsStr, arguments: &[OsString]) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
 
-        let mut argv = Vec::with_capacity(arguments.len() + 1);
-        argv.push(CString::new(arg0.as_bytes())?);
-        for argument in arguments {
-            argv.push(CString::new(argument.as_os_str().as_bytes())?);
-        }
         let environment = std::env::vars_os()
             .map(|(key, value)| {
                 let mut entry = key.as_os_str().as_bytes().to_vec();
@@ -4208,6 +4607,21 @@ impl LinuxExecveArguments {
                 CString::new(entry)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Self::with_environment(arg0, arguments, environment)
+    }
+
+    fn with_environment(
+        arg0: &OsStr,
+        arguments: &[OsString],
+        environment: Vec<CString>,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut argv = Vec::with_capacity(arguments.len() + 1);
+        argv.push(CString::new(arg0.as_bytes())?);
+        for argument in arguments {
+            argv.push(CString::new(argument.as_os_str().as_bytes())?);
+        }
         let mut argv_pointers = argv
             .iter()
             .map(|argument| argument.as_ptr() as usize)
@@ -4241,6 +4655,275 @@ impl LinuxExecveArguments {
         };
         let _ = result;
         Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Prepared child-side single-exec handshake. The caller still owns the
+/// supervisor, descriptor manifest and original launch/reap custody.
+#[cfg(target_os = "linux")]
+struct LinuxProbeBootstrap {
+    arguments: LinuxExecveArguments,
+    seccomp: LinuxProbeSeccomp,
+    post_transfer_seccomp: LinuxProbeSeccomp,
+    sender_fd: std::os::fd::RawFd,
+    receiver_fd: std::os::fd::RawFd,
+    launch_mode: ProbeLaunchMode,
+    deadline: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProbeBootstrap {
+    fn prepare(
+        arg0: &OsStr,
+        arguments: &[OsString],
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+        contained: bool,
+    ) -> std::io::Result<(Self, LinuxProbeExecSupervisor)> {
+        let arguments = if contained {
+            if arg0.len() > libc::PATH_MAX as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "contained FFprobe executable path exceeds its reserved bound",
+                ));
+            }
+            LinuxExecveArguments::with_environment(arg0, arguments, vec![c"LC_ALL=C".to_owned()])?
+        } else {
+            LinuxExecveArguments::new(arg0, arguments)?
+        };
+        let seccomp = build_linux_probe_seccomp()?;
+        let post_transfer_seccomp = build_linux_probe_post_transfer_seccomp()?;
+        let supervisor = LinuxProbeExecSupervisor::start(
+            launch_mode,
+            deadline,
+            contained.then_some(NATIVE_VERSION_SUPERVISOR_STACK_BYTES),
+        )?;
+        let bootstrap = Self {
+            arguments,
+            seccomp,
+            post_transfer_seccomp,
+            sender_fd: supervisor.child_sender_fd(),
+            receiver_fd: supervisor.child_receiver_fd(),
+            launch_mode,
+            deadline,
+        };
+        Ok((bootstrap, supervisor))
+    }
+
+    fn execute(
+        &self,
+        descriptors: &crate::process::source_lifetime::DescriptorManifest,
+    ) -> std::io::Result<()> {
+        let mut interrupts = self.launch_mode.bootstrap_interrupts();
+        confirm_linux_probe_fork(self.sender_fd, self.deadline, &mut interrupts.ready_send)?;
+        unsafe { libc::close(self.receiver_fd) };
+        mark_unrelated_fds_close_on_exec()?;
+        #[cfg(any(test, feature = "fixtures"))]
+        if self.launch_mode.export_socket_fd().is_some() {
+            descriptors.inherit_target(5)?;
+        }
+        #[cfg(not(any(test, feature = "fixtures")))]
+        let _ = descriptors;
+        install_linux_filesystem_execute_denial()?;
+        let listener = self.seccomp.install_listener()?;
+        use std::os::fd::AsRawFd;
+        send_linux_seccomp_listener(self.sender_fd, listener.as_raw_fd())?;
+        self.post_transfer_seccomp.install()?;
+        drop(listener);
+        self.arguments.execute_held_probe()
+    }
+}
+
+/// Fixed FFprobe invocations can use atomic native entry while preserving
+/// their existing sealed bootstrap and input descriptor manifest.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) struct NativeFixedProbe {
+    bootstrap: LinuxProbeBootstrap,
+    descriptors: Arc<crate::process::source_lifetime::DescriptorManifest>,
+    null: std::fs::File,
+    document: bool,
+    class: crate::process::ChildClass,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl NativeFixedProbe {
+    fn version(
+        executable: &ExecutableSnapshot,
+        arg0: &Path,
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+    ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        Self::prepare(
+            executable,
+            arg0,
+            None,
+            launch_mode,
+            deadline,
+            DECODE_FACT_VERSION_PROBE.class,
+        )
+    }
+
+    #[cfg(test)]
+    fn source_document(
+        probe: &DecodeProbeIdentity,
+        held_source: &std::fs::File,
+        deadline: std::time::Instant,
+        work: crate::process::ChildWork,
+    ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        Self::source_projection(
+            probe,
+            held_source,
+            ProbeProjection::SourceDocument,
+            deadline,
+            work,
+        )
+    }
+
+    fn source_projection(
+        probe: &DecodeProbeIdentity,
+        held_source: &std::fs::File,
+        projection: ProbeProjection,
+        deadline: std::time::Instant,
+        work: crate::process::ChildWork,
+    ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        if !matches!(
+            projection,
+            ProbeProjection::SourceDocument | ProbeProjection::HevcConfiguration(_)
+        ) {
+            return Err(DecodeFactError::CacheInvariant);
+        }
+        Self::prepare(
+            &probe.executable_snapshot,
+            &probe.executable,
+            Some((held_source, projection)),
+            probe.launch_mode,
+            deadline,
+            work.class,
+        )
+    }
+
+    fn prepare(
+        executable: &ExecutableSnapshot,
+        arg0: &Path,
+        source: Option<(&std::fs::File, ProbeProjection)>,
+        launch_mode: ProbeLaunchMode,
+        deadline: std::time::Instant,
+        class: crate::process::ChildClass,
+    ) -> Result<(Self, ProbeExecutionSupervisor), DecodeFactError> {
+        use crate::process::source_lifetime::{StdioFacts, StdioMode};
+        use std::os::fd::AsRawFd;
+
+        let null = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let document = source.is_some();
+        let retirement = if document && launch_mode.is_production() {
+            source_service::raw_retirement()?
+        } else {
+            None
+        };
+        let mut mappings = vec![(executable.as_file().as_raw_fd(), HELD_PROBE_FD)];
+        let (args, stdio) = if let Some((source, projection)) = source {
+            let observation = source_observation(source)?;
+            if observation.executable {
+                return Err(DecodeFactError::SourceMetadata(
+                    "bound media source must not have executable mode bits".to_owned(),
+                ));
+            }
+            mappings.push((source.as_raw_fd(), 3));
+            let mut arguments = projection
+                .arguments()
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            arguments.extend(strict_source_input());
+            (arguments, StdioFacts::CAPTURED)
+        } else {
+            (
+                vec![OsString::from("-version")],
+                StdioFacts {
+                    stdin: StdioMode::Null,
+                    stdout: StdioMode::Piped,
+                    stderr: StdioMode::Null,
+                },
+            )
+        };
+        let descriptors = prepare_probe_descriptors(&mappings, stdio)?;
+        let (bootstrap, supervisor) =
+            LinuxProbeBootstrap::prepare(arg0.as_os_str(), &args, launch_mode, deadline, true)
+                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        let mut supervisor = ProbeExecutionSupervisor::linux(supervisor);
+        supervisor.retirement = retirement;
+        supervisor.retain_retirement_until_source_restored = document;
+        Ok((
+            Self {
+                bootstrap,
+                descriptors,
+                null,
+                document,
+                class,
+            },
+            supervisor,
+        ))
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "A refused source spawn returns the original inline native leaf; failure must not allocate another custody box."
+    )]
+    fn launch_original(
+        self,
+        domain: crate::process::containment::OwnedNativeDomain,
+        mut supervisor: ProbeExecutionSupervisor,
+    ) -> (
+        Result<
+            crate::process::contained_launch::OwnedContainedChild,
+            crate::process::contained_launch::LaunchFailure,
+        >,
+        ProbeExecutionSupervisor,
+    ) {
+        use crate::process::contained_launch::{launch_fixed_probe, LaunchFailure, LaunchRefusal};
+
+        let mut domain = Some(domain);
+        let result = supervisor.declare_source_spawn(|| {
+            launch_fixed_probe(domain.take().expect("original delegated probe leaf"), &self)
+        });
+        let child = match result {
+            Ok(child) => child,
+            Err(error) => {
+                supervisor.note_source_spawn_refused();
+                Err(LaunchFailure {
+                    domain: domain.expect("source authority holds the original unentered leaf"),
+                    reason: LaunchRefusal::Refused(std::io::Error::other(error)),
+                    setup_close_uncertain: false,
+                })
+            }
+        };
+        supervisor.parent_after_spawn();
+        (child, supervisor)
+    }
+
+    pub(super) fn null_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.null)
+    }
+
+    pub(super) fn has_stderr_pipe(&self) -> bool {
+        self.document
+    }
+
+    pub(super) fn class(&self) -> crate::process::ChildClass {
+        self.class
+    }
+
+    pub(super) fn execute_in_domain(&self) -> std::io::Result<()> {
+        start_probe_session()?;
+        self.descriptors.inherit_target(HELD_PROBE_FD)?;
+        if self.document {
+            self.descriptors.inherit_target(3)?;
+        }
+        self.bootstrap.execute(&self.descriptors)
     }
 }
 
@@ -4313,51 +4996,21 @@ fn configure_probe_execution_untracked(
     #[cfg(not(target_os = "linux"))]
     let _ = launch_deadline;
     #[cfg(target_os = "linux")]
-    let production_arguments = if launch_mode.is_production() {
-        Some(
-            LinuxExecveArguments::new(arg0.as_os_str(), arguments)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
+    let (bootstrap, production_supervisor) = if launch_mode.is_production() {
+        let (bootstrap, supervisor) = LinuxProbeBootstrap::prepare(
+            arg0.as_os_str(),
+            arguments,
+            launch_mode,
+            launch_deadline,
+            false,
         )
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+        (Some(bootstrap), Some(supervisor))
     } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let production_seccomp = if launch_mode.is_production() {
-        Some(
-            build_linux_probe_seccomp()
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let production_post_transfer_seccomp = if launch_mode.is_production() {
-        Some(
-            build_linux_probe_post_transfer_seccomp()
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
+        (None, None)
     };
     #[cfg(not(target_os = "linux"))]
     let _ = (arg0, arguments);
-    #[cfg(target_os = "linux")]
-    let production_supervisor = if launch_mode.is_production() {
-        Some(
-            LinuxProbeExecSupervisor::start(launch_mode, launch_deadline)
-                .map_err(|error| DecodeFactError::Spawn(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let supervisor_sender_fd = production_supervisor
-        .as_ref()
-        .map(LinuxProbeExecSupervisor::child_sender_fd);
-    #[cfg(target_os = "linux")]
-    let supervisor_receiver_fd = production_supervisor
-        .as_ref()
-        .map(LinuxProbeExecSupervisor::child_receiver_fd);
     let mut mappings = vec![(executable_fd, HELD_PROBE_FD)];
     if let Some(source_fd) = source_fd {
         mappings.push((source_fd, 3));
@@ -4384,36 +5037,10 @@ fn configure_probe_execution_untracked(
             }
             #[cfg(target_os = "linux")]
             {
-                let mut interrupts = launch_mode.bootstrap_interrupts();
-                let Some(receiver_fd) = supervisor_receiver_fd else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let Some(sender_fd) = supervisor_sender_fd else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                confirm_linux_probe_fork(sender_fd, launch_deadline, &mut interrupts.ready_send)?;
-                libc::close(receiver_fd);
-                mark_unrelated_fds_close_on_exec()?;
-                #[cfg(any(test, feature = "fixtures"))]
-                if launch_mode.export_socket_fd().is_some() {
-                    child_descriptors.inherit_target(5)?;
-                }
-                install_linux_filesystem_execute_denial()?;
-                let Some(seccomp) = production_seccomp.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let Some(arguments) = production_arguments.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                let listener = seccomp.install_listener()?;
-                use std::os::fd::AsRawFd;
-                send_linux_seccomp_listener(sender_fd, listener.as_raw_fd())?;
-                let Some(post_transfer_seccomp) = production_post_transfer_seccomp.as_ref() else {
-                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-                };
-                post_transfer_seccomp.install()?;
-                drop(listener);
-                arguments.execute_held_probe()
+                let bootstrap = bootstrap
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+                bootstrap.execute(&child_descriptors)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -4625,7 +5252,21 @@ impl ProbeExitAnchor {
                 "FFprobe pidfd exceeded the descriptor range",
             )
         })?;
-        let owner = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) });
+        Self::bind_original_pidfd(
+            unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) },
+            launch_mode,
+            bound_root_close_operation_id,
+            command_slot,
+        )
+    }
+
+    fn bind_original_pidfd(
+        original: std::os::fd::OwnedFd,
+        _launch_mode: ProbeLaunchMode,
+        bound_root_close_operation_id: uuid::Uuid,
+        command_slot: Option<&Arc<std::sync::Mutex<ProbeOriginalOwners>>>,
+    ) -> std::io::Result<Self> {
+        let owner = Arc::new(original);
         let pidfd = match tokio::io::unix::AsyncFd::new(ProbeSharedPidfd(Arc::clone(&owner))) {
             Ok(pidfd) => pidfd,
             Err(error) => {
@@ -4644,7 +5285,7 @@ impl ProbeExitAnchor {
             owner,
             bound_root_close_operation_id,
             #[cfg(any(test, feature = "fixtures"))]
-            inject_read_failure: launch_mode.inject_pidfd_read_failure(),
+            inject_read_failure: _launch_mode.inject_pidfd_read_failure(),
         })
     }
 
@@ -5129,6 +5770,9 @@ where
     // hash can begin; detached work therefore cannot fan out.
     let mut task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if started.elapsed() >= budget {
+            return Err(DecodeFactError::Deadline);
+        }
         work()
     });
     tokio::select! {
@@ -5351,6 +5995,7 @@ async fn probe_version_with_deadline_on_recording(
     _admitted_custody: Option<Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
 ) -> Result<Vec<u8>, DecodeFactError> {
     let started = std::time::Instant::now();
+    let deadline = admitted_probe_budget(_admitted_custody.as_ref(), deadline)?;
     let launch_deadline = started + deadline;
     let version_permit = tokio::time::timeout(deadline, gate.acquire_owned())
         .await
@@ -5385,6 +6030,30 @@ async fn probe_version_with_deadline_on_recording(
             }
             return Ok(output.stdout);
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(custody) = _admitted_custody.as_ref() {
+            let selected = custody
+                .lock()
+                .map_err(|_| DecodeFactError::CacheInvariant)?
+                .native_version
+                .clone();
+            if let Some(selected) = selected {
+                if !matches!(launch_mode, ProbeLaunchMode::Production) {
+                    return Err(DecodeFactError::CacheInvariant);
+                }
+                let (record, close_operation_id) = record.ok_or(DecodeFactError::CacheInvariant)?;
+                return native_version::collect(
+                    selected,
+                    executable,
+                    configured_path,
+                    launch_deadline,
+                    record,
+                    close_operation_id,
+                    Arc::clone(custody),
+                )
+                .await;
+            }
+        }
         let executable_fd = executable.as_file().as_raw_fd();
         let arguments = vec![OsString::from("-version")];
         let mut command =
@@ -5395,7 +6064,7 @@ async fn probe_version_with_deadline_on_recording(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        check_admitted_continuous_deadline(_admitted_custody.as_ref())?;
+        admitted_probe_budget(_admitted_custody.as_ref(), Duration::MAX)?;
         let supervisor = configure_probe_execution(
             &mut command,
             launch_mode,
@@ -5443,7 +6112,7 @@ async fn probe_version_with_deadline_on_recording(
         #[cfg(not(target_os = "linux"))]
         let (mut child, mut supervisor) = (child, supervisor);
         #[cfg(target_os = "linux")]
-        let original_identity = spawned_probe_identity(&child);
+        let original_identity = spawned_probe_identity(child.id());
         let process_group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
         let session = ProbeSessionGuard::new(process_group);
         #[cfg(target_os = "linux")]
@@ -5716,11 +6385,14 @@ impl FreshSourceProbe {
 struct FreshFactSeed {
     facts: Result<DecodeFacts, DecodeFactError>,
     key: CacheKey,
+    replace_cached: bool,
 }
 
 struct CollectedProbe {
     facts: Result<DecodeFacts, DecodeFactError>,
     document: Option<String>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    verified_hevc_configuration: Option<u32>,
     key: Option<CacheKey>,
     #[cfg_attr(
         not(target_os = "linux"),
@@ -5732,10 +6404,25 @@ struct CollectedProbe {
     original_root: Option<FixedProbeRootClosed>,
 }
 
+struct ProbeSourceArms {
+    document: uuid::Uuid,
+    hevc_configuration: Option<uuid::Uuid>,
+}
+
+type AdmittedSourceParts = (
+    Result<(String, DecodeFacts), DecodeFactError>,
+    FixedProbeRootClosed,
+    Option<FixedProbeRefinementClosed>,
+);
+
+type AdmittedSourceFailure = (DecodeFactError, Option<FixedProbeRootClosed>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeProjection {
     Decoder,
     SourceDocument,
+    #[cfg(unix)]
+    HevcConfiguration(u32),
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     SourceFrames(u32),
 }
@@ -5755,6 +6442,12 @@ impl ProbeProjection {
                 "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,sample_aspect_ratio,bits_per_raw_sample,avg_frame_rate,r_frame_rate,field_order,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=side_data_type,rotation,displaymatrix,max_content,max_average,max_luminance",
                 "-show_streams"]),
             Self::SourceDocument => args.extend(["-show_format", "-show_streams", "-show_chapters"]),
+            #[cfg(unix)]
+            Self::HevcConfiguration(_) => args.extend([
+                "-show_entries",
+                "stream=index,codec_type,codec_name,extradata",
+                "-show_data",
+            ]),
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Self::SourceFrames(_) => args.extend([
                 "-threads", "1", "-read_intervals", "%+#3", "-show_frames", "-show_entries",
@@ -5762,6 +6455,12 @@ impl ProbeProjection {
             ]),
         }
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        #[cfg(unix)]
+        if let Self::HevcConfiguration(index) = self {
+            let mut args = args;
+            args.extend(["-select_streams".to_owned(), index.to_string()]);
+            return args;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", test))]
         if let Self::SourceFrames(index) = self {
             let mut args = args;
@@ -5774,6 +6473,8 @@ impl ProbeProjection {
     fn output_limit(self) -> usize {
         match self {
             Self::Decoder => MAX_PROBE_STDOUT_BYTES,
+            #[cfg(unix)]
+            Self::HevcConfiguration(_) => MAX_PROBE_STDOUT_BYTES,
             // Same bound as the held-source comparison this replaces.
             Self::SourceDocument => MAX_SOURCE_DOCUMENT_BYTES,
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -5787,22 +6488,39 @@ impl ProbeProjection {
         stdout: &[u8],
         reporter: &str,
     ) -> Result<CollectedProbe, DecodeFactError> {
-        let document = if self != Self::Decoder {
-            let mut document: serde_json::Value = serde_json::from_slice(stdout)
+        if self != Self::Decoder {
+            let document = serde_json::from_slice(stdout)
                 .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?;
-            if self == Self::SourceDocument {
-                crate::scan::probe::stamp_reporter(&mut document, reporter);
-            }
-            Some(
-                serde_json::to_string(&document)
-                    .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?,
-            )
-        } else {
-            None
-        };
+            return self.finish_document(facts, document, reporter);
+        }
+        Ok(CollectedProbe {
+            facts,
+            document: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
+            key: None,
+            original_root: None,
+        })
+    }
+
+    fn finish_document(
+        self,
+        facts: Result<DecodeFacts, DecodeFactError>,
+        mut document: serde_json::Value,
+        reporter: &str,
+    ) -> Result<CollectedProbe, DecodeFactError> {
+        if self == Self::SourceDocument {
+            crate::scan::probe::stamp_reporter(&mut document, reporter);
+        }
+        let document = Some(
+            serde_json::to_string(&document)
+                .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?,
+        );
         Ok(CollectedProbe {
             facts,
             document,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
             key: None,
             original_root: None,
         })
@@ -6040,6 +6758,7 @@ impl DecodeFactCache {
         source.seed = Some(FreshFactSeed {
             facts: prepared.facts,
             key: prepared.key,
+            replace_cached: false,
         });
         self.get_or_probe(probe, source, catalog, selected_stream, budget, cancelled)
             .await
@@ -6061,7 +6780,7 @@ impl DecodeFactCache {
         clippy::too_many_arguments,
         reason = "The admitted document collector receives its purpose beside the exact source and prearmed close operation."
     )]
-    pub(crate) async fn admitted_source_document_and_refine(
+    async fn admitted_source_document_and_refine(
         &self,
         probe: &DecodeProbeIdentity,
         source: DecodeFactSource,
@@ -6069,14 +6788,13 @@ impl DecodeFactCache {
         selected_stream: ProbeStreamSelection,
         purpose: AdmittedProbePurpose,
         budget: Duration,
-        document_close_operation_id: uuid::Uuid,
-    ) -> Result<
-        (
-            Result<(String, DecodeFacts), DecodeFactError>,
-            FixedProbeRootClosed,
-        ),
-        DecodeFactError,
-    > {
+        arms: ProbeSourceArms,
+    ) -> Result<AdmittedSourceParts, AdmittedSourceFailure> {
+        let started = std::time::Instant::now();
+        let skipped = || {
+            arms.hevc_configuration
+                .map(|id| FixedProbeRefinementClosed(ProbeRefinementOutcome::NeverEntered(id)))
+        };
         let result = async {
             let mut document_source = source.clone();
             document_source.projection = ProbeProjection::SourceDocument;
@@ -6089,30 +6807,104 @@ impl DecodeFactCache {
                     budget,
                     None,
                     true,
-                    Some(document_close_operation_id),
+                    Some(arms.document),
                 )
-                .await?;
+                .await
+                .map_err(|error| (error, None))?;
             let document_root = collected
                 .original_root
-                .ok_or(DecodeFactError::CacheInvariant)?;
+                .ok_or((DecodeFactError::CacheInvariant, None))?;
             // A logical refusal (unparseable document or facts) carries no
             // document or key by design: report that refusal beside the
             // original native close, not as a cache invariant violation.
             let facts = match collected.facts {
                 Ok(facts) => facts,
-                Err(error) => return Ok((Err(error), document_root)),
+                Err(error) => return Ok((Err(error), document_root, skipped())),
             };
             let Some(document) = collected.document else {
-                return Ok((Err(DecodeFactError::CacheInvariant), document_root));
+                return Ok((
+                    Err(DecodeFactError::CacheInvariant),
+                    document_root,
+                    skipped(),
+                ));
             };
             if purpose == AdmittedProbePurpose::StreamCopy {
-                return Ok((Ok((document, facts)), document_root));
+                return Ok((Ok((document, facts)), document_root, skipped()));
             }
             let Some(key) = collected.key else {
-                return Ok((Err(DecodeFactError::CacheInvariant), document_root));
+                return Ok((
+                    Err(DecodeFactError::CacheInvariant),
+                    document_root,
+                    skipped(),
+                ));
             };
-            // The fixed P plan names exactly one document root. Additional
-            // HEVC/interlace refinement roots have no prearmed owner here.
+            #[cfg(target_os = "linux")]
+            let (facts, refinement) = if let Some(close) = arms
+                .hevc_configuration
+                .filter(|_| needs_hevc_scan_refinement(&facts))
+            {
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() || !document_root.original_native_close_verified() {
+                    return Ok((Err(DecodeFactError::Deadline), document_root, skipped()));
+                }
+                let mut refinement = source.clone();
+                refinement.projection =
+                    ProbeProjection::HevcConfiguration(facts.input_video_stream());
+                let collected = self
+                    .get_or_probe_inner(
+                        probe,
+                        refinement,
+                        Some(catalog),
+                        ProbeStreamSelection::Absolute(facts.input_video_stream()),
+                        remaining,
+                        None,
+                        true,
+                        Some(close),
+                    )
+                    .await;
+                let (collected, _) = match collected {
+                    Ok(value) => value,
+                    Err(error) => return Err((error, Some(document_root))),
+                };
+                let Some(root) = collected.original_root.filter(|root| {
+                    root.close_operation_id() == close && root.original_native_close_verified()
+                }) else {
+                    return Err((DecodeFactError::CacheInvariant, Some(document_root)));
+                };
+                let refinement = Some(FixedProbeRefinementClosed(ProbeRefinementOutcome::Joined(
+                    root,
+                )));
+                if !collected.key.is_some_and(|mut observed| {
+                    observed.selected_stream = key.selected_stream;
+                    observed == key
+                }) {
+                    return Ok((
+                        Err(DecodeFactError::SourceChanged),
+                        document_root,
+                        refinement,
+                    ));
+                }
+                #[cfg(target_arch = "x86_64")]
+                let facts = if let Some(absolute) = collected.verified_hevc_configuration {
+                    facts.with_verified_hevc_configuration(absolute)
+                } else {
+                    facts
+                };
+                let facts = match collected
+                    .document
+                    .and_then(|document| serde_json::from_str(&document).ok())
+                {
+                    Some(configuration) => facts.with_hevc_scan_metadata(&configuration),
+                    None => facts,
+                };
+                (facts, refinement)
+            } else {
+                (facts, skipped())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let refinement = skipped();
+
+            // The original P plan still has no interlace measurement root.
             if needs_hevc_scan_refinement(&facts)
                 || matches!(facts.scan_type(), ScanType::Interlaced(_))
             {
@@ -6121,12 +6913,21 @@ impl DecodeFactCache {
                         "selected source requires additional native probe roots".to_owned(),
                     )),
                     document_root,
+                    refinement,
                 ));
             }
             let mut decoder_source = source;
+            #[cfg(target_os = "linux")]
+            let replace_cached = refinement
+                .as_ref()
+                .and_then(FixedProbeRefinementClosed::joined_root)
+                .is_some();
+            #[cfg(not(target_os = "linux"))]
+            let replace_cached = false;
             decoder_source.seed = Some(FreshFactSeed {
                 facts: Ok(facts),
                 key,
+                replace_cached,
             });
             let refined = self
                 .get_or_probe_inner(
@@ -6134,7 +6935,11 @@ impl DecodeFactCache {
                     decoder_source,
                     Some(catalog),
                     selected_stream,
-                    budget,
+                    if arms.hevc_configuration.is_some() {
+                        budget.saturating_sub(started.elapsed())
+                    } else {
+                        budget
+                    },
                     None,
                     true,
                     None,
@@ -6144,22 +6949,24 @@ impl DecodeFactCache {
                 Ok((refined, _)) => refined.facts.map(|facts| (document, facts)),
                 Err(error) => Err(error),
             };
-            Ok((output, document_root))
+            Ok((output, document_root, refinement))
         }
         .await;
-        // A source observation or identity hash may have timed out after its
-        // blocking worker entered. Their gates stay inside those workers.
-        // The original P task cannot finish until both lanes drain.
-        let identity = identity_gate()
-            .acquire_owned()
-            .await
-            .map_err(|_| DecodeFactError::CacheInvariant)?;
-        let source = Arc::clone(&self.probe_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| DecodeFactError::CacheInvariant)?;
-        drop(source);
-        drop(identity);
+        // An error may leave an original source observation or identity hash
+        // running after timeout. Keep both drain checks in that case. Success
+        // already joined the observations and the inline admitted collector.
+        if !matches!(&result, Ok((Ok(_), _, _))) {
+            let identity = identity_gate()
+                .acquire_owned()
+                .await
+                .map_err(|_| (DecodeFactError::CacheInvariant, None))?;
+            let source = Arc::clone(&self.probe_gate)
+                .acquire_owned()
+                .await
+                .map_err(|_| (DecodeFactError::CacheInvariant, None))?;
+            drop(source);
+            drop(identity);
+        }
         result
     }
 
@@ -6297,7 +7104,11 @@ impl DecodeFactCache {
                 return Err(error.clone());
             }
         }
-        let cached = if source.projection == ProbeProjection::Decoder {
+        // A positive original refinement supersedes a cached Unknown for
+        // this same key. The seed has already passed full identity checks.
+        let cached = if source.projection == ProbeProjection::Decoder
+            && !source.seed.as_ref().is_some_and(|seed| seed.replace_cached)
+        {
             self.entries.lock().await.get(&key).cloned()
         } else {
             None
@@ -6313,6 +7124,8 @@ impl DecodeFactCache {
                 CollectedProbe {
                     facts: Ok(facts),
                     document: None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    verified_hevc_configuration: None,
                     key: Some(key.clone()),
                     original_root: None,
                 },
@@ -6495,6 +7308,12 @@ impl DecodeFactCache {
         );
         source_outcome?;
         collected.key = Some(key.clone());
+        #[cfg(unix)]
+        if matches!(source.projection, ProbeProjection::HevcConfiguration(_)) {
+            // The refinement document cannot itself supply complete decoder
+            // facts, even if the parser emits additional stream fields.
+            return Ok((collected, DecodeFactLookupResult::MissCollected));
+        }
         #[cfg(any(target_os = "linux", test))]
         if matches!(source.projection, ProbeProjection::SourceFrames(_)) {
             // The lazy sidecar owns its projection-specific cache. Even a
@@ -6702,6 +7521,66 @@ struct DecodeFactCollectionSource {
     work: crate::process::ChildWork,
     projection: ProbeProjection,
     seed: Option<FreshFactSeed>,
+}
+
+/// Duplicating a source descriptor shares its file offset with the original.
+/// Return the held source to that offset before releasing its probe permit.
+#[cfg(unix)]
+struct RestoreProbeOffset {
+    source: Arc<std::fs::File>,
+    offset: libc::off_t,
+    restored: bool,
+}
+
+#[cfg(unix)]
+impl RestoreProbeOffset {
+    fn new(source: Arc<std::fs::File>) -> Result<Self, DecodeFactError> {
+        use std::os::fd::AsRawFd;
+
+        let offset = unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) };
+        if offset == -1 {
+            return Err(DecodeFactError::SourceMetadata(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(Self {
+            source,
+            offset,
+            restored: false,
+        })
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        if !self.restored {
+            if unsafe { libc::lseek(self.source.as_raw_fd(), self.offset, libc::SEEK_SET) } == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            self.restored = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreProbeOffset {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[cfg(unix)]
+struct ProbeSourceOffset {
+    offset: RestoreProbeOffset,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(unix)]
+impl ProbeSourceOffset {
+    fn restore(&mut self) -> std::io::Result<()> {
+        self.offset.restore()
+    }
 }
 
 #[cfg(unix)]
@@ -7052,7 +7931,7 @@ async fn collect_refinement_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    check_admitted_continuous_deadline(probe.admitted_custody.as_ref())?;
+    admitted_probe_budget(probe.admitted_custody.as_ref(), Duration::MAX)?;
     let pause_guard = enlist_probe_source(cancelled).await?;
     let supervisor = configure_probe_execution(
         &mut command,
@@ -7185,21 +8064,12 @@ async fn refine_scan_type(
     if needs_hevc_scan_refinement(&facts) {
         // Select only this video stream: a full show_data document also dumps
         // attached fonts and pictures and needlessly consumes the probe bound.
-        let arguments = [
-            "-v",
-            "error",
-            "-select_streams",
-            &facts.input_video_stream().to_string(),
-            "-show_entries",
-            "stream=index,codec_type,codec_name,extradata",
-            "-show_data",
-            "-of",
-            "json",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .chain(strict_source_input())
-        .collect();
+        let arguments = ProbeProjection::HevcConfiguration(facts.input_video_stream())
+            .arguments()
+            .into_iter()
+            .map(OsString::from)
+            .chain(strict_source_input())
+            .collect();
         match collect_refinement_output(probe, source_fd, arguments, deadline, cancelled, work)
             .await
         {
@@ -7312,29 +8182,9 @@ async fn collect_platform(
             "bound media source must not have executable mode bits".to_owned(),
         ));
     }
-    let source_offset = unsafe { libc::lseek(source_fd, 0, libc::SEEK_CUR) };
-    if source_offset == -1 {
-        return Err(DecodeFactError::SourceMetadata(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    // A duplicated descriptor shares its open-file offset. FFprobe is allowed
-    // to seek while inspecting the held inode, but the later FFmpeg spawn must
-    // inherit the same offset the preparation owner held before probing.
-    struct RestoreOffset {
-        fd: std::os::fd::RawFd,
-        offset: libc::off_t,
-    }
-    impl Drop for RestoreOffset {
-        fn drop(&mut self) {
-            unsafe {
-                libc::lseek(self.fd, self.offset, libc::SEEK_SET);
-            }
-        }
-    }
-    let restore_offset = RestoreOffset {
-        fd: source_fd,
-        offset: source_offset,
+    let source_offset = ProbeSourceOffset {
+        offset: RestoreProbeOffset::new(Arc::clone(&handle))?,
+        _permit: offset_permit,
     };
     if let Some(seed) = seed {
         if admitted_original_collector
@@ -7356,8 +8206,7 @@ async fn collect_platform(
             work,
         )
         .await?;
-        drop(restore_offset);
-        drop(offset_permit);
+        drop(source_offset);
         return projection.finish(Ok(facts), &[], &probe.reporter);
     }
     #[cfg(target_os = "macos")]
@@ -7396,9 +8245,96 @@ async fn collect_platform(
         } else {
             facts
         };
-        drop(restore_offset);
-        drop(offset_permit);
+        drop(source_offset);
         return projection.finish(facts, &output.stdout, &probe.reporter);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some((selected, limits)) = probe
+        .admitted_custody
+        .as_ref()
+        .filter(|_| {
+            admitted_original_collector
+                && matches!(
+                    projection,
+                    ProbeProjection::SourceDocument | ProbeProjection::HevcConfiguration(_)
+                )
+        })
+        .map(|custody| {
+            custody
+                .lock()
+                .map_err(|_| DecodeFactError::CacheInvariant)
+                .map(|held| held.native_version.clone())
+        })
+        .transpose()?
+        .flatten()
+        .and_then(|selected| selected.document_limits.map(|limits| (selected, limits)))
+    {
+        let close_operation_id =
+            admitted_document_close_operation_id.ok_or(DecodeFactError::CacheInvariant)?;
+        let (stdout, root) = native_version::collect_document(
+            selected.factory,
+            limits,
+            probe,
+            &handle,
+            source_offset,
+            projection,
+            work,
+            launch_deadline,
+            cancelled,
+            close_operation_id,
+        )
+        .await?;
+        // The original child, pipes and input offset have joined. Derive
+        // facts and the stamped report from the same original document.
+        let raw_worker = probe
+            .admitted_custody
+            .as_ref()
+            .map(|custody| {
+                custody
+                    .lock()
+                    .map(|custody| custody.raw_probe_planner.clone())
+                    .map_err(|_| DecodeFactError::CacheInvariant)
+            })
+            .transpose()
+            .map(Option::flatten);
+        let collected = match raw_worker {
+            Err(error) => Err(error),
+            Ok(Some(worker)) => {
+                planner_document::collect(
+                    worker,
+                    projection,
+                    selected_stream,
+                    observation.identity,
+                    catalog,
+                    &probe.reporter,
+                    stdout,
+                    close_operation_id,
+                    launch_deadline,
+                )
+                .await
+            }
+            Ok(None) => serde_json::from_slice(&stdout)
+                .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))
+                .and_then(|document| {
+                    let facts = parse_document_facts(
+                        &document,
+                        observation.identity,
+                        catalog,
+                        selected_stream,
+                    );
+                    projection.finish_document(facts, document, &probe.reporter)
+                }),
+        };
+        let mut collected = collected.unwrap_or_else(|error| CollectedProbe {
+            facts: Err(error),
+            document: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            verified_hevc_configuration: None,
+            key: None,
+            original_root: None,
+        });
+        collected.original_root = Some(root);
+        return Ok(collected);
     }
     let executable_fd = probe.executable_snapshot.as_file().as_raw_fd();
     let mut arguments = projection
@@ -7419,7 +8355,7 @@ async fn collect_platform(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    check_admitted_continuous_deadline(probe.admitted_custody.as_ref())?;
+    admitted_probe_budget(probe.admitted_custody.as_ref(), Duration::MAX)?;
     let pause_guard = enlist_probe_source(cancelled).await?;
     let supervisor = configure_probe_execution(
         &mut command,
@@ -7434,6 +8370,21 @@ async fn collect_platform(
     )?;
     #[cfg(target_os = "linux")]
     let command_slot = register_probe_command_slot(probe.admitted_custody.as_ref())?;
+    #[cfg(target_os = "linux")]
+    let supervisor = {
+        let mut supervisor = supervisor;
+        supervisor.retain_retirement_until_source_restored =
+            admitted_document_close_operation_id.is_some();
+        supervisor
+    };
+    #[cfg(target_os = "linux")]
+    let mut source_offset = CapturedProbeOwner::new(
+        source_offset,
+        command_slot.as_ref().map(Arc::clone),
+        |owners, offset| owners.source_offset = Some(offset),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let mut source_offset = source_offset;
     let (child, child_job, supervisor, pause_guard) = spawn_configured_probe(
         command,
         supervisor,
@@ -7443,6 +8394,12 @@ async fn collect_platform(
         command_slot.as_ref().map(Arc::clone),
     )
     .await?;
+    #[cfg(target_os = "linux")]
+    let mut pause_guard = CapturedProbeOwner::new(
+        pause_guard,
+        command_slot.as_ref().map(Arc::clone),
+        |owners, pause| owners.pause = pause,
+    );
     #[cfg(target_os = "linux")]
     let mut child = CapturedProbeOwner::new(
         child,
@@ -7464,7 +8421,7 @@ async fn collect_platform(
     #[cfg(not(target_os = "linux"))]
     let (mut child, mut supervisor) = (child, supervisor);
     #[cfg(target_os = "linux")]
-    let original_identity = spawned_probe_identity(&child);
+    let original_identity = spawned_probe_identity(child.id());
     let process_group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
     let session = ProbeSessionGuard::new(process_group);
     #[cfg(target_os = "linux")]
@@ -7608,6 +8565,15 @@ async fn collect_platform(
         ),
         None => None,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(slot) = command_slot
+        .as_ref()
+        .filter(|_| status.is_ok() && session_closed.is_some())
+    {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .original_group_absent = true;
+    }
     supervisor_result?;
     let stdout = stdout?;
     let stderr = stderr?;
@@ -7647,8 +8613,21 @@ async fn collect_platform(
     drop(child_job);
     let facts = parse_collected_facts(&stdout.0, observation.identity, catalog, selected_stream);
     if projection != ProbeProjection::Decoder {
-        drop(restore_offset);
-        drop(offset_permit);
+        source_offset
+            .restore()
+            .map_err(|error| DecodeFactError::SourceMetadata(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        {
+            if admitted_document_close_operation_id.is_some() {
+                // The original worker and pipes have closed, and the borrowed
+                // offset is restored before the Source service can reuse it.
+                supervisor.mark_original_source_joined();
+            }
+            pause_guard.release();
+            source_offset.release();
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(source_offset);
         let collected = match projection.finish(facts, &stdout.0, &probe.reporter) {
             Ok(collected) => collected,
             // Parsing the bounded document is a logical refusal after the
@@ -7657,6 +8636,8 @@ async fn collect_platform(
             Err(error) if admitted_document_close_operation_id.is_some() => CollectedProbe {
                 facts: Err(error),
                 document: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                verified_hevc_configuration: None,
                 key: None,
                 original_root: None,
             },
@@ -7675,6 +8656,9 @@ async fn collect_platform(
             collected.original_root = Some(FixedProbeRootClosed {
                 stdout_projection: match projection {
                     ProbeProjection::SourceDocument => FixedProbeRootOutput::SourceDocument,
+                    ProbeProjection::HevcConfiguration(_) => {
+                        FixedProbeRootOutput::HevcConfiguration
+                    }
                     _ => return Err(DecodeFactError::CacheInvariant),
                 },
                 identity,
@@ -7704,8 +8688,16 @@ async fn collect_platform(
     // Every descriptor-reading child has now been reaped. Restore the shared
     // open-file offset and release the producer lane before the authoritative
     // final metadata observation.
-    drop(restore_offset);
-    drop(offset_permit);
+    source_offset
+        .restore()
+        .map_err(|error| DecodeFactError::SourceMetadata(error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    {
+        pause_guard.release();
+        source_offset.release();
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(source_offset);
     projection.finish(Ok(facts), &stdout.0, &probe.reporter)
 }
 
@@ -7715,30 +8707,39 @@ fn parse_collected_facts(
     catalog: Option<&DecodeCatalogMetadata>,
     selected_stream: ProbeStreamSelection,
 ) -> Result<DecodeFacts, DecodeFactError> {
-    let json: serde_json::Value = serde_json::from_slice(stdout)
+    let json = serde_json::from_slice(stdout)
         .map_err(|error| DecodeFactError::InvalidJson(error.to_string()))?;
+    parse_document_facts(&json, source_identity, catalog, selected_stream)
+}
+
+fn parse_document_facts(
+    json: &serde_json::Value,
+    source_identity: DecodeSourceIdentity,
+    catalog: Option<&DecodeCatalogMetadata>,
+    selected_stream: ProbeStreamSelection,
+) -> Result<DecodeFacts, DecodeFactError> {
     match selected_stream {
         ProbeStreamSelection::FirstPlayable => match catalog {
             Some(catalog) => {
-                DecodeFacts::from_ffprobe_json_with_catalog(&json, source_identity, catalog)
+                DecodeFacts::from_ffprobe_json_with_catalog(json, source_identity, catalog)
             }
-            None => DecodeFacts::from_ffprobe_json(&json, source_identity),
+            None => DecodeFacts::from_ffprobe_json(json, source_identity),
         },
         ProbeStreamSelection::LegacyVideoOrdinal(ordinal) => {
-            let index = absolute_video_ordinal(&json, ordinal).ok_or_else(|| {
+            let index = absolute_video_ordinal(json, ordinal).ok_or_else(|| {
                 DecodeFactError::InvalidFacts("legacy video stream is missing".to_owned())
             })?;
-            legacy_ordinal_facts(&json, source_identity, index, catalog)
+            legacy_ordinal_facts(json, source_identity, index, catalog)
         }
         ProbeStreamSelection::Absolute(index) => {
-            match catalog.filter(|_| first_playable_video_index(&json) == Some(index)) {
+            match catalog.filter(|_| first_playable_video_index(json) == Some(index)) {
                 Some(catalog) => DecodeFacts::from_ffprobe_json_at_with_catalog(
-                    &json,
+                    json,
                     source_identity,
                     index,
                     catalog,
                 ),
-                None => DecodeFacts::from_ffprobe_json_at(&json, source_identity, index),
+                None => DecodeFacts::from_ffprobe_json_at(json, source_identity, index),
             }
         }
     }

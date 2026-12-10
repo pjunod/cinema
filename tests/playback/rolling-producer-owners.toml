@@ -255,6 +255,7 @@ replacement = "typed producer facts entering the actor; only prepublication and 
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/control.rs" = 2
 "crates/plurxd/src/transcode/manager/publication.rs" = 1
+"crates/plurxd/src/transcode/manager/start.rs" = 1
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 4
 "crates/plurxd/src/transcode/rolling/session.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_04.rs" = 3
@@ -757,7 +758,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # root's terminal latch (try_wait) at 10 ms inside its 5 s bound; the supervisor stays joined to the held
 # diagnostic reader, and the test-only terminal Notify on AttemptChild was removed.
 [symbols.occurrences]
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 7
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 8
 "crates/plurxd/src/transcode/local_direct.rs" = 1
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
@@ -845,7 +846,7 @@ pattern = "PrepublicationStartSettlement"
 kind = "resource_owner"
 replacement = "retained until manager publication so cancellation reaps the child, clears scratch, ends the actor, and releases admissions"
 [symbols.occurrences]
-"crates/plurxd/src/transcode/manager/start.rs" = 4
+"crates/plurxd/src/transcode/manager/start.rs" = 5
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 3
 
 [[symbols]]
@@ -1368,8 +1369,9 @@ pattern = "CommitGenerationMetadata"
 id = "m4-start-cancellation-settlement"
 pattern = "PrepublicationStartSettlement"
 [module_symbols.occurrences]
-"crates/plurxd/src/transcode/manager/start.rs" = 4
+"crates/plurxd/src/transcode/manager/start.rs" = 5
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 3
+"crates/plurxd/src/transcode/tests/chunk_06.rs" = 1
 
 [[module_symbols]]
 id = "removed-published-lifetime-watchdog-handoff"
@@ -1757,7 +1759,7 @@ pattern = "ServingAuthority"
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 3
 "crates/plurxd/src/live_tv/tests.rs" = 2
 "crates/plurxd/src/media_pool.rs" = 3
-"crates/plurxd/src/serving_fence.rs" = 7
+"crates/plurxd/src/serving_fence.rs" = 8
 "crates/plurxd/src/transcode.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 3
@@ -1786,12 +1788,12 @@ pattern = "commit_guard_before"
 "crates/plurxd/src/http/hls/control.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 5
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 2
-"crates/plurxd/src/serving_fence.rs" = 4
-"crates/plurxd/src/vod/serve/create.rs" = 2
+"crates/plurxd/src/serving_fence.rs" = 5
+"crates/plurxd/src/vod/serve/create.rs" = 1
 # Recheck serving authority when committing the selected encoded layout.
 "crates/plurxd/src/vod/serve/encoded_split.rs" = 1
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 2
-"crates/plurxd/src/vodserve.rs" = 2
+"crates/plurxd/src/vodserve.rs" = 1
 
 [[module_symbols]]
 id = "m4-serving-authority-admission-token"
@@ -1847,7 +1849,7 @@ pattern = "MediaSessionEnd"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd/src/media_sessions.rs" = 3
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 1
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/source_actor.rs" = 2
 "crates/plurxd/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 2
@@ -1858,7 +1860,7 @@ pattern = "media_session_route_for_playback"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 1
-"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 14
+"crates/plurxd/src/http/hls/tests/chunk_03.rs" = 16
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_06.rs" = 3
 "crates/plurxd/src/http/hls/tests/processed_upgrade_runs.rs" = 2
@@ -1947,7 +1949,7 @@ pattern = "end_media_session_if_owner"
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd/src/media_sessions.rs" = 2
 "crates/plurxd/src/playback_control/tests.rs" = 1
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 1
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/source_actor.rs" = 1
 "crates/plurxd/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 1
@@ -2190,7 +2192,7 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd/src/media_sessions/tests.rs" = 4
 "crates/plurxd/src/playback_control.rs" = 1
 "crates/plurxd/src/playback_control/tests.rs" = 5
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 7
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 2
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 3
@@ -2314,7 +2316,7 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 1
 "crates/plurxd/src/media_sessions/tests.rs" = 2
 "crates/plurxd/src/playback_control/tests.rs" = 3
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 4
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 5
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
@@ -2598,7 +2600,7 @@ pattern = "terminal_reason"
 "crates/plurxd/src/playback_control.rs" = 4
 "crates/plurxd/src/playback_control/tests.rs" = 8
 "crates/plurxd/src/state/tests.rs" = 1
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 1
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/source_actor.rs" = 1
 "crates/plurxd/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 1
@@ -2614,7 +2616,7 @@ pattern = "retire_session_until_with_cause"
 [module_symbols.occurrences]
 "crates/plurxd/src/transcode/manager/control.rs" = 6
 "crates/plurxd/src/transcode/manager/maintenance.rs" = 1
-"crates/plurxd/src/transcode/manager/start.rs" = 2
+"crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_06.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_09.rs" = 3
 
@@ -2731,7 +2733,7 @@ pattern = "expected_lease_expires_at_ms"
 [module_symbols.occurrences]
 "crates/plurxd/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd/src/media_sessions.rs" = 2
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 1
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/source_actor.rs" = 1
 "crates/plurxd/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 1
@@ -2960,12 +2962,12 @@ pattern = "HEAD_REGENERATION_(?:TIMEOUT|CAPACITY|MAX_BYTES)"
 # HEAD_REGENERATION_MAX_BYTES, and a preparing-session guard on the Source
 # create path.
 [module_symbols.occurrences]
-"crates/plurxd/src/vod/init.rs" = 2
+"crates/plurxd/src/vod/init.rs" = 3
 "crates/plurxd/src/vod/serve/construct.rs" = 1
 "crates/plurxd/src/vod/serve/create.rs" = 1
 "crates/plurxd/src/vod/serve/end.rs" = 1
 "crates/plurxd/src/vod/session.rs" = 1
-"crates/plurxd/src/vod/tests/chunk_02.rs" = 1
+"crates/plurxd/src/vod/tests/chunk_02.rs" = 3
 "crates/plurxd/src/vodserve.rs" = 3
 
 [[module_symbols]]
@@ -3143,13 +3145,19 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # M7 adds twelve awaited blocking stages for installed-tool checks,
 # title-owned scratch and journal work, capture scoring and receipt I/O.
 # The existing title job owns cancellation and awaits settlement.
+# Settings UI batch (#2259): +3 Maintenance Run-now tasks in maintenance_runs.rs.
+# Each moves the job's lease, single-flight guard and running mark into the
+# task, which releases them when the run settles. No process or source owner.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 "crates/plurx-core/src/process/contained_launch.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 7
+"crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
 # One test collector stays gated after timeout to verify that the waiter joins it.
-"crates/plurx-core/src/process/fixed_probe/tests.rs" = 8
+"crates/plurx-core/src/process/fixed_probe/tests.rs" = 9
+# The spawn-fence test's two threads: one holds a permit, one closes. No process.
+"crates/plurx-core/src/process/lifetime.rs" = 2
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 2
 "crates/plurx-core/src/scan/mod.rs" = 4
@@ -3175,11 +3183,14 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Detached blocking jobs hold their custody and credits through
 # completion.
 "crates/plurxd/src/copyrange/split.rs" = 3
-"crates/plurxd/src/copyseg.rs" = 7
+# Includes the test actor owned by the exact FEL return staging regression.
+"crates/plurxd/src/copyseg.rs" = 8
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 12
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
-"crates/plurxd/src/desktop_control.rs" = 7
+# +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
+# daemon's descendants at stop; awaited before the shutdown receipt is written.
+"crates/plurxd/src/desktop_control.rs" = 8
 "crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/discovery.rs" = 3
 "crates/plurxd/src/dv_disk.rs" = 17
@@ -3189,7 +3200,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/dv_segment/window_run.rs" = 7
 "crates/plurxd/src/dv_tools.rs" = 4
 "crates/plurxd/src/ffmpeg.rs" = 6
-"crates/plurxd/src/ffmpeg/tests.rs" = 9
+"crates/plurxd/src/ffmpeg/tests.rs" = 10
 "crates/plurxd/src/ffmpeg_support.rs" = 1
 "crates/plurxd/src/fontenv.rs" = 1
 "crates/plurxd/src/fontenv_tests.rs" = 2
@@ -3289,7 +3300,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv.rs" = 22
 "crates/plurxd/src/live_tv/caption_probe.rs" = 1
 "crates/plurxd/src/live_tv/dvr.rs" = 3
-"crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 5
+"crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 7
 "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 5
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 13
 "crates/plurxd/src/live_tv/tests.rs" = 31
@@ -3298,6 +3309,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
 # the admission capacity sample off request paths; it holds no lease.
 "crates/plurxd/src/main.rs" = 70
+"crates/plurxd/src/maintenance_runs.rs" = 3
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
@@ -3324,7 +3336,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/scratch_ledger.rs" = 1
 "crates/plurxd/src/scratch_put.rs" = 9
 "crates/plurxd/src/seam_hooks.rs" = 7
-"crates/plurxd/src/serving_fence.rs" = 7
+"crates/plurxd/src/serving_fence.rs" = 8
 "crates/plurxd/src/shared_cache.rs" = 8
 "crates/plurxd/src/sharing.rs" = 6
 "crates/plurxd/src/sharing_asset_client.rs" = 1
@@ -3352,7 +3364,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/startup_tests.rs" = 27
 # The node starts one split TrueHD worker at a time under its working guard.
 "crates/plurxd/src/state.rs" = 26
-"crates/plurxd/src/state/tests.rs" = 21
+"crates/plurxd/src/state/tests.rs" = 17
 "crates/plurxd/src/storeprobe.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 1
@@ -3404,7 +3416,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcode/source_resource.rs" = 4
 "crates/plurxd/src/transcode/source_status.rs" = 1
 "crates/plurxd/src/transcode/source_subtitles.rs" = 2
-"crates/plurxd/src/transcode/test_support.rs" = 2
+"crates/plurxd/src/transcode/test_support.rs" = 3
 "crates/plurxd/src/transcode/tests/attempt_settlement.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_01.rs" = 8
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 14
@@ -4850,6 +4862,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 # The owned voter fixture process is joined before a collision can retry.
 # The Linux FEL evidence test runs one command site with /bin/true or
 # /bin/false. ProducerSlot owns it through exit and writer settlement.
+# Settings UI batch (#2259): +1 test-only remux stand-in child in stream/tests.rs,
+# kill_on_drop and handed to the process owner under test, which reaps it.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -4884,7 +4898,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/http/shared_source_playback.rs" = 1
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1
-"crates/plurxd/src/http/stream/tests.rs" = 1
+"crates/plurxd/src/http/stream/tests.rs" = 2
 "crates/plurxd/src/http/tests.rs" = 1
 "crates/plurxd/src/https/transport.rs" = 1
 "crates/plurxd/src/main.rs" = 4
@@ -4949,6 +4963,8 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 # configured-policy regression, not a new task or process owner.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/contained_launch/linux.rs" = 2
+"crates/plurx-core/src/process/fixed_probe.rs" = 2
+"crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/decode_facts/source_reads.rs" = 1
@@ -5047,13 +5063,29 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # (`adopt_by`), awaited beside the existing stop deadline in the same select.
 # It owns no task, timer task or process.
 # attempt_settlement.rs 8 -> 9: the same 10 ms terminal-latch poll interval.
+# Settings UI batch (#2259): test-only timeouts and a 25 ms poll sleep in the
+# Activity stop and Maintenance Run-now fixtures. No production timer.
+# Dolby Vision title job stage (#2243): +1 each in state/tests.rs and
+# source_probe/title_work_tests.rs, test-only Duration constructors (a 30 ms
+# heartbeat gap and a 900 ms phase inside the admitted-probe loop). They only
+# space observations; no task, timer task, deadline or process.
+# Observe the production ACK after an owner restart (#2308): +1 test-only
+# 20 ms poll in shared_source_forwarding::test_monitored_ack until the monitor
+# removes the driver obligation; the test bounds it with its own deadline. It
+# decides nothing and owns no task, timer task or process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
 "crates/plurx-core/src/process/contained_launch.rs" = 7
-"crates/plurx-core/src/process/fixed_planning_engine.rs" = 5
-"crates/plurx-core/src/process/fixed_probe.rs" = 26
-"crates/plurx-core/src/process/fixed_probe/tests.rs" = 32
+"crates/plurx-core/src/process/fixed_planning_engine.rs" = 8
+"crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 4
+"crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 3
+"crates/plurx-core/src/process/fixed_planning_engine/native/planner/raw_probe.rs" = 2
+"crates/plurx-core/src/process/fixed_probe.rs" = 27
+"crates/plurx-core/src/process/fixed_probe/native_version.rs" = 5
+"crates/plurx-core/src/process/fixed_probe/tests.rs" = 39
+# The spawn-fence test's 100 ms pause before checking that close still waits.
+"crates/plurx-core/src/process/lifetime.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 6
 "crates/plurx-core/src/process/observation.rs" = 3
 "crates/plurx-core/src/process/priority.rs" = 8
@@ -5099,14 +5131,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/dv_disk/tests.rs" = 4
 "crates/plurxd/src/dv_runtime.rs" = 8
 "crates/plurxd/src/dv_segment.rs" = 15
-"crates/plurxd/src/dv_segment/window_run.rs" = 12
+# The pre-start owner reaps its unclaimed encoder at the rolling candidate cutoff.
+"crates/plurxd/src/dv_segment/window_run.rs" = 13
 "crates/plurxd/src/ffmpeg.rs" = 11
 "crates/plurxd/src/ffmpeg/linux_dolby.rs" = 1
-"crates/plurxd/src/ffmpeg/tests.rs" = 12
+"crates/plurxd/src/ffmpeg/tests.rs" = 16
 "crates/plurxd/src/fontenv_tests.rs" = 6
 "crates/plurxd/src/fragindex.rs" = 7
 "crates/plurxd/src/fragindex/refit_acceptance_tests.rs" = 1
-"crates/plurxd/src/fragindex/ride_along_tests.rs" = 8
+"crates/plurxd/src/fragindex/ride_along_tests.rs" = 9
 "crates/plurxd/src/fragindex/tests.rs" = 2
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
 # The native CRA preview deadline bounds the media slot wait before the source open.
@@ -5136,9 +5169,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 5
 "crates/plurxd/src/http/hls/context.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 16
-"crates/plurxd/src/http/hls/create.rs" = 44
+"crates/plurxd/src/http/hls/create.rs" = 45
 "crates/plurxd/src/http/hls/create/adaptive_retry.rs" = 5
-"crates/plurxd/src/http/hls/create/adaptive_retry/tests.rs" = 2
+"crates/plurxd/src/http/hls/create/adaptive_retry/tests.rs" = 3
 "crates/plurxd/src/http/hls/hooks.rs" = 1
 "crates/plurxd/src/http/hls/link_receipts.rs" = 11
 "crates/plurxd/src/http/hls/playlist.rs" = 2
@@ -5178,7 +5211,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/internal_auth_revocation.rs" = 6
 "crates/plurxd/src/http/internal_clock.rs" = 12
 "crates/plurxd/src/http/internal_media.rs" = 1
-"crates/plurxd/src/http/internal_media_sessions.rs" = 18
+"crates/plurxd/src/http/internal_media_sessions.rs" = 20
 "crates/plurxd/src/http/jellyfin/startup.rs" = 2
 "crates/plurxd/src/http/jellyfin/tests.rs" = 3
 "crates/plurxd/src/http/jellyfin/transport.rs" = 1
@@ -5186,6 +5219,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
 "crates/plurxd/src/http/live_tv.rs" = 4
+"crates/plurxd/src/http/maintenance_tests.rs" = 1
 "crates/plurxd/src/http/mod.rs" = 1
 "crates/plurxd/src/http/playback_handoffs.rs" = 1
 "crates/plurxd/src/http/plex_census.rs" = 1
@@ -5211,7 +5245,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd/src/http/shared_receiver_retirement.rs" = 7
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 11
-"crates/plurxd/src/http/shared_source_forwarding.rs" = 16
+"crates/plurxd/src/http/shared_source_forwarding.rs" = 17
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 20
 "crates/plurxd/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd/src/http/shared_source_playback.rs" = 7
@@ -5223,12 +5257,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/sharing_start_decode.rs" = 2
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 4
-"crates/plurxd/src/http/stream/tests.rs" = 17
+"crates/plurxd/src/http/stream/tests.rs" = 19
 "crates/plurxd/src/http/subtitle_downloads.rs" = 5
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd/src/http/tests.rs" = 37
+"crates/plurxd/src/http/tests.rs" = 38
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 6
 "crates/plurxd/src/http/transcode_copies.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 3
@@ -5240,15 +5274,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/library_search/semantic_work/tests.rs" = 3
 "crates/plurxd/src/library_work.rs" = 14
 "crates/plurxd/src/library_work/env.rs" = 1
-"crates/plurxd/src/live_tv.rs" = 41
+"crates/plurxd/src/live_tv.rs" = 42
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 4
 "crates/plurxd/src/live_tv/caption_probe.rs" = 2
 "crates/plurxd/src/live_tv/dvr.rs" = 15
-"crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 6
-"crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 13
+"crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 7
+"crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs" = 16
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 13
-"crates/plurxd/src/live_tv/resource.rs" = 6
-"crates/plurxd/src/live_tv/tests.rs" = 89
+"crates/plurxd/src/live_tv/resource.rs" = 8
+"crates/plurxd/src/live_tv/tests.rs" = 90
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 4
 "crates/plurxd/src/macos_video.rs" = 8
 "crates/plurxd/src/macos_video/p5.rs" = 1
@@ -5275,7 +5309,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/scratch_ledger.rs" = 2
 "crates/plurxd/src/scratch_put.rs" = 12
 "crates/plurxd/src/seam_hooks.rs" = 7
-"crates/plurxd/src/serving_fence.rs" = 11
+"crates/plurxd/src/serving_fence.rs" = 12
 "crates/plurxd/src/shared_cache.rs" = 12
 "crates/plurxd/src/sharing.rs" = 26
 "crates/plurxd/src/sharing_asset_client.rs" = 1
@@ -5288,15 +5322,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/sharing_playback_client.rs" = 11
 "crates/plurxd/src/source_custody.rs" = 6
 "crates/plurxd/src/source_input.rs" = 2
-"crates/plurxd/src/source_input/tests.rs" = 3
+"crates/plurxd/src/source_input/tests.rs" = 6
 "crates/plurxd/src/source_probe.rs" = 17
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
-"crates/plurxd/src/source_probe/title_work_tests.rs" = 11
+"crates/plurxd/src/source_probe/title_work_tests.rs" = 13
 "crates/plurxd/src/startup_tests.rs" = 32
-"crates/plurxd/src/state.rs" = 20
-"crates/plurxd/src/state/tests.rs" = 47
+"crates/plurxd/src/state.rs" = 19
+"crates/plurxd/src/state/tests.rs" = 41
 "crates/plurxd/src/store_result.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
@@ -5321,7 +5355,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/telemetry.rs" = 2
 "crates/plurxd/src/telemetry/tests.rs" = 13
 "crates/plurxd/src/trakt.rs" = 12
-"crates/plurxd/src/transcode/adaptive_attempts.rs" = 25
+"crates/plurxd/src/transcode/adaptive_attempts.rs" = 28
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd/src/transcode/background_static.rs" = 1
 "crates/plurxd/src/transcode/content_encoding.rs" = 3
@@ -5340,8 +5374,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/manager/produce.rs" = 7
 # This is the same bounded return-segment poll counted under all-async-sleeps.
-"crates/plurxd/src/transcode/manager/publication.rs" = 39
-"crates/plurxd/src/transcode/manager/start.rs" = 11
+# The owned Profile 8.1 candidate has one fixed producer budget.
+"crates/plurxd/src/transcode/manager/publication.rs" = 40
+"crates/plurxd/src/transcode/manager/start.rs" = 12
 "crates/plurxd/src/transcode/media_origin.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 5
@@ -5382,7 +5417,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/copy_preparation.rs" = 1
 "crates/plurxd/src/vod/driver.rs" = 6
 "crates/plurxd/src/vod/finite_finalizer.rs" = 4
-"crates/plurxd/src/vod/finite_software.rs" = 12
+"crates/plurxd/src/vod/finite_software.rs" = 15
 # The single-worker regression bounds its manifest-held cached read.
 "crates/plurxd/src/vod/generation.rs" = 4
 "crates/plurxd/src/vod/generation/owner.rs" = 1
@@ -7088,6 +7123,13 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Main adds bounded artwork, offline worker, voter and heartbeat fixture waits.
 # The scanner deadline fixture bounds cleanup after advancing the test clock.
 # The embedded placeholder source removes one test-only encoder setup site.
+# Index cache always on (2026-12-06): the node-local index pass is gone, and
+# with it local_index_until_foreground's production 100 ms observer sleep and
+# the local-pass tests' timers and spawns (state.rs 20 -> 19, state/tests.rs
+# 48 -> 40 and 21 -> 17 spawns). The fragindex ride-along and title-work tests
+# gain one test-only until_foreground poll each (+1, +1): a 100 ms sleep in the
+# test's own select, dropped with it; no task is detached and no production
+# owner is introduced.
 
 
 # Batch001 source union: +5 main #859 namespace fixture bounds (one pipe-reap
@@ -7675,6 +7717,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # mastering probe, encoder, trace, ROI muxer and fitted-copy commands.
 # Production children are bounded and reaped before held inputs close.
 # One joined fixture exercises the captured launcher.
+# Settings UI batch (#2259): two test-only `sleep 60` stand-ins (internal_activity.rs
+# test module, stream/tests.rs), kill_on_drop and owned by the job under test.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -7715,17 +7759,18 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/http/chapter_thumbs.rs" = 1
 "crates/plurxd/src/http/images.rs" = 1
 "crates/plurxd/src/http/images/tests.rs" = 2
+"crates/plurxd/src/http/internal_activity.rs" = 1
 "crates/plurxd/src/http/jellyfin/tests.rs" = 2
 "crates/plurxd/src/http/offline.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 8
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1
-"crates/plurxd/src/http/stream/tests.rs" = 5
+"crates/plurxd/src/http/stream/tests.rs" = 6
 "crates/plurxd/src/http/tests.rs" = 9
 "crates/plurxd/src/live_tv.rs" = 2
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 3
 "crates/plurxd/src/live_tv/caption_probe.rs" = 5
-"crates/plurxd/src/live_tv/tests.rs" = 4
+"crates/plurxd/src/live_tv/tests.rs" = 6
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 5
 "crates/plurxd/src/macos_video.rs" = 7
 "crates/plurxd/src/macos_video/p5.rs" = 5
@@ -7812,6 +7857,8 @@ id = "process-capable-launch-method"
 # not an operating-system process.
 # Durable queue removes state.rs JoinSet.spawn for the fragment worker. This
 # is the same removed task counted by method-spawn, not an OS child.
+# Native shared refusals: +1 status() in sharing_client.rs reads the rendered
+# HTTP response of a hostile Source refusal in a test; it launches no process.
 pattern = "\\.(?:spawn|output|status)\\s*\\("
 # The merged source inventories 968 occurrences.
 # The Linux FEL evidence test runs one command site with /bin/true or
@@ -7833,6 +7880,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # process launch.
 # Shared Source Start refusal metrics: +8 HTTP `.status()` reads across the
 # body guard, forwarding, the observer, and their tests.
+# Settings UI batch (#2259): three test-only launches in the Activity stop and
+# Maintenance Run-now fixtures; each child is kill_on_drop and reaped by its test.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -7868,6 +7917,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/fragindex/tests.rs" = 5
 # The brokered census test re-executes the test image (#2049).
 "crates/plurxd/src/hevc_census.rs" = 6
+"crates/plurxd/src/http/activity_controls/tests.rs" = 1
 "crates/plurxd/src/http/activity_starts/tests.rs" = 3
 "crates/plurxd/src/http/browse.rs" = 2
 "crates/plurxd/src/http/cluster_operations.rs" = 1
@@ -7878,7 +7928,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/dvr_http_tests.rs" = 5
 "crates/plurxd/src/http/error.rs" = 3
 "crates/plurxd/src/http/hls/control.rs" = 3
-"crates/plurxd/src/http/hls/create.rs" = 4
+"crates/plurxd/src/http/hls/create.rs" = 6
 "crates/plurxd/src/http/hls/fence.rs" = 4
 "crates/plurxd/src/http/hls/link_receipts.rs" = 6
 "crates/plurxd/src/http/hls/preparation.rs" = 1
@@ -7921,6 +7971,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/library_channels_http_tests.rs" = 1
 "crates/plurxd/src/http/live_tv.rs" = 5
 "crates/plurxd/src/http/live_tv_http_tests.rs" = 1
+"crates/plurxd/src/http/maintenance_tests.rs" = 1
 "crates/plurxd/src/http/mod.rs" = 3
 "crates/plurxd/src/http/offline.rs" = 6
 "crates/plurxd/src/http/offload.rs" = 1
@@ -7961,10 +8012,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 5
-"crates/plurxd/src/http/stream/tests.rs" = 7
+"crates/plurxd/src/http/stream/tests.rs" = 8
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
-"crates/plurxd/src/http/tests.rs" = 97
+"crates/plurxd/src/http/tests.rs" = 99
 "crates/plurxd/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd/src/http/trakt.rs" = 1
@@ -7974,7 +8025,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/https/transport.rs" = 3
 "crates/plurxd/src/live_tv.rs" = 14
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 1
-"crates/plurxd/src/live_tv/tests.rs" = 12
+"crates/plurxd/src/live_tv/tests.rs" = 15
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 1
 "crates/plurxd/src/live_tv/webhook.rs" = 2
 "crates/plurxd/src/main.rs" = 8
@@ -7995,7 +8046,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/scratch_put.rs" = 2
 "crates/plurxd/src/sharing.rs" = 15
 "crates/plurxd/src/sharing_asset_client.rs" = 3
-"crates/plurxd/src/sharing_client.rs" = 5
+"crates/plurxd/src/sharing_client.rs" = 6
 "crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_diagnosis.rs" = 1
 "crates/plurxd/src/sharing_direct_client.rs" = 1
@@ -8879,8 +8930,12 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/bounded.rs" = 7
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 "crates/plurx-core/src/process/contained_launch.rs" = 7
-"crates/plurx-core/src/process/fixed_planning_engine.rs" = 2
+"crates/plurx-core/src/process/fixed_planning_engine.rs" = 3
+"crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 2
+"crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 10
+"crates/plurx-core/src/process/fixed_probe/native_version.rs" = 3
+"crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
 "crates/plurx-core/src/process/observation.rs" = 2
 "crates/plurx-core/src/process/priority.rs" = 10
@@ -9570,6 +9625,7 @@ pattern = "kill_on_drop\\s*\\("
 # The embedded placeholder source removes one test-only encoder setup site.
 # The Linux FEL evidence test runs one command site with /bin/true or
 # /bin/false. ProducerSlot owns it through exit and writer settlement.
+# Settings UI batch (#2259): the two test-only `sleep 60` stand-ins above.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -9585,10 +9641,11 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd/src/ffmpeg.rs" = 11
 "crates/plurxd/src/fragindex.rs" = 1
 "crates/plurxd/src/hevc_census.rs" = 1
+"crates/plurxd/src/http/internal_activity.rs" = 1
 "crates/plurxd/src/http/jellyfin/tests.rs" = 1
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1
-"crates/plurxd/src/http/stream/tests.rs" = 1
+"crates/plurxd/src/http/stream/tests.rs" = 2
 "crates/plurxd/src/http/tests.rs" = 1
 "crates/plurxd/src/live_tv.rs" = 2
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 1

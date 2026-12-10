@@ -958,6 +958,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
@@ -970,6 +971,12 @@ impl TranscodeManager {
             automatic: owner.automatic,
             kind: cached_kind,
             audio_delivery: opts.audio.clone(),
+            source_audio_index: opts
+                .audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            speaker_atmos_source: std::sync::OnceLock::new(),
+            // A cached generation is served from its start.
+            media_origin_exact: true,
             // A cache hit only ever answers a transcode request (`serve_cached`
             // is reached from the transcode path alone); the encoder label goes to
             // "cached" here, which is exactly why the method is not read off it.

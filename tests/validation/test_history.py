@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -215,7 +217,9 @@ class HistoryAuditCase(RepositoryFixture):
         (root / "src/old.rs").unlink()
 
         with mock.patch.object(history, "_git", wraps=history._git) as git, \
-             mock.patch.object(history, "matches", wraps=history.matches) as matches:
+             mock.patch.object(history, "_patches", wraps=history._patches) as patches, \
+             mock.patch.object(history, "normalize_path", wraps=history.normalize_path) as classified, \
+             mock.patch.object(history, "glob_regex", wraps=history.glob_regex) as compiled:
             issues = {issue.sha: issue for issue in history.discover_issues(root, catalog)}
 
         self.assertEqual(set(issues), {direct, gone, inline})
@@ -224,8 +228,19 @@ class HistoryAuditCase(RepositoryFixture):
         self.assertTrue(issues[inline].direct_test_evidence)
         self.assertEqual(issues[direct].point_ids, ("app", "a-detail"))
         self.assertEqual(issues[inline].point_ids, ("app", "a-detail"))
-        self.assertEqual([call.args[-1] for call in git.call_args_list if call.args[1] == "show"], [inline])
-        self.assertEqual(sum(call.args[0] == "src/app.rs" for call in matches.call_args_list), 2)
+        # Only the commit with no surviving test path needs its patch read,
+        # and every commit's paths and patches come from one `git log` each:
+        # a process per commit was most of the audit's running time.
+        self.assertEqual([call.args[1] for call in patches.call_args_list], [[inline]])
+        self.assertEqual(sum(call.args[1:3] == ("-c", "log.showRoot=true") for call in git.call_args_list), 2)
+        self.assertFalse([call for call in git.call_args_list if call.args[1] in ("show", "diff-tree")])
+        # Each path is classified once, and each catalog pattern compiled once
+        # per audit, however many commits touch it.
+        self.assertEqual(sum(call.args[0] == "src/app.rs" for call in classified.call_args_list), 1)
+        self.assertEqual(
+            sorted(call.args[0] for call in compiled.call_args_list),
+            sorted(pattern for point in catalog.points for pattern in point.paths),
+        )
 
     def test_fix_without_a_test_must_name_current_check_evidence(self):
         root, catalog, coverage = self.repository()
@@ -1842,6 +1857,268 @@ class MergeTargetScopeCase(RepositoryFixture):
         root, catalog, coverage, _, ledger, _, _ = self.main_with_a_gap()
         with self.assertRaises(HistoryError):
             audit_history(root, catalog, coverage, merge_ledger_path=ledger, merge_target="no-such-ref")
+
+
+class MainSideViolationCase(RepositoryFixture):
+    """The three ways main's own bookkeeping errors failed other pull requests.
+
+    2026-12-01..06, six lane runs failed `make history-check` for errors
+    already on main: #2177 (35676f0e, merged on the web while its lane was
+    red) and #2239 (50d4f6ba, a title-only raw API merge) left corrective
+    client commits without anchor rows, and every pull request that then
+    edited tests/client-fixes.toml was blamed for them, because errors were
+    attributed by the files a change touched. Three repairs (#2249, #2250,
+    #2260) then each anchored #2239's commits, each right alone, and landed
+    as duplicates. A pull request is now judged by the errors its merge
+    candidate has beyond its merge target's, so each of these stays main's.
+    """
+
+    ledger = CorrectiveBoundaryCase.ledger
+    merge = CorrectiveBoundaryCase.merge
+    row = staticmethod(ClientFixSupplementsCase.row)
+
+    def client_main(self):
+        """main enforcing anchor rows, with a corrective client commit that has none."""
+
+        root, catalog, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        (root / "clients").mkdir()
+        (root / "clients/app.swift").write_text("func primaryPolicy() {}\n")
+        (root / "tests/client.swift").write_text("func testPrimaryPolicy() {}\n")
+        boundary = self.commit(root, "chore: seed the client")
+        self.fixes = root / "tests/client-fixes.toml"
+        self.fixes.write_text(f'version = 1\nenforce_after = "{boundary}"\n')
+        self.commit(root, "chore: enforce client anchor rows")
+        (root / "clients/app.swift").write_text("func primaryPolicy() {}\nfunc mainPolicy() {}\n")
+        (root / "tests/client.swift").write_text("func testPrimaryPolicy() {}\nfunc testMainPolicy() {}\n")
+        main_fix = self.commit(root, "fix(client): restore the main policy")
+        return root, catalog, coverage, main_fix
+
+    def anchor(self, identifier: str, commit: str, source: str, test: str) -> str:
+        return (
+            f'\n[[fixes]]\nid = "{identifier}"\ncommits = ["{commit[:12]}"]\n'
+            f'source = "clients/app.swift"\nsource_anchor = "{source}"\n'
+            f'test = "tests/client.swift"\ntest_anchor = "{test}"\n'
+        )
+
+    def own_client_fix(self, root: Path, *, with_row: bool) -> str:
+        """A pull request fixing a client bug of its own, editing tests/client-fixes.toml."""
+
+        with (root / "clients/app.swift").open("a") as handle:
+            handle.write("func branchPolicy() {}\n")
+        with (root / "tests/client.swift").open("a") as handle:
+            handle.write("func testBranchPolicy() {}\n")
+        fix = self.commit(root, "fix(client): restore the branch policy")
+        if with_row:
+            with self.fixes.open("a") as handle:
+                handle.write(self.anchor("branch", fix, "branchPolicy", "testBranchPolicy"))
+            self.commit(root, "chore: anchor the branch policy fix")
+        return fix
+
+    def test_mains_missing_anchor_row_does_not_fail_a_change_that_edits_the_ledger(self):
+        # #2177 and #2239: a corrective client commit reached main with no row.
+        root, catalog, coverage, main_fix = self.client_main()
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        self.own_client_fix(root, with_row=True)
+
+        full = audit_history(root, catalog, coverage)
+        self.assertTrue(any(main_fix[:8] in error for error in full.errors), full.errors)
+        scoped = audit_history(root, catalog, coverage, merge_target="main")
+        self.assertEqual(scoped.errors, (), "main's missing row failed the pull request")
+        self.assertTrue(any(main_fix[:8] in error and "anchor row" in error
+                            for error in scoped.inherited), scoped.inherited)
+
+    def test_a_changes_own_missing_anchor_row_still_fails_it_beside_mains(self):
+        root, catalog, coverage, main_fix = self.client_main()
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        own = self.own_client_fix(root, with_row=False)
+        scoped = audit_history(root, catalog, coverage, merge_target="main")
+        self.assertEqual(len(scoped.errors), 1, scoped.errors)
+        self.assertIn(own[:8], scoped.errors[0])
+        self.assertTrue(any(main_fix[:8] in error for error in scoped.inherited))
+
+    def test_mains_bare_corrective_landing_does_not_fail_a_change_that_edits_the_merge_ledger(self):
+        # #2239: a raw API merge lands a corrective topic with its title alone.
+        root, catalog, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 1 }\n")
+        self.commit(root, "feat: seed")
+        (root / "src/boundary.txt").write_text("the boundary\n")
+        boundary = self.commit(root, "docs: draw the boundary")
+        ledger = self.ledger(root, boundary)
+        self.commit(root, "chore: the merge ledger")
+        subprocess.run(["git", "checkout", "-q", "-b", "topic"], cwd=root, check=True)
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 2 }\n")
+        main_fix = self.commit(root, "fix(app): stop the reader stalling")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        landing = self.merge(root, "topic",
+                             "Merge pull request 'fix(app): stop the reader stalling' (#3) from topic into main")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        with ledger.open("a") as handle:
+            handle.write("# The ledger records landings that cannot be amended.\n")
+        self.commit(root, "docs: explain the merge ledger")
+
+        scoped = audit_history(root, catalog, coverage, merge_ledger_path=ledger, merge_target="main")
+        self.assertEqual(scoped.errors, (), "main's bare landing failed the pull request")
+        self.assertTrue(any(main_fix[:8] in error and landing[:8] in error
+                            for error in scoped.inherited), scoped.inherited)
+
+    def test_duplicate_anchor_rows_on_main_are_mains_and_a_changes_own_duplicate_is_its(self):
+        root, catalog, coverage, main_fix = self.client_main()
+        with self.fixes.open("a") as handle:
+            handle.write(self.anchor("first", main_fix, "mainPolicy", "testMainPolicy"))
+            handle.write(self.anchor("second", main_fix, "mainPolicy", "testMainPolicy"))
+        self.commit(root, "chore: anchor the main policy fix twice")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        self.own_client_fix(root, with_row=True)
+        scoped = audit_history(root, catalog, coverage, merge_target="main")
+        self.assertEqual(scoped.errors, (), "main's duplicate row failed the pull request")
+        self.assertTrue(any("anchored more than once" in error for error in scoped.inherited))
+
+        # A third row for the same commit is this change's own duplicate:
+        # the same message as main's, one more of it.
+        with self.fixes.open("a") as handle:
+            handle.write(self.anchor("third", main_fix, "mainPolicy", "testMainPolicy"))
+        self.commit(root, "chore: anchor the main policy fix again")
+        scoped = audit_history(root, catalog, coverage, merge_target="main")
+        self.assertEqual([error for error in scoped.errors if "anchored more than once" in error],
+                         [f"client fix commit {main_fix[:12]} is anchored more than once"])
+
+    def test_two_parallel_repairs_each_pass_alone_and_the_second_fails_once_the_first_lands(self):
+        # #2249 and #2250: each anchored #2239's commit against the same main,
+        # each in a tests/client-fixes.d/ fragment of its own, so they merge
+        # cleanly and only an audit of the merge can see the duplicate.
+        root, catalog, coverage, main_fix = self.client_main()
+        for branch in ("repair-a", "repair-b"):
+            subprocess.run(["git", "checkout", "-q", "-b", branch, "main"], cwd=root, check=True)
+            fragment = root / "tests/client-fixes.d" / f"{branch}.toml"
+            fragment.parent.mkdir(exist_ok=True)
+            fragment.write_text(self.anchor(branch, main_fix, "mainPolicy", "testMainPolicy"))
+            self.commit(root, f"chore: anchor the main policy fix ({branch})")
+            alone = audit_history(root, catalog, coverage, merge_target="main")
+            self.assertEqual(alone.errors, (), f"{branch} alone repairs main: {alone.errors}")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        self.merge(root, "repair-a", "Merge pull request 'chore: anchor' (#4) from repair-a into main")
+
+        # The second repair's merge candidate, judged with main as it now is,
+        # which is what paperwork and scripts/land build.
+        tree = subprocess.run(
+            ["git", "merge-tree", "--write-tree", "main", "repair-b"], cwd=root, check=True,
+            text=True, stdout=subprocess.PIPE,
+        ).stdout.split("\n", 1)[0]
+        candidate = subprocess.run(
+            ["git", "commit-tree", tree, "-p", "main", "-p", "repair-b", "-m", "candidate"],
+            cwd=root, check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        late = audit_history(root, catalog, coverage, merge_target="main", candidate=candidate)
+        self.assertEqual(late.errors, (f"client fix commit {main_fix[:12]} is anchored more than once",))
+        self.assertEqual(late.inherited, ())
+
+
+class DifferentialEdgeCase(RepositoryFixture):
+    """What the adversarial review of the differential audit found (2026-12-06)."""
+
+    ledger = CorrectiveBoundaryCase.ledger
+    merge = CorrectiveBoundaryCase.merge
+    client_main = MainSideViolationCase.client_main
+    anchor = MainSideViolationCase.anchor
+    own_client_fix = MainSideViolationCase.own_client_fix
+
+    def test_a_ledger_main_cannot_load_fails_a_change_closed_never_passes_it(self):
+        root, catalog, coverage, _main_fix = self.client_main()
+        broken = root / "tests/client-fixes.d/aaa-broken.toml"
+        broken.parent.mkdir(exist_ok=True)
+        broken.write_text("version = 1\n")
+        self.commit(root, "chore: a fragment with no rows")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        self.own_client_fix(root, with_row=False)
+        with self.assertRaisesRegex(HistoryError, "cannot be audited either.*unverified"):
+            audit_history(root, catalog, coverage, merge_target="main")
+
+    def test_a_corrective_commit_pushed_straight_to_main_is_mains_not_the_next_landings(self):
+        root, catalog, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 1 }\n")
+        self.commit(root, "feat: seed")
+        (root / "src/boundary.txt").write_text("the boundary\n")
+        boundary = self.commit(root, "docs: draw the boundary")
+        ledger = self.ledger(root, boundary)
+        before = self.commit(root, "chore: the merge ledger")
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 2 }\n")
+        direct = self.commit(root, "fix(app): pushed straight to main")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        (root / "src/feature.txt").write_text("a feature\n")
+        head = self.commit(root, "feat: an unrelated feature")
+
+        # main's own push check owns it, as new in the push that brought it.
+        pushed = audit_history(root, catalog, coverage, merge_ledger_path=ledger,
+                               merge_target=before, candidate=direct, landed_baseline=direct)
+        self.assertTrue(any(direct[:8] in error and "outside any landing" in error
+                            for error in pushed.errors), pushed)
+        # The landing commit scripts/land would make for an unrelated pull
+        # request is not refused for it.
+        tree = subprocess.run(["git", "merge-tree", "--write-tree", "main", head], cwd=root,
+                              check=True, text=True, stdout=subprocess.PIPE).stdout.split("\n", 1)[0]
+        landing = subprocess.run(
+            ["git", "commit-tree", tree, "-p", "main", "-p", head, "-m",
+             "Merge pull request 'feat: an unrelated feature' (#5) from pr into main"],
+            cwd=root, check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        landed = audit_history(root, catalog, coverage, merge_ledger_path=ledger,
+                               merge_target="main", candidate=landing)
+        self.assertEqual(landed.errors, (), "main's direct push refused an unrelated landing")
+        self.assertTrue(any(direct[:8] in error for error in landed.inherited), landed.inherited)
+
+    def test_a_tree_that_keeps_the_legacy_ledger_is_refused_in_tree_mode_too(self):
+        root, catalog, coverage = self.repository()
+        (root / "src/app.txt").write_text("app\n")
+        self.commit(root, "feat: seed")
+        (coverage.with_suffix(".toml")).write_text("version = 1\n")
+        legacy = self.commit(root, "chore: bring the legacy ledger back")
+        with self.assertRaisesRegex(HistoryError, "no longer the regression ledger"):
+            audit_history(root, catalog, coverage, candidate=legacy)
+
+
+class MainPushCheckCase(RepositoryFixture):
+    """Main's own run owns its bookkeeping errors, so a pull request need not.
+
+    `.forgejo/workflows/landing-check.yml` runs this on every push to main.
+    It fails on any error at all, and names which ones the push brought.
+    """
+
+    def check(self, root: Path, before: str, after: str) -> tuple[int, str, str]:
+        from validation.history import _check_push
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _check_push(before, after, None, root)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_push_names_what_it_brought_apart_from_what_was_standing(self):
+        root, _catalog, _coverage = self.repository()
+        (root / "validation").mkdir()
+        (root / "points.toml").rename(root / "validation/points.toml")
+        (root / "clients").mkdir()
+        (root / "clients/app.swift").write_text("func basePolicy() {}\n")
+        boundary = self.commit(root, "chore: seed the client")
+        (root / "tests/client-fixes.toml").write_text(f'version = 1\nenforce_after = "{boundary}"\n')
+        clean = self.commit(root, "chore: enforce client anchor rows")
+        (root / "clients/app.swift").write_text("func basePolicy() {}\nfunc standing() {}\n")
+        standing = self.commit(root, "fix(client): restore the standing policy")
+        (root / "clients/app.swift").write_text("func basePolicy() {}\nfunc standing() {}\nfunc new() {}\n")
+        brought = self.commit(root, "fix(client): restore the new policy")
+
+        self.assertEqual(self.check(root, boundary, clean)[0], 0)
+        code, out, err = self.check(root, standing, brought)
+        self.assertEqual(code, 1)
+        self.assertIn(f"::error::new in this push: corrective client commit {brought[:8]}", out)
+        self.assertIn(f"::error::standing on main: corrective client commit {standing[:8]}", out)
+        self.assertIn("BOOKKEEPING ERRORS THIS PUSH BROUGHT TO MAIN", err)
+        # A new branch (an all-zero before) is judged whole, every error standing.
+        code, out, _err = self.check(root, "0" * 40, brought)
+        self.assertEqual(code, 1)
+        self.assertNotIn("new in this push", out)
+        self.assertEqual(out.count("::error::standing on main"), 2)
 
 
 class ClientFixFragmentCase(unittest.TestCase):

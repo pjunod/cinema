@@ -345,6 +345,45 @@ impl VodServe {
     /// Exact copy-recipe facts for native HLS wrappers. Lookup alone does not
     /// touch the sliding TTL; the HTTP response commit does that after every
     /// playlist and init-object check succeeds.
+    /// Speaker-sidecar facts for one muxed VOD session. A VOD presentation
+    /// always starts at source zero. A split or child-bearing family, an
+    /// excluded soundtrack or an unpinned session has none.
+    pub(crate) async fn speaker_atmos_facts(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::transcode::SpeakerAtmosSessionFacts> {
+        let sessions = self.shared.sessions.lock().await;
+        let session = sessions.get(session_id)?;
+        if !session.children.is_empty()
+            || !session.parked_children.is_empty()
+            || matches!(
+                session.vod_copy_layout,
+                Some(crate::transcode::VodCopyLayout::SplitV1 { .. })
+            )
+        {
+            return None;
+        }
+        let rendition = session.live_rendition()?;
+        if rendition.recipe.audio_excluded {
+            return None;
+        }
+        Some(crate::transcode::SpeakerAtmosSessionFacts {
+            file_id: rendition.recipe.file.id,
+            source_version: session.speaker_atmos_source.clone()?,
+            // The VOD copy maps the selected soundtrack, or the first one
+            // when none was selected (`vod::plan::copy_has_audio`).
+            audio_index: rendition.recipe.audio_index.or_else(|| {
+                rendition
+                    .recipe
+                    .file
+                    .audio_streams
+                    .first()
+                    .map(|audio| audio.index)
+            })?,
+            media_origin_seconds: 0.0,
+        })
+    }
+
     pub async fn hls_facts(&self, session_id: &str) -> Option<VodHlsFacts> {
         // One registry read for the rendition and its owner, so both describe
         // the same incarnation. Same answers as `session_rendition`: a
@@ -400,6 +439,7 @@ impl VodServe {
                     .verified_soundtrack(prepared.reader.init(), &soundtrack.key)
                     .ok()?;
                 Some(AudioDelivery {
+                    source_index: None,
                     action: AudioAction::Copy {
                         codec: "truehd".into(),
                         channels: u8::try_from(verified.facts().channels).ok()?,

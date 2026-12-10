@@ -1626,7 +1626,7 @@ async fn media_offer_never_opens_an_unproved_profile_five_source() {
 
     assert!(matches!(
         manager
-            .media_offer_probe(&file, 1080, 0.0, None, None, false)
+            .media_offer_probe(&file, 1080, 0.0, None, None, false, None)
             .await,
         Err("source_proof_unavailable")
     ));
@@ -1945,6 +1945,7 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
         sinks: ["aac", "mp3"]
             .into_iter()
             .map(|codec| plurx_core::playback::audio::AudioSink {
+                evidence: None,
                 codec: codec.into(),
                 max_channels: 2,
                 passthrough: false,

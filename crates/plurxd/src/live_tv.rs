@@ -58,15 +58,25 @@ impl LocalDvrTrialAuthority {
     pub(crate) async fn capture_exclusion_before(
         &self,
         deadline: std::time::Instant,
+        serving_generation: Option<u64>,
     ) -> Option<crate::admission::CaptureTrialProof> {
         let epoch = self.0.transcode.admissions().capture_trial_epoch()?;
+        if let Some(exclusion) = self.0.store.cluster_dvr_trial_observer() {
+            let serving = self
+                .0
+                .serving
+                .serving
+                .trial_generation(serving_generation?)?;
+            return (std::time::Instant::now() < deadline)
+                .then(|| epoch.with_exclusion(exclusion, Some(serving)));
+        }
         let exclusion = self
             .0
             .store
             .local_dvr_trial_exclusion(deadline.into())
             .await
             .ok()??;
-        (std::time::Instant::now() < deadline).then(|| epoch.with_exclusion(exclusion))
+        (std::time::Instant::now() < deadline).then(|| epoch.with_exclusion(exclusion, None))
     }
 }
 
@@ -880,14 +890,27 @@ fn audio_layout_channels(layout: &str) -> Option<u8> {
     (parts >= 2 && (1..=32).contains(&channels)).then_some(channels)
 }
 
+/// The layout a source observation publishes for an FFmpeg layout name: the
+/// speaker-bed name without FFmpeg's variant suffix (`5.1(side)` is `5.1`,
+/// `7.1(wide)` is `7.1`), and only a name [`audio_layout_channels`] knows.
+/// Both observations of a session (the tune-time probe and the live FFmpeg
+/// input banner) publish through this rule, so one source never reads as two
+/// layouts depending on which observation a client saw last. The exact
+/// variant stays in the delivery facts, where audio routing needs it.
+fn source_format_audio_layout(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    audio_layout_channels(base)?;
+    normalize_audio_layout(base)
+}
+
 fn parse_source_audio(line: &str) -> (Option<u8>, Option<String>) {
     let lower = line.to_ascii_lowercase();
     for token in lower.split(',').map(str::trim) {
         let mut words = token.split_whitespace();
         let word = words.next().unwrap_or_default();
-        let base = word.split('(').next().unwrap_or(word);
-        if let Some(channels) = audio_layout_channels(base) {
-            if let Some(layout) = normalize_audio_layout(base) {
+        if let Some(layout) = source_format_audio_layout(word) {
+            if let Some(channels) = audio_layout_channels(&layout) {
                 return (Some(channels), Some(layout));
             }
         }
@@ -1121,6 +1144,12 @@ pub(crate) struct LiveTvStartRequest {
     /// Established only by local public ingress or the split-aware signed route.
     #[serde(skip)]
     pub(crate) split_ingress: bool,
+    /// The viewer's device for Activity, set only by the public start on the
+    /// node the viewer reached. Skipped like `playback`, so the signed v1/v2
+    /// bodies stay exact; the owner of a relayed start is told nothing, and
+    /// Activity joins that node's note onto the owner's row instead.
+    #[serde(skip)]
+    pub(crate) client: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1161,6 +1190,7 @@ impl From<LiveTvStartRequestV2> for LiveTvStartRequest {
             source_serving_generation: request.source_serving_generation,
             playback: Some(request.playback),
             split_ingress: false,
+            client: None,
         }
     }
 }
@@ -1353,6 +1383,32 @@ pub(crate) struct LiveTvActivity {
     pub(crate) programme_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_service: Option<LiveTvOutputService>,
+    /// Activity's stop handle for this viewer: a one-way digest of the
+    /// session capability (`live-<sha256>`), never the capability. Empty from
+    /// a peer that predates it; that row then has no Stop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) stop_id: String,
+    /// The viewer's device ("Android TV", ...) when this owner took the start
+    /// itself; a relayed start's row is named from the ingress's note. A
+    /// peer's value outside the closed vocabulary is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::http::internal_activity::known_client_label"
+    )]
+    pub(crate) client: Option<String>,
+}
+
+/// Stop-id prefix for a live-TV viewer on the Activity page.
+pub(crate) const LIVE_STOP_PREFIX: &str = "live";
+
+/// The one-way Activity stop handle for the session `capability` names.
+pub(crate) fn live_stop_id(capability: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{LIVE_STOP_PREFIX}-{}",
+        hex::encode(Sha256::digest(capability.as_bytes()))
+    )
 }
 
 /// A sample of final segment bytes first verified in the original owner's
@@ -4404,8 +4460,8 @@ impl LiveTvManager {
             .await?;
         }
         // A refused replay is not authority to fail the original operation.
-        // Spawned workers close their own claim; reservations that never
-        // spawned expire through the ledger's bounded pending-start window.
+        // The original reservation keeps custody until a tuner worker takes
+        // it or the node settles its exact never-open ingest.
         if result.is_err() {
             self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -4483,12 +4539,21 @@ impl LiveTvManager {
             .acquire_protected_playback_lane((started + STARTUP_TIMEOUT).into_std())
             .await
             .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
-        self.resource_start(
-            &request,
-            &device_id,
-            config.max_sessions.min(snapshot.device.tuner_count),
+        let (admission, viewer_reservation, ingest_id, ingest_epoch) = tokio::time::timeout_at(
+            started + STARTUP_TIMEOUT,
+            self.resource_start_original(
+                &request,
+                &device_id,
+                config.max_sessions.min(snapshot.device.tuner_count),
+                started + STARTUP_TIMEOUT,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| {
+            LiveTvError::StartupTimeout(
+                "the tuner reservation exceeded the live-TV startup deadline".into(),
+            )
+        })??;
 
         let random = uuid::Uuid::new_v4().to_string();
         let capability = format!(
@@ -4695,6 +4760,7 @@ impl LiveTvManager {
             let _ = tokio::time::timeout_at(budget, leaving.closed()).await;
         };
         if let Some(existing) = raced_session {
+            drop((admission, viewer_reservation));
             if !same_start(&existing.request, &request) {
                 return Err(LiveTvError::Conflict(
                     "the live-TV request id was replayed with different fields".into(),
@@ -4714,9 +4780,13 @@ impl LiveTvManager {
             self.spawn_transport_worker(
                 &transport,
                 client,
+                (admission, Some(viewer_reservation)),
+                (&ingest_id, ingest_epoch),
                 #[cfg(target_os = "linux")]
                 transport_protection,
             );
+        } else {
+            drop((admission, viewer_reservation));
         }
 
         let manager = Arc::downgrade(self);
@@ -5103,6 +5173,26 @@ impl LiveTvManager {
         self.cancel_and_wait(vec![session], OrphanScope::Sessions)
             .await
             .map(|_| ())
+    }
+
+    /// Activity's Stop for one viewer on this owner, named by the one-way
+    /// [`live_stop_id`] its row carries. The same local stop a viewer's own
+    /// `DELETE /live-tv/sessions/{capability}` reaches; the viewer's player
+    /// then finds its session ended. `Ok(false)` when no session here has
+    /// that handle.
+    pub(crate) async fn stop_by_activity_id(&self, stop_id: &str) -> Result<bool, LiveTvError> {
+        let capability = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .keys()
+            .find(|capability| live_stop_id(capability) == stop_id)
+            .cloned();
+        let Some(capability) = capability else {
+            return Ok(false);
+        };
+        self.stop_local(&capability).await.map(|()| true)
     }
 
     pub(crate) async fn shutdown(&self) -> Result<usize, LiveTvError> {
@@ -5687,13 +5777,15 @@ impl LiveTvManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
-            .values()
-            .map(|session| {
+            .iter()
+            .map(|(capability, session)| {
                 let state = session
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 LiveTvActivity {
+                    client: session.request.client.clone(),
+                    stop_id: live_stop_id(capability),
                     channel_number: session.channel.guide_number.clone(),
                     channel_name: session.channel.guide_name.clone(),
                     user: session.request.user_name.clone(),
@@ -7509,7 +7601,10 @@ async fn run_live_session_inner(
                 }
             }),
             audio_channels: source.audio_channels,
-            audio_layout: source.audio_layout.clone(),
+            audio_layout: source
+                .audio_layout
+                .as_deref()
+                .and_then(source_format_audio_layout),
             observed_at: unix_seconds(),
         };
         session.source_format_expires_at.store(
@@ -7532,7 +7627,11 @@ async fn run_live_session_inner(
         if delivery.audio_track != 0 {
             let selected = LiveTvSourceFormat {
                 audio_channels: delivery.source.audio_channels,
-                audio_layout: delivery.source.audio_layout.clone(),
+                audio_layout: delivery
+                    .source
+                    .audio_layout
+                    .as_deref()
+                    .and_then(source_format_audio_layout),
                 ..observed
             };
             *session
@@ -9087,8 +9186,23 @@ fn live_ffmpeg_command_for_output(
             "-hls_fmp4_init_filename",
             "init.mp4",
         ]);
-        if plan.split_av {
-            command.args(["-hls_segment_options", "use_editlist=0"]);
+        let segment_options = match (
+            plan.split_av,
+            plan.delivery.video_action == LiveTrackAction::Copy
+                && plan.delivery.output.video_codec == "hevc",
+        ) {
+            // FFmpeg's HLS inner MP4 muxer enables DASH indexing. To make
+            // adjacent indexes meet, it can rewrite the first packet's PTS
+            // to the previous fragment's presentation end. A copied HEVC
+            // access point can precede pictures with earlier PTS in decode
+            // order. Skip the optional index to preserve those timestamps.
+            (true, true) => Some("use_editlist=0:movflags=+skip_sidx"),
+            (false, true) => Some("movflags=+skip_sidx"),
+            (true, false) => Some("use_editlist=0"),
+            (false, false) => None,
+        };
+        if let Some(options) = segment_options {
+            command.args(["-hls_segment_options", options]);
         }
     }
     command
@@ -9491,7 +9605,11 @@ fn session_source_format(
             }
         }),
         audio_channels: delivery.source.audio_channels,
-        audio_layout: delivery.source.audio_layout.clone(),
+        audio_layout: delivery
+            .source
+            .audio_layout
+            .as_deref()
+            .and_then(source_format_audio_layout),
         observed_at: unix_seconds(),
     }
 }

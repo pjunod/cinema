@@ -596,6 +596,25 @@ async fn head_regeneration_admission_and_pre_init_buffer_are_hard_bounded() {
     write.await.expect("bounded head writer");
 }
 
+#[tokio::test]
+async fn generation_init_replay_stops_at_the_muxer_head_limit() {
+    // Valid complete free boxes can keep arriving without an init. Bounding
+    // only the fMP4 parser's input buffer does not limit the replay prefix.
+    const BOX_BYTES: usize = 256 * 1024;
+    let mut box_bytes = vec![0; BOX_BYTES];
+    box_bytes[..4].copy_from_slice(&(BOX_BYTES as u32).to_be_bytes());
+    box_bytes[4..8].copy_from_slice(b"free");
+    let input = box_bytes.repeat(HEAD_REGENERATION_MAX_BYTES / BOX_BYTES + 1);
+    let mut input = std::io::Cursor::new(input);
+
+    let error = read_muxer_init(&mut input)
+        .await
+        .expect_err("a generation without init must stop at the replay ceiling");
+
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(input.position(), HEAD_REGENERATION_MAX_BYTES as u64);
+}
+
 /// The race test's hooks: the reaper holds the pause before its wait.
 struct HeadReapPause(Arc<crate::seam_hooks::AsyncPause>);
 
@@ -2905,9 +2924,12 @@ async fn first_play_queues_missing_source_preparation_with_discovery_off() {
         .expect("file");
     let file = sqlite.get_file(file_id).await.expect("read").expect("file");
     sqlite
-        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
         .await
-        .expect("disable discovery");
+        .expect("pause analysis discovery");
     let store: Arc<dyn Store> = sqlite.clone();
     let serve = VodServe::new_cluster(
         base.path().join("vod"),
@@ -2919,36 +2941,7 @@ async fn first_play_queues_missing_source_preparation_with_discovery_off() {
     );
     let mut req = request("first-play", 0.0);
     req.file_id = file.id;
-    let disabled = serve
-        .try_create(
-            &req,
-            &file,
-            &settings(),
-            VodAttribution {
-                user_name: "viewer",
-                item_title: "Cold source",
-                supersession_user: "viewer",
-            },
-            "disabled".to_owned(),
-        )
-        .await
-        .expect_err("missing index");
-    assert!(
-        disabled.contains("shared preparation is disabled"),
-        "{disabled}"
-    );
-    assert!(sqlite
-        .analysis_requests(10)
-        .await
-        .expect("requests")
-        .is_empty());
-
-    sqlite
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable shared preparation");
     let mut enabled = settings();
-    enabled.index_cluster_cache = true;
     enabled.output_preparation = crate::vodserve::OutputPreparation::Copy;
     for session in ["first", "retry"] {
         let refused = serve
@@ -3045,6 +3038,7 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
         Session {
             original_subtitle_catalog: true,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             adopted_reader: None,
@@ -3060,6 +3054,7 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
             rendition: Some(Arc::clone(&rendition)),
             retained_output: None,
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: "play-a".into(),
             user_name: "paul".into(),
@@ -3286,6 +3281,7 @@ async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
         Session {
             original_subtitle_catalog: true,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             adopted_reader: None,
@@ -3301,6 +3297,7 @@ async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
             rendition: Some(Arc::clone(&rendition)),
             retained_output: None,
             rendition_key: rendition.key.clone(),
+            client: None,
             file: Arc::new(rendition.recipe.file.clone()),
             playback_id: "play-a".into(),
             user_name: "paul".into(),

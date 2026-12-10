@@ -829,6 +829,42 @@ impl HlsDeliveryFixture {
     }
 }
 
+#[cfg(test)]
+impl TranscodeManager {
+    /// A producer-less muxed rolling session with the speaker-sidecar facts a
+    /// real start records: its file, selected soundtrack, achieved origin and
+    /// (when pinned) the create's source version.
+    pub(crate) async fn install_speaker_atmos_test_session(
+        &self,
+        session_id: &str,
+        file_id: i64,
+        audio_index: Option<i64>,
+        origin: crate::transcode::MediaOrigin,
+        pin: Option<&str>,
+        dir: PathBuf,
+    ) {
+        let mut session = test_session_with_optional_child(
+            dir,
+            crate::playback_control::RollingControlHandle::spawn_for_test("speaker-atmos"),
+            false,
+        );
+        session.file_id = file_id;
+        session.source_audio_index = audio_index;
+        session.media_origin_seconds = origin.seconds;
+        session.media_origin_exact = origin.exact;
+        if let Some(pin) = pin {
+            session
+                .speaker_atmos_source
+                .set(pin.to_owned())
+                .expect("fresh pin");
+        }
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.to_owned(), Arc::new(session));
+    }
+}
+
 /// A session with no encoder behind it, for exercising the index, the
 /// retention window and the pruner without spawning ffmpeg. The child is a
 /// real (idle) process because `Session` owns one; nothing here signals it.
@@ -870,6 +906,9 @@ fn test_session_with_optional_child(
         #[cfg(target_os = "linux")]
         playback_lane: std::sync::Mutex::new(None),
         audio_delivery: None,
+        source_audio_index: None,
+        speaker_atmos_source: std::sync::OnceLock::new(),
+        media_origin_exact: true,
         dir,
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),
@@ -925,6 +964,7 @@ fn test_session_with_optional_child(
         native_split: None,
         publication_worker_started: AtomicBool::new(false),
         flow_worker_started: AtomicBool::new(false),
+        client: std::sync::OnceLock::new(),
         file_id: 1,
         item_id: 1,
         item_title: "T".into(),

@@ -423,6 +423,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
             source_serving_generation: 0,
             playback: None,
             split_ingress: true,
+            client: None,
         },
         channel: LiveTvChannel {
             id: "7.1".into(),
@@ -3600,13 +3601,43 @@ async fn a_full_recovery_history_refuses_a_start_until_its_tombstones_expire() {
             );
         }
     }
-    match manager.start_local(fixture_request(1)).await {
+    let refused = fixture_request(1);
+    match manager.start_local(refused.clone()).await {
         Err(LiveTvError::Capacity(message)) => assert!(
             message.contains("recovery history is full"),
             "refused for the wrong reason: {message}"
         ),
         other => panic!("a full recovery history must refuse the start: {other:?}"),
     }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use plurx_core::live_tv_resource::{Record, StartPhase};
+        loop {
+            let snapshot = manager
+                .resource_snapshot(refused.user_id, &refused.request_id)
+                .await
+                .expect("read the refused reservation");
+            let start = snapshot
+                .records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Start(start) if start.request_id == refused.request_id => Some(start),
+                    _ => None,
+                })
+                .expect("the refused start reached the replicated reservation");
+            if start.phase == StartPhase::Closed {
+                assert!(start.ingest_id.as_ref().is_some_and(|id| {
+                    !snapshot
+                        .records
+                        .iter()
+                        .any(|record| matches!(record, Record::Ingest(ingest) if &ingest.id == id))
+                }));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local history refusal settled the original viewer ingest before lease expiry");
     {
         let mut registry = manager.registry.lock().expect("registry");
         let lapsed = tokio::time::Instant::now() - Duration::from_millis(1);
@@ -4053,10 +4084,12 @@ async fn live_tv_shutdown_fences_a_real_start_paused_before_insertion() {
             .expect("lineup arrival");
         assert_eq!(manager.shutdown().await.expect("empty shutdown"), 0);
         release_tx.send(()).expect("release lineup");
-        assert!(matches!(
-            starting.await.expect("start task"),
-            Err(LiveTvError::Conflict(_))
-        ));
+        let started = starting.await.expect("start task");
+        assert!(
+            matches!(started, Err(LiveTvError::Conflict(_))),
+            "a start fenced by shutdown is a conflict: {:?}",
+            started.as_ref().err()
+        );
         assert!(manager.activities().is_empty());
         assert_eq!(manager.metrics.starts_created.load(Ordering::Acquire), 0);
         fixture.await.expect("fixture task");
@@ -4470,6 +4503,40 @@ Output #0, hls, to 'index.m3u8':
     assert_eq!(observed.scan.as_deref(), Some("progressive"));
     assert_eq!(observed.audio_channels, Some(6));
     assert_eq!(observed.audio_layout.as_deref(), Some("5.1"));
+}
+
+#[test]
+fn live_tv_probe_and_banner_observations_publish_one_layout_name() {
+    // The tune-time probe reports FFmpeg's variant name; the live input banner
+    // is read through the same rule, so a client shows `5.1` from either.
+    let banner = br#"
+Input #0, mpegts, from 'pipe:0':
+  Stream #0:0[0x31]: Video: mpeg2video (Main), yuv420p(tv, top first), 1920x1080 [SAR 1:1 DAR 16:9], 29.97 fps
+  Stream #0:1[0x34]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s
+Output #0, hls, to 'index.m3u8':
+"#;
+    let from_banner = parse_live_source_format(banner, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
+    let mut delivery = test_encode_delivery(1080);
+    for (channels, probed, published) in [
+        (6, Some("5.1(side)"), Some("5.1")),
+        (8, Some("7.1(wide)"), Some("7.1")),
+        (8, Some("5.1.2"), Some("5.1.2")),
+        (2, Some("stereo"), Some("stereo")),
+        (6, Some("unknown"), None),
+        (6, None, None),
+    ] {
+        delivery.source.audio_channels = Some(channels);
+        delivery.source.audio_layout = probed.map(str::to_owned);
+        let from_probe = session_source_format(&delivery.source, &delivery);
+        assert_eq!(from_probe.audio_layout.as_deref(), published, "{probed:?}");
+        assert_eq!(from_probe.audio_channels, Some(channels), "{probed:?}");
+    }
+    delivery.source.audio_layout = Some("5.1(side)".into());
+    assert_eq!(
+        session_source_format(&delivery.source, &delivery).audio_layout,
+        from_banner.audio_layout
+    );
 }
 
 #[test]
@@ -5155,6 +5222,101 @@ fn live_caption_forwarding_leaves_video_copy_routes_unchanged() {
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "copy"));
         assert!(!args.iter().any(|arg| *arg == "-a53cc"));
+    }
+}
+
+#[tokio::test]
+async fn live_hevc_copy_preserves_leading_picture_timestamps() {
+    let root = crate::test_tempdir().expect("live HEVC fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=60000/1001",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "5.1",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=60:min-keyint=60:scenecut=0:open-gop=0:radl=2:bframes=4",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan = LiveTvTranscodePlan::new(&system, delivery, None, None).expect("copy plan");
+    for split_av in [false, true] {
+        plan.split_av = split_av;
+        let output = crate::test_tempdir().expect("live HLS output");
+        let tuner = std::fs::File::open(&input).expect("reopen tuner input");
+        let encoded = live_ffmpeg_command(&system, &plan, output.path())
+            .expect("live HEVC copy command")
+            .stdin(std::process::Stdio::from(tuner))
+            .output()
+            .await
+            .expect("run live HEVC copy");
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+
+        let playlist = output.path().join("index.m3u8");
+        let mut manifest = tokio::fs::read_to_string(&playlist)
+            .await
+            .expect("published live playlist");
+        manifest.push_str("#EXT-X-ENDLIST\n");
+        tokio::fs::write(&playlist, manifest)
+            .await
+            .expect("seal fixture for offline ffprobe");
+        let probe = tokio::process::Command::new(plurx_core::testfixtures::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&playlist)
+            .output()
+            .await
+            .expect("read packaged video timestamps");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let mut pts = std::str::from_utf8(&probe.stdout)
+            .expect("text packet timestamps")
+            .lines()
+            .map(|line| line.parse::<i64>().expect("integer PTS"))
+            .collect::<Vec<_>>();
+        assert!(pts.len() >= 300, "split={split_av}: {} samples", pts.len());
+        pts.sort_unstable();
+        assert!(
+            pts.windows(2)
+                .all(|pair| matches!(pair[1] - pair[0], 1501 | 1502)),
+            "split={split_av}: expected continuous 60000/1001 Hz video at a 90 kHz timescale"
+        );
     }
 }
 
@@ -7989,6 +8151,7 @@ fn start_request_with_id(request_id: &str) -> LiveTvStartRequest {
         source_serving_generation: 0,
         playback: None,
         split_ingress: true,
+        client: None,
     }
 }
 

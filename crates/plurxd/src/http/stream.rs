@@ -18,9 +18,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::AsyncReadExt;
-#[cfg(any(test, not(target_os = "linux")))]
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::error::ApiError;
 use super::extract::AuthUser;
@@ -266,7 +264,7 @@ fn push_pacing(args: &mut Vec<String>, caps: PacingCaps, rate: f64) {
     }
 }
 
-async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
+pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, ApiError> {
     state
         .store
         .get_file(id)
@@ -2915,7 +2913,8 @@ async fn decision_for_file(
             .as_ref()
             .filter(|claim| claim.muxed_copy.is_some())
         {
-            decision.delivered_audio = playback::audio::resolve_audio(
+            decision.delivered_audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected_audio
                     .and_then(|index| {
                         file.audio_streams
@@ -3458,6 +3457,8 @@ pub struct DirectQuery {
     /// plays of one title by one person into one row. Merging is the safe
     /// error; the other direction puts phantom viewers on the activity page.
     pub stream: Option<String>,
+    /// Digest of the native source generation paired with a speaker render.
+    pub speaker_source: Option<String>,
 }
 
 /// GET /api/v1/files/:id/download — download the original file without treating the transfer as playback.
@@ -3508,13 +3509,37 @@ pub async fn direct(
             return Err(error);
         }
     };
-    let served = serve_authorized_file_range(&state, user.id, &file, &headers, &method).await;
+    // An administrator's Activity Stop ends this player and refuses the
+    // range requests its retry logic sends after it (`DirectPlays::stop`).
+    let player = crate::delivery::Key::new(user.id, id, q.stream.as_deref());
+    if method == Method::GET && !state.direct_plays.admits(&player) {
+        return Err(playback_stopped_error());
+    }
+    let served = serve_bound_file_range(
+        &state,
+        DirectRangeAuthority {
+            user_id: user.id,
+            file_id: file.id,
+            grant_id: None,
+        },
+        &file,
+        &headers,
+        &method,
+        q.speaker_source.as_deref(),
+    )
+    .await;
+    let mut body_stop = None;
     match &served {
         // Bytes are going out: this is the moment playback is real. Every
         // request in the storm reports, and the registry collapses them — the
         // repetition is what keeps a live viewer listed, since a direct play
         // has no session to end and a closed tab announces nothing.
         Ok(response) if method == Method::GET && response.status().is_success() => {
+            body_stop = state.direct_plays.body_stop(&player);
+            if body_stop.is_none() {
+                // Stopped while this range was being opened.
+                return Err(playback_stopped_error());
+            }
             crate::playstart::note_request_started(
                 &state,
                 user.id,
@@ -3523,6 +3548,7 @@ pub async fn direct(
                 crate::delivery::Method::Direct,
                 q.stream.as_deref(),
                 crate::playstart::request_client_build(&headers),
+                crate::delivery::client_label(&headers),
             )
         }
         // HEAD and rejected ranges carry no media and are not playback.
@@ -3535,10 +3561,41 @@ pub async fn direct(
         }
     }
     if method == Method::GET {
-        served.map(count_direct_play_bytes)
+        served
+            .map(count_direct_play_bytes)
+            .map(|response| match body_stop {
+                Some(stop) => end_body_on_stop(response, stop),
+                None => response,
+            })
     } else {
         served
     }
+}
+
+/// The refusal a stopped player's next request receives. 410: this playback
+/// is gone, and a client must not retry its way back into it.
+pub(crate) fn playback_stopped_error() -> ApiError {
+    ApiError::typed(
+        StatusCode::GONE,
+        "playback_stopped",
+        "An administrator stopped this playback.",
+    )
+}
+
+/// End a media body when an administrator stops its player. The body stops
+/// short of its `Content-Length`, so the connection is closed as incomplete
+/// and the player sees its stream end rather than a quiet pause.
+pub(crate) fn end_body_on_stop(
+    response: Response,
+    stop: std::sync::Arc<tokio_util::sync::CancellationToken>,
+) -> Response {
+    use futures_util::StreamExt;
+    response.map(|body| {
+        Body::from_stream(
+            body.into_data_stream()
+                .take_until(Box::pin(async move { stop.cancelled().await })),
+        )
+    })
 }
 
 /// Credit a direct play's body to `plurx_delivered_bytes_total
@@ -3633,7 +3690,8 @@ async fn serve_bound_book_content(
     if item.kind != ItemKind::Book {
         return Err(ApiError::NotFound("book content"));
     }
-    let mut response = serve_bound_file_range(state, authority, &file, headers, method).await?;
+    let mut response =
+        serve_bound_file_range(state, authority, &file, headers, method, None).await?;
     if response.status().is_success() {
         let name = file
             .path
@@ -3773,7 +3831,15 @@ pub async fn stream_mp4(
 ) -> Result<Response, ApiError> {
     let (user_id, start_attempts) = (auth.0.id, std::sync::Arc::clone(&state.start_attempts));
     let client_build = crate::playstart::request_client_build(&headers);
-    let served = serve_stream_mp4(auth, State(state), AxPath(id), query, client_build).await;
+    let client = crate::delivery::client_label(&headers);
+    let served = serve_stream_mp4(
+        auth,
+        State(state),
+        AxPath(id),
+        query,
+        (client_build, client),
+    )
+    .await;
     // A start request the server refused (C-08 M5 row 4).
     if let Err(error) = &served {
         start_attempts.refused(
@@ -3792,7 +3858,7 @@ async fn serve_stream_mp4(
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     Query(q): Query<StreamQuery>,
-    client_build: String,
+    (client_build, client): (String, Option<&'static str>),
 ) -> Result<Response, ApiError> {
     let mut file = load_file(&state, id).await?;
     file.audio_offset_ms = if file.audio_streams.is_empty() {
@@ -3888,6 +3954,7 @@ async fn serve_stream_mp4(
         crate::delivery::Method::Remux,
         q.stream.as_deref(),
         client_build,
+        client,
     );
     let readrate = readrate_setting(&state).await;
     // A remux copies the video untouched, so the wire and the source read both
@@ -3915,12 +3982,19 @@ async fn serve_stream_mp4(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("srv-{}", uuid::Uuid::new_v4()));
-    let tracked =
-        Some(
-            state
-                .streams
-                .register(&sid, user.id, &user.username, id, file.item_id, readrate),
-        );
+    // A seek or retry of a stream an administrator stopped re-opens under the
+    // same id; it must not quietly resume (`Streams::stop`).
+    if !state.streams.admits(&sid, user.id) {
+        return Err(playback_stopped_error());
+    }
+    let tracked = Some(state.streams.register(
+        &sid,
+        user.id,
+        (&user.username, client),
+        id,
+        file.item_id,
+        readrate,
+    ));
     #[cfg(windows)]
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await
@@ -4209,6 +4283,7 @@ pub(crate) async fn serve_authorized_file_range(
         file,
         headers,
         method,
+        None,
     )
     .await
 }
@@ -4219,10 +4294,16 @@ async fn serve_bound_file_range(
     file: &MediaFile,
     headers: &HeaderMap,
     method: &Method,
+    speaker_source: Option<&str>,
 ) -> Result<Response, ApiError> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = authority;
+        if speaker_source.is_some() {
+            return Err(ApiError::Conflict(
+                "speaker Atmos source pin unavailable".into(),
+            ));
+        }
         return serve_original_file_range(state, file, headers, method).await;
     }
     #[cfg(target_os = "linux")]
@@ -4260,6 +4341,14 @@ async fn serve_bound_file_range(
             guard,
             length,
         } = opened;
+        if let Some(expected) = speaker_source {
+            let current = owner
+                .object_version()
+                .map_err(|_| ApiError::Conflict("speaker Atmos source changed".into()))?;
+            if super::playback_handoffs::speaker_atmos_source_key(&current) != expected {
+                return Err(ApiError::Conflict("speaker Atmos source changed".into()));
+            }
+        }
         let plan = plan_file_range(headers, method, length);
         let region = match plan {
             FileRangePlan::Partial { start, end } if *method == Method::GET => {
@@ -4421,10 +4510,9 @@ async fn serve_original_file_range(
     Ok(response)
 }
 
-/// Legacy raw-file range serving on unsupported platforms, and the range
-/// parser's fixture reference on Linux. Production Linux handlers use the
-/// registered admitted owner above.
-#[cfg(any(test, not(target_os = "linux")))]
+/// Range serving for completed derived assets. Original Linux playback uses
+/// the admitted source owner above. Other platforms also use this helper
+/// for original playback.
 pub(crate) async fn serve_file_range(
     path: &Path,
     headers: &HeaderMap,
@@ -4519,6 +4607,12 @@ struct RemuxSpec<'a> {
     #[cfg(target_os = "linux")]
     protection: std::sync::Arc<ProtectedOriginalWork>,
 }
+
+/// Why a progressive remux ended when an administrator stopped it from
+/// Activity (`progressive::Streams::stop`). The owner ends it exactly as it
+/// ends a stream whose serving authority is gone: ffmpeg is killed and the
+/// body finishes, so the player sees its stream end.
+const REMUX_ADMIN_STOP: &str = "stopped by an administrator; progressive remux ended";
 
 /// Cancels the independent child owner when the HTTP body is dropped. The
 /// owner, not body polling, holds and reaps ffmpeg; an idle TCP consumer can
@@ -4661,6 +4755,13 @@ fn spawn_remux_process_owner_with_source(
     let owner_cancel = cancel.clone();
     let fenced = tokio_util::sync::CancellationToken::new();
     let owner_fenced = fenced.clone();
+    // An admin stop of the registered stream ends this process; an
+    // unregistered remux has no admin stop, so its token never fires.
+    let admin_stop = registry_guard
+        .as_ref()
+        .map_or_else(tokio_util::sync::CancellationToken::new, |guard| {
+            guard.stop().clone()
+        });
     #[cfg(target_os = "linux")]
     let process_group = child.id().and_then(|id| i32::try_from(id).ok());
     let task = tokio::spawn(async move {
@@ -4689,6 +4790,7 @@ fn spawn_remux_process_owner_with_source(
                 let outcome = tokio::select! {
                     outcome = grace.resolve_loss(&mut serving) => outcome,
                     () = owner_cancel.cancelled() => break None,
+                    () = admin_stop.cancelled() => break Some(REMUX_ADMIN_STOP),
                 };
                 match outcome {
                     crate::serving_fence::LossOutcome::Recovered {
@@ -4725,6 +4827,7 @@ fn spawn_remux_process_owner_with_source(
                     drop(registry_guard.take());
                 }
                 () = owner_cancel.cancelled() => break None,
+                () = admin_stop.cancelled() => break Some(REMUX_ADMIN_STOP),
                 changed = serving.changed() => {
                     if changed.is_err() {
                         break Some("serving fence closed; progressive remux ended");
@@ -4733,12 +4836,17 @@ fn spawn_remux_process_owner_with_source(
             }
         };
         if let Some(reason) = fenced_out {
-            tracing::warn!(
-                grace_ms =
-                    u64::try_from(crate::serving_fence::SERVING_FENCE_SESSION_GRACE.as_millis())
-                        .unwrap_or(u64::MAX),
-                "{reason}"
-            );
+            if reason == REMUX_ADMIN_STOP {
+                tracing::info!("{reason}");
+            } else {
+                tracing::warn!(
+                    grace_ms = u64::try_from(
+                        crate::serving_fence::SERVING_FENCE_SESSION_GRACE.as_millis()
+                    )
+                    .unwrap_or(u64::MAX),
+                    "{reason}"
+                );
+            }
             owner_fenced.cancel();
         }
         if !exited {
@@ -5059,7 +5167,12 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         "-map".to_owned(),
         "0:V:0?".to_owned(),
         "-map".to_owned(),
-        format!("{audio_input}:a:{audio_index}?"),
+        format!(
+            "{audio_input}:a:{}?",
+            audio_delivery
+                .and_then(|audio| audio.source_index)
+                .unwrap_or(audio_index)
+        ),
         "-sn".to_owned(),
     ]);
     args.extend(["-c:v".to_owned(), "copy".to_owned()]);

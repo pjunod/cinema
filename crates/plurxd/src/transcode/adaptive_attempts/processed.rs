@@ -255,6 +255,9 @@ impl TranscodeManager {
     ) -> Result<PreparedProcessedFel, String> {
         use plurx_core::transcode::dv_processing::DvDestination;
 
+        if purpose == AdaptivePreparePurpose::WholePlannerCreate {
+            return Err("whole-planner Create requires an ordinary video recipe".into());
+        }
         muxed_vod_layout(&envelope.request)?;
         let catalog = envelope
             .candidate_catalog
@@ -290,7 +293,7 @@ impl TranscodeManager {
             .map_err(|error| format!("invalid processed decoder capabilities: {error:?}"))?;
         if Self::processed_catalog_destination(&snapshot, &query) != Some(DvDestination::Profile81)
             || envelope.request.dv_processing_destination != Some(DvDestination::Profile81)
-            || (purpose == AdaptivePreparePurpose::Create && envelope.request.start_seconds != 0.0)
+            || (purpose.is_create() && envelope.request.start_seconds != 0.0)
         {
             return Err(
                 "the worker cannot qualify this Profile 7 to Profile 8.1 FEL request".into(),
@@ -337,6 +340,11 @@ impl TranscodeManager {
                 return Err("the cold deferred FEL intent changed its current incumbent".into());
             }
         }
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %claim.key.attempt_id,
+            "adaptive FEL verified its planning catalog and request binding"
+        );
         let mut file = snapshot.file.clone();
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
@@ -403,6 +411,11 @@ impl TranscodeManager {
         {
             return Err("completed output differs from the requested FEL recipe".into());
         }
+        tracing::debug!(
+            target: "plurxd::transcode",
+            attempt_id = %claim.key.attempt_id,
+            "adaptive FEL verified its first processed window"
+        );
         cutoff
             .entry_remaining()
             .map_err(|error| error.to_string())?;
@@ -423,8 +436,7 @@ impl TranscodeManager {
                 .lock()
                 .map_err(|_| "processed first window is uncertain")?;
             let (first, window) = held.as_ref().ok_or("processed first window is absent")?;
-            if (purpose == AdaptivePreparePurpose::Create && *first != 0) || window.bytes.is_empty()
-            {
+            if (purpose.is_create() && *first != 0) || window.bytes.is_empty() {
                 return Err("processed FEL first window is not available".into());
             }
             // The existing completed-window validator has checked authored

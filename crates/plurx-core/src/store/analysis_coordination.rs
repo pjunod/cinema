@@ -211,6 +211,16 @@ pub(super) async fn establish<T: QueueSql>(
     Ok(None)
 }
 
+/// Keep a claimed request's newest 64 attempts by claim epoch, as the
+/// capacity claim does; nothing reads further back. One claim deletes at
+/// most 256 older attempts, so a request with a long backlog sheds it over
+/// several claims instead of in one large replicated apply. The DELETE runs
+/// only while this node holds the request at the fence this claim set, so a
+/// repeated claim body sheds up to 256 more; the current attempt has the
+/// highest epoch and is always kept. It reads and deletes only that request's
+/// rows (the `(request_id, claim_epoch)` key).
+pub(super) const COMPACT_ATTEMPTS_SQL: &str = "DELETE FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') AND claim_epoch IN (SELECT claim_epoch FROM analysis_attempts WHERE request_id=json_extract($1,'$.request_id') ORDER BY claim_epoch DESC LIMIT 256 OFFSET 64) AND EXISTS(SELECT 1 FROM analysis_requests WHERE request_id=json_extract($1,'$.request_id') AND owner_node_id=json_extract($1,'$.node_id') AND fence=json_extract($1,'$.expected_fence')+1 AND state='running')";
+
 /// The permit is installed, consumed by the guarded request CAS, and cleared
 /// in one transaction. This is the existing Analysis fence/lease, not a second
 /// metadata claim service. Metadata claiming reserves zero source readers.
@@ -236,7 +246,7 @@ pub(super) async fn claim<T: QueueSql>(
     let body = encode(
         &serde_json::json!({"request_id":request_id,"source":source,"node_id":node_id,"expected_fence":expected_fence,"now_ms":now_ms,"expires_ms":expires_ms}),
     )?;
-    let permit=format!("UPDATE analysis_coordination_roles AS role SET claim_permit_node=json_extract($1,'$.node_id'),claim_permit_fence=json_extract($1,'$.expected_fence') WHERE role.request_id=json_extract($1,'$.request_id') AND {} AND EXISTS(SELECT 1 FROM analysis_requests request JOIN files file ON file.id=request.file_id AND file.size=role.source_size AND file.mtime=role.source_mtime WHERE request.request_id=role.request_id AND request.state='queued' AND request.fence=json_extract($1,'$.expected_fence') AND request.not_before_ms<=json_extract($1,'$.now_ms') AND request.cancel_requested=0 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id')))",source_match("role"));
+    let permit=format!("UPDATE analysis_coordination_roles AS role SET claim_permit_node=json_extract($1,'$.node_id'),claim_permit_fence=json_extract($1,'$.expected_fence') WHERE role.request_id=json_extract($1,'$.request_id') AND {} AND EXISTS(SELECT 1 FROM analysis_requests request JOIN files file ON file.id=request.file_id AND file.size=role.source_size AND file.mtime=role.source_mtime WHERE request.request_id=role.request_id AND request.state='queued' AND request.fence=json_extract($1,'$.expected_fence') AND request.not_before_ms<=json_extract($1,'$.now_ms') AND request.cancel_requested=0 AND {} AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id')))",source_match("role"),super::background_jobs_observation::analysis_lane_unpaused_sql("request","json_extract($1,'$.now_ms')"));
     let acquire="UPDATE analysis_requests SET state='running',owner_node_id=json_extract($1,'$.node_id'),fence=fence+1,lease_expires_ms=json_extract($1,'$.expires_ms'),attempts=attempts+1,last_error_code=NULL,updated_at_ms=json_extract($1,'$.now_ms') WHERE request_id=json_extract($1,'$.request_id') AND state='queued' AND fence=json_extract($1,'$.expected_fence') AND EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.request_id=analysis_requests.request_id AND role.claim_permit_node=json_extract($1,'$.node_id') AND role.claim_permit_fence=json_extract($1,'$.expected_fence'))";
     let history="INSERT INTO analysis_attempts(request_id,attempt,claim_node_id,claim_epoch,claim_expires_at_ms,phase,started_at_ms,phase_updated_at_ms,terminal_code) SELECT request_id,attempts,owner_node_id,fence,lease_expires_ms,'claimed',json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms'),NULL FROM analysis_requests WHERE request_id=json_extract($1,'$.request_id') AND owner_node_id=json_extract($1,'$.node_id') AND fence=json_extract($1,'$.expected_fence')+1 AND state='running' ON CONFLICT DO NOTHING";
     let clear="UPDATE analysis_coordination_roles SET claim_permit_node=NULL,claim_permit_fence=NULL WHERE request_id=json_extract($1,'$.request_id') AND claim_permit_node=json_extract($1,'$.node_id') AND claim_permit_fence=json_extract($1,'$.expected_fence')";
@@ -245,6 +255,7 @@ pub(super) async fn claim<T: QueueSql>(
             (permit, body.clone()),
             (acquire.into(), body.clone()),
             (history.into(), body.clone()),
+            (COMPACT_ATTEMPTS_SQL.into(), body.clone()),
             (clear.into(), body.clone()),
         ])
         .await;
@@ -528,3 +539,7 @@ pub(crate) fn schema_objects() -> Result<Vec<(String, String)>, StoreError> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "analysis_coordination_tests.rs"]
+mod tests;

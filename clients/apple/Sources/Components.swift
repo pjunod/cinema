@@ -84,6 +84,8 @@ enum LandscapeAccentPanelMetrics {
 }
 
 struct PosterCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     let item: Item
     var width: CGFloat = shelfPosterWidth
 
@@ -136,14 +138,14 @@ struct PosterCard: View {
             // One title line and one quiet line: a medium row is short
             // enough that two rows fit on the screen.
             Text(item.title)
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
                 .foregroundColor(Palette.onBg)
                 .lineLimit(1)
             let quiet = [cardShelfMetadata(item), resolutionLabel(item.resolution) ?? ""]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             if !quiet.isEmpty {
                 Text(quiet)
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                     .foregroundColor(Palette.muted)
                     .lineLimit(1)
             }
@@ -208,6 +210,8 @@ struct PosterCard: View {
 }
 
 struct LandscapeCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     let item: Item
     var width: CGFloat = shelfLandscapeWidth
     var reservesEpisodeSubtitleLine = false
@@ -273,7 +277,7 @@ struct LandscapeCard: View {
     private var continueWatchingCopy: some View {
         Text(landscapeCardShowTitle(item) ?? item.title)
             #if os(tvOS)
-            .font(.system(size: 22, weight: .semibold))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
             #else
             .font(.headline.weight(.semibold))
             #endif
@@ -298,7 +302,7 @@ struct LandscapeCard: View {
             }
         }
         #if os(tvOS)
-        .font(.system(size: 22, weight: .medium))
+        .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
         #else
         .font(.system(.caption, design: .rounded).weight(.medium))
         #endif
@@ -309,14 +313,14 @@ struct LandscapeCard: View {
     private var standardLandscapeCopy: some View {
         #if os(tvOS)
         Text(landscapeCardShowTitle(item) ?? item.title)
-            .font(.system(size: 22, weight: .semibold))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
             .foregroundColor(Palette.onBg)
             .lineLimit(1)
         let quiet = [landscapeCardShowTitle(item) != nil ? item.title : "", cardShelfMetadata(item)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         // Always one quiet line, so landscape rows keep a single height.
         Text(quiet.isEmpty ? " " : quiet)
-            .font(.system(size: 22, weight: .medium))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
             .foregroundColor(Palette.muted)
             .lineLimit(1)
             .accessibilityHidden(quiet.isEmpty)
@@ -361,6 +365,8 @@ struct LandscapeCard: View {
 }
 
 struct EpisodeCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     #if os(tvOS)
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     #endif
@@ -503,7 +509,7 @@ struct EpisodeCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(episodeCardTitle(item))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
                 #else
                 .font(.callout.weight(.semibold))
                 #endif
@@ -512,7 +518,7 @@ struct EpisodeCard: View {
             #if os(tvOS)
             if let overview = item.overview, !overview.isEmpty {
                 Text(overview)
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                     .foregroundColor(Palette.muted)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -521,7 +527,7 @@ struct EpisodeCard: View {
 
             Text(episodeCardMeta(item))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 #else
                 .font(.system(.caption, design: .monospaced))
                 #endif

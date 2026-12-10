@@ -2082,6 +2082,7 @@ async fn transcode_manager_shipped_shape() {
 fn actual_audio_delivery_changes_manifest_codec_and_rung_budget() {
     use plurx_core::playback::audio::{AudioAction, AudioDelivery};
     let mut audio = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "eac3".into(),
             channels: 6,
@@ -2121,6 +2122,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -2157,6 +2159,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
         r#"["paul",1,"player",0,"t720","0.000",null,null,0,null,null]"#
     );
     request.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::None,
         downmix: None,
         reason: "server source refresh".into(),
@@ -2166,6 +2169,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2246,6 +2250,10 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     file.hdr_format = None;
     file.dolby_vision = Default::default();
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
         index: 0,
         codec: "truehd".into(),
         channels: Some(2),
@@ -2259,6 +2267,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2270,6 +2279,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -2308,11 +2318,13 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     for retained in [
         None,
         Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::None,
             downmix: None,
             reason: "retained no-audio producer answer".into(),
         }),
         Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 6,
@@ -2362,6 +2374,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         );
     }
     request.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "eac3".into(),
             channels: 6,
@@ -2462,6 +2475,10 @@ async fn retained_audio_consumer_case(encoded: bool) {
     file.video_profile = None;
     file.bit_depth = Some(8);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
         index: 0,
         codec: "truehd".into(),
         channels: Some(2),
@@ -2475,6 +2492,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2482,6 +2500,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         }],
     };
     let retained = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 6,
@@ -2497,6 +2516,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -2627,6 +2647,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         sinks: vec![
             claim.sinks[0].clone(),
             AudioSink {
+                evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
                 passthrough: false,
@@ -2644,6 +2665,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             AudioAction::Encode { codec, channels: 6, .. } if codec == if encoded { "aac" } else { "eac3" }));
     if encoded {
         request.audio_delivery = Some(AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "eac3".into(),
                 channels: 6,
@@ -3133,6 +3155,7 @@ async fn graph_holding(
         window_run: Default::default(),
         failure_episode: digest(b"episode"),
         preparation_budget: std::time::Duration::from_secs(5),
+        materialize_budget: std::time::Duration::from_secs(30),
         report_revision: std::sync::atomic::AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
     }
@@ -3268,10 +3291,9 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
 }
 
 /// The reconstructed 8.1 is served only for a title whose own verdict, for
-/// this renderer, recipe and encoder, admits it. Until a verdict exists, or
-/// when it refuses, the play keeps the plain conversion and says why; a
-/// missing verdict asks for the title to be measured, once per throttle
-/// window; a node whose encoder has no qualified recipe never serves it.
+/// this reconstruction, recipe and encoder class, admits it. Until a verdict
+/// exists, or when it refuses, the play keeps the plain conversion and says
+/// why; a node whose encoder has no qualified recipe never serves it.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise_says_why() {
@@ -3279,15 +3301,8 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
     };
     use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict, VerdictState};
-    let base = crate::test_tempdir().expect("runtime");
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("isolated store"));
-    let manager = TranscodeManager::new(
-        Arc::clone(&store),
-        base.path().join("runtime"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    );
     let library = store
         .create_library(&NewLibrary {
             name: "fel".into(),
@@ -3326,10 +3341,16 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         .expect("file");
     let file = store.get_file(id).await.expect("file").expect("file");
     let scanner = "a".repeat(64);
+    let class = |gpu: &str| q::EncoderClass {
+        family: "vaapi".into(),
+        gpu: gpu.into(),
+        driver: "Mesa 26.0".into(),
+        ffmpeg: "FFmpeg 8.0".into(),
+    };
     let identity = q::identity(
         &scanner,
         plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-        "encoder",
+        &class("1002:15bf"),
     );
     let verdict = |admitted| FelVerdict {
         schema: q::SCHEMA,
@@ -3343,6 +3364,8 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         dropped_p99: 9.6,
         p99_tolerance: 0.0,
         measured_at_ms: 3,
+        derived_from: None,
+        refused: None,
         windows: vec![
             q::WindowScore {
                 start_ms: 0,
@@ -3357,15 +3380,12 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
     };
     let document = |verdict: &FelVerdict| serde_json::json!({ q::PROBE_KEY: verdict }).to_string();
     // Admitting verdict: served.
-    manager
-        .fel_route_decision(&file, Some(&document(&verdict(true))), &scanner, &identity)
-        .await
+    TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(true))), &identity)
         .expect("served");
     // Refusing verdict: the measured reason.
-    let refused = manager
-        .fel_route_decision(&file, Some(&document(&verdict(false))), &scanner, &identity)
-        .await
-        .expect_err("refused");
+    let refused =
+        TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(false))), &identity)
+            .expect_err("refused");
     assert!(
         refused.contains("adds less than re-encoding loses for this title"),
         "{refused}"
@@ -3374,50 +3394,18 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         refused.contains("2.90 reconstructed vs 1.79 without the EL"),
         "{refused}"
     );
-    // A verdict for another encoder is no verdict: measure, and say so. The
-    // request rotates the title's scan demand (here already bound to the
-    // scanner, as after a scan); a second play inside the throttle window
-    // does not rotate it again.
-    let revision = |demands: Vec<plurx_core::store::dv_title_jobs::TitleDemand>| {
-        demands
-            .into_iter()
-            .find(|d| d.file_id == id)
-            .map(|d| d.probe_revision)
-            .expect("demand")
-    };
-    let unbound = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
-    // The requalification below rebinds at the current generation, so this
-    // test binds at it too: a lower literal would be refused afterwards.
-    let generation = crate::dv_tools::TITLE_SCANNER_GENERATION;
-    let bound = store
-        .bind_dv_title_demand(unbound, &scanner, generation, 1_000)
-        .await
-        .expect("bind")
-        .expect("bound");
+    // A verdict for another encoder class is no verdict: being measured. A
+    // play only says so; the measurement is the head request's or the
+    // sweep's, never a rescan.
     let other = q::identity(
         &scanner,
         plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-        "another GPU",
+        &class("8086:7d51"),
     );
-    let measure = || async {
-        manager
-            .fel_route_decision(&file, Some(&document(&verdict(true))), &scanner, &other)
-            .await
-            .expect_err("measured first")
-    };
-    assert_eq!(measure().await, TranscodeManager::fel_being_measured());
-    let requested = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
-    assert!(requested > bound, "{bound} -> {requested}");
-    let rebound = store
-        .bind_dv_title_demand(requested, &scanner, generation, 1_000)
-        .await
-        .expect("bind")
-        .expect("bound");
-    assert_eq!(measure().await, TranscodeManager::fel_being_measured());
     assert_eq!(
-        revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand")),
-        rebound,
-        "throttled"
+        TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(true))), &other)
+            .expect_err("measured first"),
+        TranscodeManager::fel_being_measured()
     );
     // Capability decides before any verdict.
     for state in [VerdictState::Missing, VerdictState::Current(verdict(true))] {
@@ -3426,7 +3414,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
             crate::transcode::FelGate::Decline(TranscodeManager::fel_recipe_unqualified().into())
         );
     }
-    assert!(crate::transcode::FEL_REQUALIFICATION_INTERVAL >= std::time::Duration::from_secs(3600));
+    assert!(crate::transcode::fel_requalification::REQUALIFY_RETRY >= std::time::Duration::from_secs(3600));
 }
 
 /// One rolling worker registered under `id`, with a real child the
@@ -3662,4 +3650,23 @@ async fn release_with_unavailable_actor_settles_the_projected_release() {
             .await
     );
     assert_eq!(settled_retirement_cause(&session), "client_released");
+}
+
+/// The stale-FEL pass runs at most once per interval on a node, whatever the
+/// title backlog: the first maintenance turn claims it, the next one waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stale_fel_pass_is_due_once_per_interval() {
+    use plurx_core::store::SqliteStore;
+    let root = crate::test_tempdir().expect("root");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let manager = TranscodeManager::new(
+        store,
+        root.path().join("transcode"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    assert!(manager.fel_stale_pass_due());
+    assert!(!manager.fel_stale_pass_due());
+    assert!(crate::transcode::FEL_STALE_PASS_INTERVAL < crate::transcode::fel_requalification::REQUALIFY_RETRY);
 }

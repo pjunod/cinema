@@ -1208,6 +1208,58 @@ impl FragmentReader {
         self.buf.extend_from_slice(data);
     }
 
+    /// Input bytes that can be appended after reclaiming discarded padding.
+    pub(crate) fn remaining_input_capacity(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.buf.len() - self.reclaimable_input())
+    }
+
+    /// Bytes no future unit can reference: everything already consumed, or,
+    /// while the init is pending, the padding ahead of its `ftyp`.
+    fn reclaimable_input(&self) -> usize {
+        self.init_start.unwrap_or(self.pos)
+    }
+
+    /// Drop [`Self::reclaimable_input`] while keeping a pending init intact.
+    fn reclaim_input(&mut self) {
+        let reclaimable = self.reclaimable_input();
+        if reclaimable > 0 {
+            self.buf.drain(..reclaimable);
+            self.pos -= reclaimable;
+            self.init_start = self.init_start.map(|start| start - reclaimable);
+        }
+    }
+
+    /// Grow a legacy parser's buffer only when needed and cap its capacity.
+    pub(crate) fn try_push_with_input_limit(
+        &mut self,
+        data: &[u8],
+        limit: usize,
+    ) -> Result<(), Fmp4Error> {
+        if data.len() > self.remaining_input_capacity(limit) {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input partition exhausted".into(),
+            ));
+        }
+        self.reclaim_input();
+        let required = self.buf.len() + data.len();
+        let capacity = self.buf.capacity();
+        if required > capacity {
+            let next_capacity = capacity.saturating_mul(2).max(required).min(limit);
+            self.buf
+                .try_reserve_exact(next_capacity - self.buf.len())
+                .map_err(|_| {
+                    Fmp4Error::Unsupported("legacy fMP4 input reservation failed".into())
+                })?;
+        }
+        if self.buf.capacity() > limit {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input capacity exceeded its limit".into(),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Bytes held but not yet formed into a unit. The session watches this:
     /// the byte ceiling bounds a segment, so a reader holding far more than
     /// one segment's worth is a bug, not a busy moment.
@@ -1221,12 +1273,30 @@ impl FragmentReader {
     /// session's last partial fragment is not an error to report, it is a
     /// fragment that will never finish.
     pub fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
-        self.next_unit_with_bounds(None)
+        self.next_unit_with_bounds(None, None)
+    }
+
+    pub(crate) fn next_unit_with_input_limit(
+        &mut self,
+        limit: usize,
+    ) -> Result<Option<Unit>, Fmp4Error> {
+        self.next_unit_with_bounds(None, Some(limit))
+    }
+
+    fn check_legacy_input_extent(&self, unit_bytes: usize, limit: usize) -> Result<(), Fmp4Error> {
+        let pending_prefix = self.init_start.map_or(0, |start| self.pos - start);
+        if unit_bytes > limit.saturating_sub(pending_prefix) {
+            return Err(Fmp4Error::Unsupported(
+                "declared legacy fMP4 unit exceeds input partition".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn next_unit_with_bounds(
         &mut self,
         bounds: Option<&FragmentReaderBounds>,
+        legacy_input_limit: Option<usize>,
     ) -> Result<Option<Unit>, Fmp4Error> {
         loop {
             let Some(hdr) = peek_box(&self.buf, self.pos)? else {
@@ -1238,6 +1308,9 @@ impl FragmentReader {
                     let start = self.init_start.unwrap_or(self.pos);
                     bounded_reader::check_unit_size(self.pos - start, hdr.size, bounds)?;
                 }
+            }
+            if let Some(limit) = legacy_input_limit {
+                self.check_legacy_input_extent(hdr.size, limit)?;
             }
             if !self.have(&hdr) {
                 return Ok(None);
@@ -1294,6 +1367,9 @@ impl FragmentReader {
                     if let Some(bounds) = bounds {
                         bounded_reader::check_box_size(&mdat, bounds)?;
                         bounded_reader::check_unit_size(hdr.size, mdat.size, bounds)?;
+                    }
+                    if let Some(limit) = legacy_input_limit {
+                        self.check_legacy_input_extent(hdr.size.saturating_add(mdat.size), limit)?;
                     }
                     if mdat.kind() != b"mdat" {
                         return malformed(format!(
@@ -7445,20 +7521,29 @@ impl Segmenter {
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
         let mut fragment = fragment;
+        // The admitted copy reservation is a ceiling like the byte and time
+        // ceilings, not a property of the stream. `frag_keyframe` emits one
+        // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
+        // point reaches the reserved slots long before the 15 s time ceiling.
+        // Publish what is pending in front of the fragment that would not
+        // fit; refuse only a fragment that cannot fit even on its own.
+        let mut reservation_full = false;
         if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
-            if self
-                .pending
-                .len()
-                .checked_add(1)
-                .is_none_or(|count| count > max_fragments)
-                || self
-                    .pending_bytes
-                    .checked_add(fragment.len())
-                    .is_none_or(|bytes| bytes > max_bytes)
-            {
-                return Err(Fmp4Error::Unsupported(
-                    "copy pending fragments exceed admitted reservation".into(),
-                ));
+            let exceeds = |count: usize, bytes: usize| {
+                count
+                    .checked_add(1)
+                    .is_none_or(|count| count > max_fragments)
+                    || bytes
+                        .checked_add(fragment.len())
+                        .is_none_or(|bytes| bytes > max_bytes)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) {
+                if self.pending.is_empty() || self.boundaries.is_some() || exceeds(0, 0) {
+                    return Err(Fmp4Error::Unsupported(
+                        "copy pending fragments exceed admitted reservation".into(),
+                    ));
+                }
+                reservation_full = true;
             }
         }
         if let Some(limits) = self.finite_limits {
@@ -7477,7 +7562,14 @@ impl Segmenter {
         if class == CutClass::Unparseable {
             self.counts.unparseable += 1;
         }
-        let published = match self.cut_before(&fragment, class)? {
+        let cut = self.cut_before(&fragment, class)?.or_else(|| {
+            reservation_full.then_some(if class.is_clean() {
+                CutReason::Clean
+            } else {
+                CutReason::ByteCeiling
+            })
+        });
+        let published = match cut {
             Some(reason) => {
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");

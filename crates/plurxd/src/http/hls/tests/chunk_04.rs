@@ -1575,6 +1575,10 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 hdr: Some("smpte2084".into()),
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 2,
                     codec: "eac3".into(),
                     channels: Some(6),
@@ -2506,6 +2510,7 @@ fn staged_candidate_request() -> crate::transcode::SessionRequest {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -2668,6 +2673,65 @@ async fn prepared_candidate_reuses_the_ordinary_plan_for_original_and_compound_c
     assert_eq!(compound.audio_offset_ms, 125);
     assert_eq!(compound.subtitle_burn, Some(2));
 
+    // A recovery incumbent: a VOD request whose prerequisite was refused,
+    // sealed onto the rolling engine. Its request still says Vod; its
+    // successor must stay rolling, and must not inherit the sealed layout,
+    // whose soundtrack would override the one the change asked for.
+    let mut recovery_predecessor = predecessor.clone();
+    recovery_predecessor.request.seal_rolling_delivery(
+        crate::transcode::RollingHlsLayout::SplitV1 {
+            video: "a".repeat(64),
+            audio: "b".repeat(64),
+            audio_index: 0,
+        },
+        recovery_predecessor.request.kind,
+        None,
+    );
+    assert_eq!(
+        recovery_predecessor.request.presentation,
+        crate::transcode::Presentation::Vod
+    );
+    let recovery = plan_preparation_candidate(
+        &fixture.state,
+        &recovery_predecessor,
+        Some(&caps),
+        None,
+        &selection,
+        &source,
+        1080,
+    )
+    .await
+    .expect("recovery plan");
+    assert_eq!(recovery.presentation, crate::transcode::Presentation::Live);
+    assert!(recovery.rolling_hls_layout.is_none());
+    assert_eq!(recovery.audio_index, Some(1));
+    // A rolling start skips the VOD attempt and with it the operator's
+    // live-recovery switch, so preparation answers to that switch itself.
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY, "false")
+        .await
+        .expect("disable the fallback");
+    let refused = plan_preparation_candidate(
+        &fixture.state,
+        &recovery_predecessor,
+        Some(&caps),
+        None,
+        &selection,
+        &source,
+        1080,
+    )
+    .await
+    .expect_err("no rolling successor while the engine is disabled");
+    assert_eq!(refused.code(), Some("prepared_output_unsupported"));
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY, "true")
+        .await
+        .expect("restore the fallback");
+
     let mut rolling_predecessor = predecessor;
     rolling_predecessor.request.presentation = crate::transcode::Presentation::Live;
     let rolling = plan_preparation_candidate(
@@ -2710,6 +2774,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2717,6 +2782,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 6,
@@ -2786,6 +2852,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,
@@ -2793,6 +2860,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,

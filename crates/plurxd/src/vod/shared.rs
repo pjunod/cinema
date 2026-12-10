@@ -252,7 +252,33 @@ pub(crate) struct PreparedAttemptRendition {
 pub(crate) struct AdoptedFiniteTerminal {
     slot: Option<OrdinarySlot>,
     producer: std::sync::Weak<super::finite_software::FiniteSoftwareProducer>,
+    rendition_key: Option<[u8; 64]>,
     reader: Arc<AdoptedReaderTerminal>,
+}
+
+/// The original rendition may still have users or retainable output.
+#[cfg(target_os = "linux")]
+pub(crate) struct UnattachedAdoptedRendition {
+    key: [u8; 64],
+    producer: std::sync::Weak<super::finite_software::FiniteSoftwareProducer>,
+}
+
+#[cfg(target_os = "linux")]
+impl UnattachedAdoptedRendition {
+    pub(crate) async fn retire_if_dormant(self, vod: &VodServe) {
+        let key = std::str::from_utf8(&self.key).expect("original rendition key was UTF-8");
+        let original = {
+            let registry = vod.shared.renditions.lock().await;
+            registry.get(key).and_then(|rendition| {
+                let producer = rendition.dir.finite_producer()?;
+                std::ptr::eq(Arc::as_ptr(&producer), self.producer.as_ptr())
+                    .then(|| Arc::downgrade(rendition))
+            })
+        };
+        if let Some(original) = original {
+            vod.shared.retire_stopped_finite(key, original).await;
+        }
+    }
 }
 
 /// Local positive observation from the original finite owner only.
@@ -267,6 +293,24 @@ impl AdoptedFiniteTerminal {
 
     pub(crate) fn reader_detached(&self) -> bool {
         self.reader.detached()
+    }
+
+    pub(crate) fn attachment_not_entered(&self) -> bool {
+        self.reader.attachment_not_entered()
+    }
+
+    pub(crate) fn finish_without_attachment(&self) -> bool {
+        self.reader.finish_without_attachment()
+    }
+
+    pub(crate) fn unattached_rendition(&self) -> Option<UnattachedAdoptedRendition> {
+        if !self.reader.ended_without_attachment() {
+            return None;
+        }
+        Some(UnattachedAdoptedRendition {
+            key: self.rendition_key?,
+            producer: self.producer.clone(),
+        })
     }
 
     pub(crate) async fn positively_closed(
@@ -569,6 +613,7 @@ impl PreparedAttemptRendition {
             self.adopted_terminal = Some(AdoptedFiniteTerminal {
                 slot,
                 producer: Arc::downgrade(&producer),
+                rendition_key: self.rendition().key.as_bytes().try_into().ok(),
                 reader: Arc::new(AdoptedReaderTerminal::default()),
             });
         }
@@ -706,24 +751,32 @@ impl PreparedAttemptRendition {
             producer.retain_original_driver(driver);
             self.original_driver_registered = true;
         }
-        let prepared = producer.prepare_adaptive_inputs(deadline).await?;
+        // Capture both immutable digests before waking the original trial.
+        // Keep the Store write off the first-output path. After the first
+        // verified segment the blocked binding can commit during the remaining
+        // service window. A Prepare reply still requires sustained evidence.
+        let (prepared, output) = producer.prepare_adaptive_inputs(deadline).await?;
         if producer.request_trial() {
             self.rendition().kick();
-            producer.wait_prepared_trial().await?;
+            producer.wait_for_first_trial_segment().await?;
         }
         if producer.original_driver_finished() {
             return Err("original adaptive driver ended before Prepared".into());
         }
-        let output = self
+        Ok((hex::encode(prepared), hex::encode(output)))
+    }
+
+    pub(crate) async fn confirm_prepared_trial(&self) -> Result<(), String> {
+        let producer = self
             .rendition()
             .dir
-            .finite_output()
-            .expect("adaptive attempt has its output selector");
-        let output = output
-            .output_digest(deadline)
-            .await
-            .map_err(|error| format!("binding finite attempt output: {error}"))?;
-        Ok((hex::encode(prepared), hex::encode(output)))
+            .finite_producer()
+            .ok_or("adaptive attempt lost its original finite producer")?;
+        producer.wait_prepared_trial().await?;
+        if producer.original_driver_finished() {
+            return Err("original adaptive driver ended before Prepared reply".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn trial_cleanup_cutoff(&self) -> Option<Instant> {
@@ -731,6 +784,26 @@ impl PreparedAttemptRendition {
             .dir
             .finite_producer()?
             .trial_cleanup_cutoff()
+    }
+
+    pub(crate) fn trace_trial_stop(&self, phase: &'static str) {
+        if !tracing::enabled!(target: "plurxd::vodserve", tracing::Level::DEBUG) {
+            return;
+        }
+        if let Some(cutoff) = self
+            .rendition()
+            .dir
+            .finite_producer()
+            .and_then(|producer| producer.trial_stop_cutoff())
+        {
+            tracing::debug!(
+                target: "plurxd::vodserve",
+                rendition = %self.rendition().key,
+                phase,
+                stop_remaining_ms = cutoff.saturating_duration_since(Instant::now()).as_millis(),
+                "original finite trial adoption cutoff"
+            );
+        }
     }
 
     pub(crate) fn begin_trial_adoption(&self) -> Result<(), String> {
@@ -886,11 +959,6 @@ pub(super) enum AttachmentPurpose {
     SelectedDetail,
 }
 
-/// How many refused titles the local index pass is asked to put first.
-/// More than one pass's worth on purpose, and small, because a viewer whose
-/// start was refused asks again on the next start.
-const LOCAL_INDEX_DEMAND_CAP: usize = 64;
-
 impl Shared {
     /// Why a start has no local fragment index for `identity`, as the code
     /// and words of its VOD refusal.
@@ -898,8 +966,8 @@ impl Shared {
     /// The recorded outcome decides, so the refusal says what the indexer
     /// found rather than "pending" for a title it will never index:
     /// terminal is `vod_index_unavailable` with the stored reason; a wait
-    /// says when the next attempt is due; due, or never tried, asks the
-    /// local pass to examine the file next (`demand_local_index`).
+    /// says when the next attempt is due; due, or never tried, is pending
+    /// until the cluster analysis queue indexes the file.
     pub(super) async fn local_index_refusal(
         &self,
         file_id: i64,
@@ -916,7 +984,6 @@ impl Shared {
             }
         };
         let Some(outcome) = outcome else {
-            self.demand_local_index(file_id);
             return ("vod_index_pending", untried);
         };
         let found = crate::http::index_refusal_summary(std::slice::from_ref(&outcome), now)
@@ -934,38 +1001,33 @@ impl Shared {
                 "vod_index_unavailable",
                 format!("this node cannot index this title: {found}"),
             ),
-            IndexOutcomeState::WaitUntil(at) => {
-                self.demand_local_index(file_id);
-                (
-                    "vod_index_pending",
-                    format!(
-                        "the last index attempt failed ({failure}); the next is due in {} s",
-                        (at.saturating_sub(now).max(0) + 999) / 1_000
-                    ),
-                )
-            }
-            IndexOutcomeState::Due => {
-                self.demand_local_index(file_id);
-                (
-                    "vod_index_pending",
-                    format!(
-                        "{untried}; the last index attempt failed ({failure}) and is due again"
-                    ),
-                )
-            }
+            IndexOutcomeState::WaitUntil(at) => (
+                "vod_index_pending",
+                format!(
+                    "the last index attempt failed ({failure}); the next is due in {} s",
+                    (at.saturating_sub(now).max(0) + 999) / 1_000
+                ),
+            ),
+            IndexOutcomeState::Due => (
+                "vod_index_pending",
+                format!("{untried}; the last index attempt failed ({failure}) and is due again"),
+            ),
         }
     }
 
-    /// A start for `file_id` was refused for want of a local fragment index:
-    /// ask the node-local pass to examine it before its backlog.
-    pub(super) fn demand_local_index(&self, file_id: i64) {
-        let mut demand = self
-            .local_index_demand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        demand.retain(|demanded| *demanded != file_id);
-        demand.push_front(file_id);
-        demand.truncate(LOCAL_INDEX_DEMAND_CAP);
+    /// The refusal for a title this node recorded it will not index again,
+    /// or `None` while an attempt is still due or waiting. A start checks it
+    /// before queuing shared preparation, so a verdict the analysis worker
+    /// will not retry is never answered with a promise of pending work.
+    pub(super) async fn terminal_index_refusal(
+        &self,
+        file_id: i64,
+        identity: &plurx_core::segplan::SourceIdentity,
+    ) -> Option<(&'static str, String)> {
+        let (code, reason) = self
+            .local_index_refusal(file_id, identity, String::new())
+            .await;
+        (code == "vod_index_unavailable").then_some((code, reason))
     }
 
     pub(super) async fn reconcile_obsolete_encoded_generations(&self) -> usize {
@@ -1557,6 +1619,7 @@ impl Shared {
         admission: crate::vodencode::FiniteAdmissionRequest,
         application_owner_bytes: usize,
         continuous_entry_deadline: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        trial_claim: Option<&plurx_core::store::adaptive_resource_attempts::AttemptClaim>,
     ) -> Result<PreparedAttemptRendition, AdaptiveBuildFailure> {
         let build_guard = self
             .rendition_build_gate(&key)
@@ -1594,6 +1657,7 @@ impl Shared {
             &admission,
             application_owner_bytes,
             continuous_entry_deadline,
+            trial_claim,
         )
         .await?;
         let cleanup = rendition

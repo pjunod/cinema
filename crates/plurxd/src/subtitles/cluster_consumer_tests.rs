@@ -184,7 +184,6 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
 
 async fn access(store: Arc<SqliteStore>, base: &Path) -> crate::subtitle_source::StoreAccess {
     for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
         keys::SUBTITLE_CLUSTER_SOURCES,
         keys::SUBTITLE_STORED_SOURCES,
     ] {
@@ -392,7 +391,10 @@ async fn direct_text_and_offline_cold_queued_requests_complete_without_500() {
                 .await
         })
     };
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
+    // Both callers try the cue-indexed read (a real child process) before
+    // they enqueue, so on a loaded runner the row can take seconds to
+    // appear. The bound is liveness only; the assertions below decide.
+    let request = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if let Some(request) = store
                 .analysis_requests(10)

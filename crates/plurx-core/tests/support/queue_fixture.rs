@@ -578,11 +578,11 @@ pub(crate) fn translation_fixture_shape() -> Vec<(String, String)> {
 
 #[allow(dead_code)]
 pub(crate) fn current_translation_fixture_shape() -> Vec<(String, String)> {
-    translation_fixture_shape_at(4)
+    translation_fixture_shape_at(5)
 }
 
 fn translation_fixture_version(actual: &[(String, String)]) -> u8 {
-    (0..=4)
+    (0..=5)
         .find(|version| actual == translation_fixture_shape_at(*version))
         .expect("only an exact published translation shape may be rewound")
 }
@@ -646,7 +646,7 @@ pub(crate) fn validated_empty_translation_rewind(
     if version >= 2 {
         ordered.insert(0, "subtitle_translation_range_continuities");
     }
-    if version == 4 {
+    if version >= 4 {
         ordered.splice(
             ..0,
             [
@@ -1884,7 +1884,8 @@ fn current_fixture_rewind_refuses_drift_and_retained_tail_without_mutation() {
 
 /// Remove the empty unversioned extensions installed after the ordinal
 /// migrations before a rewind rewrites the tables they guard: the adaptive
-/// resource authority, the adaptive source scope that depends on it, and the
+/// resource authority, the adaptive source scope that depends on it, the DVR
+/// capture custody whose triggers ride on the Live TV ledger, and the
 /// encoded-output publication record. Each is all objects or none, and the
 /// next `SqliteStore::open` reinstalls it after replaying the migrations.
 /// Refuses to discard any request, attempt, history or publication row.
@@ -1895,6 +1896,7 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
             "SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL
              AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*'
                   OR name GLOB 'adaptive_source_scope_*'
+                  OR name GLOB 'dvr_capture_custody_*'
                   OR name GLOB 'encoded_output_publications*')
              ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END, name",
         )

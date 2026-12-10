@@ -1816,6 +1816,28 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
+            // v152 adds the access token extension; the source-tail rewind
+            // removes it while it is empty.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
         ];
 
         assert!(

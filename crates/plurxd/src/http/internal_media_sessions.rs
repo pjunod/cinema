@@ -28,9 +28,7 @@ pub(super) fn adaptive_attempt_router() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
             crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH,
-            post(adaptive_attempt_prepare).layer(DefaultBodyLimit::max(
-                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
-            )),
+            post(adaptive_attempt_prepare),
         )
         .route(
             crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH,
@@ -179,11 +177,32 @@ async fn authorize(
     path: &'static str,
     body: &[u8],
 ) -> Result<(), StatusCode> {
+    authorize_exact_context(state, headers, path, body)
+        .await
+        .map(drop)
+}
+
+async fn authorize_exact_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &'static str,
+    body: &[u8],
+) -> Result<plurx_core::cluster::membership::InternalPeerAuth, StatusCode> {
     let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    authenticate_exact_request(state, &auth, path, body).await?;
+    Ok(auth)
+}
+
+async fn authenticate_exact_request(
+    state: &AppState,
+    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    path: &'static str,
+    body: &[u8],
+) -> Result<(), StatusCode> {
     if state
         .cluster
         .authentication()
-        .authorize_exact_request(&auth, "POST", path, body)
+        .authorize_exact_request(auth, "POST", path, body)
         .await
         .unwrap_or(false)
     {
@@ -310,26 +329,145 @@ pub(crate) async fn adaptive_attempt_status(
 }
 
 #[cfg(target_os = "linux")]
+static ADAPTIVE_PREPARE_BODY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
+    plurx_core::adaptive_resources::runtime::attempt_root::ATTEMPT_SLOTS,
+);
+
+#[cfg(target_os = "linux")]
+const ADAPTIVE_PREPARE_INGRESS_WINDOW: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+async fn read_adaptive_prepare_body(
+    body: axum::body::Body,
+    cutoff: tokio::time::Instant,
+) -> Result<Bytes, StatusCode> {
+    use crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
+    use futures_util::TryStreamExt;
+
+    tokio::time::timeout_at(cutoff, async {
+        let mut stream = body.into_data_stream();
+        let mut bytes = Vec::with_capacity(MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES);
+        while let Some(chunk) = stream
+            .try_next()
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+        {
+            if tokio::time::Instant::now() >= cutoff {
+                return Err(StatusCode::REQUEST_TIMEOUT);
+            }
+            if chunk.len() > MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES - bytes.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(bytes))
+    })
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn adaptive_prepare_body_bounds_fragmented_payload_before_decoding() {
+    use crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
+    let prefix = Bytes::from(vec![1; MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES - 1]);
+    let tail = Bytes::from_static(&[2]);
+    let body = axum::body::Body::from_stream(futures_util::stream::iter([
+        Ok::<_, std::io::Error>(prefix.clone()),
+        Ok(tail.clone()),
+    ]));
+    let cutoff = tokio::time::Instant::now() + ADAPTIVE_PREPARE_INGRESS_WINDOW;
+    let accepted = read_adaptive_prepare_body(body, cutoff)
+        .await
+        .expect("exact ingress bound");
+    assert_eq!(accepted.len(), MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES);
+    assert_eq!(accepted.last(), Some(&2));
+
+    let body = axum::body::Body::from_stream(futures_util::stream::iter([
+        Ok::<_, std::io::Error>(prefix),
+        Ok(tail.clone()),
+        Ok(tail),
+    ]));
+    assert_eq!(
+        read_adaptive_prepare_body(body, cutoff).await,
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test(start_paused = true)]
+async fn adaptive_prepare_ingress_cutoff_releases_a_stalled_body() {
+    use futures_util::StreamExt;
+
+    let initial = Bytes::from_static(b"partial");
+    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(initial)])
+        .chain(futures_util::stream::pending());
+    let before = tokio::time::Instant::now();
+    assert_eq!(
+        read_adaptive_prepare_body(
+            axum::body::Body::from_stream(stream),
+            before + ADAPTIVE_PREPARE_INGRESS_WINDOW,
+        )
+        .await,
+        Err(StatusCode::REQUEST_TIMEOUT),
+    );
+    assert_eq!(before.elapsed(), ADAPTIVE_PREPARE_INGRESS_WINDOW);
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn adaptive_attempt_prepare(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptPrepareV1, ADAPTIVE_ATTEMPT_PREPARE_PATH};
-    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body).await {
-        return status.into_response();
+
+    let (parts, incoming) = request.into_parts();
+    let Some(auth) =
+        exact_auth_from_headers(&parts.headers).filter(|auth| auth.target_node_id == state.node_id)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    drop(parts);
+    // The pre-auth buffer has its own paid slot and absolute lifetime.
+    let Ok(body_slot) = ADAPTIVE_PREPARE_BODY_SLOTS.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let cutoff = tokio::time::Instant::now() + ADAPTIVE_PREPARE_INGRESS_WINDOW;
+    let body = match read_adaptive_prepare_body(incoming, cutoff).await {
+        Ok(body) => body,
+        Err(status) => return status.into_response(),
+    };
+    match tokio::time::timeout_at(
+        cutoff,
+        authenticate_exact_request(&state, &auth, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body),
+    )
+    .await
+    {
+        Ok(Ok(())) if tokio::time::Instant::now() < cutoff => {}
+        Ok(Err(status)) => return status.into_response(),
+        Ok(Ok(())) | Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     }
+    // One paid origin slot follows the decoded request through dispatch and
+    // any serialized reply. Hold it before constructing either JSON graph.
+    let funding = match AdaptiveRpcReply::reserve(&state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
     if let Ok(control) =
         serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptPrepareControlV2>(&body)
     {
-        return adaptive_attempt_causal_prepare(&state, control).await;
+        drop(body);
+        drop(body_slot);
+        return adaptive_attempt_causal_prepare(&state, control, funding).await;
     }
-    let Some(request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
+    let Some(mut request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
         .ok()
         .filter(AdaptiveAttemptPrepareV1::is_valid)
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    drop(body);
+    drop(body_slot);
     if request.claim.key.worker_node_id != state.node_id
         || request.claim.binding.principal.local_user_id().is_none()
         || state
@@ -339,17 +477,13 @@ pub(crate) async fn adaptive_attempt_prepare(
     {
         return StatusCode::CONFLICT.into_response();
     }
-    let funding = match AdaptiveRpcReply::reserve(&state) {
-        Ok(funding) => funding,
-        Err(status) => return status.into_response(),
-    };
     // A foreign wall-clock expiry and even a received relative allowance
     // cannot prove the origin's remaining monotonic B under unknown delivery
     // or skew. Never mint a fresh native window here. Existing registered
     // work may replay its original verdict without new restart admission.
     match state
         .transcode
-        .replay_registered_adaptive_prepare(&request)
+        .replay_registered_adaptive_prepare(&mut request)
         .await
     {
         Ok(Some(crate::transcode::adaptive_attempts::AdaptivePrepareReplay::Prepared(reply))) => {
@@ -379,13 +513,17 @@ pub(crate) async fn adaptive_attempt_prepare(
 async fn adaptive_attempt_causal_prepare(
     state: &AppState,
     control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
+    funding: AdaptiveRpcReply,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptPrepareControlV2, ADAPTIVE_CAUSAL_PREPARE_VERSION};
     use crate::transcode::adaptive_attempts::{
         AdaptivePrepareReplay, AdaptiveRemoteRegistrationStart,
     };
     match control {
-        AdaptiveAttemptPrepareControlV2::Register { version, prepare } => {
+        AdaptiveAttemptPrepareControlV2::Register {
+            version,
+            mut prepare,
+        } => {
             if version != ADAPTIVE_CAUSAL_PREPARE_VERSION || !prepare.is_valid() {
                 return StatusCode::BAD_REQUEST.into_response();
             }
@@ -397,15 +535,11 @@ async fn adaptive_attempt_causal_prepare(
             {
                 return StatusCode::CONFLICT.into_response();
             }
-            let funding = match AdaptiveRpcReply::reserve(state) {
-                Ok(funding) => funding,
-                Err(status) => return status.into_response(),
-            };
             // Original registered replay does not acquire fresh restart or
             // serving authority, including while a drain waits for its owner.
             let started = match state
                 .transcode
-                .replay_remote_adaptive_registration(&prepare)
+                .replay_remote_adaptive_registration(&mut prepare)
                 .await
             {
                 Ok(Some(original)) => Ok(original),
@@ -458,10 +592,6 @@ async fn adaptive_attempt_causal_prepare(
             {
                 return StatusCode::CONFLICT.into_response();
             }
-            let funding = match AdaptiveRpcReply::reserve(state) {
-                Ok(funding) => funding,
-                Err(status) => return status.into_response(),
-            };
             match state
                 .transcode
                 .grant_remote_adaptive_registration(&claim, nonce, allowance_ms)
@@ -519,7 +649,11 @@ pub(crate) async fn adaptive_attempt_causal_prepare_for_test(
     state: &AppState,
     control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
 ) -> Response {
-    adaptive_attempt_causal_prepare(state, control).await
+    let funding = match AdaptiveRpcReply::reserve(state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
+    adaptive_attempt_causal_prepare(state, control, funding).await
 }
 
 #[cfg(target_os = "linux")]
@@ -529,9 +663,11 @@ pub(crate) async fn adaptive_attempt_adopt(
     body: Bytes,
 ) -> Response {
     use crate::media_sessions::{AdaptiveAttemptAdoptV1, ADAPTIVE_ATTEMPT_ADOPT_PATH};
-    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_ADOPT_PATH, &body).await {
-        return status.into_response();
-    }
+    let auth =
+        match authorize_exact_context(&state, &headers, ADAPTIVE_ATTEMPT_ADOPT_PATH, &body).await {
+            Ok(auth) => auth,
+            Err(status) => return status.into_response(),
+        };
     if let Ok(request) =
         serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptStagedAdoptV1>(&body)
     {
@@ -558,9 +694,6 @@ pub(crate) async fn adaptive_attempt_adopt(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let authority = state.cluster.authority();
-    if authority.admit() != Some(adoption.worker.serving_generation) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let remaining = adoption
         .binding
         .original_deadline_ms
@@ -593,10 +726,43 @@ pub(crate) async fn adaptive_attempt_adopt(
                 "duration_ms": start.duration_ms,
             }),
         ),
+        Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
+            signed_adopt_authority_refusal(&state, &auth)
+        }
         Ok(Ok(Err(_))) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn signed_adopt_authority_refusal(
+    state: &AppState,
+    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+) -> Response {
+    use crate::http::peer_transport::{signed_response_payload, RESPONSE_SIGNATURE_HEADER};
+
+    let payload = signed_response_payload(
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        crate::serving_fence::SERVING_FENCED_JSON.as_bytes(),
+    );
+    let signature = state.cluster.authentication().sign_exact_response(
+        &auth.node_id,
+        &auth.nonce,
+        crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+        &payload,
+    );
+    let Ok(signature) = signature else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(signature) = HeaderValue::from_str(signature.as_str()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut response = RemoteStartError::ServingFence.into_response();
+    response
+        .headers_mut()
+        .insert(RESPONSE_SIGNATURE_HEADER, signature);
+    response
 }
 
 #[cfg(target_os = "linux")]

@@ -247,6 +247,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task
         .should_yield(&state)
@@ -448,6 +449,7 @@ async fn title_stop_awaits_owned_work_instead_of_dropping_it() {
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task.stop().await);
     assert!(reaped.load(std::sync::atomic::Ordering::Acquire));
@@ -691,7 +693,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
             .expect("probe");
         let identity = state
             .transcode
-            .fel_identity(&tools.backend_digest())
+            .fel_identity(&tools.fel_reconstruction_identity())
             .await
             .expect("identity");
         let q::VerdictState::Current(verdict) =
@@ -872,6 +874,7 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
     for dispatch in [
         TitleDispatch::Prepared(9),
         TitleDispatch::NativePrewarm(9),
+        TitleDispatch::Requalify(9),
         TitleDispatch::Maintenance,
     ] {
         assert!(
@@ -899,6 +902,99 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
         .expect("prepared dispatch arm");
     assert!(arm.contains("dv_title_demand_for_file"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
+}
+
+/// A stale-FEL title is requested and claimed in the same turn: the arm asks
+/// for the measurement (never the prewarm's rendered head) and takes only the
+/// demand reopened for this node. A request left for the maintenance walk
+/// lapsed at its waiter deadline behind the title backlog.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
+    let source = include_str!("title_work.rs");
+    let arm = source
+        .split("TitleDispatch::Requalify(file_id) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("TitleDispatch::Prepared(file_id) => {").next())
+        .expect("requalify dispatch arm");
+    let request = arm
+        .find("request_native_fel_measurement")
+        .expect("the turn requests the measurement");
+    let lookup = arm
+        .find("dv_title_demand_for_file")
+        .expect("the turn looks up its own demand");
+    assert!(request < lookup, "request first, then claim");
+    // The last argument is render_admitted: measurement only, no rendered head.
+    let call: String = arm[request..lookup]
+        .split(".await")
+        .next()
+        .expect("request call")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        call.ends_with("now_ms(),false,)"),
+        "measurement only, no rendered head: {call}"
+    );
+    assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
+    assert!(!arm.contains("queue_missing_native_fel_head"));
+    // Nothing reopened anywhere: the long retry, not the turn backoff.
+    let unrequestable = arm
+        .find("fel_requalification_unrequestable(file_id)")
+        .expect("an unrequestable title waits the long retry");
+    assert!(lookup < unrequestable);
+    assert!(arm[lookup..unrequestable].contains("open.is_none()"));
+    // The stale pass lists titles; it issues no request of its own, and
+    // honours both switches the request checks.
+    let pass = source
+        .split("async fn stale_fel_pass(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL pass");
+    assert!(pass.contains("list_stale_fel_titles"));
+    assert!(!pass.contains("request_native_fel_measurement"));
+    let listing = source
+        .split("async fn stale_fel_listing(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL listing");
+    assert!(listing.contains("(keys::DV_FEL_REENCODE, false)"));
+    assert!(listing.contains("(keys::DV_CONVERT, true)"));
+    assert!(!listing.contains("return;"), "every exit yields a listing");
+}
+
+/// A Requalify turn starts only at the ordinary maintenance boundary (after
+/// the probe pass, with no probe page pending), alternating with the walk,
+/// and a yielded turn keeps its reopen for the next one.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
+    let source = include_str!("../source_probe.rs");
+    let requalify = source
+        .find("title_work::TitleDispatch::Requalify(file_id)")
+        .expect("requalify dispatch");
+    let boundary = source
+        .find("&& cursor.is_none()\n            && !yielded\n            && !published")
+        .expect("maintenance boundary");
+    let probes = source
+        .find("let published = if ordinary_idle")
+        .expect("probe pass");
+    let maintenance = source
+        .find("title_work::TitleDispatch::Maintenance")
+        .expect("maintenance dispatch");
+    assert!(probes < boundary && boundary < requalify && requalify < maintenance);
+    assert_eq!(source.matches("TitleDispatch::Requalify(").count(), 1);
+    let turn = &source[requalify..maintenance];
+    assert!(turn.contains("prefer_requalify = work.is_none();"));
+    assert!(source[boundary..requalify]
+        .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    let yielded = source
+        .find("fel_requalification_yielded(file_id)")
+        .expect("a yielded Requalify keeps its reopen");
+    let should_yield = source
+        .find("work.should_yield(&state)")
+        .expect("title yield");
+    assert!(should_yield < yielded && yielded < probes);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this
@@ -1013,15 +1109,11 @@ fn a_moved_generation_reuses_no_stored_aggregate() {
     assert_eq!(reusable_aggregate(&unscanned, 7), None);
 }
 
-/// Discovery waits for the local index pass on a fresh title, decides reuse
-/// from the generation its own bind returned, and only then rebinds the
-/// demand it carries to the job.
+/// Discovery decides reuse from the generation its own bind returned, and
+/// only then rebinds the demand it carries to the job.
 #[test]
-fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
+fn title_discovery_reuses_by_generation() {
     let source = include_str!("title_work.rs");
-    let wait = source
-        .find("state.jobs.title_scan_awaits_index_pass(file.id)")
-        .expect("discovery waits for the index pass");
     let bind = source
         .find(".bind_dv_title_demand(demand.probe_revision, &scanner, generation, now_ms())")
         .expect("bind");
@@ -1031,48 +1123,11 @@ fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
     let moved = source
         .find("demand.probe_revision = revision;")
         .expect("rebind");
-    assert!(wait < bind && bind < reuse && reuse < moved);
+    assert!(bind < reuse && reuse < moved);
     // A reusable generation aggregate replaces the title scan in every mode.
     assert!(source.contains(
         "match reused {\n            Some(stats) => Ok(stats),\n            None => scan.await,"
     ));
-}
-
-// AppState owns the DVR capture driver it spawns, so it is built inside
-// a runtime, as the daemon builds it.
-#[tokio::test]
-async fn a_fresh_title_waits_only_for_a_local_index_pass() {
-    let dir = crate::test_tempdir().expect("scratch");
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let state = AppState::new(
-        "test".into(),
-        Arc::clone(&store),
-        crate::state::Dirs {
-            artwork: dir.path().join("artwork"),
-            transcode: dir.path().join("transcode"),
-            cache: dir.path().join("cache"),
-            subs: dir.path().join("subs"),
-            runtime_cache: dir.path().join("runtime"),
-            renditions: dir.path().join("renditions"),
-        },
-        "title-node".into(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::logbuf::LogBuffer::new(16)),
-    );
-    state.jobs.note_fresh_index_files(vec![5]);
-    // The cluster queue never drains the fresh list: nothing waits on it.
-    assert!(!state.jobs.title_scan_awaits_index_pass(5));
-    state.jobs.set_local_index_pass(true);
-    assert!(state.jobs.title_scan_awaits_index_pass(5));
-    assert!(!state.jobs.title_scan_awaits_index_pass(6));
-    // Never forever: a pass that has not reached the file reads it no later.
-    if let Some(long_ago) = std::time::Instant::now()
-        .checked_sub(crate::state::TITLE_SCAN_INDEX_WAIT + std::time::Duration::from_secs(1))
-    {
-        state.jobs.note_fresh_index_files_at(vec![7], long_ago);
-        assert!(!state.jobs.title_scan_awaits_index_pass(7));
-    }
 }
 
 #[tokio::test]
@@ -1521,6 +1576,16 @@ async fn live_title_admission_uses_spare_capacity_and_yields_to_waiting_viewers(
         manager.fragment_worker_idle(&qualification),
         "playing is compatible with bounded work"
     );
+    let starting = admissions.queue_for_slot();
+    let second_viewer = admissions
+        .try_admit_software(4, 1, Priority::Live)
+        .expect("a second viewer that fits starts beside the qualification");
+    assert!(
+        manager.fragment_worker_idle(&qualification),
+        "a live start that got capacity leaves the qualification running"
+    );
+    drop(starting);
+    drop(second_viewer);
     let waiting = admissions.wait_for_slot();
     assert!(
         !manager.fragment_worker_idle(&qualification),
@@ -1543,7 +1608,7 @@ async fn live_title_admission_uses_spare_capacity_and_yields_to_waiting_viewers(
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // A real producer fixture proves physical teardown ownership.
-async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_waiter() {
+async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder_waiter() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = crate::test_tempdir().expect("scratch");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
@@ -1577,21 +1642,42 @@ async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_
         let manager = Arc::clone(&manager);
         let reaped = Arc::clone(&reaped);
         async move {
-            let result =
-                crate::state::local_index_until_foreground(&manager, &admission, async move {
-                    let cancel = plurx_core::process::bounded::cancellation()
-                        .expect("inherited cancellation");
-                    let _ = started_tx.send(());
-                    cancel.cancelled().await;
-                    child.start_kill().expect("signal producer stop");
-                    let _ = stopping_tx.send(());
-                    // A kill request is not a reap acknowledgment. Keep ownership
-                    // while the physical producer/companion cleanup is pending.
-                    let _ = ack_rx.await;
-                    child.wait().await.expect("physically reap producer");
-                    reaped.store(true, Ordering::Release);
-                })
-                .await;
+            let original =
+                crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
+                    .expect("disposable registration");
+            let cancel = original.cancellation();
+            let build = original.run(async move {
+                let cancel =
+                    plurx_core::process::bounded::cancellation().expect("inherited cancellation");
+                let _ = started_tx.send(());
+                cancel.cancelled().await;
+                child.start_kill().expect("signal producer stop");
+                let _ = stopping_tx.send(());
+                // A kill request is not a reap acknowledgment. Keep ownership
+                // while the physical producer/companion cleanup is pending.
+                let _ = ack_rx.await;
+                child.wait().await.expect("physically reap producer");
+                reaped.store(true, Ordering::Release);
+            });
+            let build = plurx_core::process::bounded::cancellable(cancel.clone(), build);
+            tokio::pin!(build);
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = build.await;
+                    None
+                },
+                () = async {
+                    while !manager.fragment_must_yield(&admission) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => {
+                    cancel.cancel();
+                    let _ = build.await;
+                    None
+                },
+                result = &mut build => Some(result),
+            };
             drop(admission);
             result
         }
@@ -1712,4 +1798,62 @@ async fn qualification_pressure_does_not_preempt_speech_and_cleans_up_on_cancel(
         .await
         .expect("maintenance can resume after pressure and holder clear");
     drop(maintenance);
+}
+
+/// The admitted-probe loop keeps a title attempt's row fresh while a phase
+/// runs, but the stage stays the one the attempt reported: the loop used to
+/// rewrite every row it carried to the media probe's "probing" four times a
+/// second. When the attempt's guard goes, its row goes with it.
+#[tokio::test]
+async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it() {
+    use crate::state::dv_title_stage as stage;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::time::Duration;
+    let (store, job_id, active) = crate::background_jobs::tests::active().await;
+    let fence = active.fence();
+    let dir = crate::test_tempdir().expect("scratch");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admission = Arc::new(manager.admit_fragment().await.expect("admission"));
+    let jobs = Arc::new(crate::state::JobManager::new(store, dir.path().into()));
+    let token = plurx_core::store::background_jobs::JobToken {
+        job_id,
+        node_id: "node".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence: 1,
+        revision: 1,
+        lease_expires_ms: now_ms() + 30_000,
+    };
+    let progress = jobs.start_title_progress(&token, 9);
+    let observed = super::super::run_source_admitted_probe(
+        &manager,
+        &admission,
+        &CancellationToken::new(),
+        &CancellationToken::new(),
+        Some(&progress),
+        &fence,
+        || async { true },
+        async {
+            report_stage(Some(&progress), stage::SCANNING);
+            let reported = jobs.analysis_progress_snapshot().remove(0).updated_at_ms;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            Ok::<_, ()>((reported, jobs.analysis_progress_snapshot().remove(0)))
+        },
+    )
+    .await;
+    let (reported, row) = observed.expect("phase ran");
+    assert_eq!(row.stage, stage::SCANNING, "{row:?}");
+    assert!(
+        row.updated_at_ms >= reported + 250,
+        "the loop refreshed the row: {row:?}"
+    );
+    assert!(row.elapsed_ms >= 900, "{row:?}");
+    drop(progress);
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    active.finish().await;
 }

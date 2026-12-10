@@ -387,6 +387,9 @@ async fn original_copy_task(
         )
         .await;
         if !matches!(&outcome, Outcome::Completed(_)) {
+            // The terminal summary below keeps only `completed`; this is the
+            // one place the parser/sink reason still exists.
+            tracing::error!(session = %work.diagnostic_id, ?outcome, "selected copy parser failed");
             // Failure-only fixture diagnostics preserve the real parser/sink
             // outcome before its public terminal projection discards details.
             #[cfg(all(test, feature = "fixtures"))]

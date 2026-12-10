@@ -21,6 +21,18 @@ function navKeyboardWireOnce(){
   if(NAV_KEYS_WIRED) return;
   NAV_KEYS_WIRED=true;
   document.addEventListener("keydown",e=>{
+    // Esc closes the disclosure menu that holds focus and hands focus back
+    // to its summary. Checked first: a channel playing in its page stage
+    // keeps the modal open, and the menu beside it must still close.
+    if(e.key==="Escape"&&e.target instanceof Element){
+      const menu=e.target.closest("details.nav-disclosure[open]");
+      if(menu){
+        e.preventDefault();e.stopImmediatePropagation();
+        menu.removeAttribute("open");
+        const summary=menu.querySelector("summary");if(summary instanceof HTMLElement)summary.focus();
+        return;
+      }
+    }
     // The player and the lightbox own the keyboard while they are up.
     const modal=document.getElementById("modal");
     if(lightboxOpen()||(modal&&modal.classList.contains("open"))) return;

@@ -85,6 +85,7 @@ fn processed_upgrade_ask(v: &crate::transcode::ProcessedUpgradeAsk) -> Option<us
             source_mtime: _,
             envelope: _,
             output: _,
+            recipe_version: _,
         } = request;
         for value in [source_object_version, identity, backend_identity] {
             n = add(n, value.capacity())?;
@@ -166,6 +167,7 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         video: _,
         audio: _,
         audio_sinks: _,
+        audio_sink_version: _,
         hls_audio_sample_entries: _,
         hls_audio_sinks: _,
         containers: _,
@@ -359,6 +361,7 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
         block_budget_secs: _,
         transport: _,
         source_telemetry: _,
+        speaker_atmos_source: _,
         accepted_processed_ask,
         hdr10plus_known_peak: _,
     } = v;
@@ -375,6 +378,7 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
         &v.previous_session_id,
         &v.transport,
         &v.dv_refit_digest,
+        &v.speaker_atmos_source,
     ] {
         n = add(n, opt_string(value))?;
     }

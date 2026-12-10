@@ -183,6 +183,10 @@ pub(super) struct Session {
     pub(super) item_id: i64,
     pub(super) item_title: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: std::sync::OnceLock<&'static str>,
     /// Namespaced immutable user id for clustered sessions, or the legacy
     /// username scope for process-local callers.
     pub(super) supersession_user: String,
@@ -202,6 +206,20 @@ pub(super) struct Session {
     /// turning an Original/copy delivery into a transcode.
     pub(super) kind: SessionKind,
     pub(super) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
+    /// The source soundtrack (0-based among the file's audio streams) this
+    /// session's producer resolved, default included; `None` means it is not
+    /// known, and the speaker sidecar is then unavailable. Speaker-sidecar
+    /// eligibility reads it; delivery does not.
+    pub(super) source_audio_index: Option<i64>,
+    /// Whether `media_origin_seconds` is known exactly: a measured keyframe
+    /// (copy), the requested start of an accurate transcode, or zero. A probe
+    /// fallback to the requested start is not, and a sample-exact consumer
+    /// (the speaker sidecar) refuses it.
+    pub(super) media_origin_exact: bool,
+    /// The create's pinned source object version
+    /// (`SessionRequest::speaker_atmos_source`), bound once after start by
+    /// the request that owns this session. Unset means no speaker sidecar.
+    pub(super) speaker_atmos_source: std::sync::OnceLock<String>,
     /// Re-encoding the picture, or only repackaging it. Immutable, unlike
     /// `encoder_label`: what this session *is* does not change when the
     /// encoder behind it does, and the activity page must not relabel a copy
@@ -1712,6 +1730,30 @@ impl Session {
             .as_ref()
             .filter(|snapshot| snapshot.producer_attempt == producer_attempt)
             .map(|snapshot| Arc::clone(&snapshot.raw))
+    }
+
+    pub(super) async fn needs_native_fel_return(&self, producer_attempt: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(successor) = self
+            .native_split
+            .as_ref()
+            .and_then(|split| split.unstaged_fel_return(producer_attempt))
+        {
+            return self
+                .publication
+                .lock()
+                .await
+                .served
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot.producer_attempt == producer_attempt
+                        && !snapshot.end_list
+                        && u64::try_from(snapshot.last_segment)
+                            .is_ok_and(|last| last < successor.saturating_sub(1))
+                });
+        }
+        let _ = producer_attempt;
+        false
     }
 
     pub(super) async fn staged_publication_seconds(&self, producer_attempt: u64) -> Option<i64> {
@@ -3277,11 +3319,15 @@ pub(super) async fn session_info_owned(
     let staged_publication_seconds = s
         .staged_publication_seconds(s.control.current_producer_attempt())
         .await;
+    let needs_native_fel_return = s
+        .needs_native_fel_return(s.control.current_producer_attempt())
+        .await;
     let flow = lease.as_deref().map(|lease| {
         evaluate_flow(FlowInputs {
             physical_ahead: ahead,
             produced_end_ms,
             staged_publication_seconds,
+            needs_native_fel_return,
             startup_protected: lease.startup.protects_from_time_hold(),
             media_origin_ms,
             lease_mode: lease.mode,
@@ -3673,6 +3719,7 @@ mod activity_vod_tests {
             item_id: 2,
             item_title: "fixture".into(),
             user_name: "viewer".into(),
+            client: None,
             target_height: 720,
             started_unix: 1,
             idle_seconds: 0,

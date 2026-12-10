@@ -159,12 +159,32 @@ pub(super) fn range_interest(payload: &str, job: &str, fence: &str, now: &str) -
     )
 }
 pub(super) const READABLE_OPERATION: &str = r#"EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=op.asset_id AND a.operation_id=op.id AND a.retired_at_ms IS NULL AND a.source_json=op.source_json AND a.profile_json=op.profile_json AND a.audio_index=op.audio_index AND a.spoken_language=op.spoken_language AND a.duration_ms=op.duration_ms AND a.core_count=(a.duration_ms+json_extract(a.profile_json,'$.core_ms')-1)/json_extract(a.profile_json,'$.core_ms') AND a.core_count=(SELECT count(*) FROM subtitle_translation_segments s WHERE s.asset_id=a.id AND s.core_index>=0 AND s.core_index<a.core_count AND s.start_ms=s.core_index*json_extract(a.profile_json,'$.core_ms') AND s.end_ms=min((s.core_index+1)*json_extract(a.profile_json,'$.core_ms'),a.duration_ms) AND s.accepted_revision>0 AND s.accepted_revision<=a.manifest_revision))"#;
+// The complete content digest: the key itself for a full-digest proof, or the
+// promoted digest of a provisional one (NULL until promotion).
+macro_rules! content_sha256 {
+    ($asset:literal) => {
+        concat!(
+            "CASE ",
+            $asset,
+            ".source_proof_kind WHEN 'sha256' THEN ",
+            $asset,
+            ".source_sha256 ELSE ",
+            $asset,
+            ".promoted_sha256 END"
+        )
+    };
+}
+const CONTENT_SHA256: &str = content_sha256!("proof");
 const LIVE_ASSET: &str = r#"a.id=json_extract($1,'$.asset_id') AND a.retired_at_ms IS NULL
  AND EXISTS(SELECT 1 FROM files f WHERE f.id=a.file_id AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL)"#;
 const USER: &str = "EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.user_id'))";
 const LEASE: &str = r#"l.id=json_extract($1,'$.lease_id') AND l.user_id=json_extract($1,'$.user_id')
  AND l.asset_id=json_extract($1,'$.asset_id') AND l.expires_at_ms>json_extract($1,'$.now_ms')"#;
-const ASSET_JSON: &str = r#"json_object('asset_id',a.id,'file_id',CAST(a.file_id AS TEXT),'source_size',CAST(json_extract(a.source_json,'$.source_size') AS TEXT),'source_mtime',CAST(json_extract(a.source_json,'$.source_mtime') AS TEXT),'content_revision',a.source_sha256,'profile_id',a.profile_id,'audio_index',a.audio_index,'spoken_language',a.spoken_language,'output_language',CASE WHEN json_extract(a.profile_json,'$.task')='transcribe' THEN a.spoken_language ELSE 'en' END,'task',COALESCE(json_extract(a.profile_json,'$.task'),'translate'),'timeline_contract',json_extract(a.profile_json,'$.timeline_contract'),'manifest_revision',CAST(a.manifest_revision AS TEXT),'duration_ms',a.duration_ms,'core_count',a.core_count,'operation_id',a.operation_id)"#;
+const ASSET_JSON: &str = concat!(
+    r#"json_object('asset_id',a.id,'file_id',CAST(a.file_id AS TEXT),'source_size',CAST(json_extract(a.source_json,'$.source_size') AS TEXT),'source_mtime',CAST(json_extract(a.source_json,'$.source_mtime') AS TEXT),'content_revision',a.source_sha256,'profile_id',a.profile_id,'audio_index',a.audio_index,'spoken_language',a.spoken_language,'output_language',CASE WHEN json_extract(a.profile_json,'$.task')='transcribe' THEN a.spoken_language ELSE 'en' END,'task',COALESCE(json_extract(a.profile_json,'$.task'),'translate'),'timeline_contract',json_extract(a.profile_json,'$.timeline_contract'),'manifest_revision',CAST(a.manifest_revision AS TEXT),'duration_ms',a.duration_ms,'core_count',a.core_count,'operation_id',a.operation_id,'source_proof_kind',a.source_proof_kind,'content_sha256',"#,
+    content_sha256!("a"),
+    ")"
+);
 fn uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok()
 }
@@ -212,7 +232,7 @@ pub(super) async fn read<T: QueueSql>(
  'finish_requested',json(CASE WHEN EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_OWNER_AUTHORIZED} AND (op.stopped=1 OR op.state IN ('failed','complete') OR {FINISH_HAS_SLOT})) THEN 'true' ELSE 'false' END),
  'state',CASE WHEN op.stopped=0 AND op.state NOT IN ('failed','complete') AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish WHERE finish.operation_id=op.id AND {FINISH_HAS_SLOT}) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN users u ON u.id=d.user_id WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms') AND (u.is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END))) THEN 'suspended' ELSE op.state END,
  'reason',op.reason,'retryable',json(CASE WHEN op.retryable=1 THEN 'true' ELSE 'false' END),'asset_id',op.asset_id,'manifest_revision',(SELECT CAST(manifest_revision AS TEXT) FROM subtitle_translation_assets WHERE id=op.asset_id),
- 'file_id',CAST(op.file_id AS TEXT),'source_size',CAST(json_extract(op.source_json,'$.source_size') AS TEXT),'source_mtime',CAST(json_extract(op.source_json,'$.source_mtime') AS TEXT),'content_revision',(SELECT source_sha256 FROM subtitle_translation_assets WHERE id=op.asset_id),'audio_index',op.audio_index,'spoken_language',op.spoken_language,'output_language',CASE WHEN json_extract(op.profile_json,'$.task')='transcribe' THEN op.spoken_language ELSE 'en' END,'task',COALESCE(json_extract(op.profile_json,'$.task'),'translate'),
+ 'file_id',CAST(op.file_id AS TEXT),'source_size',CAST(json_extract(op.source_json,'$.source_size') AS TEXT),'source_mtime',CAST(json_extract(op.source_json,'$.source_mtime') AS TEXT),'content_revision',(SELECT source_sha256 FROM subtitle_translation_assets WHERE id=op.asset_id),'source_proof_kind',(SELECT source_proof_kind FROM subtitle_translation_assets WHERE id=op.asset_id),'content_sha256',(SELECT {CONTENT_SHA256} FROM subtitle_translation_assets proof WHERE proof.id=op.asset_id),'audio_index',op.audio_index,'spoken_language',op.spoken_language,'output_language',CASE WHEN json_extract(op.profile_json,'$.task')='transcribe' THEN op.spoken_language ELSE 'en' END,'task',COALESCE(json_extract(op.profile_json,'$.task'),'translate'),
  'model_id',json_extract(op.profile_json,'$.model_id'),'model_sha256',json_extract(op.profile_json,'$.model_sha256'),'profile',json(op.profile_json),'timeline_contract',json_extract(op.profile_json,'$.timeline_contract'),
  'preparation_job_id',op.preparation_job_id,'target_node_id',op.target_node_id,
  'preparation_state',(SELECT state FROM background_jobs WHERE id=op.preparation_job_id),'preparation_owner_boot_id',(SELECT owner_boot_id FROM background_jobs WHERE id=op.preparation_job_id),
@@ -245,7 +265,7 @@ pub(super) async fn read<T: QueueSql>(
             body["asset_id"] = asset_id.into();
             body["node_id"] = node_id.into();
             format!(
-                r#"SELECT json_object('operation_id',op.id,'operation_epoch',op.operation_epoch,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'boot_id',b.boot_id,'verified_at_ms',b.verified_at_ms,'preparation_job_id',op.preparation_job_id,'preparation_ready',json(CASE WHEN EXISTS(SELECT 1 FROM background_jobs p JOIN background_job_attempts attempt ON attempt.job_id=p.id AND attempt.fence=p.fence WHERE p.id=op.preparation_job_id AND p.state='succeeded' AND p.result_ref=a.id AND attempt.owner_node_id=b.node_id AND attempt.owner_boot_id=b.boot_id) THEN 'true' ELSE 'false' END)) AS result_json FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256 WHERE {LIVE_ASSET} AND b.node_id=json_extract($1,'$.node_id')"#
+                r#"SELECT json_object('operation_id',op.id,'operation_epoch',op.operation_epoch,'source',json(a.source_json),'source_sha256',a.source_sha256,'source_proof_kind',b.source_proof_kind,'promoted_sha256',a.promoted_sha256,'local_identity',b.local_identity,'boot_id',b.boot_id,'verified_at_ms',b.verified_at_ms,'preparation_job_id',op.preparation_job_id,'preparation_ready',json(CASE WHEN EXISTS(SELECT 1 FROM background_jobs p JOIN background_job_attempts attempt ON attempt.job_id=p.id AND attempt.fence=p.fence WHERE p.id=op.preparation_job_id AND p.state='succeeded' AND p.result_ref=a.id AND attempt.owner_node_id=b.node_id AND attempt.owner_boot_id=b.boot_id) THEN 'true' ELSE 'false' END)) AS result_json FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256 AND b.source_proof_kind=a.source_proof_kind WHERE {LIVE_ASSET} AND b.node_id=json_extract($1,'$.node_id')"#
             )
         }
         TranslationQuery::Segments {
@@ -568,6 +588,16 @@ pub(super) async fn lease<T: QueueSql>(
     rows.first().map(|row| decode(row)).transpose()
 }
 
+/// Unlink stored tracks whose source file changed size or mtime, sixteen per
+/// pass. `CROSS JOIN` keeps the (usually tiny) track table driving, with
+/// each file reached by its primary key: with no statistics on tracks the
+/// planner otherwise scans every file (286 ms cold on a production copy).
+/// The rows are the same as with `JOIN`.
+pub(super) const STALE_STORED_TRACKS_SQL: &str = "DELETE FROM subtitle_translation_stored_tracks WHERE asset_id IN (SELECT track.asset_id
+          FROM subtitle_translation_stored_tracks track CROSS JOIN files file ON file.id=track.file_id
+          WHERE (file.size!=track.source_size OR file.mtime!=track.source_mtime)
+            AND json_extract($1,'$.now_ms')>=0 ORDER BY track.asset_id LIMIT 16)";
+
 /// Retire at most sixteen idle assets per pass. Stop/request tombstones remain.
 /// Live demands and unexpired read leases protect bytes throughout their use.
 pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), StoreError> {
@@ -579,10 +609,7 @@ pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), 
         ("DELETE FROM shared_caption_read_leases WHERE id IN(SELECT id FROM shared_caption_read_leases WHERE expires_at_ms<=json_extract($1,'$.now_ms') ORDER BY expires_at_ms LIMIT 128)".into(),body.clone()),
         // Replacing the source revision hides its stored track immediately.
         // Unlink the descriptor so the old segments can follow normal lease-aware retirement.
-        ("DELETE FROM subtitle_translation_stored_tracks WHERE asset_id IN (SELECT track.asset_id
-          FROM subtitle_translation_stored_tracks track JOIN files file ON file.id=track.file_id
-          WHERE (file.size!=track.source_size OR file.mtime!=track.source_mtime)
-            AND json_extract($1,'$.now_ms')>=0 ORDER BY track.asset_id LIMIT 16)".into(),body.clone()),
+        (STALE_STORED_TRACKS_SQL.into(),body.clone()),
         ("UPDATE subtitle_translation_assets SET retired_at_ms=json_extract($1,'$.now_ms'),manifest_revision=manifest_revision+1 WHERE manifest_revision<9223372036854775807 AND id IN(SELECT r.id FROM (SELECT a.id,a.operation_id,sum(a.accepted_bytes) OVER (ORDER BY a.last_read_at_ms DESC,a.id) AS kept FROM subtitle_translation_assets a WHERE a.retired_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks track WHERE track.asset_id=a.id)) r WHERE r.kept>117440512 AND NOT EXISTS(SELECT 1 FROM subtitle_translation_read_leases l WHERE l.asset_id=r.id AND l.expires_at_ms>json_extract($1,'$.now_ms')) AND NOT EXISTS(SELECT 1 FROM shared_caption_read_leases g WHERE g.asset_id=r.id AND g.expires_at_ms>json_extract($1,'$.now_ms')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks track WHERE track.asset_id=r.id) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id WHERE op.id=r.operation_id AND op.stopped=0 AND op.state NOT IN ('failed','complete')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN subtitle_translation_operations op ON op.id=d.operation_id WHERE op.id=r.operation_id AND op.operation_epoch=d.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms')) LIMIT 16)".into(),body.clone()),
         ("UPDATE subtitle_translation_assets SET retired_at_ms=json_extract($1,'$.now_ms'),manifest_revision=manifest_revision+1 WHERE manifest_revision<9223372036854775807 AND id IN(SELECT a.id FROM subtitle_translation_assets a WHERE a.retired_at_ms IS NULL AND (a.last_read_at_ms<json_extract($1,'$.now_ms')-86400000 OR (a.accepted_bytes=0 AND a.created_at_ms<json_extract($1,'$.now_ms')-3600000)
           OR EXISTS(SELECT 1 FROM files f WHERE f.id=a.file_id AND (f.size!=json_extract(a.source_json,'$.source_size')

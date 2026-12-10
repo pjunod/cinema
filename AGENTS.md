@@ -70,22 +70,72 @@ requested heads together as one `lane-batch/` pull request; a member's verdict
 then arrives as a `Main promotion gate (batch)` status that `scripts/land`
 verifies (REQUESTED-LANE.md, "Batches"). Nothing changes for a session.
 
-When `main` moves, review the merge result. Keep the reviewed green PR head
-and reuse passing tests when the code and test inputs they cover are unchanged.
-Rerun only the checks affected by integration changes.
+**Test once, then land the tested head.** The `Main promotion gate`
+qualifies the reviewed PR head. That head lands as it is: `scripts/land`
+merges it into whatever `main` is at landing time and checks the merge for
+conflicts. A moved `main` is never, on its own, a reason to merge `main` into
+the PR or to request the lane again. Merge `main` into a PR only in these
+cases:
+
+- `scripts/land` reports a conflict. Merge `main` once, resolve the conflict,
+  push, and request the lane once on the new head. Receipts adopt the unit
+  passes (Rust, Python, Node) whose inputs the resolution left unchanged; the
+  cheap jobs run again (docs/ci/CI-THROUGHPUT.md).
+- Reading what `main` changed shows that it interacts with this PR. Examples:
+  `main` renamed or removed something the PR uses, or changed what the PR's
+  tests assert. `scripts/land` prints how far `main` is past the head's base.
+  Look at those commits against the PR's scope. That look is the review of
+  the merge result. It costs no run, and only a real interaction calls for a
+  merge and one lane.
+- The head is red because of a defect already fixed on `main`, or it needs a
+  CI change that has landed there. The lane runs the workflow and
+  `validation/` from the PR's own tree, so a CI change reaches a PR only
+  through a merge.
+- You are using an exact-tree proof. Three paths bind the `main` they ran
+  against and require it in the head: `scripts/land --source-gate-run`, an
+  effort's `ci.yml` qualification (`scripts/land --qualification-run`) and
+  `publish-qualified-main`. A moved `main`
+  voids those, and only those
+  ([DEVELOPMENT_PIPELINE.md §5](docs/DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
+
+Integrate when you land, not while the PR waits on something else (a
+review, a benchmark, a host). Each early merge costs another lane. Merging
+`main` into a green PR also copies any breakage on `main` into it: #2194
+reached #2192 and #2195 that way. If your landing turns `main` red, fix or
+revert it before anything else. Other sessions merge the fix only when their
+own head is red from it.
+
+A solo gate builds the PR head alone, and `scripts/land` checks the merge
+only for conflicts and its `Regression-Test:` lines. A semantic break with no
+textual conflict can therefore land: one PR renames a function while another
+adds a call to it. That is the accepted cost of testing once. It happened
+once in the 79 landings of 2026-12-01..06 (#2194). The review above and the
+red-main rule keep it small. Testing the merge result itself belongs to the
+landing path, not to sessions. That is ci-fleet's batch lane: when it batches
+a request, the one run builds the head merged with the `main` the batch
+started from (REQUESTED-LANE.md, "Batches"). Batching is conditional, and a
+solo pass has no merge-result coverage.
 
 A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
 draft, a moved head, a head with no green `Main promotion gate`
 (`--accept-untested '<reason>'` only when the owner ordered a direct merge;
-the reason is recorded in the landing commit) and a `Regression-Test:` line
-that does not resolve in the merge's tree; it merges with the description as
+the reason is recorded in the landing commit), an `effort/` or
+`integration/*-into-main` head that does not name, with
+`--qualification-run <run>`, the `ci.yml` run whose
+`effort-qualification-<pr>` receipt binds that head and the current `main`
+(`--accept-untested` is again the owner's only override, recorded the same
+way), a `Regression-Test:` line
+that does not resolve in the merge's tree, and a landing commit whose
+corrective history (anchor rows, mappings, landing lines) has an error the
+`main` it lands on does not; it merges with the description as
 the landing message and reads the landing commit back. It exits 0 when
 landed, 1 when refused or conflicting and 2 on a usage or forge error
 (nothing merged in either case), and exits 3 when the merge happened but the
 landing commit is wrong and needs an errata row.
 `.forgejo/workflows/landing-check.yml` fails on `main` for a landing made any
-other way that lost its lines.
+other way that lost its lines, and for any corrective-history error on `main`
+at all, naming what that push brought.
 
 The one exception is the fold's own `chore(fold):` pull request
 (`.forgejo/workflows/fold.yml`). It only moves what is already on `main`:
@@ -100,9 +150,11 @@ verified, without the requested lane. Paperwork runs the same check on any
 
 `make paperwork` (`scripts/paperwork`) checks, in about ten seconds, the
 bookkeeping rules CI enforces — doc index rows, mobile marketing versions,
-infra names, `docs/API.md` routes, status-page shape, and the
+infra names, `docs/API.md` routes, status-page shape, the
 `Regression-Test:` lines a `fix(`/`perf(` commit needs in the pull request
-description — and prints the fix under each failure. `make hooks` runs it on
+description, and the corrective history of the merge with `main` (only
+errors `main` does not already have fail it) — and prints the fix under each
+failure. `make hooks` runs it on
 every push. Forgejo runs it as the first job of every pull request, drafts
 included, and nothing else starts until it passes, so skipping it only costs
 you the wait. [docs/ci/PAPERWORK.md](docs/ci/PAPERWORK.md) lists the rules. Never bump a
@@ -263,8 +315,8 @@ the merge base's. The plan and the slice order are in
   --body-file <description> --landing-lines` prints them — because once
   `validation/merge-errata.toml` sets its boundary, `make history-check`
   reads them from the landing commit. A corrective landing without them
-  fails the full audit on `main` and is reported (not failed) in every later
-  pull request's lane until an errata row records it
+  fails `main`'s landing check on every push until an errata row records it,
+  and never fails another pull request
   ([docs/ci/CI-THROUGHPUT.md](docs/ci/CI-THROUGHPUT.md) §2a).
   `.forgejo/default_merge_message/MERGE_TEMPLATE.md` prefills Forgejo's web
   merge form with the description, so a web merge left as prefilled carries
@@ -283,8 +335,19 @@ the merge base's. The plan and the slice order are in
 - When the effort is complete, freeze task merges, merge current `main` into
   the effort, and open `effort/<project>` into `main`.
 - Merge only after `Main promotion gate` passes on the reviewed PR head and
-  the qualification receipt exists. If `main` or the effort moves, review the
-  merge result and qualify only the code affected by the change.
+  the qualification receipt exists. The receipt is an exact-tree proof: it
+  binds the `main` it ran against, so a moved `main` voids it
+  (DEVELOPMENT_PIPELINE.md §5). `scripts/land <pr> --head <sha>
+  --qualification-run <ci.yml run>` enforces both and refuses an effort head
+  without the receipt; a green requested lane alone is not "ready to land".
+- Clear every non-CI blocker (reviews, owner sign-off, device QA) before the
+  promotion takes the requested lane. The lane and the qualification belong
+  together at the end: request the lane and dispatch the qualification on the
+  same frozen head, then land at once. A lane spent while the PR still waits
+  on people is spent again when `main` moves and the effort has to merge it
+  for its receipt. The test-once rule in "Landing on main"
+  governs everything else. A moved effort head is a new head and needs its own
+  gate.
 
 **The one bounded exception.** A multi-task project may branch each task from
 `main` and merge it there instead, when its implementation plan says so *and*

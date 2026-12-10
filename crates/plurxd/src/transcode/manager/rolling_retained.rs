@@ -157,6 +157,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
@@ -167,6 +168,11 @@ impl TranscodeManager {
             automatic,
             kind,
             audio_delivery: audio.clone(),
+            // A retained attach does not record its soundtrack: unknown, so
+            // the speaker sidecar is unavailable rather than guessed.
+            source_audio_index: None,
+            speaker_atmos_source: std::sync::OnceLock::new(),
+            media_origin_exact: true,
             method,
             start_seconds,
             media_origin_seconds: 0.0,

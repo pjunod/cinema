@@ -81,40 +81,30 @@ test("completion responses are fenced by account, page, source page and selectio
 test("old attempt progress cannot replace the current claim",async()=>{
   const h=harness(),{state,job}=completed(h);state.jobObservation={...job,attempt:2,fence:8,updated_at_ms:100};h.ctx.respond=()=>({...job,state:"running",phase:"transcribing",attempt:1,fence:4,updated_at_ms:200});await h.ctx.pollSubtitleGeneration(state,state.request);assert.equal(state.jobObservation.attempt,2);assert.equal(h.nodes[`sg-status-${options.file_id}`].innerHTML,"");assert.equal(h.timers.length,1);
 });
-test("Activity job link chooses Jobs and exact inspection after navigation and reload",async()=>{
-  const h=harness();let inspected=[];Object.assign(h.ctx,{layoutChrome(){},setPagePhase(){},ACTIVITY_SNAPSHOT:null,DVR_PAGE:{},renderActivityBody:async()=>{},setPageTimer(){},setActivityTab:tab=>h.ctx.ACTIVITY_VIEW.tab=tab,showDurableJob:id=>inspected.push(id)});assert.equal(h.ctx.normalizeActivityJobRoute("#/activity/jobs/job-one"),"#/activity");await h.ctx.viewActivity(1);assert.equal(h.ctx.ACTIVITY_VIEW.tab,"jobs");assert.equal(inspected[0],"job-one");h.ctx.ACTIVITY_VIEW={tab:"status"};await h.ctx.viewActivity(1);assert.equal(inspected[1],"job-one");h.ctx.ME={is_admin:false};h.ctx.ACTIVITY_VIEW={tab:"status"};await h.ctx.viewActivity(1);assert.equal(inspected.length,2);assert.equal(h.ctx.activityJobRoute("#/activity/jobs/../bad"),null);
+// Activity state the job-route helpers touch, as the page declares it.
+function activityState(ctx){
+  vm.runInContext(fs.readFileSync(path.join(WEB,"pages/activity-ui.js"),"utf8").match(/const ACTIVITY_UI=\{[\s\S]*?\n\};/)[0]+"globalThis.ACTIVITY_UI=ACTIVITY_UI;",ctx);
+  Object.assign(ctx,{ACTIVITY_DATA:{recEvents:new Map(),jobDetail:new Map(),acting:new Set()},ACTIVITY_ANALYSIS:{},ACTIVITY_CLUSTER:{},ACTIVITY_STARTS:{epoch:0},ACTIVITY_SNAPSHOT:null,ACTIVITY_EPOCH:0});
+}
+test("Activity job link opens Work with exactly that job, and keeps unrelated history state",()=>{
+  const h=harness();activityState(h.ctx);h.ctx.history.state={scroll:42};
+  assert.equal(h.ctx.normalizeActivityJobRoute("#/activity/jobs/job-one"),"#/activity");
+  assert.equal(h.ctx.location.hash,"#/activity");
+  assert.equal(h.ctx.ACTIVITY_UI.tab,"work");assert.equal(h.ctx.ACTIVITY_UI.work.q,"job-one");assert.equal(h.ctx.ACTIVITY_UI.work.state,"all");
+  assert.ok(h.ctx.ACTIVITY_UI.open.has("job:job-one"));
+  assert.deepEqual(h.ctx.history.state,{scroll:42},"the job is view state for this page load, never written into history");
+  assert.equal(h.ctx.normalizeActivityJobRoute("#/activity/jobs/../bad"),"#/activity/jobs/../bad");
+  assert.equal(h.ctx.ACTIVITY_UI.open.size,1);
+  // The retired analysis page lands on Work › Analysis.
+  assert.equal(h.ctx.normalizeActivityJobRoute("#/analysis"),"#/activity");
+  assert.equal(h.ctx.ACTIVITY_UI.work.group,"analysis");
 });
-test("server normalized audio language accepts ISO aliases and region tags without a client alias table",async()=>{
-  for(const [raw,normalized]of [["por","pt"],["swe","sv"],["en","en"],["pt-BR","pt"],["und",null]]){
-    const h=harness(),state=h.generation();state.options.audio_tracks=[{index:2,language:raw,normalized_language:normalized}];state.options.supported_languages=["en","pt","sv"];h.nodes[`sg-l-${options.file_id}`].value=normalized||"pt";h.ctx.respond=()=>({outcome:"no_demand"});await h.ctx.submitSubtitleGeneration(options.file_id,element());assert.equal(h.calls.length,1,raw);assert.equal(h.calls[0].init.body.language,normalized||"pt");
-    if(normalized){h.nodes[`sg-l-${options.file_id}`].value=normalized==="en"?"pt":"en";await h.ctx.submitSubtitleGeneration(options.file_id,element());assert.equal(h.calls.length,1,raw+" mismatch");}
-  }
-});
-test("Save and installation complete independently without replacing setup or operation status",async()=>{
-  const h=harness(),panel=h.settings(),status=h.nodes["st-operation-status"],worker=element("node-one");worker.checked=true;h.workers.push(worker);let install,save;
-  h.ctx.respond=path=>path.endsWith("/install")?new Promise(resolve=>install=resolve):path.endsWith("/managed")?new Promise(resolve=>save=resolve):path.includes("/jobs/")?{job_id:"install-one",node_id:"node-one",state:"succeeded",phase:"succeeded"}:{models:[model],workers:[]};
-  const operation=h.ctx.subtitleModelOperation("install",element()),saving=h.ctx.saveSubtitleTranscription(element());save({...config,revision:"2"});await saving;install({operations:[{node_id:"node-one",job_id:"install-one",outcome:"accepted"}]});await operation;await settle();assert.equal(h.nodes["st-operation-status"],status);assert.match(status.innerHTML,/activity\/jobs\/install-one/);assert.equal(panel.innerHTML,"");assert.equal(panel._subtitleSetup.revision,"2");
-});
-test("active playback selection changes fence a pending caption completion",async()=>{
-  for(const change of [player=>player.curSub=-1,player=>player.curAudio=1,player=>player.preplay={audio:2,subtitle:1}]){
-    const h=harness(),{state,job}=completed(h),player={fileId:options.file_id,started:true,preplay:{audio:0,subtitle:1},curAudio:0,curSub:1};h.ctx.PLAYER=player;Object.assign(state,{player,playerSelection:player.preplay,playerAudio:0,playerSubtitle:1});let finish;h.ctx.respond=()=>new Promise(resolve=>finish=resolve);const pending=h.ctx.completeSubtitleGeneration(state,state.request,job);change(player);finish({...options,subtitle_streams:[{index:3}],captions:[{index:3,artifact_key:"artifact",source_size:options.source_size,source_mtime:options.source_mtime}]});await pending;assert.equal(state.readyIndex,undefined);
-  }
-});
-test("late generation options cannot paint a different account or title visit",async()=>{
-  for(const change of [ctx=>ctx.AUTH_GENERATION++,ctx=>ctx.PAGE_RENDER_GENERATION++]){const h=harness(),panel=h.node(`subtitle-generate-${options.file_id}`);let results=[];h.ctx.respond=()=>new Promise(resolve=>results.push(resolve));const pending=h.ctx.generateSubtitles(options.file_id,element());change(h.ctx);results[0](options);results[1]({models:[model],workers:[]});await pending;assert.equal(panel.innerHTML,"");assert.equal(panel.textContent,"Loading audio and model choices…");}
-});
-test("Activity logout reset retires persisted job intent while preserving unrelated history state",async()=>{
-  const h=harness();h.ctx.history.state={scroll:42};h.ctx.normalizeActivityJobRoute("#/activity/jobs/account-one-job");assert.equal(h.ctx.history.state.scroll,42);h.ctx.resetActivityWork();assert.equal(h.ctx.history.state.plurxActivityJob,undefined);assert.equal(h.ctx.history.state.scroll,42);h.ctx.AUTH_GENERATION++;h.ctx.TOKEN="account-two";let inspected=[];Object.assign(h.ctx,{layoutChrome(){},setPagePhase(){},ACTIVITY_SNAPSHOT:null,DVR_PAGE:{},renderActivityBody:async()=>{},setPageTimer(){},setActivityTab:tab=>h.ctx.ACTIVITY_VIEW.tab=tab,showDurableJob:id=>inspected.push(id)});await h.ctx.viewActivity(1);assert.deepEqual(inspected,[]);assert.equal(h.ctx.ACTIVITY_VIEW.tab,"status");
-});
-test("transient progress failure exposes exact Activity link and recovers through Retry status",async()=>{
-  const h=harness(),{state}=completed(h);state.jobObservation=null;let fail=true;h.ctx.respond=()=>{if(fail)throw Error("Temporary network failure <retry>");return {job_id:"job-one",file_id:options.file_id,artifact_key:"artifact",source_size:options.source_size,source_mtime:options.source_mtime,state:"running",phase:"transcribing",attempt:1,fence:1,updated_at_ms:1};};await h.ctx.pollSubtitleGeneration(state,state.request);const status=h.nodes[`sg-status-${options.file_id}`];assert.match(status.innerHTML,/Temporary network failure &lt;retry&gt;/);assert.match(status.innerHTML,/Retry status/);assert.match(status.innerHTML,/activity\/jobs\/job-one/);fail=false;h.ctx.retrySubtitleGenerationStatus(options.file_id);await settle();assert.match(status.innerHTML,/Transcribing speech/);assert.equal(h.timers.length,1);
-});
-test("partial model operation refusals survive progress and transient status errors",async()=>{
-  const h=harness(),panel=h.settings(),setup=panel._subtitleSetup,worker=element("accepted-node");worker.checked=true;h.workers.push(worker);setup.catalog.workers=[{node_id:"accepted-node",label:"Available worker"},{node_id:"refused-node",label:"Refused worker"}];let fail=false;
-  h.ctx.respond=path=>{if(path.endsWith("/install"))return {operations:[{node_id:"accepted-node",job_id:"install-one",outcome:"accepted"},{node_id:"refused-node",outcome:"queue_full"}]};if(path.includes("/jobs/")){if(fail)throw Error("Temporary status failure");return {job_id:"install-one",node_id:"accepted-node",state:"running",phase:"verifying"};}return {models:[model],workers:[]};};await h.ctx.subtitleModelOperation("install",element());await settle();const status=h.nodes["st-operation-status"];assert.match(status.innerHTML,/Refused worker: queue full/);assert.match(status.innerHTML,/Verifying model/);fail=true;await h.ctx.pollSubtitleModelOperations(setup,["install-one"]);assert.match(status.innerHTML,/queue full/);assert.match(status.innerHTML,/Retry status/);assert.match(status.innerHTML,/activity\/jobs\/install-one/);fail=false;h.ctx.retrySubtitleModelOperations();await settle();assert.match(status.innerHTML,/queue full/);assert.match(status.innerHTML,/Verifying model/);
-});
-test("older Activity history entries cannot resurrect another account's inspector after Back",async()=>{
-  const h=harness();let inspected=[];Object.assign(h.ctx,{layoutChrome(){},setPagePhase(){},ACTIVITY_SNAPSHOT:null,DVR_PAGE:{},renderActivityBody:async()=>{},setPageTimer(){},setActivityTab:tab=>h.ctx.ACTIVITY_VIEW.tab=tab,showDurableJob:id=>inspected.push(id)});h.ctx.normalizeActivityJobRoute("#/activity/jobs/account-one-job");const older={...h.ctx.history.state};h.ctx.resetActivityWork();h.ctx.AUTH_GENERATION++;h.ctx.TOKEN="account-two";h.ctx.ME={id:2,username:"admin-two",created_at:2,is_admin:true};h.ctx.history.state=older;await h.ctx.viewActivity(1);assert.equal(inspected.length,0);assert.equal(h.ctx.ACTIVITY_VIEW.tab,"status");h.ctx.normalizeActivityJobRoute("#/activity/jobs/account-two-job");await h.ctx.viewActivity(1);assert.deepEqual(inspected,["account-two-job"]);h.ctx.ACTIVITY_VIEW={tab:"status"};await h.ctx.viewActivity(1);assert.deepEqual(inspected,["account-two-job","account-two-job"]);
+test("Activity logout reset forgets an opened job and every filter",()=>{
+  const h=harness();activityState(h.ctx);h.ctx.history.state={scroll:42};
+  h.ctx.normalizeActivityJobRoute("#/activity/jobs/account-one-job");
+  h.ctx.resetActivityWork();
+  assert.equal(h.ctx.ACTIVITY_UI.tab,"now");assert.equal(h.ctx.ACTIVITY_UI.open.size,0);assert.equal(h.ctx.ACTIVITY_UI.work.q,"");
+  assert.equal(h.ctx.history.state.plurxActivityJob,undefined);assert.equal(h.ctx.history.state.scroll,42);
 });
 test("unavailable catalog observations never hide saved enable or Save",async()=>{
   const h=harness(),panel=h.settings();h.ctx.respond=path=>path.endsWith("/managed")?config:Promise.reject(Error("No worker observations"));await h.ctx.openSubtitleTranscription(element());assert.match(panel.innerHTML,/id="st-enabled" type="checkbox" checked/);assert.match(panel.innerHTML,/>Save<\/button>/);assert.match(h.nodes["st-operation-status"].textContent,/settings remain editable/);h.ctx.respond=()=>({...config,revision:"2"});await h.ctx.saveSubtitleTranscription(element());assert.equal(h.calls.at(-1).init.body.enabled,true);

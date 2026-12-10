@@ -306,7 +306,7 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
         assert_eq!(
             receipt.request.backend_identity,
             manager
-                .fel_identity_for_encoder(&tools.backend_digest(), actual_encoder)
+                .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), actual_encoder)
                 .await
                 .expect("actual hardware identity"),
             "another vendor/device/driver cannot supply the receipt"
@@ -2970,6 +2970,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
         v: 2,
         audio: vec!["aac".into()],
         audio_sinks: vec![plurx_core::playback::AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,
@@ -3790,6 +3791,10 @@ async fn finite_vod_bitrate_ceiling_is_shared_by_native_recipe_and_worker_identi
         "/finite-budget-fixture.mp4",
         plurx_core::domain::ProbeResult {
             audio_streams: vec![plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "aac".into(),
                 channel_layout: None,

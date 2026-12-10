@@ -10,7 +10,7 @@ fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
 
     let mut caps = DeviceCaps {
         transports: vec!["hls-split-av-v1".to_owned()],
-        hls_hevc_sample_entries: Some(vec!["hvc1".to_owned()]),
+        hls_hevc_sample_entries: Some(vec!["hev1".to_owned()]),
         ..DeviceCaps::default()
     };
     assert!(linux_picture_splice_admitted(
@@ -30,18 +30,44 @@ fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
             claims
         ));
     }
-    caps.hls_hevc_sample_entries = Some(vec!["hev1".to_owned()]);
+    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned()]);
     assert!(!linux_picture_splice_admitted(
         Presentation::Vod,
         Some("mpv"),
         Some(&caps)
     ));
-    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned()]);
+    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned(), "hev1".to_owned()]);
+    assert!(linux_picture_splice_admitted(
+        Presentation::Vod,
+        Some("mpv"),
+        Some(&caps)
+    ));
     caps.transports.clear();
     assert!(!linux_picture_splice_admitted(
         Presentation::Vod,
         Some("mpv"),
         Some(&caps)
+    ));
+}
+
+#[test]
+fn browser_hdr10_split_splice_requires_both_capability_and_confirmed_fel() {
+    for (capable_web, confirmed_fel) in [(false, false), (false, true), (true, false)] {
+        assert!(!hdr10_picture_splice_route_admitted(
+            false,
+            false,
+            capable_web,
+            confirmed_fel
+        ));
+    }
+    assert!(hdr10_picture_splice_route_admitted(
+        false, false, true, true
+    ));
+    assert!(hdr10_picture_splice_route_admitted(
+        true, false, false, false
+    ));
+    assert!(hdr10_picture_splice_route_admitted(
+        false, true, false, false
     ));
 }
 
@@ -51,6 +77,7 @@ pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
@@ -362,6 +389,34 @@ fn a_skipped_upgrade_explains_only_its_own_generation_until_release_or_replaceme
     assert!(processing_skip(&session, &generation).is_none());
 }
 
+/// An EL pairing refusal reaches the viewer's status typed: its own reason
+/// code and the readable sentence, not the generic decline.
+#[test]
+fn a_pairing_refusal_declines_with_its_own_reason_code() {
+    use plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE;
+    let (_, session, generation) = waiting(91);
+    let (_, run) = take_on_first_frame(91, &session).expect("first frame");
+    run.skipped(&crate::transcode::vod_refusal_error(
+        EL_PAIRING_REFUSAL_CODE,
+        "renderer could not pair the base and enhancement layers frame for frame",
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some(EL_PAIRING_REFUSAL_CODE));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("renderer could not pair the base and enhancement layers frame for frame")
+    );
+
+    let (_, session, generation) = waiting(92);
+    let (_, run) = take_on_first_frame(92, &session).expect("first frame");
+    run.skipped("the title is being measured");
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+}
+
 #[test]
 fn an_unreadable_link_memory_lets_the_trial_run_but_never_grants_after_it() {
     use super::{link_admission, Admission, AdmissionStage};
@@ -510,6 +565,7 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     let (intent, run) = take_on_rendering(71, &session, &incarnation).expect("slot is free");
     // Losing the slot is not the session ending: the upgrade waits again.
     assert!(run.displaced("cancelled") && run.displaced(SLOT_HELD));
+    assert!(run.displaced(STORE_UNAVAILABLE));
     assert!(!run.displaced("declined"));
     run.wait_again(intent);
     drop(run);
@@ -521,6 +577,28 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     run.wait_again(intent);
     drop(run);
     assert!(!is_waiting(&session) && !is_running(&session));
+}
+
+#[test]
+fn only_a_store_that_did_not_answer_is_a_planning_store_outage() {
+    use crate::transcode::{
+        catalog_input_error, is_catalog_input_error, is_planning_store_deadline,
+        planning_store_deadline_error,
+    };
+    let outage = planning_store_deadline_error();
+    assert!(is_planning_store_deadline(&outage), "{outage}");
+    // Still a catalog input error for the create's own 503 mapping.
+    assert!(is_catalog_input_error(&outage), "{outage}");
+    // A changed or missing source is a verdict, and so is a failed read: the
+    // store cannot yet tell a lasting failure from a transient one.
+    for verdict in [
+        catalog_input_error("candidate source missing"),
+        catalog_input_error("candidate source or settings changed before admission"),
+        catalog_input_error("database error: malformed row"),
+        format!("{outage} and more"),
+    ] {
+        assert!(!is_planning_store_deadline(&verdict), "{verdict}");
+    }
 }
 
 #[test]

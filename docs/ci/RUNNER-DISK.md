@@ -50,7 +50,7 @@ general/high-cpu pool while six more measurements waited behind it.
 | `lab4` swap | The existing 8 GiB swap file is activated and restored in fstab; no new disk allocation. |
 | General VM jobs | Runner container options: `--cpus 3 --memory 7g --memory-swap 14g --pids-limit 4096`; one Cargo job and two Rust test threads. Host-mode runner services also have a 7 GiB cgroup cap and 300% CPU quota. |
 | Coverage | Reserved `lab6` second VM, `ci-coverage` label only, two CPUs and 6 GiB memory. Manual dispatch replaces push-triggered coverage. |
-| `lab3` | Both runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. Production and observability retain its disk. |
+| `lab3` | The plurx learner. Both general runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. One host-mode compile carrier, `gha-lab3-plurx-compile-01`, runs in `plurx-heavy.slice` (20 GiB, no swap, CPUs 0-3, 4096 tasks). Production, the forge and observability retain the rest. |
 | Apple janitor | Fixed 25 GiB job reserve, no reset for a cache below 1 GiB, verified bounded bootstrap retries, unloaded-daemon recovery before cache inspection, five-minute checks. Intentional `launchctl disable` is respected. |
 
 Each active guest has a persistent 4 GiB swap file. Reconciliation creates it
@@ -98,8 +98,15 @@ The current nonvoter capacity and voter bounds below supersede this earlier reci
 
 ### Dedicated nonvoter compiler capacity
 
-Heavy host-mode jobs and AMD package and release builds use the
-repository-only `gha-lab1-plurx-heavy-01` worker with `ci-nonvoter-heavy-amd64`.
+Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
+no-swap box. `ci-nonvoter-release-amd64` pins the publishing jobs that ran on heavy (the AMD
+legs of `publish_main`, the release image and the media runtime, and the Linux
+player APT releases) to one fixed build host: the repository-only
+`gha-lab1-plurx-heavy-01` worker, its only carrier. `ci-nonvoter-heavy-amd64`
+is the multi-host heavy test pool for host-mode jobs, `package_smoke` and the
+other heavy test lanes; that same lab1 worker is its only carrier until
+another host qualifies (see `validation/runner-fleet.toml` for how a carrier
+joins).
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
@@ -114,12 +121,13 @@ those registrations and their private rollback backups.
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
 4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one `gha-lab5-plurx-compile-01` (lab5 is a
-nonvoter). Host-mode, package, publish and release-image jobs, the
-receipt-pinned unit suite `check` (its job block digest is
-`validation/workspace_rust_continuation.py` `CURRENT_JOB`) and the disk-gated
-`web_layout`/`vod_web` pair stay on lab1-only
-`ci-nonvoter-heavy-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
+labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
+learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
+`check` (its job block digest is `validation/workspace_rust_continuation.py`
+`CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
+heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
+the single-carrier `ci-nonvoter-release-amd64`. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.
 

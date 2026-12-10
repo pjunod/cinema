@@ -363,6 +363,7 @@ impl VodServe {
                 original_subtitle_catalog,
                 adopted_reader: None,
                 requested_audio_index: None,
+                speaker_atmos_source: None,
                 vod_copy_layout: None,
                 encoded_projection: None,
                 children: Vec::new(),
@@ -378,6 +379,7 @@ impl VodServe {
                 retained_output: None,
                 rendition: Some(Arc::clone(&rendition)),
                 rendition_key: rendition.key.clone(),
+                client: None,
                 file: Arc::new(file.clone()),
                 playback_id: "http-vod-test".to_owned(),
                 user_name: "test".to_owned(),
@@ -533,7 +535,6 @@ impl VodServe {
                 ordinary_collector_required: AtomicBool::new(false),
                 #[cfg(target_os = "linux")]
                 ordinary_collector_draining: AtomicBool::new(false),
-                local_index_demand: StdMutex::new(VecDeque::new()),
                 resume_predictions: Default::default(),
                 obsolete_encoded_generations: Mutex::new(VecDeque::from(
                     obsolete_encoded_generations,

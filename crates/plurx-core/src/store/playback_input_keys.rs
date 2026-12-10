@@ -49,7 +49,7 @@ pub const PLAYBACK_INPUT_EXTRA_KEYS: [&str; 6] = [
 /// A copy of the `plurxd` planning list (`QUALITY_PLANNING_KEYS`), so the
 /// store-contract test can write every key. A `plurxd` test pins it equal to
 /// that list; D3b widens both together.
-pub const PLAYBACK_PLANNING_KEYS: [&str; 34] = [
+pub const PLAYBACK_PLANNING_KEYS: [&str; 33] = [
     keys::HWACCEL,
     keys::DV_CONVERT,
     keys::DV_HDR_PROCESSING,
@@ -82,7 +82,6 @@ pub const PLAYBACK_PLANNING_KEYS: [&str; 34] = [
     keys::VOD_BLOCK_BUDGET_SECS,
     keys::VOD_MATERIALIZE_BUDGET_SECS,
     keys::VOD_BLOCKED_GET_CAP,
-    keys::VOD_INDEX_CLUSTER_CACHE,
     keys::HEVC_UNVERIFIED_COPY,
     keys::VOD_LIVE_RECOVERY,
     // the recorded playlist shape (`cluster_playlist_is_typeless`):

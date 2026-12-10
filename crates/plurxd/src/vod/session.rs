@@ -1109,9 +1109,25 @@ impl AdoptedReaderTerminal {
         let _ = self.0.compare_exchange(1, 2, AcqRel, Acquire);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn attachment_not_entered(&self) -> bool {
+        self.0.load(Acquire) == 0
+    }
+
+    /// Called only after the original Adopt's durable route has ended.
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_without_attachment(&self) -> bool {
+        self.0.compare_exchange(0, 3, AcqRel, Acquire).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ended_without_attachment(&self) -> bool {
+        self.0.load(Acquire) == 3
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn detached(&self) -> bool {
-        self.0.load(Acquire) == 2
+        matches!(self.0.load(Acquire), 2 | 3)
     }
 }
 
@@ -1136,6 +1152,10 @@ pub(super) struct Session {
     /// recipe belongs to whichever viewer created it, so its master marks
     /// this session's own choice as DEFAULT.
     pub(super) requested_audio_index: Option<i64>,
+    /// The create's pinned source object version
+    /// (`SessionRequest::speaker_atmos_source`): speaker-sidecar eligibility
+    /// only. `None` means this session has no speaker sidecar.
+    pub(super) speaker_atmos_source: Option<String>,
     pub(super) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
     pub(super) encoded_projection:
         Option<Arc<super::vod_serve_encoded_split::EncodedVodProjection>>,
@@ -1158,6 +1178,10 @@ pub(super) struct Session {
     pub(super) file: Arc<MediaFile>,
     pub(super) playback_id: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: Option<&'static str>,
     pub(super) item_title: String,
     pub(super) started_unix: i64,
     /// Echoed on an idempotent create replay (`request_id` recovery).
@@ -1877,7 +1901,10 @@ impl Session {
                 .checked_add(text.capacity())
                 .ok_or("finite session size overflow")?;
         }
-        if let Some(value) = &self.prepared_incarnation {
+        for value in [&self.prepared_incarnation, &self.speaker_atmos_source]
+            .into_iter()
+            .flatten()
+        {
             bytes = bytes
                 .checked_add(value.capacity())
                 .ok_or("finite session size overflow")?;

@@ -8779,6 +8779,157 @@ async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotentl
 }
 
 #[tokio::test]
+async fn activity_job_controls_front_pin_pause_and_overview() {
+    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest};
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::LibraryScan {
+                library_id: 1,
+                generation: id.clone(),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "activity".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let jobs = format!("/api/v1/cluster/jobs/{id}");
+    let (status, body) = call(
+        &app,
+        post(&format!("{jobs}/front"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["front"], true);
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": "not-a-member"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": state.node_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "pinned");
+    let (status, body) = call(
+        &app,
+        get(
+            "/api/v1/cluster/jobs?state=queued&group=library&by=discovery",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    let row = &body["jobs"][0];
+    assert_eq!(
+        (
+            &row["group"],
+            &row["front"],
+            &row["position"],
+            &row["blocked"]
+        ),
+        (&json!("library"), &json!(true), &json!(1), &json!(false))
+    );
+    assert_eq!(row["target_node_id"], state.node_id.as_str());
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "bogus", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "library", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["paused_all"], false);
+    let library = overview["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["id"] == "library")
+        .expect("library group")
+        .clone();
+    assert_eq!(
+        (&library["queued"], &library["paused"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(library["eta_ms"], Value::Null);
+    assert_eq!(overview["churn"]["window_ms"], 300_000);
+    assert_eq!(overview["oldest_queued_ms"]["library"], now_ms);
+    assert_eq!(
+        overview["nodes"][state.node_id.as_str()],
+        json!({"running": 0, "queued_pinned": 1}),
+        "per-node counts: {overview}"
+    );
+    // Unpinning hands the job back to every node.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "unpinned");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview["nodes"], json!({}), "nothing pinned: {overview}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "library", "code": "boom"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["retried"], &body["skipped"]), (&json!(0), &json!(0)));
+}
+
+#[tokio::test]
 async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
@@ -9043,6 +9194,56 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     assert_eq!(status, StatusCode::OK, "{admin_view}");
     assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
     assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    // Starting the title takes it off the front. Asking again while it runs
+    // is already met: a 200 that says so, and the job is not put back.
+    use plurx_core::store::background_jobs::{ClaimJob, ClaimOutcome, JobKind};
+    let queued = state
+        .store
+        .background_job(&job_id)
+        .await
+        .expect("title job read")
+        .expect("title job");
+    let claimed = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: queued.revision,
+            node_id: "title-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::DvTitleScan,
+            payload_version: 1,
+            now_ms: crate::state::clock_ms(),
+            dispatched_at_ms: crate::state::clock_ms(),
+        })
+        .await
+        .expect("claim title");
+    assert!(
+        matches!(claimed, ClaimOutcome::Claimed { .. }),
+        "{claimed:?}"
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
+    let (status, running) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    assert_eq!(
+        running,
+        json!({"id": job_id, "prioritized": false, "running": true})
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
     for missing in [
         format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
         "/api/v1/enhancement-work/not-a-job".to_owned(),
@@ -9151,51 +9352,46 @@ async fn user_management_lifecycle_and_lockout_guards() {
     assert_eq!(users.as_array().expect("array").len(), 1);
 }
 
-/// One stored content-analysis switch, read one way by Settings, the
-/// Developer card and the serving path. Missing is off for all three: the
-/// card used to report it on while creates answered "shared preparation
-/// is disabled", and Settings reported a hand-written `true` as off while
-/// the queue and the serving path treated it as on.
+/// The shared index cache is always on: Settings and Developer no longer
+/// offer its switch, and the analysis summary reports the one analysis
+/// control there is, Activity's pause of the analysis group (or of all
+/// background work).
 #[tokio::test]
-async fn content_analysis_switch_reads_the_same_in_settings_and_developer() {
+async fn retired_index_cache_switch_leaves_activity_pause_as_the_analysis_control() {
     let (app, state) = test_app_with_state();
     let admin = setup_admin(&app).await;
-    for (stored, expected) in [
-        (None, false),
-        (Some("true"), true),
-        (Some(" On "), true),
-        (Some("1"), true),
-        (Some("off"), false),
-        (Some("0"), false),
-    ] {
-        if let Some(value) = stored {
-            state
-                .store
-                .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, value)
-                .await
-                .expect("store the switch");
-        }
-        let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            settings["vod_index_cluster_cache"],
-            json!(expected),
-            "Settings read {stored:?}"
-        );
-        let (status, readiness) =
-            call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
-        assert_eq!(status, StatusCode::OK);
-        let card = readiness["items"]
+    let (status, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        settings.get("vod_index_cluster_cache").is_none(),
+        "Settings no longer reports the retired switch"
+    );
+    let (status, readiness) = call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !readiness["items"]
             .as_array()
             .expect("items")
             .iter()
-            .find(|item| item["id"] == "content_analysis_repair")
-            .expect("content analysis card");
-        assert_eq!(
-            card["enabled"],
-            json!(expected),
-            "Developer read {stored:?}"
-        );
+            .any(|item| item["id"] == "content_analysis_repair"),
+        "Developer no longer offers the retired switch"
+    );
+    let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["paused"], json!(false));
+    for (key, value, paused) in [
+        ("jobs.paused.analysis", "true", true),
+        ("jobs.paused.analysis", "false", false),
+        ("jobs.paused.all", "true", true),
+    ] {
+        state
+            .store
+            .put_setting(key, value)
+            .await
+            .expect("pause switch");
+        let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["paused"], json!(paused), "{key}={value}");
     }
 }
 
@@ -9282,7 +9478,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "cluster_transport_recovery",
             "playback_control_protocol_v1",
             "prepared_quality_handoff",
-            "content_analysis_repair",
             "live_hls_recovery",
             "pgs_overlay",
             "subtitle_stored_sources",
@@ -9528,7 +9723,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "create_plan_peer_catalogs",
             "create_plan_refusals",
             "create_plan_replans",
-            "durable_queue",
             "durable_role",
             "dv_target_cache",
             // Output preparation reports its default budget, current jobs,
@@ -9551,7 +9745,6 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "serving_domain_readers",
             "serving_live_waiters",
             "serving_slots_in_use",
-            "source_fencing",
             "stored_source_producer",
             "tuner_reserve",
             "watch_floor"
@@ -10871,6 +11064,61 @@ async fn tone_map_census_routes_are_admin_only_and_report_idle() {
 }
 
 #[tokio::test]
+async fn activity_names_when_this_node_next_looks_for_new_files() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let discovery = |detail: &Value| detail["analysis"]["discovery"].clone();
+
+    let before = crate::state::clock_ms() / 1000 * 1000;
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let after = crate::state::clock_ms();
+    let fresh = discovery(&detail);
+    assert_eq!(
+        fresh["every_mins"], 15,
+        "an absent cadence is the 15 min default: {fresh}"
+    );
+    assert!(
+        fresh["last_ms"].is_null(),
+        "this node has not looked yet: {fresh}"
+    );
+    let next = fresh["next_ms"]
+        .as_i64()
+        .expect("a pass that never ran is due now");
+    assert!(
+        (before..=after).contains(&next),
+        "due now, not later: {next} in {before}..={after}"
+    );
+
+    // A stored 0 is no longer a stop: the cadence reads as its floor.
+    state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_INDEX_MINS, "0")
+        .await
+        .expect("store a retired zero cadence");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let floored = discovery(&detail);
+    assert_eq!(floored["every_mins"], 15, "{floored}");
+    assert!(floored["next_ms"].is_i64(), "{floored}");
+
+    // Activity's pause is the stop, and a paused group names no next look.
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("pause analysis");
+    let (_, detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    let paused = discovery(&detail);
+    assert_eq!(paused["every_mins"], 15);
+    assert!(
+        paused["next_ms"].is_null(),
+        "a paused group names no next time: {paused}"
+    );
+}
+
+#[tokio::test]
 async fn activity_requires_auth_and_reports_idle() {
     let app = test_app();
     let (status, _) = call(&app, get("/api/v1/activity", None)).await;
@@ -10901,7 +11149,11 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // Topology for an admin only; a household reader gets none.
+            "leader_node_id",
             "live_tv",
+            "local_node_id",
+            "nodes",
             "offline",
             // This node's own child processes, for an admin only (plan
             // P-02 §3.2); node-local, so not a clustered-only field.
@@ -10928,7 +11180,7 @@ async fn activity_requires_auth_and_reports_idle() {
         detail["clustered"], false,
         "SQLite reports its standalone role"
     );
-    assert_eq!(detail["analysis"]["enabled"], false);
+    assert_eq!(detail["analysis"]["paused"], false);
     assert_eq!(detail["analysis"]["total"], 0);
     assert!(
         detail["sessions"].as_array().is_some_and(Vec::is_empty),
@@ -10963,6 +11215,14 @@ async fn activity_requires_auth_and_reports_idle() {
         viewer_detail.get("workers").is_none(),
         "worker capacity and process observations remain admin-only"
     );
+    for key in ["nodes", "local_node_id", "leader_node_id"] {
+        assert!(
+            viewer_detail.get(key).is_none(),
+            "{key}: cluster topology is an operator view"
+        );
+    }
+    let (_, admin_detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    assert!(admin_detail["nodes"].is_object() && admin_detail["local_node_id"].is_string());
 }
 
 // The gap this closes: a producer pass holds an encoder for up to six
@@ -17564,6 +17824,408 @@ async fn seeded_read_surface() {
 }
 
 #[tokio::test]
+async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .expect("source generation")
+                .as_bytes()
+        )
+    );
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    let discovery = format!("/api/v1/files/{id}/speaker-atmos/0");
+    assert_eq!(
+        status_of(&app, get(&discovery, Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, b"RIFF012345")
+        .await
+        .expect("derived data fixture");
+    assert_eq!(
+        status_of(&app, get(&discovery, None)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, discovered) = call(&app, get(&discovery, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], key);
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{discovery}/{key}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("range", "bytes=4-6")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await
+        .expect("range response");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
+    assert_eq!(
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
+        b"012"
+    );
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/other"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("/api/v1/files/{id}/speaker-atmos/1"), Some(&admin)),
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/{key}"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The HLS sidecar serves only its own session's pinned source, selected
+/// soundtrack and achieved origin: the WAVE is rebased so the session's first
+/// sample is the body's first sample, and every other binding is a 404.
+#[tokio::test]
+async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let pin = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("source generation");
+    let key = super::playback_handoffs::speaker_atmos_source_key(&pin);
+    let version_at = |samples: u64| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{key}:{samples}").as_bytes())
+        )
+    };
+
+    // A 100-frame float render: RIFF, fmt (16), data.
+    let samples: Vec<u8> = (0..800u32).map(|byte| (byte % 251) as u8).collect();
+    let mut wave = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    for field in [3u16, 2] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(&48_000u32.to_le_bytes());
+    wave.extend_from_slice(&384_000u32.to_le_bytes());
+    for field in [8u16, 32] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&800u32.to_le_bytes());
+    wave.extend_from_slice(&samples);
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, &wave)
+        .await
+        .expect("render fixture");
+
+    // Origin 10 frames in; the unpinned, foreign-pin and other-track
+    // sessions are otherwise identical.
+    let origin = 10.0 / 48_000.0;
+    let sessions = [
+        ("pinned", Some(0), true, Some(pin.as_str())),
+        ("unpinned", Some(0), true, None),
+        ("replaced", Some(0), true, Some("another-source-generation")),
+        ("other-track", Some(1), true, Some(pin.as_str())),
+        // A retained attach records no soundtrack: unknown is not track 0.
+        ("unknown-track", None, true, Some(pin.as_str())),
+        // A copy whose keyframe probe fell back to the requested start.
+        ("guessed-origin", Some(0), false, Some(pin.as_str())),
+    ];
+    let mut ids = std::collections::HashMap::new();
+    for (name, audio, exact, session_pin) in sessions {
+        let session = uuid::Uuid::new_v4().to_string();
+        state
+            .transcode
+            .install_speaker_atmos_test_session(
+                &session,
+                id,
+                audio,
+                crate::transcode::MediaOrigin {
+                    seconds: origin,
+                    exact,
+                },
+                session_pin,
+                directory.path().join(name),
+            )
+            .await;
+        ids.insert(name, session);
+    }
+    let discovery =
+        |name: &str, track: u32| format!("/api/v1/hls/{}/speaker-atmos/{track}", ids[name]);
+    let send = |uri: String, method: &str, range: Option<&str>| {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+    };
+
+    // The session id is the credential; the version binds source and origin.
+    let (status, discovered) = call(&app, get(&discovery("pinned", 0), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let version = version_at(10);
+    assert_eq!(discovered["version"], version);
+    assert_ne!(version, version_at(0), "the origin is part of the version");
+    for (name, track) in [
+        ("pinned", 1),
+        ("unpinned", 0),
+        ("replaced", 0),
+        ("other-track", 0),
+        ("other-track", 1),
+        ("unknown-track", 0),
+        ("guessed-origin", 0),
+    ] {
+        assert_eq!(
+            status_of(&app, get(&discovery(name, track), None)).await,
+            StatusCode::NOT_FOUND,
+            "{name} track {track}"
+        );
+    }
+    // Owner-only: a session this node does not serve (another node's, or
+    // none) is a plain 404 for discovery, GET and HEAD, never a relay.
+    let foreign = format!("/api/v1/hls/{}/speaker-atmos/0", uuid::Uuid::new_v4());
+    for (uri, method) in [
+        (foreign.clone(), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "HEAD"),
+    ] {
+        let response = send(uri.clone(), method, None).await.expect("foreign");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    // A malformed version never reaches the session lookup.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), "A".repeat(64)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // The whole representation: a 44-byte header, then frame 10 onward.
+    let media = format!("{}/{version}", discovery("pinned", 0));
+    let total = 44 + 90 * 8;
+    let (response, body) = send(media.clone(), "GET", None)
+        .await
+        .expect("full")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["accept-ranges"], "bytes");
+    assert_eq!(response.headers["content-length"], total.to_string());
+    let body = axum::body::to_bytes(body, 4_096).await.expect("full body");
+    assert_eq!(&body[0..4], b"RIFF");
+    assert_eq!(&body[20..22], &3u16.to_le_bytes());
+    assert_eq!(&body[40..44], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[44..], &samples[80..]);
+
+    let (response, body) = send(media.clone(), "HEAD", None)
+        .await
+        .expect("head")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["content-length"], total.to_string());
+    assert!(axum::body::to_bytes(body, 64)
+        .await
+        .expect("head body")
+        .is_empty());
+
+    // A range across the synthesized header and the render.
+    let (response, body) = send(media.clone(), "GET", Some("bytes=40-51"))
+        .await
+        .expect("ranged")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers["content-range"],
+        format!("bytes 40-51/{total}")
+    );
+    let body = axum::body::to_bytes(body, 64).await.expect("ranged body");
+    assert_eq!(&body[0..4], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[4..], &samples[80..88]);
+
+    let range = format!("bytes={total}-");
+    let response = send(media.clone(), "GET", Some(&range))
+        .await
+        .expect("unsatisfiable");
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // A version minted for another origin is stale.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), version_at(0)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A replaced source invalidates the pinned session's render.
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&media, None)).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(&app, get(&discovery("pinned", 0), None)).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A recipe written before the speaker pin existed still deserializes, and an
+/// unpinned request writes no field, so old and new recipes are byte-identical.
+#[test]
+fn session_request_without_a_speaker_pin_round_trips_old_recipes() {
+    let mut request: crate::transcode::SessionRequest = serde_json::from_value(serde_json::json!({
+        "file_id": 7,
+        "playback_id": "player",
+        "automatic": true,
+        "kind": {"kind": "transcode", "height": 720},
+        "start_seconds": 0.0,
+        "audio_offset_ms": 0,
+        "hdr10": false,
+        "presentation": "vod",
+    }))
+    .expect("an old recipe");
+    assert_eq!(request.speaker_atmos_source, None);
+    let unpinned = serde_json::to_value(&request).expect("unpinned");
+    assert!(unpinned.get("speaker_atmos_source").is_none());
+    request.speaker_atmos_source = Some("dev:ino:gen".into());
+    let pinned = serde_json::to_value(&request).expect("pinned");
+    let back: crate::transcode::SessionRequest =
+        serde_json::from_value(pinned).expect("pinned round trip");
+    assert_eq!(back.speaker_atmos_source.as_deref(), Some("dev:ino:gen"));
+}
+
+#[tokio::test]
 async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     use plurx_core::domain::{AudioStream, ItemKind, NewItem, ProbeResult};
 
@@ -18335,11 +18997,6 @@ async fn configure_chapter_worker(state: &AppState) {
     use plurx_core::store::keys;
     state
         .store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("put setting");
-    state
-        .store
         .put_setting(keys::ANALYSIS_LEASE_SECS, "15")
         .await
         .expect("put setting");
@@ -18567,7 +19224,7 @@ async fn playback_chapter_probe_fences_replacements_and_confirms_chapterless_sou
 
 #[tokio::test]
 async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
-    let (app, state) = test_state();
+    let (app, _state) = test_state();
     let admin = setup_admin(&app).await;
     let url = "/api/v1/analysis/reconcile";
     assert_eq!(
@@ -18594,25 +19251,6 @@ async fn reconciliation_api_requires_admin_and_exact_apply_selection() {
             .await
             .0,
         StatusCode::UNPROCESSABLE_ENTITY
-    );
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("disable analysis queue");
-    assert_eq!(
-        call(
-            &app,
-            post(
-                url,
-                Some(&admin),
-                json!({"dry_run":false,
-            "candidates":[{"request_id":"x","candidate_id":"a".repeat(64)}]})
-            )
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
     );
 }
 
@@ -18711,11 +19349,6 @@ async fn seeded_write_surface() {
     // synchronous ffprobe repair endpoint below. Keep the media worker
     // preempted so this request remains visibly queued for the status API.
     let _waiting_viewer = state.transcode.test_mark_live_waiting();
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     assert_eq!(
         call(
             &app,
@@ -18754,7 +19387,7 @@ async fn seeded_write_surface() {
     assert!(analysis["next_cursor"].is_null());
     let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
-    assert_eq!(summary["enabled"], true);
+    assert_eq!(summary["paused"], false);
     assert_eq!(summary["queued"], 1);
     assert_eq!(summary["active"], 1);
     assert_eq!(summary["total"], 1);
@@ -18779,7 +19412,7 @@ async fn seeded_write_surface() {
         StatusCode::BAD_REQUEST
     );
     let (_, activity) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
-    assert_eq!(activity["analysis"]["enabled"], true);
+    assert_eq!(activity["analysis"]["paused"], false);
     assert_eq!(activity["analysis"]["queued"], 1);
     assert_eq!(activity["analysis"]["active"], 1);
     assert_eq!(activity["analysis"]["total"], 1);
@@ -19470,11 +20103,6 @@ async fn analysis_job_retry_refuses_a_changed_source_revision() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
-    state
-        .store
-        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis queue");
     let (status, requested) = call(
         &app,
         post(
@@ -19626,9 +20254,10 @@ async fn a_progressive_streams_status_is_private_to_its_owner() {
 
     // The id is the client's own playback id rather than a capability, so
     // it is guessable by construction — ownership is what protects it.
-    let (_stream, _guard) = state
-        .streams
-        .register("pb-1-s1", 9999, "someone-else", 42, 5, 4.0);
+    let (_stream, _guard) =
+        state
+            .streams
+            .register("pb-1-s1", 9999, ("someone-else", None), 42, 5, 4.0);
     assert_eq!(
         call(&app, get("/api/v1/stream/pb-1-s1/status", Some(&admin)))
             .await
@@ -21289,19 +21918,35 @@ async fn unproven_hevc_copy_uses_live_recovery() {
         "this asserts the shipped default"
     );
 
-    let (status, started) = call(
-        &app,
-        post(
-            &format!("/api/v1/files/{}/hls/sessions", seeded.file),
-            Some(&admin),
-            json!({
-                "playback_id": "unproven-hevc-live-recovery",
-                "request_id": "unproven-hevc-live-recovery-attempt",
-                "copy": true
-            }),
-        ),
-    )
-    .await;
+    // The create answers within its fixed 10 s startup allowance; a loaded
+    // runner can need longer to start the retained engine, and the answer is
+    // then `startup_timeout` with the owner still working. Follow the client
+    // ladder every player runs: re-post the same request, which joins that
+    // owner. Only `startup_timeout` is retried, and the bound is liveness.
+    let ladder_bound = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let (status, started) = loop {
+        let (status, started) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{}/hls/sessions", seeded.file),
+                Some(&admin),
+                json!({
+                    "playback_id": "unproven-hevc-live-recovery",
+                    "request_id": "unproven-hevc-live-recovery-attempt",
+                    "copy": true
+                }),
+            ),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && started["code"] == "startup_timeout"
+            && std::time::Instant::now() < ladder_bound
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        break (status, started);
+    };
     assert_eq!(
         status,
         StatusCode::OK,
@@ -22525,6 +23170,10 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 hdr_format: Some("Dolby Vision · Profile 7 (HDR10-compatible)".into()),
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "truehd".into(),
                     channels: Some(8),
@@ -22554,6 +23203,10 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 height: Some(720),
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "aac".into(),
                     channels: Some(2),
@@ -22762,6 +23415,10 @@ async fn facts_skip_photos_and_folders() {
                 height: Some(1080),
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 0,
                     codec: "aac".into(),
                     channels: Some(2),
@@ -25729,4 +26386,708 @@ async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
         assert_eq!(status, StatusCode::OK, "body: {report:?}");
         assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
     }
+}
+
+// ---- personal access tokens and the Access tokens card ---------------
+//
+// A personal access token is what Settings → Integrations hands a script or
+// a development session instead of a sign-in obtained with curl. The claims
+// asserted here are the ones that make a long-lived bearer acceptable: it
+// opens what its account opens, a token cannot mint a token, and revoke,
+// the end date and a password change each end it.
+
+async fn me_id(app: &Router, token: &str) -> i64 {
+    let (status, me) = call(app, get("/api/v1/me", Some(token))).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    me["id"].as_i64().expect("id")
+}
+
+async fn mint_pat(app: &Router, token: &str, password: &str, body: Value) -> (StatusCode, Value) {
+    let mut body = body;
+    body["password"] = json!(password);
+    call(app, post("/api/v1/me/access-tokens", Some(token), body)).await
+}
+
+#[tokio::test]
+async fn a_settings_minted_personal_access_token_opens_admin_routes_until_revoked() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+
+    // The password is checked, and a wrong one is a 403 so the browser's
+    // own sign-in is not treated as ended.
+    let (status, body) = mint_pat(&app, &admin, "not-it", json!({"name":"laptop"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "password_incorrect");
+    let (status, body) = mint_pat(&app, &admin, "supersecret", json!({"name":"  "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, issued) = mint_pat(&app, &admin, "supersecret", json!({"name":"laptop"})).await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let secret = issued["secret"].as_str().expect("secret").to_owned();
+    assert!(secret.starts_with("plt_"), "{secret}");
+    let fingerprint = issued["token"]["fingerprint"]
+        .as_str()
+        .expect("fp")
+        .to_owned();
+    assert_eq!(fingerprint, plurx_core::auth::hash_token(&secret)[..8]);
+    // Ninety days unless chosen otherwise.
+    let ends = issued["token"]["expires_at"].as_i64().expect("default end");
+    let now = users::unix_now();
+    assert!(
+        (now + 89 * 86_400..=now + 91 * 86_400).contains(&ends),
+        "{ends}"
+    );
+
+    // It is the account: an administrator route opens.
+    let (status, body) = call(&app, get("/api/v1/users", Some(&secret))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, get("/api/v1/access-tokens", Some(&secret))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["personal_access_tokens"][0]["name"], "laptop");
+    assert_eq!(body["personal_access_tokens"][0]["username"], "paul");
+    assert!(
+        !body.to_string().contains(&secret),
+        "the list handed a secret back"
+    );
+
+    // A token cannot beget a token, nor give itself a new secret.
+    let (status, body) = mint_pat(&app, &secret, "supersecret", json!({"name":"x"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "interactive_sign_in_required");
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/me/access-tokens/{fingerprint}/replace"),
+            Some(&secret),
+            json!({"password":"supersecret"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Nor start a playback handoff, which belongs to a sign-in.
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/playback-handoffs",
+            Some(&secret),
+            json!({"file_id":1}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "interactive_sign_in_required");
+
+    // A token cannot rename or re-date itself, least of all make itself
+    // last forever.
+    let uri = format!("/api/v1/me/access-tokens/{fingerprint}");
+    let (status, body) = call(&app, patch(&uri, Some(&secret), json!({"expires_at":null}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "interactive_sign_in_required");
+    // Shortening needs no password; lasting longer ("never") needs it.
+    let (status, body) = call(
+        &app,
+        patch(&uri, Some(&admin), json!({"expires_at":ends - 86_400})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":null}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "password_required");
+    let (status, body) = call(
+        &app,
+        patch(
+            &uri,
+            Some(&admin),
+            json!({"expires_at":null,"password":"wrong-one"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "password_incorrect");
+    // Rename and "never" are explicit choices.
+    let (status, body) = call(
+        &app,
+        patch(
+            &uri,
+            Some(&admin),
+            json!({"name":"build box","expires_at":null,"password":"supersecret"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "build box");
+    assert!(body["expires_at"].is_null(), "{body}");
+
+    let (status, body) = call(
+        &app,
+        delete_req(
+            &format!("/api/v1/me/access-tokens/{fingerprint}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&secret))).await.0,
+        StatusCode::UNAUTHORIZED,
+        "a revoked token still opened an admin route"
+    );
+    let (_, listed) = call(&app, get("/api/v1/me/access-tokens", Some(&admin))).await;
+    assert_eq!(listed, json!([]));
+}
+
+#[tokio::test]
+async fn a_personal_access_token_ends_at_its_date_with_the_password_and_its_role() {
+    let (app, state, _fixture) = test_app_with_fixture_store();
+    let admin = setup_admin(&app).await;
+    let paul = me_id(&app, &admin).await;
+
+    let (_, dated) = mint_pat(&app, &admin, "supersecret", json!({"name":"dated"})).await;
+    let dated_secret = dated["secret"].as_str().expect("secret").to_owned();
+    let (_, kept) = mint_pat(&app, &admin, "supersecret", json!({"name":"kept"})).await;
+    let kept_secret = kept["secret"].as_str().expect("secret").to_owned();
+
+    // The route refuses an end in the past; the store does not, which is
+    // how the end date is reached here without waiting for it.
+    let (status, _) = call(
+        &app,
+        patch(
+            &format!(
+                "/api/v1/me/access-tokens/{}",
+                dated["token"]["fingerprint"].as_str().expect("fp")
+            ),
+            Some(&admin),
+            json!({"expires_at": users::unix_now() - 5}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    state
+        .store
+        .personal_access_token_update(
+            paul,
+            dated["token"]["fingerprint"].as_str().expect("fp"),
+            None,
+            Some(Some(users::unix_now() - 5)),
+        )
+        .await
+        .expect("end it");
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&dated_secret)))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "a token past its end date still opened an admin route"
+    );
+    let (_, listed) = call(&app, get("/api/v1/me/access-tokens", Some(&admin))).await;
+    let dated_row = listed
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|row| row["name"] == "dated")
+        .expect("dated row");
+    assert_eq!(dated_row["expired"], true);
+
+    // A demoted account's token keeps working as that account, without
+    // the administrator routes: the role is read with the token.
+    let (status, ops) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"ops","password":"longenough","is_admin":true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ops}");
+    let ops_id = ops["id"].as_i64().expect("ops id");
+    let (status, ops_login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"ops","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ops_login}");
+    let ops_token = ops_login["token"].as_str().expect("token").to_owned();
+    let (status, ops_pat) =
+        mint_pat(&app, &ops_token, "longenough", json!({"name":"ops script"})).await;
+    assert_eq!(status, StatusCode::OK, "{ops_pat}");
+    let ops_secret = ops_pat["secret"].as_str().expect("secret").to_owned();
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&ops_secret))).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(
+        &app,
+        put(
+            &format!("/api/v1/users/{ops_id}"),
+            Some(&admin),
+            json!({"is_admin":false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&ops_secret))).await.0,
+        StatusCode::FORBIDDEN,
+        "a demoted account's token kept the administrator routes"
+    );
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&ops_secret))).await.0,
+        StatusCode::OK
+    );
+
+    // An administrator can revoke anyone's token, through the same fence.
+    let (status, body) = call(
+        &app,
+        delete_req(
+            &format!(
+                "/api/v1/users/{ops_id}/access-tokens/{}",
+                ops_pat["token"]["fingerprint"].as_str().expect("fp")
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&ops_secret))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A password change ends every token the account made.
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&kept_secret))).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(
+        &app,
+        put(
+            &format!("/api/v1/users/{paul}"),
+            Some(&admin),
+            json!({"password":"a-new-secret"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&kept_secret))).await.0,
+        StatusCode::UNAUTHORIZED,
+        "a token outlived its account's password"
+    );
+    let (status, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"paul","password":"a-new-secret"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let fresh = login["token"].as_str().expect("token").to_owned();
+    let (_, listed) = call(&app, get("/api/v1/me/access-tokens", Some(&fresh))).await;
+    assert_eq!(listed, json!([]), "ended tokens are not listed");
+}
+
+#[tokio::test]
+async fn a_personal_access_token_secret_can_be_replaced_once_with_the_password() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let (_, issued) = mint_pat(
+        &app,
+        &admin,
+        "supersecret",
+        json!({"name":"ci","expires_at":null}),
+    )
+    .await;
+    let old = issued["secret"].as_str().expect("secret").to_owned();
+    let fingerprint = issued["token"]["fingerprint"].as_str().expect("fp");
+    let uri = format!("/api/v1/me/access-tokens/{fingerprint}/replace");
+    let (status, _) = call(&app, post(&uri, Some(&admin), json!({"password":"no"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, replaced) = call(
+        &app,
+        post(&uri, Some(&admin), json!({"password":"supersecret"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    let new = replaced["secret"].as_str().expect("secret");
+    assert_eq!(replaced["token"]["name"], "ci");
+    assert!(replaced["token"]["expires_at"].is_null());
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&old))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(new))).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
+    let (app, state, _fixture) = test_app_with_fixture_store();
+    let admin = setup_admin(&app).await;
+    let key = scan_key(&app, &admin, json!(["status:read"])).await;
+    let (_, listed) = call(&app, get("/api/v1/keys", Some(&admin))).await;
+    let id = listed[0]["id"].as_i64().expect("id");
+    assert!(listed[0]["expires_at"].is_null());
+    let body = json!({ "path": "/definitely/not/a/library/root" });
+    let uri = format!("/api/v1/keys/{id}");
+
+    // status:read only: the key is real, the scope is missing.
+    assert_eq!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, edited) = call(
+        &app,
+        patch(
+            &uri,
+            Some(&admin),
+            json!({"name":"sonarr","scopes":["scan:trigger"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["name"], "sonarr");
+    assert_eq!(edited["scopes"], json!(["scan:trigger"]));
+    assert_ne!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "the new scope did not take"
+    );
+    let (status, _) = call(&app, patch(&uri, Some(&admin), json!({"scopes":["nope"]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A key is not a user: it cannot edit keys.
+    assert_eq!(
+        call(&app, patch(&uri, Some(&key), json!({"name":"x"})))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Disabled, then enabled again.
+    call(&app, patch(&uri, Some(&admin), json!({"disabled":true}))).await;
+    assert_eq!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, edited) = call(&app, patch(&uri, Some(&admin), json!({"disabled":false}))).await;
+    assert_eq!(edited["disabled"], false);
+
+    // An end date is listed and enforced.
+    let soon = users::unix_now() + 3_600;
+    let (_, edited) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":soon}))).await;
+    assert_eq!(edited["expires_at"].as_i64(), Some(soon));
+    state
+        .store
+        .api_key_update(
+            id,
+            plurx_core::store::access_tokens::ApiKeyUpdate {
+                expires_at: Some(Some(users::unix_now() - 1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("end the key");
+    assert_eq!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "an ended key still opened a key route"
+    );
+    let (_, edited) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":null}))).await;
+    assert!(edited["expires_at"].is_null());
+    assert_ne!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A new secret: the old one stops, the key keeps its name and scopes.
+    let (status, replaced) = call(
+        &app,
+        post(&format!("{uri}/replace"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    let new = replaced["key_secret"].as_str().expect("secret");
+    assert!(new.starts_with("plx_"));
+    assert_eq!(replaced["name"], "sonarr");
+    assert_eq!(
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_ne!(
+        call(&app, post("/api/v1/scan", Some(new), body)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn the_access_tokens_overview_lists_every_kind_and_marks_the_callers_sign_in() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    // The idle sign-out is on by default once its clock has started.
+    users::start_token_expiry_clock(state.store.as_ref(), users::unix_now())
+        .await
+        .expect("start the clock");
+    let tv = login_device(&app, "Living room").await;
+    scan_key(&app, &admin, json!(["scan:trigger"])).await;
+    mint_pat(&app, &admin, "supersecret", json!({"name":"laptop"})).await;
+    let (status, client) = call(
+        &app,
+        post(
+            "/api/v1/delegation/clients",
+            Some(&admin),
+            json!({"name":"Curator","redirect":"https://curator.example/api/v1/auth/cinema/callback"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{client}");
+    let client_id = client["client"]["id"]
+        .as_str()
+        .expect("client id")
+        .to_owned();
+
+    // Administrators only.
+    assert_eq!(
+        call(&app, get("/api/v1/access-tokens", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, all) = call(&app, get("/api/v1/access-tokens", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mine = plurx_core::auth::hash_token(&admin)[..8].to_owned();
+    assert_eq!(all["current"], mine);
+    let sign_ins = all["sign_ins"].as_array().expect("sign-ins");
+    assert!(sign_ins.len() >= 2, "{all}");
+    let own = sign_ins
+        .iter()
+        .find(|row| row["current"] == true)
+        .expect("the caller's own sign-in is marked");
+    assert_eq!(own["fingerprint"], mine);
+    assert_eq!(own["username"], "paul");
+    assert_eq!(own["is_admin"], true);
+    assert_eq!(own["kind"], "sign_in");
+    let tv_row = sign_ins
+        .iter()
+        .find(|row| row["device"] == "Living room")
+        .expect("tv row");
+    assert_eq!(tv_row["current"], false);
+    assert_eq!(
+        tv_row["fingerprint"],
+        plurx_core::auth::hash_token(&tv)[..8]
+    );
+    assert!(tv_row["ends_at"].as_i64().is_some(), "{tv_row}");
+    assert_eq!(all["sign_in_idle_days"], 90);
+    assert_eq!(all["personal_access_tokens"][0]["name"], "laptop");
+    assert_eq!(all["api_keys"][0]["scopes"], json!(["scan:trigger"]));
+    assert_eq!(all["app_connections"][0]["id"], client_id.as_str());
+    assert_eq!(all["app_connections"][0]["people"], 0);
+    // Not a cluster: nothing to join, said as such.
+    assert!(all["join_tokens"].is_null(), "{all}");
+    assert!(!all.to_string().contains(&admin), "a secret was listed");
+
+    // App connections: rename and a new client secret.
+    let (status, body) = call(
+        &app,
+        patch(
+            &format!("/api/v1/delegation/clients/{client_id}"),
+            Some(&admin),
+            json!({"name":"Curator (home)"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/delegation/clients/{client_id}/secret"),
+            Some(&admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["client"]["name"], "Curator (home)");
+    assert!(body["clientSecret"].as_str().is_some_and(|s| s.len() == 64));
+    let (status, _) = call(
+        &app,
+        patch(
+            "/api/v1/delegation/clients/nope",
+            Some(&admin),
+            json!({"name":"x"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Join tokens on a server that is not a cluster: an empty list, and
+    // nothing to revoke.
+    let (status, body) = call(&app, get("/api/v1/cluster/join-tokens", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+    assert_eq!(
+        call(
+            &app,
+            delete_req("/api/v1/cluster/join-tokens/abcdef12", Some(&admin))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_personal_access_token_never_becomes_a_cached_admin_proof() {
+    let (app, state, _fixture) = test_app_with_fixture_store();
+    let admin = setup_admin(&app).await;
+    let paul = me_id(&app, &admin).await;
+    state
+        .cache_only_admin_proofs
+        .set_cluster_revocation_capability_ready(true);
+    let (_, issued) = mint_pat(&app, &admin, "supersecret", json!({"name":"ops"})).await;
+    let secret = issued["secret"].as_str().expect("secret").to_owned();
+    let fingerprint = issued["token"]["fingerprint"]
+        .as_str()
+        .expect("fp")
+        .to_owned();
+
+    // Used on ordinary admin routes and on the recovery read: authorized.
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&secret))).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(&app, get("/api/v1/cluster/status", Some(&secret))).await;
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Its end date passes: the recovery read refuses it at once, because no
+    // cached proof of it exists to keep answering.
+    state
+        .store
+        .personal_access_token_update(paul, &fingerprint, None, Some(Some(users::unix_now() - 1)))
+        .await
+        .expect("end it");
+    let (status, body) = call(&app, get("/api/v1/cluster/status", Some(&secret))).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an ended token answered from a cache: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_personal_access_token_mints_no_credential_and_stays_out_of_urls() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let (_, issued) = mint_pat(&app, &admin, "supersecret", json!({"name":"script"})).await;
+    let secret = issued["secret"].as_str().expect("secret").to_owned();
+
+    for (uri, body) in [
+        (
+            "/api/v1/keys",
+            json!({"name":"k","scopes":["scan:trigger"]}),
+        ),
+        (
+            "/api/v1/delegation/clients",
+            json!({"name":"c","redirect":"https://c.example/api/v1/auth/cinema/callback"}),
+        ),
+        ("/api/v1/cluster/join-tokens", json!({})),
+        ("/api/v1/cluster/learner-join-tokens", json!({})),
+    ] {
+        let (status, answer) = call(&app, post(uri, Some(&secret), body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
+        assert_eq!(answer["code"], "interactive_sign_in_required", "{uri}");
+    }
+    // The same requests from a sign-in still mint (the key route stands for
+    // them all here).
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/keys",
+            Some(&admin),
+            json!({"name":"k","scopes":["scan:trigger"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Never in a URL: the query carrier ignores it, so the request has no
+    // credential at all.
+    assert_eq!(
+        call(&app, get(&format!("/api/v1/me?token={secret}"), None))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&secret))).await.0,
+        StatusCode::OK
+    );
+
+    // Signing out with it is refused before anything happens, and it keeps
+    // working until revoked where it is managed.
+    let (status, body) = call(&app, post("/api/v1/auth/logout", Some(&secret), json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "personal_access_token");
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&secret))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&admin))).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_api_key_is_made_with_its_end_date_in_one_request() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let ends = users::unix_now() + 30 * 86_400;
+    let (status, made) = call(
+        &app,
+        post(
+            "/api/v1/keys",
+            Some(&admin),
+            json!({"name":"ha","scopes":["playback:read"],"expires_at":ends}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["expires_at"].as_i64(), Some(ends));
+    let (_, listed) = call(&app, get("/api/v1/keys", Some(&admin))).await;
+    assert_eq!(listed[0]["expires_at"].as_i64(), Some(ends));
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/keys",
+            Some(&admin),
+            json!({"name":"ha","scopes":["playback:read"],"expires_at":users::unix_now() - 5}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, listed) = call(&app, get("/api/v1/keys", Some(&admin))).await;
+    assert_eq!(
+        listed.as_array().map(Vec::len),
+        Some(1),
+        "a refused key was not created"
+    );
 }

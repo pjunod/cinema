@@ -131,6 +131,8 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
             operation.fixed_snapshot().expect("same snapshot"),
             report.clone(),
             None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
         )
         .await
         .expect("pure Source recipe from the same admitted M");

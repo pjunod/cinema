@@ -319,6 +319,7 @@ pub(super) fn valid_start_request() -> RemoteStartRequest {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
@@ -353,18 +354,18 @@ pub(super) fn valid_start_request() -> RemoteStartRequest {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_window() {
+fn adaptive_prepare_fixture(worker_node_id: String) -> AdaptiveAttemptPrepareV1 {
     use plurx_core::store::adaptive_resource_attempts::{
         AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
     };
-    let state = crate::http::internal_media_sessions::output_capture_test_state();
-    let recipe = valid_start_request();
+    let mut recipe = valid_start_request();
     let request_key = RequestKey {
         request_id: uuid::Uuid::new_v4().to_string(),
         request_incarnation_id: uuid::Uuid::new_v4(),
     };
-    let attempt_id = uuid::Uuid::new_v4();
+    let intent_digest = recipe
+        .adaptive_root_intent_digest(request_key.request_incarnation_id)
+        .expect("legacy root intent");
     let claim = AttemptClaim {
         context: MutationContext {
             operation_id: uuid::Uuid::new_v4(),
@@ -383,7 +384,7 @@ async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_windo
             planning_source_digest: "b".repeat(64),
             source_scope: None,
             settings_digest: "c".repeat(64),
-            intent_digest: "d".repeat(64),
+            intent_digest,
             original_deadline_ms: unix_ms().saturating_add(60_000),
             expected_predecessor_incarnation_id: None,
             expected_predecessor_owner_epoch: None,
@@ -391,10 +392,10 @@ async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_windo
         },
         key: AttemptKey {
             request: request_key,
-            attempt_id,
+            attempt_id: uuid::Uuid::new_v4(),
             route_incarnation_id: uuid::Uuid::parse_str(&recipe.incarnation_id).expect("route"),
             session_id: uuid::Uuid::new_v4(),
-            worker_node_id: state.node_id.clone(),
+            worker_node_id,
             owner_epoch: 1,
             ordinal: 1,
         },
@@ -405,12 +406,70 @@ async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_windo
     claim
         .validate()
         .expect("well-formed control claim; not a native permit");
-    let request = AdaptiveAttemptPrepareV1 {
+    AdaptiveAttemptPrepareV1 {
         purpose: AdaptivePreparePurpose::Create,
         version: ADAPTIVE_ATTEMPT_VERSION,
         claim,
         recipe,
-    };
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_planner_prepare_has_explicit_wire_purpose_and_separate_root_intent() {
+    let mut legacy = adaptive_prepare_fixture("worker".into());
+    legacy.recipe.request.start_seconds = 0.0;
+    let root = legacy.claim.binding.key.request_incarnation_id;
+    let recipe_digest = legacy
+        .recipe
+        .adaptive_root_intent_digest(root)
+        .expect("ordinary Create intent");
+    legacy.claim.binding.intent_digest = recipe_digest.clone();
+    let old_wire = serde_json::to_value(&legacy).expect("legacy wire");
+    assert!(old_wire.get("purpose").is_none());
+    let mut old: AdaptiveAttemptPrepareV1 =
+        serde_json::from_value(old_wire).expect("read omitted legacy purpose");
+    assert_eq!(old.purpose, AdaptivePreparePurpose::Create);
+    old.verify_original_intent()
+        .expect("unchanged legacy intent");
+
+    let mut whole = legacy;
+    whole.purpose = AdaptivePreparePurpose::WholePlannerCreate;
+    assert!(whole.verify_original_intent().is_err());
+    whole.claim.binding.intent_digest = whole
+        .purpose
+        .bind_intent(recipe_digest.clone())
+        .expect("whole planner intent");
+    assert_ne!(whole.claim.binding.intent_digest, recipe_digest);
+    assert_ne!(
+        whole.claim.binding.intent_digest,
+        AdaptivePreparePurpose::DeferredFel
+            .bind_intent(recipe_digest)
+            .expect("deferred FEL intent"),
+    );
+    let mut wire = serde_json::to_value(&whole).expect("whole planner wire");
+    assert_eq!(wire["purpose"], "whole_planner_create");
+    assert_eq!(
+        whole.is_valid(),
+        cfg!(all(target_arch = "x86_64", target_env = "gnu"))
+    );
+    whole.recipe.request.dv_processing_destination =
+        Some(plurx_core::transcode::dv_processing::DvDestination::Profile81);
+    assert!(!whole.purpose.accepts_recipe(&whole.recipe));
+
+    wire.as_object_mut().expect("object").remove("purpose");
+    let mut downgraded: AdaptiveAttemptPrepareV1 =
+        serde_json::from_value(wire).expect("read replay with stripped purpose");
+    assert_eq!(downgraded.purpose, AdaptivePreparePurpose::Create);
+    assert!(downgraded.verify_original_intent().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_window() {
+    let state = crate::http::internal_media_sessions::output_capture_test_state();
+    let mut request = adaptive_prepare_fixture(state.node_id.clone());
+    let attempt_id = request.claim.key.attempt_id;
     assert!(request.is_valid());
     for _ in 0..2 {
         assert_eq!(
@@ -422,7 +481,7 @@ async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_windo
         );
         assert!(state
             .transcode
-            .replay_registered_adaptive_prepare(&request)
+            .replay_registered_adaptive_prepare(&mut request)
             .await
             .expect("read-only original registry lookup")
             .is_none());

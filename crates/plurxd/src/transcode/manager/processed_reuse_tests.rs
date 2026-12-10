@@ -1910,6 +1910,7 @@ printf '%s\n' '{}'
         window_run: Default::default(),
         failure_episode: digest(b"lifecycle failure"),
         preparation_budget: Duration::from_secs(5),
+        materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
     });
@@ -2007,6 +2008,7 @@ printf '%s\n' '{}'
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         continuous_media: None,
         quality_catalog: None,
         accepted_processed_ask: None,

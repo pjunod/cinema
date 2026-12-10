@@ -883,8 +883,15 @@ async fn v6_rebuild_preserves_everything() {
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
+    // v152 adds personal access tokens and API-key end dates.
+    // v153 searches a job's required resources per job.
+    // v154 indexes lookups that replicated applies make on every node.
+    // v155 sweeps terminal analysis history behind a replicated cursor.
+    // v156 drives F+ curve retention from the expired tables.
+    // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 carries the whole terminal-history retention rule in the sweep.
     assert_eq!(
-        version, 151,
+        version, 158,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

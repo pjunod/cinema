@@ -1291,6 +1291,229 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Step v158 (terminal history sweep version 2) back to the published
+/// version-1 trigger and marker. The index and the insert trim hold no data
+/// of their own; requests and the cursor stay.
+fn rewind_history_sweep_v2_to_v157(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v2 ordinal");
+    if version != 158 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("history sweep v2 marker");
+    assert_eq!(marker, 1, "exact history sweep v2 marker required");
+    const V1: &str = include_str!("../../src/store/analysis_history_sweep.sql");
+    let published = |needle: &str| {
+        V1.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .to_owned()
+    };
+    let plan = [
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;".to_owned(),
+        "DROP TRIGGER analysis_requests_bound_terminal_history;".to_owned(),
+        "DROP INDEX analysis_requests_terminal_generation;".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema;".to_owned(),
+        published("CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 1);".to_owned(),
+        "PRAGMA user_version=157;".to_owned(),
+    ];
+    conn.execute_batch(&plan.join("\n"))
+        .expect("restore history sweep v1 trigger and marker");
+}
+
+/// Step v157 (provisional AI subtitle source proofs) back to v156. Only an
+/// empty or full-digest catalogue can rewind: a local proof has no v156 form.
+fn rewind_empty_provisional_proof_to_v156(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("provisional proof ordinal");
+    if version != 157 {
+        return;
+    }
+    let local: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM subtitle_translation_assets WHERE source_proof_kind!='sha256')
+             +(SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_proof_kind!='sha256')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("provisional proof rows");
+    assert_eq!(local, 0, "provisional source proofs cannot be discarded");
+    // promoted_sha256's CHECK names source_proof_kind, so it goes first.
+    conn.execute_batch(
+        "ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256;
+         ALTER TABLE subtitle_translation_assets DROP COLUMN source_proof_kind;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind;
+         PRAGMA user_version=156;",
+    )
+    .expect("rewind provisional source proof schema");
+}
+
+/// Step v156 (F+ curve retention by key) back to the published version-1
+/// publish and prune triggers and marker. Stored fits stay: only trigger
+/// text and the marker generation change.
+fn rewind_dv_refit_v2_to_v155(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("F+ v2 ordinal");
+    if version != 156 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM background_dv_refit_schema WHERE singleton=1 AND version=2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("F+ v2 marker");
+    assert_eq!(marker, 1, "exact F+ v2 marker required");
+    const V1: &str = include_str!("../../src/store/dv_refit_jobs.sql");
+    let marker_table = V1
+        .split("-- next statement")
+        .find(|sql| sql.contains("CREATE TABLE IF NOT EXISTS background_dv_refit_schema"))
+        .expect("published F+ marker table")
+        .trim()
+        .to_owned();
+    let mut plan = Vec::new();
+    for trigger in ["background_dv_refit_publish", "background_dv_refit_prune"] {
+        plan.push(format!("DROP TRIGGER {trigger};"));
+        plan.push(published_trigger(V1, trigger));
+    }
+    plan.push("DROP TABLE background_dv_refit_schema;".to_owned());
+    plan.push(marker_table);
+    plan.push("INSERT INTO background_dv_refit_schema VALUES (1, 1);".to_owned());
+    plan.push("PRAGMA user_version=155;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("restore F+ v1 triggers and marker");
+}
+
+/// Step v155 (the terminal history sweep) back to the trigger v67 published
+/// under the same name. The cursor and marker hold no request data.
+fn rewind_history_sweep_to_v154(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep ordinal");
+    if version != 155 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("history sweep marker");
+    assert_eq!(marker, 1, "exact history sweep marker required");
+    conn.execute_batch(&format!(
+        "DROP TRIGGER analysis_requests_bound_terminal_history;\n{}\n\
+         DROP TABLE analysis_history_sweep;\n\
+         DROP TABLE analysis_history_sweep_schema;\n\
+         PRAGMA user_version=154;",
+        published_terminal_history_trigger()
+    ))
+    .expect("restore published terminal history trigger");
+}
+
+/// The terminal-history trigger as SQLite v67 (the subtitle-source request
+/// rebuild) last published it.
+#[allow(dead_code)]
+pub(crate) fn published_terminal_history_trigger() -> String {
+    const SOURCE: &str = include_str!("../../src/store/fragment_index_cluster.rs");
+    let start = SOURCE
+        .rfind("CREATE TRIGGER analysis_requests_bound_terminal_history\n")
+        .expect("published terminal history trigger");
+    let end = start + SOURCE[start..].find("\nEND;").expect("trigger end") + "\nEND;".len();
+    SOURCE[start..end].to_owned()
+}
+
+/// Remove the v154 apply-path index extension: three indexes over tables
+/// that stay, and the marker. Indexes hold no data of their own; the exact
+/// marker must be present, as for every other extension.
+fn rewind_apply_indexes_to_v153(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("apply index ordinal");
+    if version != 154 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM apply_indexes_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("apply index marker");
+    assert_eq!(marker, 1, "exact apply index marker required");
+    conn.execute_batch(
+        "DROP INDEX analysis_requests_source_identity; \
+         DROP INDEX cluster_fragment_index_heads_generation; \
+         DROP INDEX cluster_fragment_index_jobs_file; \
+         DROP TABLE apply_indexes_schema; \
+         PRAGMA user_version=153;",
+    )
+    .expect("remove apply index extension");
+}
+
+/// Step the v153 per-job required-resources overlay back to v152. The view
+/// holds no data; like the v148 AI overlay it stays in place until the lease
+/// rewind, which checks the exact current catalogue (per-job view included)
+/// and restores the published view by name.
+fn rewind_job_resources_to_v152(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("per-job resources ordinal");
+    if version != 153 {
+        return;
+    }
+    conn.pragma_update(None, "user_version", 152)
+        .expect("step back the per-job resources ordinal");
+}
+
+/// Remove the v152 access-token extension. Personal access tokens and key
+/// end dates cannot be rewound, so the fixture must hold none; the exact
+/// marker must be present, as for every other extension.
+fn rewind_empty_access_tokens_to_v151(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("access token ordinal");
+    if version != 152 {
+        return;
+    }
+    for table in ["access_tokens_personal", "access_tokens_key_expiry"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("access token fixture data");
+        assert_eq!(rows, 0, "historical fixture must not discard {table} rows");
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_tokens_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("access token marker");
+    assert_eq!(marker, 1, "exact access token marker required");
+    within_fixture_savepoint(conn, || {
+        conn.execute_batch(
+            "DROP TABLE access_tokens_key_expiry; \
+             DROP TABLE access_tokens_personal; \
+             DROP TABLE access_tokens_schema; \
+             PRAGMA user_version=151;",
+        )
+        .expect("remove access token extension");
+    });
+}
+
 /// Rewind the v151 Prepare request column to the v3 title extension, keeping
 /// every demand row and the AUTOINCREMENT sequence. A standing request would
 /// be lost, so the fixture must hold none.
@@ -1353,7 +1576,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 4,
+        version <= 5,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1389,6 +1612,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_finish.sql"
             ))
             .expect("published translation finish extension");
+    }
+    if version >= 5 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_provisional.sql"
+            ))
+            .expect("published translation provisional proof extension");
     }
     translation_shape(&expected)
 }
@@ -1525,9 +1755,25 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the title Prepare request
-    // (v151) is the newest, then the AI authority overlay and older ones.
-    rewind_title_v4_to_v150(conn);
+    // Rewind appended extensions in reverse order: terminal history sweep
+    // version 2 (v158) is the newest, then provisional subtitle source
+    // proofs (v157), then F+ retention by key (v156),
+    // then the terminal history sweep (v155), then the
+    // apply-path indexes (v154), then per-job required resources (v153), then
+    // access tokens (v152), then the title Prepare request (v151), then the
+    // AI authority overlay and older ones.
+    // The v152 ordinal with the per-job view exists only inside this
+    // transaction, so a refused later step leaves the fixture unchanged.
+    within_fixture_savepoint(conn, || {
+        rewind_history_sweep_v2_to_v157(conn);
+        rewind_empty_provisional_proof_to_v156(conn);
+        rewind_dv_refit_v2_to_v155(conn);
+        rewind_history_sweep_to_v154(conn);
+        rewind_apply_indexes_to_v153(conn);
+        rewind_job_resources_to_v152(conn);
+        rewind_empty_access_tokens_to_v151(conn);
+        rewind_title_v4_to_v150(conn);
+    });
     within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.

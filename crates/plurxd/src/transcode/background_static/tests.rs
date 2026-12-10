@@ -79,6 +79,7 @@ fn fixture() -> (
         block_budget_secs: None,
         transport: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         accepted_processed_ask: None,
         hdr10plus_known_peak: false,
     };
@@ -255,6 +256,7 @@ async fn static_original_registry_allows_claim_renewal_but_refuses_a_changed_sav
         audio_delivery: plurx_core::playback::audio::AudioDelivery {
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
+            source_index: None,
             reason: "no source audio".into(),
         },
         subtitle_burn: None,

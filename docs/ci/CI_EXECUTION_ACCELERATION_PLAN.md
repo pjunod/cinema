@@ -63,8 +63,9 @@ These constraints bind every milestone:
 3. Missing, empty, or unrecognized `CI_EXECUTION_MODE` resolves to `legacy`.
 4. The rollout switch is separate from `CI_RUNNER_MODE`; changing where jobs
    run must not silently change what jobs mean.
-5. Heavy CI jobs do not run on the four production Plurx voters: `lab6`, `lab3`,
-   `lab4`, or `media1`. Fleet image builds performed by deployment tooling are
+5. Heavy CI jobs do not run on the production Plurx voters: `lab6`, `lab4` or
+   `media1` (`voter_hosts` in `validation/runner-fleet.toml`). `lab3` runs
+   plurx as the non-voting learner and carries one capped compile slot. Fleet image builds performed by deployment tooling are
    a separate, explicit operator action and are not CI capacity.
 6. No cluster timing assertion runs on a user laptop or on a host with an
    interactive Apple build tenant.
@@ -128,6 +129,10 @@ The 2026-09-01 read-only audit found:
 | `media1` | yes | generic `general` / `high-cpu` labels | ~281 GB | ~13.8 GB |
 | `lab1` | no | one runner labeled `ci-store` (see §4.1) | not yet measured | not yet measured |
 | `lab2` | no | Android runners; one labeled `ci-store` after the Cargo-home repair (see §4.2) | not yet measured | not yet measured |
+
+Later correction (2026-12-07): `lab3` is the cluster's non-voting learner,
+not a voter; the current voter list is `voter_hosts` in
+`validation/runner-fleet.toml`.
 | `lab5` | no | one runner labeled `ci-topology`, one labeled `ci-store`; other generic runners online (see §4.1) | not yet measured | not yet measured |
 | MacBook Pro | no | Linux ARM64 VM `ci-arm64` primary | ~371 GB host free | new native guest |
 | MacBook Air | no | macOS ARM64 `apple` / `xcode-26`; Linux ARM64 VM `ci-arm64` backup | ~70 GB host free | new native guest |

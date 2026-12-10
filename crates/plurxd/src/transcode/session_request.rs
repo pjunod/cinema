@@ -509,6 +509,9 @@ pub(crate) fn is_init_object(name: &str) -> bool {
 pub struct DeliveryCandidate {
     pub id: String,
     pub started_unix: i64,
+    /// The session's [`crate::delivery::client_label`], when its create
+    /// named one.
+    pub client: Option<&'static str>,
 }
 
 /// The durable identity a session reserves its recovery budget against.
@@ -910,6 +913,33 @@ pub struct SessionRequest {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_telemetry: Option<SourceTelemetry>,
+    /// The source object version (`fragment_index_cluster::inspect_source`)
+    /// this session's create fenced, pinned for speaker-sidecar eligibility
+    /// only: `/api/v1/hls/{session}/speaker-atmos` serves a render solely
+    /// while the current source still equals it. Absence never fails
+    /// playback; it only means the session has no speaker sidecar. Carried in
+    /// the durable recipe so a successor or remote owner binds the same pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_atmos_source: Option<String>,
+}
+
+/// The longest source object version a request may pin. Real versions are
+/// short `device:inode:generation`-style strings; the bound lets a rolling
+/// session reserve the pin's heap before the pin is bound.
+pub(crate) const SPEAKER_ATMOS_SOURCE_MAX_BYTES: usize = 256;
+
+/// What a speaker sidecar for one HLS session is bound to: the session's own
+/// file, its pinned source version, its selected source soundtrack and the
+/// achieved media origin its responses report as `media_origin_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpeakerAtmosSessionFacts {
+    pub(crate) file_id: i64,
+    pub(crate) source_version: String,
+    /// The soundtrack the session's producer resolved (0-based among the
+    /// file's audio streams). A session whose soundtrack is unknown has no
+    /// facts at all.
+    pub(crate) audio_index: i64,
+    pub(crate) media_origin_seconds: f64,
 }
 
 /// How long a retired presentation is kept readable after the exact viewer
@@ -1132,6 +1162,12 @@ pub enum ReopenReason {
     Decode,
     Hold,
     Authority,
+    /// The client's audio output route changed and its canonical audio claim
+    /// no longer matches the incumbent's. Not a failure: the successor carries
+    /// the new claim, keeps position and track, and the incumbent retires only
+    /// after it starts. Staleness is fenced by the predecessor CAS every
+    /// activation and every prepared commit already performs.
+    Route,
 }
 
 impl ReopenReason {
@@ -1143,6 +1179,7 @@ impl ReopenReason {
             Self::Decode => "decode",
             Self::Hold => "hold",
             Self::Authority => "authority",
+            Self::Route => "route",
         }
     }
 }
@@ -1205,6 +1242,38 @@ impl SessionRequest {
                 })
     }
 
+    /// The browser's HLS decoder and display capabilities for a PQ video
+    /// replacement. The caller checks the requested or issued split layout.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hlsjs_hdr10_split_capable(&self) -> bool {
+        use plurx_core::playback::Transfer;
+
+        let caps = self
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .or_else(|| {
+                self.accepted_processed_ask
+                    .as_ref()
+                    .and_then(|ask| ask.canonical_caps.as_ref())
+            });
+        self.transport.as_deref() == Some("hlsjs")
+            && caps.is_some_and(|caps| {
+                caps.plays_split_av()
+                    && caps.display.as_ref().is_some_and(|display| display.hdr)
+                    && caps.audio.iter().any(|codec| codec == "aac")
+                    && caps
+                        .hls_hevc_sample_entries
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+                    && caps.video.iter().any(|video| {
+                        video.codec == "hevc"
+                            && video.profiles.iter().any(|profile| profile == "main10")
+                            && video.present.contains(&Transfer::Pq)
+                    })
+            })
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio
@@ -1238,6 +1307,21 @@ impl SessionRequest {
         self.audio_delivery = audio;
         if matches!(kind, SessionKind::Transcode { .. }) {
             self.discard_muxed_audio();
+        }
+    }
+
+    /// The presentation this session actually delivers.
+    ///
+    /// A VOD request whose prerequisite was refused falls back to the rolling
+    /// engine and keeps `presentation = Vod`; `seal_rolling_delivery` marks it
+    /// with its `rolling_hls_layout`. Anything that must keep a session on the
+    /// engine it is playing from (a prepared successor, a takeover) reads the
+    /// delivery here, where a sealed layout is rolling, not the request.
+    pub(crate) fn delivery_presentation(&self) -> Presentation {
+        if self.rolling_hls_layout.is_some() {
+            Presentation::Live
+        } else {
+            self.presentation
         }
     }
 
@@ -1771,6 +1855,7 @@ fn pending_fel_qualification_heap_bytes(pending: &super::PendingFelQualification
         source_mtime: _,
         envelope: _,
         output: _,
+        recipe_version: _,
     } = request;
     source_object_version
         .capacity()
@@ -2094,6 +2179,7 @@ impl SessionRequest {
             block_budget_secs: _,
             transport,
             source_telemetry: _,
+            speaker_atmos_source,
         } = self;
         let mut bytes = playback_id
             .capacity()
@@ -2101,6 +2187,7 @@ impl SessionRequest {
             .checked_add(requested_optional_string_bytes(request_id))?
             .checked_add(requested_optional_string_bytes(previous_session_id))?
             .checked_add(requested_optional_string_bytes(transport))?
+            .checked_add(requested_optional_string_bytes(speaker_atmos_source))?
             .checked_add(audio_heap_bytes(audio_claim, audio_delivery)?)?;
         if let Some(layout) = vod_copy_layout {
             bytes = bytes.checked_add(vod_copy_layout_heap_bytes(layout)?)?;
@@ -2525,6 +2612,10 @@ mod requested_heap_tests {
         );
         let base = request.requested_heap_bytes().expect("bare bytes");
 
+        request.speaker_atmos_source = Some(String::with_capacity(40));
+        assert_eq!(request.requested_heap_bytes(), Some(base + 40));
+        request.speaker_atmos_source = None;
+
         let mut soundtracks = Vec::with_capacity(2);
         soundtracks.push(VodSoundtrackIdentity {
             source_index: 0,
@@ -2646,5 +2737,24 @@ mod requested_heap_tests {
             playback_id: String::with_capacity(40),
         };
         assert_eq!(viewer.requested_heap_bytes(), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod reopen_reason_tests {
+    use super::ReopenReason;
+
+    /// A route change is its own typed reopen on the wire, spelled the way
+    /// clients send it, and unknown causes are still refused.
+    #[test]
+    fn a_route_reopen_is_a_closed_typed_cause() {
+        let route: ReopenReason = serde_json::from_str("\"route\"").expect("route is a cause");
+        assert_eq!(route, ReopenReason::Route);
+        assert_eq!(route.as_str(), "route");
+        assert_eq!(
+            serde_json::to_string(&route).expect("serialize"),
+            "\"route\""
+        );
+        assert!(serde_json::from_str::<ReopenReason>("\"hdmi\"").is_err());
     }
 }

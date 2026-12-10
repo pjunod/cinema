@@ -409,9 +409,15 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
                           (request_id, file_id, source_size, source_mtime, component,
                            force_rebuild, target_node_id, state, fence, attempts,
                            not_before_ms, created_at_ms, updated_at_ms)
-                         VALUES (?1, 1, 100, 10, 'fragment_index', 0, 'node-a',
+                         VALUES (?1, 1, 100, 10, 'fragment_index', 0, ?3,
                                  'ready', 1, 1, 0, ?2, ?2)",
-                    params![format!("ready-{index:02}"), 100 + index],
+                    // A target each: one group past 20 terminal requests
+                    // would be trimmed, and this test is about paging.
+                    params![
+                        format!("ready-{index:02}"),
+                        100 + index,
+                        format!("node-r{index:02}")
+                    ],
                 )?;
             }
             Ok(())
@@ -1313,6 +1319,69 @@ async fn two_unidentified_forces_do_not_both_win() {
     );
 }
 
+/// The terminal history sweep must not undo the guard above once the force
+/// finishes. A ready blank force still refuses a second blank force, and on
+/// a small install every terminal transition sweeps the whole table, so the
+/// sweep's 30-day age gate is what keeps a just-finished forced rebuild (a
+/// candidate: force_rebuild = 1) alive long enough to refuse the second
+/// click. Without the gate the next unrelated terminal transition deletes
+/// it and the second click buys another whole-file build.
+#[tokio::test]
+async fn a_finished_force_outlives_the_history_sweep_and_still_refuses_a_second() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("first-force", true, 10))
+        .await
+        .expect("the first force is admitted");
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'ready', updated_at_ms = 100
+                  WHERE request_id = 'first-force'",
+                [],
+            )?;
+            // Another source finishes a minute later: its transition sweeps
+            // the whole (short) table.
+            conn.execute(
+                "INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts,
+                       not_before_ms, created_at_ms, updated_at_ms)
+                     VALUES ('other-source', 2, 100, 20, 'fragment_index', 0,
+                             'node-a', 'queued', 0, 0, 100, 100, 100)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'failed', updated_at_ms = 60100
+                  WHERE request_id = 'other-source'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("finish the force, then another request");
+    let second = store
+        .enqueue_analysis_request(&request("second-force", true, 60_200))
+        .await;
+    let states = store
+        .analysis_requests(10)
+        .await
+        .expect("requests")
+        .into_iter()
+        .map(|request| (request.request_id.clone(), request.state.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        states.get("first-force").map(String::as_str),
+        Some("ready"),
+        "the sweep deleted a forced rebuild younger than 30 days: {states:?}",
+    );
+    assert!(
+        !states.contains_key("second-force"),
+        "a ready force must refuse a second blank force: {second:?} {states:?}",
+    );
+}
+
 #[tokio::test]
 async fn a_terminal_generation_blocks_its_own_reuse_and_only_its_own() {
     // The fleet shape this pins: 1,939 rows sat `attempt_limit` after a
@@ -1402,53 +1471,73 @@ async fn terminal_analysis_history_is_age_and_generation_bounded() {
         })
         .await
         .expect("seed history");
-    assert_eq!(
-        store
-            .prune_analysis_requests(-1, 100)
-            .await
-            .expect("prune generation cap"),
-        5
-    );
+    // Each terminal insert trims its (file, component, target) to the 20
+    // newest: the five oldest generations went as the history grew.
     assert_eq!(
         store.analysis_requests(100).await.expect("history").len(),
         20
     );
-    assert_eq!(
-        store
-            .prune_analysis_requests(100, 100)
-            .await
-            .expect("prune by age"),
-        19
-    );
-    assert_eq!(
-        store.analysis_requests(100).await.expect("history").len(),
-        1
-    );
+    // A terminal transition 30 days after the newest generation sweeps the
+    // superseded 19; the newest generation is current and stays.
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts,
+                       not_before_ms, created_at_ms, updated_at_ms)
+                     VALUES ('later', 1, 100, 10, 'skip_markers', 0, 'node-a',
+                             'queued', 0, 0, 0, 30, 30)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'ready', updated_at_ms = ?1
+                  WHERE request_id = 'later'",
+                [30 * 24 * 60 * 60 * 1_000 + 25_i64],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("later transition");
+    let remaining = store.analysis_requests(100).await.expect("history");
+    let mut ids = remaining
+        .iter()
+        .map(|request| request.request_id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, ["history-24", "later"]);
 }
 
 #[tokio::test]
-async fn terminal_analysis_history_has_a_hard_global_cap() {
+async fn terminal_analysis_history_is_swept_a_window_per_transition() {
+    // The history bound is an amortized sweep (analysis_history_sweep.sql):
+    // each terminal transition examines the next 64 requests in request_id
+    // order and deletes that window's superseded or stale entries, with no
+    // 8192-row floor, for candidates older than 30 days by the firing
+    // transition's clock. The first window after the empty cursor is the firing
+    // request itself (never deleted) and terminal-00000..terminal-00062.
     let store = SqliteStore::open_in_memory().expect("store");
     seed_files(&store).await;
     store
         .with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            // One prepared statement for all 8,193 rows. Preparing this
-            // INSERT costs about 35 ms in a debug build (the table's triggers
-            // and foreign keys are compiled into every plan), so preparing it
-            // per row made this test 276 s alone and a 20-minute timeout on a
-            // loaded shard. The cap is exercised by the UPDATE below either way.
             {
                 let mut insert = transaction.prepare(
                     "INSERT INTO analysis_requests
                           (request_id, file_id, source_size, source_mtime, component,
                            force_rebuild, target_node_id, state, fence, attempts,
                            not_before_ms, created_at_ms, updated_at_ms)
-                         VALUES (?1, 1, 100, ?2, 'fragment_index', 0, 'node-a',
+                         VALUES (?1, 1, 100, ?2, 'fragment_index', 0, ?3,
                                  'failed', 0, 1, 0, ?2, ?2)",
                 )?;
-                for generation in 0_i64..=8_192 {
-                    insert.execute(params![format!("terminal-{generation:05}"), generation])?;
+                // A target each, so no group passes the 20-generation trim
+                // and only the window sweep deletes.
+                for generation in 0_i64..200 {
+                    insert.execute(params![
+                        format!("terminal-{generation:05}"),
+                        generation,
+                        format!("node-{generation:05}")
+                    ])?;
                 }
             }
             transaction.execute(
@@ -1460,8 +1549,10 @@ async fn terminal_analysis_history_has_a_hard_global_cap() {
                              'node-a', 'queued', 0, 0, 9000, 9000, 9000)",
                 [],
             )?;
+            // Thirty days and 9 s after the history: all of it is past the
+            // sweep's age gate.
             transaction.execute(
-                "UPDATE analysis_requests SET state = 'failed'
+                "UPDATE analysis_requests SET state = 'failed', updated_at_ms = 2592009000
                       WHERE request_id = 'cap-trigger'",
                 [],
             )?;
@@ -1469,20 +1560,37 @@ async fn terminal_analysis_history_has_a_hard_global_cap() {
             Ok(())
         })
         .await
-        .expect("exercise terminal cap trigger");
-    let count = store
+        .expect("exercise terminal history sweep");
+    let (count, current_kept, cursor) = store
         .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM analysis_requests
-                      WHERE state IN ('ready', 'failed', 'cancelled')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(Into::into)
+            Ok((
+                conn.query_row(
+                    "SELECT COUNT(*) FROM analysis_requests
+                          WHERE state IN ('ready', 'failed', 'cancelled')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM analysis_requests
+                          WHERE request_id IN ('cap-trigger', 'terminal-00010')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                conn.query_row(
+                    "SELECT after_request_id FROM analysis_history_sweep WHERE id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?,
+            ))
         })
         .await
-        .expect("count terminal history");
-    assert_eq!(count, 8_192);
+        .expect("read terminal history");
+    // 62 of the window's 63 older rows describe a source file that no longer
+    // matches (mtime != 10) and go; terminal-00010 still matches its file and
+    // is the newest of its group.
+    assert_eq!(count, 201 - 62);
+    assert_eq!(current_kept, 2);
+    assert_eq!(cursor, "terminal-00062");
 }
 
 #[tokio::test]
