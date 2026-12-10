@@ -361,6 +361,7 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
         block_budget_secs: _,
         transport: _,
         source_telemetry: _,
+        speaker_atmos_source: _,
         accepted_processed_ask,
         hdr10plus_known_peak: _,
     } = v;
@@ -377,6 +378,7 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
         &v.previous_session_id,
         &v.transport,
         &v.dv_refit_digest,
+        &v.speaker_atmos_source,
     ] {
         n = add(n, opt_string(value))?;
     }

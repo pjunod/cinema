@@ -306,6 +306,22 @@ Its work, in order:
    target nits. One `POST /client-log` line per playback carries the same
    facts, so Activity shows them.
 
+**Speaker Atmos on an HLS session.** On the built-in speaker route the
+launcher asks `GET /hls/{session}/speaker-atmos/{track}` for every session it
+loads (start, re-create, replacement or rollback), with `{track}` the
+session's selected source soundtrack. The server rebases the prepared render
+to the session's achieved origin (`media_origin_ms`): the served WAVE starts at
+the session's first sample, so mpv's timeline zero lines up with no audio or
+subtitle delay. The version binds the source generation the create pinned and
+that origin, so a successor at another origin gets a new version. A replaced
+source, a stale version, a split soundtrack or a missing render answers 404,
+and the player keeps the session's ordinary audio. So does a session whose
+origin the server could not measure exactly, and a session owned by another
+cluster node: the route is served only by the owner (the render lives in its
+cache and is never relayed) until renders are placed with their sessions.
+mpv's original track is the session's one muxed soundtrack, matched by its
+delivered codec.
+
 **Desktop integration.**
 
 - A `.desktop` entry declares `MimeType=x-scheme-handler/plurx-player;`, and

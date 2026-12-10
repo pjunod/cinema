@@ -17,6 +17,7 @@ fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces() {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,

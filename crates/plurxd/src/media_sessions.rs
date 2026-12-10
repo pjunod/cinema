@@ -2290,7 +2290,12 @@ impl SessionRequest {
                     .map_or(0, String::capacity),
             )?
             .checked_add(self.transport.as_ref().map_or(0, String::capacity))?
-            .checked_add(self.dv_refit_digest.as_ref().map_or(0, String::capacity))?;
+            .checked_add(self.dv_refit_digest.as_ref().map_or(0, String::capacity))?
+            .checked_add(
+                self.speaker_atmos_source
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?;
         if let Some(delivery) = &self.audio_delivery {
             bytes = bytes.checked_add(delivery.requested_heap_bytes()?)?;
         }
@@ -2416,6 +2421,11 @@ fn session_request_fields_are_valid(request: &SessionRequest, source_ids: bool) 
         && (!request.vod_only || request.presentation == crate::transcode::Presentation::Vod)
         && request.finite_bitrate_limit_bps.is_none_or(|limit|
             request.passive_vod && request.vod_only && (64_000..=1_000_000_000).contains(&limit))
+        && request.speaker_atmos_source.as_deref().is_none_or(|version| {
+            !version.is_empty()
+                && version.len() <= crate::transcode::SPEAKER_ATMOS_SOURCE_MAX_BYTES
+                && !version.chars().any(char::is_control)
+        })
         && (request.file_id > 0 || (source_ids && request.file_id == 0))
         && !request.playback_id.trim().is_empty()
         && request.playback_id.len() <= 128
