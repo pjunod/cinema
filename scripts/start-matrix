@@ -117,6 +117,41 @@ def summarize(rows):
     }
 
 
+def server_share(rows):
+    """Rolling starts split into the server's time and the client's.
+
+    The server's share ends at the first playlist it could serve. The read
+    rate is that playlist's bytes over the share: the least the source was
+    read at, and the figure a slow disk shows up in.
+    """
+    cells = {}
+    for row in rows:
+        if isinstance(row.get("first_publication_ms"), (int, float)):
+            cells.setdefault(row.get("startup_policy") or "unknown", []).append(row)
+    out = {}
+    for policy, members in cells.items():
+        server = [row["first_publication_ms"] for row in members]
+        client = [
+            row["ttff_ms"] - row["first_publication_ms"]
+            for row in members
+            if row.get("outcome") == "presented" and isinstance(row.get("ttff_ms"), (int, float))
+        ]
+        rates = [
+            row["first_publication_bytes"] / row["first_publication_ms"] * 1000
+            for row in members
+            if row.get("first_publication_bytes") and row["first_publication_ms"] > 0
+        ]
+        out[policy] = {
+            "starts": len(members),
+            "server_p50_ms": percentile(server, 0.5),
+            "server_p90_ms": percentile(server, 0.9),
+            "client_p50_ms": percentile(client, 0.5) if client else None,
+            "read_p50_bytes_per_s": percentile(rates, 0.5) if rates else None,
+            "read_p10_bytes_per_s": percentile(rates, 0.1) if rates else None,
+        }
+    return out
+
+
 def group(rows, key):
     cells = {}
     for row in rows:
@@ -143,6 +178,7 @@ def build(rows, days, now_ms, all_clients=False):
             [row for row in played if row.get("start_kind")],
             lambda row: " | ".join((path_of(row), row["start_kind"])),
         ),
+        "rolling_server_share": server_share(rolling),
         "rolling_reasons": counts(row.get("rolling_reason") or "not recorded" for row in rolling),
         "refusals": counts(
             row.get("refusal") or "unknown" for row in rows if row.get("outcome") == "refused"
@@ -216,6 +252,22 @@ def render(reading, previous=None):
     table("By engine", "by_path", 1)
     table("By engine, media and client (3 starts or more)", "by_path_media_client", 3)
     table("Cold start against resume", "by_path_start_kind", 3)
+    shares = reading.get("rolling_server_share") or {}
+    if shares:
+        megabytes = lambda rate: "-" if rate is None else f"{rate / 1e6:.1f}"
+        lines.append("")
+        lines.append("Rolling starts: server time to the first playlist, then the client")
+        lines.append(
+            f"  {'startup window':16} {'starts':>6} {'server':>8} {'p90':>8} {'client':>8} "
+            f"{'read MB/s':>10} {'slowest 10%':>12}"
+        )
+        for policy, cell in sorted(shares.items()):
+            lines.append(
+                f"  {policy:16} {cell['starts']:>6} {seconds(cell['server_p50_ms']):>8} "
+                f"{seconds(cell['server_p90_ms']):>8} {seconds(cell['client_p50_ms']):>8} "
+                f"{megabytes(cell['read_p50_bytes_per_s']):>10} "
+                f"{megabytes(cell['read_p10_bytes_per_s']):>12}"
+            )
     for title, name in (
         ("Why rolling starts were not served from the index", "rolling_reasons"),
         ("Refused starts", "refusals"),

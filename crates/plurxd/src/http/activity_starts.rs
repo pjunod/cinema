@@ -93,6 +93,24 @@ pub(crate) struct StartRow {
     /// from its first-frame report.
     #[serde(default)]
     pub start_kind: Option<String>,
+    /// On a rolling start, from the create's arrival to the first playlist
+    /// the session could serve: the server's share of `ttff_ms`. Absent when
+    /// the session never published, or reused output it already had.
+    #[serde(default)]
+    pub first_publication_ms: Option<i64>,
+    /// The startup window that first playlist had to fill: `native`, `hlsjs`
+    /// or `mpv`.
+    #[serde(default)]
+    pub startup_policy: Option<String>,
+    /// Media the first playlist named, and its bytes. Bytes over
+    /// `first_publication_ms` is the least the source was read at.
+    #[serde(default)]
+    pub first_publication_media_ms: Option<i64>,
+    #[serde(default)]
+    pub first_publication_bytes: Option<i64>,
+    /// The producer's speed at that moment, in thousandths of real time.
+    #[serde(default)]
+    pub producer_speed_milli: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -141,6 +159,7 @@ fn row_from_attempt(
     let presented = settled.and_then(|s| s.presented_ms);
     let failure = settled.and_then(|s| s.failure.clone());
     let age_ms = now_ms.saturating_sub(event.at_unix_ms);
+    let publication = session.and_then(|s| s.first_publication.as_ref());
     let outcome = if refusal.is_some() {
         "refused"
     } else if presented.is_some() {
@@ -187,6 +206,17 @@ fn row_from_attempt(
         rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
         rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
         start_kind: settled.and_then(|s| s.start_kind.clone()),
+        first_publication_ms: publication.map(|p| {
+            let create_ms = number("elapsed_ms")
+                .and_then(|ms| i64::try_from(ms).ok())
+                .unwrap_or(0);
+            let arrived = event.at_unix_ms.saturating_sub(create_ms);
+            p.at_unix_ms.saturating_sub(arrived).max(0)
+        }),
+        startup_policy: publication.and_then(|p| p.policy.clone()),
+        first_publication_media_ms: publication.and_then(|p| p.media_ms),
+        first_publication_bytes: publication.and_then(|p| p.bytes),
+        producer_speed_milli: publication.and_then(|p| p.speed_milli),
     })
 }
 
@@ -208,6 +238,16 @@ struct SessionFacts {
     encoder: Option<String>,
     rolling_reason: Option<String>,
     rolling_detail: Option<String>,
+    first_publication: Option<FirstPublication>,
+}
+
+/// A rolling session's `rolling_first_publication` row.
+struct FirstPublication {
+    at_unix_ms: i64,
+    policy: Option<String>,
+    media_ms: Option<i64>,
+    bytes: Option<i64>,
+    speed_milli: Option<i64>,
 }
 
 /// The engine writes a session's rows while the create is still running, or
@@ -301,6 +341,7 @@ pub(crate) async fn local_page(
             events: vec![
                 "session_start".to_owned(),
                 crate::transcode::ROLLING_START_EVENT.to_owned(),
+                crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT.to_owned(),
             ],
             since_ms: Some(oldest.saturating_sub(SESSION_ROWS_LEAD_MS)),
             before_ms: Some(newest.saturating_add(SESSION_ROWS_LEAD_MS)),
@@ -321,6 +362,24 @@ pub(crate) async fn local_page(
                 _ => None,
             });
             facts.encoder = facts.encoder.take().or(event.encoder);
+        } else if event.event == crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT {
+            // The store answers newest first and each producer attempt
+            // publishes first once: the last row seen is the start's own.
+            let extra = event
+                .extra
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or(Value::Null);
+            facts.first_publication = Some(FirstPublication {
+                at_unix_ms: event.at_unix_ms,
+                policy: event.reason,
+                media_ms: extra.get("media_ms").and_then(Value::as_i64),
+                bytes: extra.get("bytes").and_then(Value::as_i64),
+                speed_milli: event
+                    .speed_recent
+                    .filter(|speed| speed.is_finite() && *speed >= 0.0)
+                    .map(|speed| (speed * 1_000.0).round() as i64),
+            });
         } else {
             facts.rolling_reason = facts.rolling_reason.take().or(event.reason);
             facts.rolling_detail = facts.rolling_detail.take().or(event.detail);

@@ -92,6 +92,37 @@ class MatrixTests(unittest.TestCase):
         self.assertNotIn("refused", reading["by_path"])
         self.assertEqual(reading["refusals"], {"startup_timeout": 1})
 
+    def test_a_rolling_start_is_split_into_server_and_client_time(self):
+        rows = self.rows() + [
+            start(
+                "published",
+                route="rolling",
+                ttff_ms=21000,
+                first_publication_ms=9000,
+                startup_policy="native",
+                first_publication_bytes=54_000_000,
+            ),
+            start(
+                "never-seen",
+                route="rolling",
+                outcome="unobserved",
+                ttff_ms=None,
+                first_publication_ms=3000,
+                startup_policy="native",
+                first_publication_bytes=60_000_000,
+            ),
+        ]
+        reading = MATRIX.build(rows, 14, NOW)
+        native = reading["rolling_server_share"]["native"]
+        self.assertEqual(native["starts"], 2)
+        self.assertEqual((native["server_p50_ms"], native["server_p90_ms"]), (3000, 9000))
+        self.assertEqual(native["client_p50_ms"], 12000)
+        self.assertEqual(native["read_p10_bytes_per_s"], 6_000_000)
+        self.assertIn("server time to the first playlist", MATRIX.render(reading))
+        # Rows from before the field carry no share and add no table.
+        self.assertEqual(MATRIX.build(self.rows(), 14, NOW)["rolling_server_share"], {})
+        self.assertNotIn("first playlist", MATRIX.render(MATRIX.build(self.rows(), 14, NOW)))
+
     def test_a_rolling_start_names_why_the_index_did_not_serve_it(self):
         reading = MATRIX.build(self.rows(), 14, NOW)
         self.assertEqual(reading["rolling_reasons"], {"vod_index_pending": 1, "not recorded": 1})

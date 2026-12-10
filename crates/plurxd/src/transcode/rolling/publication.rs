@@ -155,6 +155,19 @@ pub(super) enum RollingStartupPolicy {
 }
 
 impl RollingStartupPolicy {
+    /// The name telemetry gives the startup window.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Self::Conservative => "conservative",
+            Self::NativePresentationWindow => "native",
+            Self::FirstReloadWindow => "hlsjs",
+            Self::MpvReload => "mpv",
+            #[cfg(test)]
+            Self::WebFixedHlsV1 => "web_fixed_hls_v1",
+        }
+    }
+
     pub(super) fn uses_small_bootstrap(self) -> bool {
         match self {
             #[cfg(test)]

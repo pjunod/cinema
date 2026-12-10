@@ -30,6 +30,34 @@ fn row(node: &str, attempt: &str, at: i64, outcome: &str) -> StartRow {
         rolling_reason: None,
         rolling_detail: None,
         start_kind: None,
+        first_publication_ms: None,
+        startup_policy: None,
+        first_publication_media_ms: None,
+        first_publication_bytes: None,
+        producer_speed_milli: None,
+    }
+}
+
+fn first_publication(
+    session: &str,
+    at_unix_ms: i64,
+    media_ms: i64,
+    bytes: i64,
+    speed: f64,
+) -> PlaybackEvent {
+    PlaybackEvent {
+        at_unix_ms,
+        ..crate::transcode::rolling_first_publication_event(
+            session,
+            9,
+            crate::transcode::RollingFirstPublication {
+                policy: "native",
+                staged_ms: Some(9_000),
+                media_ms,
+                bytes,
+                speed: Some(speed),
+            },
+        )
     }
 }
 
@@ -276,6 +304,10 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
                 Some("no fragment index matches this copy recipe"),
             )
         },
+        // The session's first playlist, and the one a later producer attempt
+        // published: the start's own is the earlier.
+        first_publication("s-slow", now - 78_000, 51_000, 60_000_000, 6.4),
+        first_publication("s-slow", now - 40_000, 16_000, 20_000_000, 1.0),
     ];
     state
         .store
@@ -304,6 +336,21 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
     assert_eq!(
         by("slow").rolling_detail.as_deref(),
         Some("no fragment index matches this copy recipe")
+    );
+    let create_ms = i64::try_from(by("slow").elapsed_ms.expect("create time")).expect("fits");
+    assert_eq!(
+        by("slow").first_publication_ms,
+        Some(12_000 + create_ms),
+        "the server's share runs from the create's arrival to the first served playlist"
+    );
+    assert_eq!(by("slow").startup_policy.as_deref(), Some("native"));
+    assert_eq!(by("slow").first_publication_media_ms, Some(51_000));
+    assert_eq!(by("slow").first_publication_bytes, Some(60_000_000));
+    assert_eq!(by("slow").producer_speed_milli, Some(6_400));
+    assert_eq!(
+        by("silent").first_publication_ms,
+        None,
+        "a session that never published has no server share"
     );
     assert_eq!(
         by("silent").engine,

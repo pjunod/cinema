@@ -90,11 +90,20 @@ function activityStartsMedia(r){
   const s=r.source;if(!s)return "—";
   return [s.hdr_format||s.hdr||"SDR",s.video_codec,s.height?`${s.height}p`:"",s.container].filter(Boolean).join(" · ");
 }
+// The server's share of a rolling start: how long until it had a playlist to
+// serve, what that playlist had to hold, and how fast the source was read.
+function activityStartsFirstPlaylist(r){
+  if(!Number.isFinite(r.first_publication_ms))return "—";
+  const window={native:"native window",hlsjs:"web window",mpv:"mpv window"}[r.startup_policy]||r.startup_policy||"";
+  const media=Number.isFinite(r.first_publication_media_ms)?`${Math.round(r.first_publication_media_ms/1000)} s of media`:"";
+  const rate=r.first_publication_bytes>0&&r.first_publication_ms>0?`${(r.first_publication_bytes/1e6/(r.first_publication_ms/1000)).toFixed(1)} MB/s`:"";
+  return [`${activityStartsMs(r.first_publication_ms)} after the request`,window,media,rate].filter(Boolean).join(" · ");
+}
 function activityStartsDetailHtml(e){
   const r=e.row,i=r.index||{},action=i.action||{kind:"unknown"},bands=activityStartsBands(r),total=bands.reduce((a,b)=>a+b,0);
   const when=new Date(r.at_unix_ms);
   const indexLong=`${activityStartsIndexLabel(r)}${i.refusal?` · ${i.refusal}`:i.identities?` · ${i.present} of ${i.identities} copy pipelines`:""}`;
-  const facts=actFacts([["Exact time",esc(`${when.toLocaleDateString()} ${when.toLocaleTimeString()}`)],["Handled by",esc(activityStartsNode(r.node_id))],["Stream owner",esc(activityStartsNode(r.owner_node))],["Engine",esc(activityStartsEngine(r))],["Media",esc(activityStartsMedia(r))],["Start",esc(r.start_kind||"—")],["Index",esc(indexLong)],["Store time",esc(r.store_ms==null?"—":activityStartsMs(r.store_ms))]]);
+  const facts=actFacts([["Exact time",esc(`${when.toLocaleDateString()} ${when.toLocaleTimeString()}`)],["Handled by",esc(activityStartsNode(r.node_id))],["Stream owner",esc(activityStartsNode(r.owner_node))],["Engine",esc(activityStartsEngine(r))],["Media",esc(activityStartsMedia(r))],["Start",esc(r.start_kind||"—")],["First playlist",esc(activityStartsFirstPlaylist(r))],["Index",esc(indexLong)],["Store time",esc(r.store_ms==null?"—":activityStartsMs(r.store_ms))]]);
   const tries=e.tries.length?actSection("Attempts",e.tries.length+1,[["When","14%"],["Result","16%"],["Handled by","14%"],["Reason","56%"]],
     [...e.tries].reverse().concat([r]).map(t=>[esc(new Date(t.at_unix_ms).toLocaleTimeString()),actState(t.outcome==="presented"?"good":t.outcome==="refused"||t.outcome==="failed"?"bad":"",ACTIVITY_STARTS_OUTCOMES[t.outcome]||t.outcome),esc(activityStartsNode(t.node_id)+(t.owner_node&&t.owner_node!==t.node_id?`, owned by ${activityStartsNode(t.owner_node)}`:"")),t.outcome==="refused"?`<span class="mono">${esc(t.refusal||"")}</span>${t.refusal_message?` · ${esc(t.refusal_message)}`:""}${t.retryable?" · the client retried":""}`:t.outcome==="failed"?`<span class="mono">${esc(t.failure||"")}</span>`:"—"]),""):"";
   // Every phase the create recorded, in order, under the band it is drawn in.
