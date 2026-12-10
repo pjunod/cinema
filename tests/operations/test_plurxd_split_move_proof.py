@@ -632,6 +632,22 @@ class MoveProofTest(unittest.TestCase):
     def test_namesake_in_an_included_non_rust_file_is_not_move_only(self):
         self.assertEqual(self.namesake_elsewhere("crates/plurxd/src/gen.inc").verdict, "MOVE-ITEMS")
 
+    def test_unreadable_blob_fails_the_namesake_search_closed(self):
+        # a partial clone or damaged store: a listed file git cannot produce
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.write("crates/plurx-core/tests/far.rs", "fn far() {}\n")
+        self.commit("a far file")
+        blob = self.git("rev-parse", "HEAD:crates/plurx-core/tests/far.rs").strip()
+        (self.repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\n")
+        self.git("add", P + "main.rs")
+        self.git("commit", "-q", "-m", "rename logbuf")
+        v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertIn("far.rs", "\n".join(v.items))
+
     def test_git_diff_opts_in_the_environment_are_ignored(self):
         os.environ["GIT_DIFF_OPTS"] = "--unified=5"
         self.addCleanup(os.environ.pop, "GIT_DIFF_OPTS", None)

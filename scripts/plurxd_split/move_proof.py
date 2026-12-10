@@ -21,7 +21,8 @@ same (main.rs -> lib.rs), when only `file!` counts. The diff is pinned against
 git config (no inter-hunk context, submodules shown).
 
 The namesake search covers every tracked .rs file of the repository and every
-file under the crate, on both sides; names made by `paste!` or proc macros,
+file under the crate, on both sides, and fails closed: a listed file that git
+cannot produce (a partial clone, a damaged store) is never MOVE-ONLY; names made by `paste!` or proc macros,
 files generated into OUT_DIR, and doctests are out of its reach. git runs
 without the caller's GIT_* variables and global or system config.
 
@@ -206,6 +207,10 @@ def git(*args, cwd=None) -> str:
     return out.decode("utf-8", "surrogateescape")
 
 
+class _Unreadable(Exception):
+    """A blob the tree lists but git cannot produce (a partial clone, a damaged store)."""
+
+
 class _GitTree:
     """Every file of one revision (mode, blob) from one `ls-tree`; contents through a
     shared `cat-file --batch` process instead of one `git show` per lookup."""
@@ -229,7 +234,10 @@ class _GitTree:
         e = self.entries.get(path)
         if e is None:
             return None
-        return self.batch.read(e[1])
+        data = self.batch.read(e[1])
+        if data is None:
+            raise _Unreadable(path)
+        return data
 
 
 class _Batch:
@@ -243,15 +251,15 @@ class _Batch:
         self.proc.stdin.flush()
         header = self.proc.stdout.readline().split()
         if len(header) < 3 or header[1] == b"missing":
-            return None
+            return None  # the caller raises for a listed blob
         size = int(header[2])
         data = self.proc.stdout.read(size)
         self.proc.stdout.read(1)
         return data.decode("utf-8", "surrogateescape")
 
-    def close(self):
+    def close(self) -> int:
         self.proc.stdin.close()
-        self.proc.wait()
+        return self.proc.wait()
 
 
 def parse_diff(text: str):
@@ -681,6 +689,7 @@ class _Tree:
         self._text = {}
         self._views = {}
         self._mount = {}
+        self.unreadable = set()  # (side, path) of listed files git could not produce
 
     def text(self, side, path):
         key = (side, path)
@@ -689,6 +698,8 @@ class _Tree:
             if path:
                 try:
                     t = self.src[side](path)
+                except _Unreadable:  # listed but not readable: never a proof
+                    self.unreadable.add(key)
                 except Exception:  # noqa: BLE001 - an unreadable file does not exist for us
                     t = None
             self._text[key] = t
@@ -786,6 +797,8 @@ def _name_still_used(tree, files_of, crate, old_name, new_name):
             if not (rust or path.startswith(crate)):
                 continue
             t = tree.text(side, path)
+            if t is None and (side, path) in tree.unreadable:
+                return f"{path} could not be read ({side} side), so a namesake cannot be ruled out"
             if not t or not pat.search(t):
                 continue
             if not rust or pat.search(FileSyntax(t).masked):
@@ -1415,6 +1428,11 @@ def classify(
         verdict = "MOVE-ONLY"
     if verdict == "MOVE-ONLY":
         why = _move_only_allowlist(files, tree, rename_map, modes, files_of)
+        if tree.unreadable:
+            why.append(
+                "unreadable files (a partial clone?): "
+                + ", ".join(f"{p} ({sd})" for sd, p in sorted(tree.unreadable)[:4])
+            )
         if why:
             verdict = "MOVE-ITEMS"
             items += why
@@ -1453,7 +1471,10 @@ def check_commit(commit: str, cwd=None) -> Verdict:
             old_files=list(old_tree.entries),
         )
     finally:
-        batch.close()
+        rc = batch.close()
+    if rc != 0 and v.verdict == "MOVE-ONLY":  # git cat-file failed: nothing it returned is a proof
+        v.verdict = "MOVE-ITEMS"
+        v.items.append(f"git cat-file --batch exited {rc}")
     if len(parents) > 2:
         v.verdict = "EDIT"
         v.edits.append("merge commit: compare its result with scripts/land's merge check, not here")
