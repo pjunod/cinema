@@ -1,0 +1,55 @@
+[[fixes]]
+id = "android.live-tv-fullscreen-hides-shell-chrome"
+commits = ["1dd81b36535f06f0196fb19e4430c088e75b0cfe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ImmersiveChromeTest.kt"
+test_anchor = "fun liveTvFullScreenHidesTheShellChrome()"
+
+[[fixes]]
+id = "android.live-tv-guide-programme-tiles"
+commits = ["4f16718e141e1308f9e81f847b27b0f357811285"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "val style = liveTvTileStyle(cell.airing, past, playing)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTileStyleTest.kt"
+test_anchor = "fun everyProgrammeSitsOnATile()"
+
+[[fixes]]
+id = "android.library-single-toolbar-row"
+commits = ["376558f86b5b440a809f26cf774f8711aa8516ae"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "if (!compact) chipRow(Modifier.weight(1f))"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = "fun theChipsScrollSidewaysOnEveryFormFactor()"
+
+[[fixes]]
+id = "android.tab-press-follows-back-stack"
+commits = ["63cdac4673a83703d3d9c29d9a82136fe6b1ac8e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
+
+[[fixes]]
+id = "android.tab-press-keeps-shown-screen"
+commits = ["04b209fe28e2cbd063e331a67dc820f4b835fc39"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun pressingLiveTvOpenedFromHomeKeepsThatScreen()"
+
+[[fixes]]
+id = "android.library-toolbar-one-pinned-instance"
+commits = ["3e43689e899b623ca9d35caaebfc24b3898d441f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "val chipRow: @Composable (Modifier) -> Unit = { modifier ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = "fun theToolbarIsOneInstanceOutsideTheTitles()"
+
+[[fixes]]
+id = "android.live-tv-guide-tiles-on-panels"
+commits = ["1c2c25384d957b03e735e3792a50a60c542abf83"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "internal enum class LiveTvTileFill(val tint: Float)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTileStyleTest.kt"
+test_anchor = "fun tilesStandOffThePageAndTheGuidePanelsInEveryTheme()"

@@ -126,9 +126,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -559,7 +556,7 @@ fun PlayerScreen(
         PlaybackIntent(initialQuality = vm.preferences.value.playbackQuality)
     }
 
-    ImmersivePlaybackEffect()
+    tv.plurx.app.ui.ImmersiveSystemBars()
 
     LaunchedEffect(itemId, fileId, generation) {
         failed = false
@@ -685,50 +682,6 @@ fun PlayerScreen(
                 onClick = onReturnToChannel,
                 modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
             ) { Text("Return to channel") }
-        }
-    }
-}
-
-@Composable
-private fun ImmersivePlaybackEffect() {
-    val activity = androidx.activity.compose.LocalActivity.current ?: return
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    DisposableEffect(activity, lifecycleOwner) {
-        val window = activity.window
-        val decorView = window.decorView
-        val insetsController = WindowCompat.getInsetsController(window, decorView)
-        var active = true
-
-        val enterImmersiveMode = Runnable {
-            if (!active) return@Runnable
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            insetsController.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            insetsController.hide(WindowInsetsCompat.Type.systemBars())
-        }
-        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus) decorView.post(enterImmersiveMode)
-        }
-        val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) decorView.post(enterImmersiveMode)
-        }
-
-        decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        // Waiting for the decor view's next frame prevents the initial request from
-        // being lost while Compose and PlayerView are still taking window focus.
-        decorView.post(enterImmersiveMode)
-
-        onDispose {
-            active = false
-            decorView.removeCallbacks(enterImmersiveMode)
-            if (decorView.viewTreeObserver.isAlive) {
-                decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-            }
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            insetsController.show(WindowInsetsCompat.Type.systemBars())
-            WindowCompat.setDecorFitsSystemWindows(window, true)
         }
     }
 }
