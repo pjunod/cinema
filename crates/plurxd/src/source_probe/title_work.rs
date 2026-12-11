@@ -1330,7 +1330,7 @@ async fn execute(
                         fence: &fence,
                         cancel: &cancel,
                         shutdown: &shutdown,
-                        progress: progress,
+                        progress,
                     };
                     let identity = super::m7_title::identity(&tools);
                     let outcome = complete_title(
