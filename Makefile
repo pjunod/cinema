@@ -1763,7 +1763,7 @@ BUILD_REF := $(shell git describe --tags --always --dirty 2>/dev/null || echo un
 BUILD_SHA := $(shell git rev-parse HEAD 2>/dev/null)
 # The commit's committer time. Image builds pass it as SOURCE_DATE_EPOCH so the
 # binary's built_at stamp and BuildKit's image timestamps are the same on every
-# build of one commit (crates/plurxd-version/build_support/source_date.rs). `.git` is
+# build of one commit (crates/plurxd/build_support/source_date.rs). `.git` is
 # outside the build context, so the build script cannot read it there itself.
 #
 # Empty for a `-dirty` tree: HEAD's time would date a binary that is not HEAD,
