@@ -2016,7 +2016,7 @@ fn media_session_takeover_placement(state: &AppState) -> Box<media_sessions::Tak
         Box::pin(async move {
             state
                 .media_pool
-                .offers(&state, request)
+                .offers(&crate::media_pool::MediaPoolDeps::from(&state), request)
                 .await
                 .selected_node_id
         })

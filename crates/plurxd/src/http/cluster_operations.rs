@@ -340,7 +340,8 @@ pub(crate) async fn collect_aggregate(
         || state.peer_status_cache.fresh(),
     )
     .await?;
-    let local = crate::media_pool::local_snapshot(state).await;
+    let local =
+        crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(state)).await;
     let peers = state.media_pool.placement_owner_reasons().await;
     annotate_placement(&mut aggregate, &state.node_id, &local, &peers);
     Ok(aggregate)

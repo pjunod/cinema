@@ -50,7 +50,15 @@ const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_
 /// handles, kernel tasks or scratch by design and remote adaptive placement
 /// does not run there, so there is no verdict to judge the node on.
 pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
-    let runtime = state.resource_runtime.as_ref()?;
+    local_admission_from(state.resource_runtime.as_ref())
+}
+
+/// [`local_admission`] from the resource runtime alone, for callers that
+/// hold the runtime handle rather than AppState.
+pub(crate) fn local_admission_from(
+    runtime: Option<&std::sync::Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+) -> Option<NodeAdmission> {
+    let runtime = runtime?;
     admission_verdict(
         cfg!(target_os = "linux"),
         runtime
