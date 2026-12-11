@@ -149,6 +149,52 @@ async fn cancelled_hash_waiter_retains_original_admission_until_actual_file_work
     // extinction, restart readiness, finite peak or refund is inferred.
 }
 
+#[test]
+fn ready_unclaimed_file_retains_original_cpu_and_heavy_permits() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("single blocking worker runtime")
+        .block_on(async {
+            let (manager, admission, directory) = admitted().await;
+            let original = Arc::downgrade(&admission);
+            let path = directory.path().join("unclaimed");
+            let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+            let result = scope(Some(&admission), async move {
+                spawn_blocking(move || {
+                    let file = File::create(path).expect("actual returned File");
+                    opened_tx.send(()).expect("waiter for the opened File");
+                    file
+                })
+            })
+            .await;
+            drop(admission);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                opened_rx.await.expect("original worker opened the File");
+                // The only blocking thread can start this witness only after
+                // the original task has stored its result. Leave its future
+                // unpolled so the result and its keeper are still unclaimed.
+                tokio::task::spawn_blocking(|| ())
+                    .await
+                    .expect("blocking thread completed the original task");
+            })
+            .await
+            .expect("witness a ready blocking result");
+
+            assert!(original.upgrade().is_some());
+            let (pool, heavy) = manager.original_legacy_drain_counts();
+            assert!(pool.software_used > 0 && heavy);
+
+            drop(result);
+            assert!(original.upgrade().is_none());
+            let (pool, heavy) = manager.original_legacy_drain_counts();
+            assert_eq!(pool.software_used, 0);
+            assert!(!heavy);
+        });
+}
+
 #[tokio::test]
 async fn accepted_cached_file_does_not_keep_cpu_admission_after_original_scope_ends() {
     let (_manager, admission, directory) = admitted().await;
