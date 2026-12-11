@@ -148,7 +148,7 @@ test('a paused remux repeats its position at most once a floor',async()=>{
   // afterwards, so the repeat is delayed, not abolished.
   clock.ms+=floorMs; await c.reportProgress(7,false);
   assert.equal(posts.length,2,'a paused player went silent past the floor every reader depends on');
-  assert.ok(floorMs<150_000,'the floor must stay under Trakt IDLE_PAUSE (crates/plurxd/src/trakt.rs)');
+  assert.ok(floorMs<150_000,'the floor must stay under Trakt IDLE_PAUSE (crates/plurxd-base/src/trakt.rs)');
 });
 
 test('a paused DIRECT PLAY keeps every beat',async()=>{

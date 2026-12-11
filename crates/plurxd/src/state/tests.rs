@@ -3833,7 +3833,7 @@ fn the_lease_that_bypasses_the_membership_gate_is_named_rather_than_denied() {
     // site of what it is looking for.
     let needle = format!(".{}(", "acquire_lease");
 
-    let gate = include_str!("../job_lease.rs");
+    let gate = include_str!("../../../plurxd-base/src/job_lease.rs");
     assert!(
         !gate.contains("the only gate the whole singleton-job surface passes through"),
         "the false claim must not come back"

@@ -374,7 +374,7 @@ class NextestShardContinuationTests(unittest.TestCase):
                                  proof.signal.SIGSTOP, proof.time.monotonic() + 1.0)
 
     def test_compile_only_none_witness_refuses_nonliteral_production_changes_or_false_runtime_ids(self):
-        path='crates/plurxd/src/prodsched.rs'
+        path='crates/plurxd-base/src/prodsched.rs'
         before=b'fn row() {\n    Row { x: true, }\n}\n'
         after=b'fn row() {\n    first_cto: None,\n    Row { x: true, }\n}\n'
         witness={'affected':[],'compile_only':{'kind':'none-row-field-initializer'}}

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Discard {
+pub enum Discard {
     LostWork,
     BestEffort,
     Cancelled,
@@ -38,7 +38,7 @@ impl Discard {
 macro_rules! operations {
     ($($variant:ident => $label:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug)]
-        pub(crate) enum Operation { $($variant),+ }
+        pub enum Operation { $($variant),+ }
 
         impl Operation {
             const ALL: [Self; operations!(@count $($variant),+)] = [$(Self::$variant),+];
@@ -193,11 +193,7 @@ static LOG_WINDOWS: LazyLock<Vec<Mutex<LogWindow>>> = LazyLock::new(|| {
 /// Record a deliberately unpropagated store result. Error logs are bounded to
 /// one per operation per 30 seconds; the next emitted row reports how many
 /// were suppressed in the preceding window.
-pub(crate) fn observe<T, E: Display>(
-    operation: Operation,
-    severity: Discard,
-    result: Result<T, E>,
-) {
+pub fn observe<T, E: Display>(operation: Operation, severity: Discard, result: Result<T, E>) {
     let error = match result {
         Ok(_) => {
             METRICS.record(operation, severity, false);
@@ -240,7 +236,7 @@ pub(crate) fn observe<T, E: Display>(
 /// as a successful timeout result. Both the deadline and the Store call are
 /// classified under the same closed operation label, and both reach the
 /// counter and bounded log path.
-pub(crate) fn observe_timeout<T, E: Display>(
+pub fn observe_timeout<T, E: Display>(
     operation: Operation,
     severity: Discard,
     result: Result<Result<T, E>, tokio::time::error::Elapsed>,
@@ -251,7 +247,7 @@ pub(crate) fn observe_timeout<T, E: Display>(
     }
 }
 
-pub(crate) fn prometheus() -> String {
+pub fn prometheus() -> String {
     METRICS.render()
 }
 

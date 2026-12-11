@@ -36,7 +36,7 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
-pub(crate) fn decoded_weight(manifest: &GenerationManifest) -> usize {
+pub fn decoded_weight(manifest: &GenerationManifest) -> usize {
     // The receipt itself is inline in `size_of::<GenerationManifest>()`; only
     // the two strings it owns are on the heap, and they are counted here for
     // the same reason every other string in this function is: this number is a

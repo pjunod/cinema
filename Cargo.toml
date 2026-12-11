@@ -9,6 +9,8 @@ members = [
     "crates/plurx-compat-jellyfin",
     "crates/plurx-pgs",
     "crates/plurxd",
+    "crates/plurxd-base",
+    "crates/plurxd-version",
     "crates/plurx-notification-broker",
     "crates/plurx-support",
     "crates/plurx-worker-control",

@@ -473,7 +473,7 @@ obligation = "serve the same object handle that was authenticated"
 [[surfaces]]
 id = "cache.decoded_manifest"
 kind = "cache_lookup"
-source = "crates/plurxd/src/manifest_cache.rs"
+source = "crates/plurxd-base/src/manifest_cache.rs"
 anchor = "pub async fn load("
 obligation = "cache decoded manifests only under their fenced digest and receipt identity"
 

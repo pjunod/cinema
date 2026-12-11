@@ -10,7 +10,7 @@ const MAX_PLAYLIST: usize = 1 << 20;
 
 /// Ordered full-mux metadata only, not a retained capability. The optional
 /// duration is absent solely for the actual fMP4 initialization object.
-pub(crate) type CompleteRollingInventory = (
+pub type CompleteRollingInventory = (
     CompleteOutputRates,
     Vec<(String, CommittedObject, Option<WireDuration>)>,
     uuid::Uuid,
@@ -19,14 +19,14 @@ pub(crate) type CompleteRollingInventory = (
 );
 
 #[derive(Clone, Debug)]
-pub(crate) struct CommittedObject {
-    pub(crate) bytes: u64,
-    pub(crate) digest: [u8; 32],
+pub struct CommittedObject {
+    pub bytes: u64,
+    pub digest: [u8; 32],
 }
 
 /// One writing incarnation. Replacement/duplicate bodies cannot contribute
 /// to an earlier incarnation's cost. No payload buffers are retained here.
-pub(crate) struct RollingOutputMeasurement {
+pub struct RollingOutputMeasurement {
     nonce: uuid::Uuid,
     objects: BTreeMap<String, CommittedObject>,
     video_prefix_segments: usize,
@@ -45,7 +45,7 @@ impl Default for RollingOutputMeasurement {
 }
 
 impl RollingOutputMeasurement {
-    pub(crate) fn committed(&mut self, name: &str, object: CommittedObject) {
+    pub fn committed(&mut self, name: &str, object: CommittedObject) {
         if self.refused {
             return;
         }
@@ -63,7 +63,7 @@ impl RollingOutputMeasurement {
 
     /// Called by the copy cutter after committing a video-timed segment.
     /// Once a segment lacks that proof, later objects cannot extend the prefix.
-    pub(crate) fn extend_video_prefix(&mut self, index: u64) {
+    pub fn extend_video_prefix(&mut self, index: u64) {
         if usize::try_from(index) == Ok(self.video_prefix_segments) {
             self.video_prefix_segments += 1;
         }
@@ -72,7 +72,7 @@ impl RollingOutputMeasurement {
     /// Only after the owner proves normal completion and final publication.
     /// Caller must separately retain/revalidate the complete artifact before
     /// these observed numbers can become any frozen wire/candidate fact.
-    pub(crate) fn complete(&self, playlist: &[u8]) -> Option<CompleteOutputRates> {
+    pub fn complete(&self, playlist: &[u8]) -> Option<CompleteOutputRates> {
         self.complete_inventory(playlist)
             .map(|(rates, _, _, _)| rates)
     }
@@ -81,7 +81,7 @@ impl RollingOutputMeasurement {
     /// leased retention owner. Normal producer completion and physical body
     /// ownership must still be established by the caller; this cannot mint
     /// source, recipe, codec or new-attachment authority.
-    pub(crate) fn complete_inventory(&self, playlist: &[u8]) -> Option<CompleteRollingInventory> {
+    pub fn complete_inventory(&self, playlist: &[u8]) -> Option<CompleteRollingInventory> {
         if self.refused || playlist.len() > MAX_PLAYLIST {
             return None;
         }

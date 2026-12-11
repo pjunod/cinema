@@ -686,12 +686,12 @@
         "item_sha256": "5de1053169cd78508e493ece69abc82871aeed6c0acc8e3dcbf022ba120e1320"
       },
       {
-        "anchor": "    pub(crate) fn publisher<'a>(&self, store: &'a dyn Store) -> PublicationStore<'a> {",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "table": "review \u00a73 citation crates/plurxd/src/job_lease.rs:145",
+        "anchor": "    pub fn publisher<'a>(&self, store: &'a dyn Store) -> PublicationStore<'a> {",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "table": "review \u00a73 citation crates/plurxd-base/src/job_lease.rs:145",
         "scope": "item",
         "item": "impl ActiveJobLease > fn publisher",
-        "item_sha256": "09dc2bebe3e746a7be7a2a8747be99a33905ebc6245cac9f32b2bbad8abdd898"
+        "item_sha256": "e055f433232be3d59505d544685f0b961c37dfdae4b12c8f0fb21175197b7dc6"
       },
       {
         "anchor": "async fn process_library_requests(",

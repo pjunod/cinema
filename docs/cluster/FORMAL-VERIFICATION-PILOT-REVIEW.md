@@ -126,7 +126,7 @@ independent permission acquired earlier. Error classification matches
 ## 3. Caller and maintenance inventory
 
 “Fenced” does not imply queue-bound:
-[`ActiveJobLease::publisher`:145](../../crates/plurxd/src/job_lease.rs#L145)
+[`ActiveJobLease::publisher`:145](../../crates/plurxd-base/src/job_lease.rs#L145)
 constructs a fenced facade for domain leases too. This is a scoped inventory
 for the reviewed paths, not an exhaustive audit of every catalogue writer.
 

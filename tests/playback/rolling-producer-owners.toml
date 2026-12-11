@@ -15,6 +15,7 @@ version = 1
 source = "crates/plurxd/src/transcode.rs"
 module_roots = [
   "crates/plurxd/src",
+  "crates/plurxd-base/src",
   "crates/plurx-core/src/process",
   "crates/plurx-core/src/scan",
 ]
@@ -3166,6 +3167,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurx-core/src/scan/removed.rs" = 2
 "crates/plurx-core/src/scan/tests.rs" = 1
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 1
+"crates/plurxd-base/src/job_lease.rs" = 1
+"crates/plurxd-base/src/online_subtitles.rs" = 2
+"crates/plurxd-base/src/progress.rs" = 1
+"crates/plurxd-base/src/trakt.rs" = 5
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
 "crates/plurxd/src/admission.rs" = 18
 "crates/plurxd/src/availability.rs" = 1
@@ -3291,7 +3296,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/https.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 2
 "crates/plurxd/src/https/transport.rs" = 7
-"crates/plurxd/src/job_lease.rs" = 1
 # Startup owns the superseded direct-source reconciliation loop.
 # Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
 # the admission capacity sample off request paths; it holds no lease.
@@ -3316,7 +3320,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/media_sessions/takeover_gate_tests.rs" = 1
 "crates/plurxd/src/media_sessions/tests.rs" = 12
 "crates/plurxd/src/offline.rs" = 8
-"crates/plurxd/src/online_subtitles.rs" = 2
 "crates/plurxd/src/pgs_overlay.rs" = 7
 "crates/plurxd/src/pipeprobe/census.rs" = 5
 "crates/plurxd/src/playback_cache.rs" = 11
@@ -3327,7 +3330,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/prodrun/owned.rs" = 2
 "crates/plurxd/src/prodrun/owned/tests.rs" = 1
 "crates/plurxd/src/prodrun/physical/tests.rs" = 1
-"crates/plurxd/src/progress.rs" = 1
 # One registered ordinary operation awaits its two blocking phases and
 # holds the publication permit wait off the blocking pool.
 "crates/plurxd/src/renditiondir/owned_publication.rs" = 4
@@ -3383,7 +3385,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/subtitles/tests.rs" = 6
 "crates/plurxd/src/telemetry.rs" = 2
 "crates/plurxd/src/telemetry/tests.rs" = 5
-"crates/plurxd/src/trakt.rs" = 5
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 4
 "crates/plurxd/src/transcode/content_encoding.rs" = 2
 "crates/plurxd/src/transcode/dovi_proofs.rs" = 1
@@ -5094,6 +5095,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/scan/probe_batch.rs" = 1
 "crates/plurx-core/src/scan/tests.rs" = 2
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 2
+"crates/plurxd-base/src/job_lease.rs" = 3
+"crates/plurxd-base/src/progress.rs" = 3
+"crates/plurxd-base/src/store_result.rs" = 1
+"crates/plurxd-base/src/trakt.rs" = 12
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
 "crates/plurxd/src/admission.rs" = 21
 "crates/plurxd/src/admission/playback_trial.rs" = 1
@@ -5267,7 +5272,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/transcode_copies.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 3
 "crates/plurxd/src/https/transport.rs" = 7
-"crates/plurxd/src/job_lease.rs" = 3
 "crates/plurxd/src/lib.rs" = 10
 "crates/plurxd/src/library_search.rs" = 12
 "crates/plurxd/src/library_search/semantic.rs" = 2
@@ -5306,7 +5310,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/prodrun/owned/tests.rs" = 2
 "crates/plurxd/src/prodrun/physical/tests.rs" = 3
 "crates/plurxd/src/producer_spawn.rs" = 3
-"crates/plurxd/src/progress.rs" = 3
 "crates/plurxd/src/scratch_ledger.rs" = 2
 "crates/plurxd/src/scratch_put.rs" = 12
 "crates/plurxd/src/seam_hooks.rs" = 7
@@ -5332,7 +5335,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/startup_tests.rs" = 32
 "crates/plurxd/src/state.rs" = 19
 "crates/plurxd/src/state/tests.rs" = 41
-"crates/plurxd/src/store_result.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
 "crates/plurxd/src/subtitle_ranges.rs" = 4
@@ -5355,7 +5357,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/subtitles/tests.rs" = 5
 "crates/plurxd/src/telemetry.rs" = 2
 "crates/plurxd/src/telemetry/tests.rs" = 13
-"crates/plurxd/src/trakt.rs" = 12
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 28
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd/src/transcode/background_static.rs" = 1
@@ -7186,6 +7187,7 @@ pattern = "use\\s+tokio::time"
 # their measurements follow tokio's test clock. Observation only.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
+"crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd/src/admission.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
 "crates/plurxd/src/background_jobs.rs" = 1
@@ -7194,7 +7196,6 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 1
 "crates/plurxd/src/http/transcode_copies.rs" = 1
-"crates/plurxd/src/progress.rs" = 1
 "crates/plurxd/src/vod/passive_grant.rs" = 1
 
 # Static fixture lifecycle follow-up (2026-11-17): gap-fill adds two real
@@ -7895,6 +7896,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
+"crates/plurxd-base/src/online_subtitles.rs" = 2
+"crates/plurxd-base/src/trakt.rs" = 7
 "crates/plurxd/src/cluster.rs" = 8
 "crates/plurxd/src/copyrange/production.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 2
@@ -8034,7 +8037,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/media_sessions.rs" = 6
 "crates/plurxd/src/media_sessions/tests.rs" = 11
 "crates/plurxd/src/mkv_sparse.rs" = 2
-"crates/plurxd/src/online_subtitles.rs" = 2
 "crates/plurxd/src/panics.rs" = 1
 "crates/plurxd/src/pgs_overlay.rs" = 5
 "crates/plurxd/src/pipeprobe.rs" = 1
@@ -8076,7 +8078,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/subtitles/stored_source_tests.rs" = 1
 "crates/plurxd/src/subtitles/tests.rs" = 1
 "crates/plurxd/src/telemetry/tests.rs" = 3
-"crates/plurxd/src/trakt.rs" = 7
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
 # This runtime spawn settles the source. It launches no operating-system process.

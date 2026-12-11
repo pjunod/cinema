@@ -4015,6 +4015,8 @@ dependencies = [
  "plurx-notification-broker",
  "plurx-pgs",
  "plurx-worker-control",
+ "plurxd-base",
+ "plurxd-version",
  "proc-macro2",
  "qrcode",
  "quick-xml",
@@ -4049,6 +4051,28 @@ dependencies = [
  "zeroize",
  "zip",
 ]
+
+[[package]]
+name = "plurxd-base"
+version = "0.11.0"
+dependencies = [
+ "axum",
+ "dolby_vision",
+ "plurx-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-version"
+version = "0.11.0"
 
 [[package]]
 name = "polling"

@@ -13,69 +13,69 @@ const MAX_ENTRIES: usize = 32;
 const MAX_TOKEN_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveRational {
-    pub(crate) num: u32,
-    pub(crate) den: u32,
+pub struct LiveRational {
+    pub num: u32,
+    pub den: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LiveHlsFormat {
-    pub(crate) container: String,
-    pub(crate) video: String,
-    pub(crate) audio: String,
+pub struct LiveHlsFormat {
+    pub container: String,
+    pub video: String,
+    pub audio: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LiveVideoLimit {
-    pub(crate) codec: String,
+pub struct LiveVideoLimit {
+    pub codec: String,
     #[serde(default)]
-    pub(crate) profile: Option<String>,
-    pub(crate) max_width: u16,
-    pub(crate) max_height: u16,
-    pub(crate) max_frame_rate: LiveRational,
+    pub profile: Option<String>,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_frame_rate: LiveRational,
     #[serde(default)]
-    pub(crate) interlaced: bool,
+    pub interlaced: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LiveAudioLimit {
-    pub(crate) codec: String,
-    pub(crate) max_channels: u8,
+pub struct LiveAudioLimit {
+    pub codec: String,
+    pub max_channels: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LiveCompatibilityHint {
+pub struct LiveCompatibilityHint {
     #[serde(default)]
-    pub(crate) failed_video: bool,
+    pub failed_video: bool,
     #[serde(default)]
-    pub(crate) failed_audio: bool,
+    pub failed_audio: bool,
     #[serde(default)]
-    pub(crate) failed_container: bool,
+    pub failed_container: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LivePlaybackRequest {
-    pub(crate) v: u8,
+pub struct LivePlaybackRequest {
+    pub v: u8,
     /// The existing playback capability document, retained as JSON so request
     /// identity remains exactly comparable for idempotent owner starts.
-    pub(crate) caps: serde_json::Value,
+    pub caps: serde_json::Value,
     #[serde(default)]
-    pub(crate) hls_formats: Vec<LiveHlsFormat>,
+    pub hls_formats: Vec<LiveHlsFormat>,
     #[serde(default)]
-    pub(crate) video_limits: Vec<LiveVideoLimit>,
+    pub video_limits: Vec<LiveVideoLimit>,
     #[serde(default)]
-    pub(crate) audio_limits: Vec<LiveAudioLimit>,
+    pub audio_limits: Vec<LiveAudioLimit>,
     #[serde(default)]
-    pub(crate) max_height: Option<u16>,
+    pub max_height: Option<u16>,
     #[serde(default)]
-    pub(crate) max_bitrate_bps: Option<u64>,
+    pub max_bitrate_bps: Option<u64>,
     #[serde(default)]
-    pub(crate) compatibility: Option<LiveCompatibilityHint>,
+    pub compatibility: Option<LiveCompatibilityHint>,
 }
 
 impl LivePlaybackRequest {
@@ -86,7 +86,7 @@ impl LivePlaybackRequest {
     /// stream carries, as before. Read from the retained document rather than
     /// `DeviceCaps`, because it is a Live TV claim and an owner that predates
     /// it simply ignores the key.
-    pub(crate) fn caption_decoders(&self) -> Option<Vec<String>> {
+    pub fn caption_decoders(&self) -> Option<Vec<String>> {
         let claimed = self.caps.get("caption_decoders")?.as_array()?;
         Some(
             claimed
@@ -98,7 +98,7 @@ impl LivePlaybackRequest {
         )
     }
 
-    pub(crate) fn validate(&self) -> Result<DeviceCaps, String> {
+    pub fn validate(&self) -> Result<DeviceCaps, String> {
         if self.v != 1 {
             return Err("live playback request version must be 1".into());
         }
@@ -190,84 +190,84 @@ fn normalized(value: &str) -> String {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveSourceFacts {
+pub struct LiveSourceFacts {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) video_codec: Option<String>,
+    pub video_codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) video_profile: Option<String>,
+    pub video_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) video_level: Option<u16>,
+    pub video_level: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) width: Option<u16>,
+    pub width: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) height: Option<u16>,
+    pub height: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pixel_format: Option<String>,
+    pub pixel_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) bit_depth: Option<u8>,
+    pub bit_depth: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) field_order: Option<String>,
+    pub field_order: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) frame_rate: Option<LiveRational>,
+    pub frame_rate: Option<LiveRational>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sample_aspect_ratio: Option<String>,
+    pub sample_aspect_ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) color_primaries: Option<String>,
+    pub color_primaries: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) color_transfer: Option<String>,
+    pub color_transfer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) color_space: Option<String>,
+    pub color_space: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) color_range: Option<String>,
+    pub color_range: Option<String>,
     /// Absent in older retained probes; native processing requires known upright video.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) rotation: Option<i16>,
+    pub rotation: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) hdr: Option<String>,
+    pub hdr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) audio_codec: Option<String>,
+    pub audio_codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) audio_sample_rate: Option<u32>,
+    pub audio_sample_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) audio_channels: Option<u8>,
+    pub audio_channels: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) audio_layout: Option<String>,
+    pub audio_layout: Option<String>,
     /// Every audio stream the probe observed, in demuxer order. The flat
     /// `audio_*` fields above describe the track the plan selected (the first
     /// one until a plan is resolved). Empty when the probe predates this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) audio_tracks: Vec<LiveSourceAudioTrack>,
+    pub audio_tracks: Vec<LiveSourceAudioTrack>,
 }
 
 /// One audio stream of the tuner programme. `index` is its ordinal among the
 /// audio streams, which is what an FFmpeg `0:a:<index>` map addresses.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveSourceAudioTrack {
-    pub(crate) index: u8,
+pub struct LiveSourceAudioTrack {
+    pub index: u8,
     /// The container's own stream id (the PID in MPEG-TS), which the live
     /// open maps by (`0:i:<id>`) so a stream the runtime demuxer has not yet
     /// classified cannot shift the ordinal onto another track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) id: Option<u32>,
+    pub id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) codec: Option<String>,
+    pub codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sample_rate: Option<u32>,
+    pub sample_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) channels: Option<u8>,
+    pub channels: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) layout: Option<String>,
+    pub layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) language: Option<String>,
+    pub language: Option<String>,
     /// Described video, hearing-impaired or commentary audio per the
     /// container's disposition flags: never the main programme audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) described: bool,
+    pub described: bool,
 }
 
 impl LiveSourceAudioTrack {
     /// The FFmpeg input stream specifier for this track.
-    pub(crate) fn map_specifier(&self) -> String {
+    pub fn map_specifier(&self) -> String {
         match self.id {
             Some(id) => format!("0:i:{id:#x}"),
             None => format!("0:a:{}", self.index),
@@ -315,20 +315,20 @@ impl LiveSourceFacts {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LiveTrackAction {
+pub enum LiveTrackAction {
     Copy,
     Encode,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LivePackaging {
+pub enum LivePackaging {
     Mpegts,
     Fmp4,
 }
 
 impl LivePackaging {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Mpegts => "mpegts",
             Self::Fmp4 => "fmp4",
@@ -337,69 +337,69 @@ impl LivePackaging {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveDeliveryReason {
-    pub(crate) code: String,
-    pub(crate) explanation: String,
+pub struct LiveDeliveryReason {
+    pub code: String,
+    pub explanation: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveDeliveryOutput {
-    pub(crate) container: String,
-    pub(crate) video_codec: String,
-    pub(crate) audio_codec: String,
-    pub(crate) width: u16,
-    pub(crate) height: u16,
+pub struct LiveDeliveryOutput {
+    pub container: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub width: u16,
+    pub height: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) bit_depth: Option<u8>,
+    pub bit_depth: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) frame_rate: Option<LiveRational>,
+    pub frame_rate: Option<LiveRational>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) hdr: Option<String>,
-    pub(crate) audio_channels: u8,
+    pub hdr: Option<String>,
+    pub audio_channels: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct LiveDeliveryPlan {
-    pub(crate) source: LiveSourceFacts,
-    pub(crate) output: LiveDeliveryOutput,
-    pub(crate) video_action: LiveTrackAction,
-    pub(crate) audio_action: LiveTrackAction,
+pub struct LiveDeliveryPlan {
+    pub source: LiveSourceFacts,
+    pub output: LiveDeliveryOutput,
+    pub video_action: LiveTrackAction,
+    pub audio_action: LiveTrackAction,
     /// Ordinal of the selected source audio stream (`0:a:<audio_track>`).
     #[serde(default)]
-    pub(crate) audio_track: u8,
-    pub(crate) packaging: LivePackaging,
-    pub(crate) reasons: Vec<LiveDeliveryReason>,
-    pub(crate) deinterlace: bool,
+    pub audio_track: u8,
+    pub packaging: LivePackaging,
+    pub reasons: Vec<LiveDeliveryReason>,
+    pub deinterlace: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) deinterlace_output: Option<LiveDeinterlaceOutput>,
+    pub deinterlace_output: Option<LiveDeinterlaceOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) max_bitrate_bps: Option<u64>,
+    pub max_bitrate_bps: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LiveQualityPolicy {
-    pub(crate) max_height: Option<u16>,
-    pub(crate) max_bitrate_bps: Option<u64>,
-    pub(crate) deinterlace_output: LiveDeinterlaceOutput,
+pub struct LiveQualityPolicy {
+    pub max_height: Option<u16>,
+    pub max_bitrate_bps: Option<u64>,
+    pub deinterlace_output: LiveDeinterlaceOutput,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LiveDeinterlaceOutput {
+pub enum LiveDeinterlaceOutput {
     #[default]
     Field,
     Frame,
 }
 
 impl LiveDeinterlaceOutput {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Field => "field",
             Self::Frame => "frame",
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "field" => Some(Self::Field),
             "frame" => Some(Self::Frame),
@@ -409,10 +409,10 @@ impl LiveDeinterlaceOutput {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LiveExecutionSupport {
-    pub(crate) video_encode: bool,
-    pub(crate) audio_encode: bool,
-    pub(crate) tone_map: bool,
+pub struct LiveExecutionSupport {
+    pub video_encode: bool,
+    pub audio_encode: bool,
+    pub tone_map: bool,
 }
 
 fn reason(code: &str, explanation: &str) -> LiveDeliveryReason {
@@ -664,7 +664,7 @@ fn select_audio_track(
 /// browsers' MSE read as an audio track with no channels and never start
 /// (measured 2026-09-24: Safari and Chrome black with 0 decoded frames on
 /// 157.1). `5.1` is configuration 6; the side pair maps onto it 1:1.
-pub(crate) fn encoded_channel_layouts(ceiling: u8) -> String {
+pub fn encoded_channel_layouts(ceiling: u8) -> String {
     let mut layouts = Vec::new();
     if ceiling >= 6 {
         layouts.push("5.1");
@@ -705,7 +705,7 @@ fn claimed_packaging(
     })
 }
 
-pub(crate) fn resolve_live_delivery(
+pub fn resolve_live_delivery(
     source: &LiveSourceFacts,
     request: Option<&LivePlaybackRequest>,
     policy: &LiveQualityPolicy,

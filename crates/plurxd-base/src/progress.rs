@@ -84,7 +84,7 @@ impl ProgressCoalescer {
     /// gate into a ten-minute wall-clock campaign.
     #[doc(hidden)]
     #[allow(dead_code)] // Used when this source is included by plurx-cluster-check.
-    pub(crate) fn with_time_source<F>(store: Arc<dyn Store>, now: F) -> Arc<Self>
+    pub fn with_time_source<F>(store: Arc<dyn Store>, now: F) -> Arc<Self>
     where
         F: Fn() -> Instant + Send + Sync + 'static,
     {
