@@ -161,12 +161,14 @@ fn ready_unclaimed_file_retains_original_cpu_and_heavy_permits() {
             let original = Arc::downgrade(&admission);
             let path = directory.path().join("unclaimed");
             let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
-            let result = scope(Some(&admission), async move {
-                spawn_blocking(move || {
+            // Keep the future unpolled until the original result is ready.
+            struct Unclaimed<T>(T);
+            let Unclaimed(result) = scope(Some(&admission), async move {
+                Unclaimed(spawn_blocking(move || {
                     let file = File::create(path).expect("actual returned File");
                     opened_tx.send(()).expect("waiter for the opened File");
                     file
-                })
+                }))
             })
             .await;
             drop(admission);
