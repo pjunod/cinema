@@ -1537,7 +1537,7 @@ mod tests {
         let state = AppState::new(
             "test".into(),
             Arc::new(SqliteStore::open_in_memory().expect("store")),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: root.join("artwork"),
                 transcode: root.join("transcode"),
                 cache: root.join("cache"),

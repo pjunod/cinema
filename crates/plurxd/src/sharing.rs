@@ -1,6 +1,7 @@
 //! Process-local sharing transport. Saved enablement is never a readiness gate.
+use crate::clock::clock_ms;
 use crate::serving_fence::{SpanOutcome, UnknownSpan};
-use crate::state::{clock_ms, AppState};
+use crate::state::AppState;
 use plurx_core::{
     config::{SharingEgressConfig, SharingNetworkConfig},
     error::StoreError,
@@ -3648,7 +3649,7 @@ mod loop_pacing_tests {
         let mut state = crate::state::AppState::new_unhooked(
             "sharing-idle".to_owned(),
             Arc::clone(&store),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: directory.path().join("artwork"),
                 transcode: directory.path().join("transcode"),
                 cache: directory.path().join("cache"),

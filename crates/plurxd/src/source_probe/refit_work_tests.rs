@@ -194,7 +194,7 @@ fn app(fx: &Fixture) -> AppState {
     AppState::new(
         "test".into(),
         Arc::clone(&fx.store),
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: dir.join("artwork"),
             transcode: dir.join("transcode"),
             cache: dir.join("cache"),

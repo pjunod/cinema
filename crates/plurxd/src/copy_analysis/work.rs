@@ -502,7 +502,7 @@ pub(crate) async fn work_copy_observations(
                     .retire_stranded_analysis_coordination(
                         &context.node_id,
                         created_before_ms,
-                        crate::state::clock_ms(),
+                        crate::clock::clock_ms(),
                         &keep,
                     )
                     .await
@@ -621,7 +621,7 @@ pub(crate) async fn work_copy_observations(
 async fn source_is_busy(context: &CopyAnalysisContext, file_id: i64) -> Option<Attempt> {
     match context
         .store
-        .foreground_source_pressure(file_id, crate::state::clock_ms())
+        .foreground_source_pressure(file_id, crate::clock::clock_ms())
         .await
     {
         Ok(false) => None,
@@ -636,7 +636,7 @@ async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
     for request_id in dropped {
         if let Err(error) = context
             .store
-            .retire_queued_analysis_coordination(&request_id, crate::state::clock_ms())
+            .retire_queued_analysis_coordination(&request_id, crate::clock::clock_ms())
             .await
         {
             tracing::debug!(request_id, %error, "a dropped demand's request was not retired");
@@ -755,7 +755,7 @@ async fn rebuild_demand(
         .map_err(failed)?
         .filter(|request| request.state == "running" && request.owner_node_id == context.node_id)
     {
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         // False when the lease already ran out; the claim then returns to
         // the queue by the store's own lease expiry.
         store
@@ -902,7 +902,7 @@ pub(super) fn publish_source<'a>(
                 tracing::debug!(%error, "Source demand did not join the copy coordinator");
             }
         }
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let claim = match context
             .store
             .claim_analysis_coordination(
@@ -962,7 +962,7 @@ pub(super) fn publish_source<'a>(
             Ok(()) => Attempt::Done,
             Err(attempt) => {
                 if !lost.is_cancelled() {
-                    let now = crate::state::clock_ms();
+                    let now = crate::clock::clock_ms();
                     // A generation is used once (enqueue refuses a second request
                     // for it), so a refused seal is retried under the same request.
                     // Busy is not charged; a failed or refused step is, so a
@@ -1182,7 +1182,7 @@ async fn quarantine_head(
             expected_epoch,
             bad_blob_sha256: bad_blob_sha256.to_owned(),
             code: code.to_owned(),
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
         })
         .await
     {
@@ -1285,7 +1285,7 @@ pub(super) async fn quarantine_defect(
     else {
         return Ok(false);
     };
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let Some(claim) = store
         .claim_analysis_coordination(
             &request.request_id,
@@ -1313,7 +1313,7 @@ pub(super) async fn quarantine_defect(
     // End the borrowed request whatever happened, uncharged. Left queued it
     // would wait for a worker of this source that may never run here.
     match store
-        .retire_analysis_coordination_claim(&claim, crate::state::clock_ms())
+        .retire_analysis_coordination_claim(&claim, crate::clock::clock_ms())
         .await
     {
         Ok(true) => {}
@@ -1498,7 +1498,7 @@ pub(super) async fn coordination_request(
                 && request.last_error_code
                     == plurx_core::store::analysis_coordination::STRANDED_CODE)
     };
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let request = context
         .store
@@ -1609,7 +1609,7 @@ async fn publish_claimed(
             &namespace,
             source.clone(),
             claim.clone(),
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         )
         .await
         .map_err(|error| Attempt::Retry(error.to_string()))?
@@ -1679,7 +1679,7 @@ async fn publish_claimed(
         init_contract_sha256: init_contract.clone(),
         bytes: i64::try_from(blob.len()).map_err(|_| Attempt::Discard("blob size".into()))?,
         built_by_node_id: context.node_id.clone(),
-        built_at_ms: crate::state::clock_ms(),
+        built_at_ms: crate::clock::clock_ms(),
         producer_engine_sha256: engine.engine_sha256.clone(),
     };
     install_blob(
@@ -1705,7 +1705,7 @@ async fn publish_claimed(
                 source: source.clone(),
                 artifact,
                 expected_head_epoch: head.head_epoch,
-                now_ms: crate::state::clock_ms(),
+                now_ms: crate::clock::clock_ms(),
             })
             .await
             .map_err(|error| Attempt::Retry(error.to_string()))
@@ -1731,7 +1731,7 @@ async fn publish_claimed(
                     settlement: plurx_core::store::background_jobs::JobSettlement::Fail {
                         error_code: code.into(),
                     },
-                    now_ms: crate::state::clock_ms(),
+                    now_ms: crate::clock::clock_ms(),
                 })
                 .await,
         );
@@ -1778,7 +1778,7 @@ async fn claim_publisher(
         )
         .as_bytes(),
     ));
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let id = uuid::Uuid::new_v4().to_string();
     let job_id = match context
         .store
@@ -1815,7 +1815,7 @@ async fn claim_publisher(
         .await
         .map_err(|error| Attempt::Retry(error.to_string()))?
         .ok_or_else(|| Attempt::Retry("publisher job vanished".into()))?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let request = ClaimJob {
         job_id,
         expected_revision: job.revision,

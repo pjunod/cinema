@@ -189,7 +189,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
     if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
         return Ok(observations);
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let engine = artifacts::inspect_engine().await;
     let mut models = std::collections::BTreeMap::new();
     let receipts = tokio::time::timeout(
@@ -483,7 +483,7 @@ pub(crate) async fn authorize_asset_source(
     state: &AppState,
     asset_id: &str,
 ) -> Result<(), ApiError> {
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let rows = state
         .store
         .read_subtitle_translation(TranslationRead {
@@ -567,7 +567,7 @@ pub(crate) async fn model_operation(
         .find(|p| p.id().is_ok_and(|id| id == request.profile_id))
         .ok_or_else(|| ApiError::BadRequest("Choose a current speech profile".into()))?;
     let spec = profile::model_spec_for(&selected)?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let unique = request
         .node_ids
         .iter()

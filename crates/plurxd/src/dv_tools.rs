@@ -1104,7 +1104,7 @@ mod bundle_capture_tests {
         assert!(tools.is_current().await);
         let mut config = plurx_core::config::Config::default();
         config.storage.data_dir = fixture.path().join("data");
-        let dirs = crate::state::Dirs {
+        let dirs = crate::dirs::Dirs {
             artwork: fixture.path().join("artwork"),
             transcode: fixture.path().join("transcode"),
             cache: fixture.path().join("cache"),

@@ -65,7 +65,7 @@ pub(crate) async fn may_start_new(
         .ai_subtitle_active_work(
             user.id,
             joining.map(plurx_core::store::ai_subtitles::JoiningWork::Audio),
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         )
         .await?;
     if active >= MAX_ACTIVE_PER_USER {

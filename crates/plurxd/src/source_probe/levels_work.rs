@@ -510,7 +510,7 @@ mod tests {
         let mut state = AppState::new(
             "test".into(),
             Arc::clone(&store),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: dir.path().join("artwork"),
                 transcode: dir.path().join("transcode"),
                 cache: dir.path().join("cache"),

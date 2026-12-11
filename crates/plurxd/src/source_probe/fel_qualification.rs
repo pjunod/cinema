@@ -2343,7 +2343,7 @@ mod tests {
         let mut state = crate::state::AppState::new(
             "test".into(),
             Arc::clone(&store),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: dir.join("artwork"),
                 transcode: dir.join("transcode"),
                 cache: dir.join("cache"),
@@ -3505,7 +3505,7 @@ mod tests {
         ];
         let mut config = plurx_core::config::Config::default();
         config.storage.data_dir = fixture_root.clone();
-        let dirs = crate::state::Dirs {
+        let dirs = crate::dirs::Dirs {
             artwork: fixture_root.join("artwork"),
             transcode: fixture_root.join("transcode"),
             cache: fixture_root.join("cache"),

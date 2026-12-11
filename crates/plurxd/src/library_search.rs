@@ -487,7 +487,7 @@ mod tests {
         AppState::new(
             "test".to_owned(),
             store,
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: root.join("artwork"),
                 transcode: root.join("transcode"),
                 cache: root.join("cache"),

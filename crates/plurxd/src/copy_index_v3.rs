@@ -569,7 +569,7 @@ async fn record_location(
     source_key: &str,
     artifact: &CopyIndexV3Artifact,
 ) {
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let location = CopyIndexV3Location {
         contract_key: artifact.contract_key.clone(),
         blob_sha256: artifact.blob_sha256.clone(),

@@ -43,7 +43,7 @@ async fn fixture() -> Fixture {
     let state = AppState::new(
         "test".into(),
         store,
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: directory.join("artwork"),
             transcode: directory.join("transcode"),
             cache: directory.join("cache"),
@@ -157,12 +157,12 @@ fn input<T: serde::de::DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).expect("request shape")
 }
 fn envelope_value() -> Value {
-    json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::state::clock_ms()+120_000})
+    json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::clock::clock_ms()+120_000})
 }
 fn create_input(fixture: &Fixture, language: &str) -> CreateRequest {
     let profile = super::super::profile::selected_profile();
     input(
-        json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::state::clock_ms()+120_000,"source_size":fixture.file.size.to_string(),"source_mtime":fixture.file.mtime.to_string(),"audio_index":0,"spoken_language":language,"output_language":"en","task":"translate","model_id":profile.model_id,"profile_id":profile.id().expect("profile"),"playback_id":uuid::Uuid::new_v4().to_string(),"position_ms":0,"playback_rate":1.0,"paused":false}),
+        json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::clock::clock_ms()+120_000,"source_size":fixture.file.size.to_string(),"source_mtime":fixture.file.mtime.to_string(),"audio_index":0,"spoken_language":language,"output_language":"en","task":"translate","model_id":profile.model_id,"profile_id":profile.id().expect("profile"),"playback_id":uuid::Uuid::new_v4().to_string(),"position_ms":0,"playback_rate":1.0,"paused":false}),
     )
 }
 async fn body(response: Response) -> Value {
@@ -207,7 +207,7 @@ async fn seed_operation(f: &Fixture, language: &str) -> (CreateRequest, Value) {
             request_id: request.request_id.clone(),
             request_digest: digest,
             intent_expires_at_ms: request.intent_expires_at_ms,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             action: TranslationAction::Create {
                 source: SourceRevision {
                     file_id: f.file.id,
@@ -240,7 +240,7 @@ async fn claim(f: &Fixture, id: &str, kind: JobKind) -> BackgroundJob {
         .await
         .expect("job read")
         .expect("queued job");
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     match f
         .state
         .store
@@ -315,7 +315,7 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
             content_sha256: None,
             resolved_language: None,
             local_identity: "synthetic-claimed-source-publication".into(),
-            now_ms: crate::state::clock_ms()
+            now_ms: crate::clock::clock_ms()
         })
         .await
         .expect("source binding"));
@@ -348,7 +348,7 @@ async fn range_job(f: &Fixture, recipe: &RangeRecipe) -> BackgroundJob {
     .expect("operation")
     .remove(0);
     let id = uuid::Uuid::new_v4().to_string();
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let outcome = f
         .state
         .store
@@ -423,7 +423,7 @@ async fn publish(f: &Fixture, recipe: &RangeRecipe, text: &str) {
             token,
             source: job.supported_payload().expect("range payload"),
             segment: draft,
-            now_ms: crate::state::clock_ms()
+            now_ms: crate::clock::clock_ms()
         })
         .await
         .expect("atomic segment publication"));
@@ -550,7 +550,7 @@ async fn settings_models_and_options_project_saved_preferences_without_qualifyin
             node_id: f.state.node_id.clone(),
             kinds: vec![JobKind::SubtitleModelOperation],
             after: None,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         })
@@ -780,7 +780,7 @@ async fn create_reuses_the_recipe_and_stop_releases_only_the_requesting_viewer()
         .store
         .read_subtitle_translation(TranslationRead {
             user_id: 0,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             query: TranslationQuery::LiveDemands {
                 operation_id: op,
                 operation_epoch: 1,
@@ -873,7 +873,7 @@ async fn invalid_create_and_demands_never_leave_partial_jobs_or_authority() {
                 JobKind::SubtitleTranslationRange,
             ],
             after: None,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         })
@@ -933,8 +933,8 @@ async fn manifest_leases_reuse_etags_but_a_new_stop_view_cannot_be_hidden_by_not
             user_id: f.admin.id,
             request_id: uuid::Uuid::new_v4().to_string(),
             request_digest: "d".repeat(64),
-            now_ms: crate::state::clock_ms(),
-            intent_expires_at_ms: crate::state::clock_ms() + 60_000,
+            now_ms: crate::clock::clock_ms(),
+            intent_expires_at_ms: crate::clock::clock_ms() + 60_000,
             action: TranslationAction::Stop {
                 operation_id: recipe.operation_id.clone(),
                 expected_operation_epoch: 1,
@@ -1183,7 +1183,7 @@ async fn failed_range_projection_retry_and_stale_failure_pages_use_the_live_view
             settlement: JobSettlement::Fail {
                 error_code: "inference_failed".into(),
             },
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
         })
         .await
         .expect("range failure");
@@ -1413,7 +1413,7 @@ async fn asset_listing_continues_after_sixteen_entries_without_duplicates_or_acc
         expected.insert(recipe.asset_id);
         // End each owned demand so this pagination fixture respects the real
         // four-live-demands-per-user limit rather than changing that limit.
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let stopped = f
             .state
             .store
@@ -1504,7 +1504,7 @@ async fn seed_operation_as(f: &Fixture, user: &User, language: &str) -> Value {
             request_id: request.request_id.clone(),
             request_digest: digest,
             intent_expires_at_ms: request.intent_expires_at_ms,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             action: TranslationAction::Create {
                 source: SourceRevision {
                     file_id: f.file.id,
@@ -1629,7 +1629,7 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
         let verified = vec![
             json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile.id().expect("registered profile")}]}),
         ];
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let old = f
             .state
             .store
@@ -1725,7 +1725,7 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
             .store
             .read_subtitle_translation(TranslationRead {
                 user_id: f.admin.id,
-                now_ms: crate::state::clock_ms(),
+                now_ms: crate::clock::clock_ms(),
                 query: TranslationQuery::Operation {
                     operation_id: old["operation_id"]
                         .as_str()
@@ -1781,7 +1781,7 @@ async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receip
             .expect("configure test provider");
         let db =
             rusqlite::Connection::open(f._root.path().join("store.db")).expect("fixture store");
-        let start_ms = crate::state::clock_ms();
+        let start_ms = crate::clock::clock_ms();
         db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1016)
           INSERT INTO subtitle_translation_requests SELECT 0,'scheduled-test-'||i,printf('%064d',0),'{}',?1-120000,?1+604800000 FROM n",[start_ms]).expect("fill scheduled receipt allowance");
         let lease = f
@@ -2108,7 +2108,7 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
             let active = |user: i64| {
                 f.state
                     .store
-                    .ai_subtitle_active_work(user, None, crate::state::clock_ms())
+                    .ai_subtitle_active_work(user, None, crate::clock::clock_ms())
             };
             stop(&f.viewer, id, &second_playback["playback_id"])
                 .await
@@ -2173,7 +2173,7 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                 .store
                 .ai_subtitle_intent(
                     f.viewer.id,
-                    crate::state::clock_ms(),
+                    crate::clock::clock_ms(),
                     IntentAccess::Operation { id: id.into() },
                 )
                 .await

@@ -129,7 +129,7 @@ async fn strict_quota_stopped_thread_fixture(retain_daemon_activity: bool) {
     };
     let (_store, _job, active) = crate::background_jobs::tests::active().await;
     let budget = active.fence().source_budget();
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     budget
         .install_test_service_grant(BackgroundSourceServiceGrant {
             receipt_id: uuid::Uuid::new_v4().to_string(),
