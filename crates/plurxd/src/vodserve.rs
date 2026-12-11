@@ -395,61 +395,6 @@ pub struct VodSettings {
     pub source_burst_secs: f64,
 }
 
-/// The Developer switch for complete-output preparation queued by a VOD
-/// start (`vod.output_preparation`). Off by default: one play must not start
-/// a whole-title background encode nobody asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputPreparation {
-    #[default]
-    Off,
-    /// Copy (remux) preparation only.
-    Copy,
-    /// Copy and encoded preparation.
-    CopyAndEncoded,
-}
-
-impl OutputPreparation {
-    pub const OFF: &'static str = "off";
-    pub const COPY: &'static str = "copy";
-    pub const COPY_AND_ENCODED: &'static str = "copy_and_encoded";
-
-    /// Anything but the two enabling spellings is off.
-    pub fn parse(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            Some(Self::COPY) => Self::Copy,
-            Some(Self::COPY_AND_ENCODED) => Self::CopyAndEncoded,
-            _ => Self::Off,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => Self::OFF,
-            Self::Copy => Self::COPY,
-            Self::CopyAndEncoded => Self::COPY_AND_ENCODED,
-        }
-    }
-
-    /// Whether a start may queue preparation of this kind.
-    pub fn admits(self, encoded: bool) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Copy => !encoded,
-            Self::CopyAndEncoded => true,
-        }
-    }
-
-    /// The durable job kinds this mode lets a node claim.
-    pub fn job_kinds(self) -> &'static [plurx_core::store::background_jobs::JobKind] {
-        use plurx_core::store::background_jobs::JobKind;
-        match self {
-            Self::Off => &[],
-            Self::Copy => &[JobKind::CopyOutputPrepare],
-            Self::CopyAndEncoded => &[JobKind::CopyOutputPrepare, JobKind::EncodedOutputPrepare],
-        }
-    }
-}
-
 pub use crate::playback_control::Terminal;
 
 /// The create answer plus the request facts an idempotent replay echoes.
