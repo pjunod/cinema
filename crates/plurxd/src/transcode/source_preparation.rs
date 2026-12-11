@@ -1304,6 +1304,8 @@ impl crate::ffmpeg::CommandOutput for SourceCommandExecutor<'_> {
         command: tokio::process::Command,
         cap: usize,
     ) -> Result<crate::ffmpeg::BoundedOutput, String> {
+        // The inherent `output` below; removing it would make this call
+        // resolve to the trait method and recurse forever.
         SourceCommandExecutor::output(self, command, cap).await
     }
 }
