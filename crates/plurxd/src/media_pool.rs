@@ -21,9 +21,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
+use crate::cluster::calls::{deadline_after, PeerAuthMode, PeerTransport};
 use crate::cluster::{Admission, Purpose};
-use crate::http::peer_transport::{deadline_after, PeerAuthMode, PeerTransport};
-use crate::state::AppState;
+
+mod deps;
+pub(crate) use deps::{MediaPoolAppHooks, MediaPoolDeps};
 
 pub(crate) const SNAPSHOT_PATH: &str = "/internal/v1/media/snapshot";
 pub(crate) const QUALITY_CANDIDATES_V2_PATH: &str = "/internal/v2/media/quality-candidates";
@@ -116,8 +118,8 @@ pub(crate) struct MediaIoPressure {
 }
 
 impl MediaIoPressure {
-    fn local() -> Self {
-        let (used, limit) = crate::http::shared_source_playback::source_read_job_occupancy();
+    fn local(hooks: &dyn MediaPoolAppHooks) -> Self {
+        let (used, limit) = hooks.source_read_job_occupancy();
         Self {
             source_read_jobs_in_use: bounded_u32(used),
             source_read_job_limit: bounded_u32(limit),
@@ -392,25 +394,8 @@ pub(crate) trait QualityCatalogServices: Send + Sync {
     fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
         None
     }
-}
-impl QualityCatalogServices for AppState {
-    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
-        &self.store
-    }
-    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
-        &self.transcode
-    }
-    fn quality_node_id(&self) -> &str {
-        &self.node_id
-    }
-    fn quality_maintenance_active(&self) -> bool {
-        self.cluster.maintenance_active()
-    }
-    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
-        self.cluster.authority()
-    }
-    fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
-        Some(&self.applied)
+    fn quality_app(&self) -> &dyn MediaPoolAppHooks {
+        deps::http_hooks()
     }
 }
 impl<T: QualityCatalogServices + ?Sized> QualityCatalogServices for Arc<T> {
@@ -431,6 +416,9 @@ impl<T: QualityCatalogServices + ?Sized> QualityCatalogServices for Arc<T> {
     }
     fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
         self.as_ref().quality_applied()
+    }
+    fn quality_app(&self) -> &dyn MediaPoolAppHooks {
+        self.as_ref().quality_app()
     }
 }
 
@@ -666,7 +654,7 @@ pub(crate) struct CreateStartupBudget {
     /// The create's source link identity, fenced once and reused by every
     /// pre-start advisory read that derives a candidate binding from it.
     source_link: std::sync::Arc<
-        std::sync::Mutex<Option<crate::http::hls::link_receipts::SourceLinkIdentity>>,
+        std::sync::Mutex<Option<crate::media_sessions::source_link_identity::SourceLinkIdentity>>,
     >,
     /// Where this create spent its time and its Store operations, phase by
     /// phase. Shared with the create worker, so marks it records land here.
@@ -685,7 +673,7 @@ pub(crate) struct CreateStartupBudget {
     plan: std::sync::Arc<CreatePlanFlags>,
     /// The create's own plan (D3d): what its local catalog answers from
     /// instead of reading the planning snapshot again.
-    start_plan: std::sync::Arc<std::sync::Mutex<Option<crate::http::hls::start_plan::StartPlan>>>,
+    start_plan: std::sync::Arc<std::sync::Mutex<Option<crate::transcode::start_plan::StartPlan>>>,
 }
 
 /// [`CreateStartupBudget::plan`].
@@ -1236,8 +1224,8 @@ pub(crate) fn create_advisory_deadline(maximum: Duration) -> tokio::time::Instan
 /// The source link identity this create already fenced, if `matches` accepts
 /// it. `None` outside a create.
 pub(crate) fn create_source_link(
-    matches: impl FnOnce(&crate::http::hls::link_receipts::SourceLinkIdentity) -> bool,
-) -> Option<crate::http::hls::link_receipts::SourceLinkIdentity> {
+    matches: impl FnOnce(&crate::media_sessions::source_link_identity::SourceLinkIdentity) -> bool,
+) -> Option<crate::media_sessions::source_link_identity::SourceLinkIdentity> {
     CREATE_STARTUP_BUDGET
         .try_with(|budget| {
             budget
@@ -1254,7 +1242,7 @@ pub(crate) fn create_source_link(
 
 /// Remember the create's fenced source link identity; a no-op outside one.
 pub(crate) fn remember_create_source_link(
-    identity: &crate::http::hls::link_receipts::SourceLinkIdentity,
+    identity: &crate::media_sessions::source_link_identity::SourceLinkIdentity,
 ) {
     let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
         *budget
@@ -1266,7 +1254,7 @@ pub(crate) fn remember_create_source_link(
 
 /// Remember the create's plan: the binding its catalog requests carry, and
 /// whether it was read from this node's view (D3b). A no-op outside a create.
-pub(crate) fn capture_create_plan(plan: &crate::http::hls::start_plan::StartPlan) -> CapturedPlan {
+pub(crate) fn capture_create_plan(plan: &crate::transcode::start_plan::StartPlan) -> CapturedPlan {
     use std::sync::atomic::Ordering;
     let held = CREATE_STARTUP_BUDGET.try_with(|budget| {
         *budget
@@ -1292,7 +1280,7 @@ pub(crate) fn capture_create_plan(plan: &crate::http::hls::start_plan::StartPlan
 /// belongs to an attempt that is over.
 #[must_use = "the plan is cleared when this is dropped"]
 pub(crate) struct CapturedPlan(
-    Option<std::sync::Arc<std::sync::Mutex<Option<crate::http::hls::start_plan::StartPlan>>>>,
+    Option<std::sync::Arc<std::sync::Mutex<Option<crate::transcode::start_plan::StartPlan>>>>,
 );
 
 impl Drop for CapturedPlan {
@@ -1306,7 +1294,7 @@ impl Drop for CapturedPlan {
 }
 
 /// The plan this create captured for `file_id`, when it is inside a create.
-fn create_plan_for(file_id: i64) -> Option<crate::http::hls::start_plan::StartPlan> {
+fn create_plan_for(file_id: i64) -> Option<crate::transcode::start_plan::StartPlan> {
     CREATE_STARTUP_BUDGET
         .try_with(|budget| {
             budget
@@ -1791,10 +1779,8 @@ impl CatalogueSnapshots {
     }
 }
 
-fn catalogue_transport_cause(
-    error: crate::http::peer_transport::PeerTransportError,
-) -> CatalogCause {
-    use crate::http::peer_transport::PeerTransportError;
+fn catalogue_transport_cause(error: crate::cluster::calls::PeerTransportError) -> CatalogCause {
+    use crate::cluster::calls::PeerTransportError;
     match error {
         PeerTransportError::TimedOut => CatalogCause::PeerDeadline,
         PeerTransportError::InvalidResponse => CatalogCause::PeerProtocol,
@@ -1895,7 +1881,7 @@ impl MediaPool {
     )]
     pub(crate) async fn adaptive_worker_quote(
         &self,
-        state: &AppState,
+        state: &MediaPoolDeps,
         node_id: &str,
     ) -> Option<AdaptiveWorkerQuote> {
         if node_id == state.node_id {
@@ -1964,7 +1950,11 @@ impl MediaPool {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn adaptive_fel_workers(&self, state: &AppState, staged: bool) -> Vec<String> {
+    pub(crate) async fn adaptive_fel_workers(
+        &self,
+        state: &MediaPoolDeps,
+        staged: bool,
+    ) -> Vec<String> {
         let now = tokio::time::Instant::now();
         let mut peers = self
             .snapshots
@@ -2473,7 +2463,7 @@ impl MediaPool {
 
     /// Observed capacity ranks candidates; the selected worker still reserves
     /// the actual delivery plan atomically before starting its encoder.
-    pub(crate) async fn live_tv_worker(&self, state: &AppState) -> String {
+    pub(crate) async fn live_tv_worker(&self, state: &MediaPoolDeps) -> String {
         if !self.remote_placement_ready(state, None).await {
             return state.node_id.clone();
         }
@@ -2498,7 +2488,7 @@ impl MediaPool {
         select_live_tv_worker(nodes, &voters, &state.node_id)
     }
 
-    pub(crate) async fn diagnostics(&self, state: &AppState) -> MediaDirectoryDiagnostics {
+    pub(crate) async fn diagnostics(&self, state: &MediaPoolDeps) -> MediaDirectoryDiagnostics {
         self.expire().await;
         let mut nodes = vec![local_snapshot(state).await];
         nodes.extend(
@@ -2555,8 +2545,8 @@ impl MediaPool {
     /// Live TV worker choice) reads it by quorum, as before.
     pub(crate) async fn remote_placement_ready(
         &self,
-        state: &AppState,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        state: &MediaPoolDeps,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> bool {
         if let Some(plan) = plan {
             return plan.setting(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED) == Some("1");
@@ -2663,7 +2653,7 @@ impl MediaPool {
     /// probe the media or ask a peer to run its interactive catalogue.
     pub(crate) async fn stored_quality_catalog(
         &self,
-        state: &AppState,
+        state: &MediaPoolDeps,
         request: &QualityCatalogRequest,
     ) -> QualityCatalogResult {
         let plan = create_plan_for(request.file_id);
@@ -2971,7 +2961,7 @@ impl MediaPool {
 
     pub(crate) async fn offers(
         &self,
-        state: &AppState,
+        state: &MediaPoolDeps,
         request: MediaOfferRequest,
     ) -> PlacementDiagnostics {
         // Offer collection spends the same original create cutoff and must
@@ -3052,7 +3042,7 @@ impl MediaPool {
 
     async fn collect_offers(
         &self,
-        state: &AppState,
+        state: &MediaPoolDeps,
         request: &MediaOfferRequest,
         deadline: tokio::time::Instant,
     ) -> Option<(Vec<MediaOffer>, HashMap<String, MediaNodeSnapshot>)> {
@@ -3322,7 +3312,7 @@ impl MediaOffer {
 }
 
 #[cfg(target_os = "linux")]
-fn ready_adaptive_worker_quote(state: &AppState) -> Option<AdaptiveWorkerQuote> {
+fn ready_adaptive_worker_quote(state: &MediaPoolDeps) -> Option<AdaptiveWorkerQuote> {
     let serving = state.cluster.authority().state();
     state
         .resource_runtime
@@ -3335,9 +3325,9 @@ fn ready_adaptive_worker_quote(state: &AppState) -> Option<AdaptiveWorkerQuote> 
         })
 }
 
-pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
+pub(crate) async fn local_snapshot(state: &MediaPoolDeps) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
-    let admission = crate::cluster_features::local_admission(state);
+    let admission = crate::cluster_features::local_admission_from(state.resource_runtime.as_ref());
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = if state.cluster.admitting_new_media().await {
         ready_adaptive_worker_quote(state)
@@ -3353,7 +3343,7 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let adaptive_fel_prepare = false;
     let scratch_pressure =
         capacity_pressure(runtime.scratch_bytes_free, runtime.scratch_target_bytes);
-    let io_pressure = MediaIoPressure::local();
+    let io_pressure = MediaIoPressure::local(state.quality_app());
     MediaNodeSnapshot {
         retained_output_receipts: true,
         remote_processed_upgrades: true,
@@ -3421,9 +3411,9 @@ pub(crate) enum CatalogSource<'a> {
     /// sent no binding.
     Quorum(Option<&'a PlanningBinding>),
     /// The create's own plan (D3d): no read.
-    Plan(&'a crate::http::hls::start_plan::StartPlan),
+    Plan(&'a crate::transcode::start_plan::StartPlan),
     /// The local plan or a local catalogue snapshot, using stored facts only.
-    Stored(Option<&'a crate::http::hls::start_plan::StartPlan>),
+    Stored(Option<&'a crate::transcode::start_plan::StartPlan>),
     /// A peer's request at the ingress's binding (D3d): this node's view,
     /// then Authority once, `StaleSource` when Authority differs.
     PeerView(&'a PlanningBinding),
@@ -3470,14 +3460,16 @@ pub(crate) async fn local_quality_catalog(
                     (&*plan.snapshot, Some(plan.binding.clone()))
                 }
                 CatalogSource::PeerView(expected) => {
-                    peer_plan = crate::http::hls::start_plan::peer_catalog_plan(
-                        state
-                            .quality_applied()
-                            .ok_or(CatalogCause::AuthorityRefused)?,
-                        request.file_id,
-                        expected,
-                    )
-                    .await?;
+                    peer_plan = state
+                        .quality_app()
+                        .peer_catalog_plan(
+                            state
+                                .quality_applied()
+                                .ok_or(CatalogCause::AuthorityRefused)?,
+                            request.file_id,
+                            expected,
+                        )
+                        .await?;
                     (&*peer_plan.snapshot, Some(peer_plan.binding.clone()))
                 }
                 CatalogSource::Quorum(Some(_))
@@ -3685,7 +3677,7 @@ pub(crate) async fn prepared_vod_owner(
     None
 }
 
-pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
+pub(crate) async fn local_offer(state: &MediaPoolDeps, request: &MediaOfferRequest) -> MediaOffer {
     #[cfg(target_os = "linux")]
     let finite_query = request.finite_service.as_ref().filter(|query| {
         request.start_millis == 0
@@ -3723,11 +3715,11 @@ fn finite_service_evidence(
 }
 
 async fn base_local_offer(
-    state: &AppState,
+    state: &MediaPoolDeps,
     request: &MediaOfferRequest,
     finite_query: Option<&FiniteServiceRequest>,
 ) -> MediaOffer {
-    let io_pressure = MediaIoPressure::local();
+    let io_pressure = MediaIoPressure::local(state.quality_app());
     let egress_pressure = io_pressure.compatibility_egress_pressure();
     let base = || MediaOffer {
         node_id: state.node_id.clone(),
@@ -4860,7 +4852,10 @@ mod tests {
         state.media_pool.cache_snapshot_for_test(observed).await;
         // Identity only: the deadline evidence arrives with the causal grant.
         assert_eq!(
-            state.media_pool.adaptive_worker_quote(&state, peer).await,
+            state
+                .media_pool
+                .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
+                .await,
             Some(quote.clone())
         );
         #[cfg(target_os = "linux")]
@@ -4905,7 +4900,7 @@ mod tests {
         set(|cached| cached.snapshot.protocol_version = PROTOCOL_VERSION - 1).await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_none());
         set(|cached| cached.snapshot.protocol_version = PROTOCOL_VERSION).await;
@@ -4919,7 +4914,7 @@ mod tests {
         .await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_none());
         set(|cached| {
@@ -4932,7 +4927,7 @@ mod tests {
         .await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_some());
         // A peer reporting an Unknown ceiling would refuse the attempt: it
@@ -4947,7 +4942,7 @@ mod tests {
         .await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_none());
         assert_eq!(
@@ -4964,19 +4959,19 @@ mod tests {
         .await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_some());
         set(|cached| cached.expires_at = tokio::time::Instant::now() - Duration::from_secs(1))
             .await;
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, peer)
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), peer)
             .await
             .is_none());
         assert!(state
             .media_pool
-            .adaptive_worker_quote(&state, "never-advertised")
+            .adaptive_worker_quote(&MediaPoolDeps::from(&state), "never-advertised")
             .await
             .is_none());
         state.shutdown.cancel();
@@ -5056,7 +5051,10 @@ mod tests {
                 tokio::time::advance(Duration::from_millis(9_800)).await;
                 assert!(tokio::time::Instant::now() > original);
                 assert!(tokio::time::Instant::now() < budget.deadline);
-                state.media_pool.offers(&state, request).await
+                state
+                    .media_pool
+                    .offers(&MediaPoolDeps::from(&state), request)
+                    .await
             })
             .await;
         assert_eq!(
@@ -5084,7 +5082,8 @@ mod tests {
             .scope(async {
                 tokio::time::advance(Duration::from_millis(600)).await;
                 let request = offer_request_for_original_budget_test();
-                let mut original = Box::pin(state.media_pool.offers(&state, request));
+                let deps = MediaPoolDeps::from(&state);
+                let mut original = Box::pin(state.media_pool.offers(&deps, request));
                 std::future::poll_fn(|cx| {
                     assert!(
                         matches!(original.as_mut().poll(cx), Poll::Pending),

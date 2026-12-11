@@ -1802,7 +1802,7 @@ async fn decision_for_file(
         let accepted = if stored_local_evidence {
             state
                 .media_pool
-                .stored_quality_catalog(state, &request)
+                .stored_quality_catalog(&crate::media_pool::MediaPoolDeps::from(state), &request)
                 .await
                 .candidates
         } else {

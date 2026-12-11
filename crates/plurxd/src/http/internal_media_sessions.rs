@@ -957,7 +957,10 @@ pub(crate) async fn start(
     });
     if !state
         .media_pool
-        .remote_placement_ready(&state, plan.as_ref().ok().and_then(Option::as_ref))
+        .remote_placement_ready(
+            &crate::media_pool::MediaPoolDeps::from(&state),
+            plan.as_ref().ok().and_then(Option::as_ref),
+        )
         .await
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE.into());
