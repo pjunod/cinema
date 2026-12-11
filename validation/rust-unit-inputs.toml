@@ -103,6 +103,7 @@ reads = [
     "crates/plurxd/src/**",
     "crates/plurxd-base/src/**",
     "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
     "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
     "crates/plurx-compat-plex/src/**",
@@ -137,6 +138,7 @@ reads = [
     "crates/plurxd/src/**",
     "crates/plurxd-base/src/**",
     "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
     "crates/plurx-core/src/**",
 ]
 tests = ["media_io_guard_tests::media_identity_reads_go_through_media_io"]

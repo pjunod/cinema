@@ -22,13 +22,14 @@ use std::path::{Component, Path, PathBuf};
 
 /// The crates whose code runs inside plurxd. `plurx-cluster-check` is a
 /// separate harness binary and never a daemon child. plurxd-base,
-/// plurxd-cluster and plurxd-version were split out of plurxd and run inside
+/// plurxd-cluster, plurxd-playback and plurxd-version were split out of plurxd and run inside
 /// it.
-const DAEMON_CRATES: [&str; 7] = [
+const DAEMON_CRATES: [&str; 8] = [
     "plurx-core",
     "plurxd",
     "plurxd-base",
     "plurxd-cluster",
+    "plurxd-playback",
     "plurxd-version",
     "plurx-pgs",
     "plurx-compat-plex",

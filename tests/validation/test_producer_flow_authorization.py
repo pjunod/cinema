@@ -20,7 +20,7 @@ from validation.rust_modules import module_source
 
 ROOT = Path(__file__).resolve().parents[2]
 TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
-CONTROL = ROOT / "crates/plurxd/src/playback_control.rs"
+CONTROL = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 FLOW_FN = "async fn apply_ahead_window("
 
 

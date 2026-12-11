@@ -508,6 +508,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the plurxd-playback receipt
+        if: always() && steps.verdict.outputs.key_plurxd_playback != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-playback-${{ steps.verdict.outputs.key_plurxd_playback }}
+          path: target/rust-units/receipts/plurxd-playback/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Publish the plurxd-version receipt
         if: always() && steps.verdict.outputs.key_plurxd_version != ''
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

@@ -269,7 +269,7 @@ _DOCUMENTED_CONSTANTS = {
         "crates/plurxd/src/transcode.rs", _duration_seconds("PROGRESS_STALL")
     ),
     "EXCHANGE_DEADLINE": _DocumentedConstant(
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         _duration_seconds("EXCHANGE_DEADLINE"),
     ),
     "DVR_TICK": _DocumentedConstant(

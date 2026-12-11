@@ -8772,9 +8772,9 @@ test_anchor = "def test_the_first_control_exchange_is_the_one_the_server_validat
 id = "claude.playback-control-linux-platform"
 commits = []
 supplements = "claude.linux-player-control-capabilities"
-source = "crates/plurxd/src/playback_control.rs"
+source = "crates/plurxd-playback/src/playback_control.rs"
 source_anchor = "pub(crate) const CLIENT_PLATFORMS: usize = 4;"
-test = "crates/plurxd/src/playback_control/tests.rs"
+test = "crates/plurxd-playback/src/playback_control/tests.rs"
 test_anchor = "fn the_linux_player_first_exchange_is_a_valid_v1_request()"
 
 # mpv patch 0004: Wayland swapchains start pass-through, so the NVIDIA driver never holds the window's colour surface.
