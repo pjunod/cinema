@@ -395,6 +395,7 @@ pub struct VodSettings {
     pub source_burst_secs: f64,
 }
 
+pub use crate::fragment_admission::OutputPreparation;
 pub use crate::playback_control::Terminal;
 
 /// The create answer plus the request facts an idempotent replay echoes.

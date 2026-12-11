@@ -2608,14 +2608,14 @@ pub(crate) enum PreparationClaim {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreparationLanes {
     pub(crate) speculative: bool,
-    pub(crate) output: crate::vodserve::OutputPreparation,
+    pub(crate) output: crate::fragment_admission::OutputPreparation,
 }
 
 impl PreparationLanes {
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         speculative: true,
-        output: crate::vodserve::OutputPreparation::CopyAndEncoded,
+        output: crate::fragment_admission::OutputPreparation::CopyAndEncoded,
     };
 
     pub(crate) fn kinds(self) -> Vec<plurx_core::store::background_jobs::JobKind> {
