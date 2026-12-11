@@ -1,8 +1,9 @@
 //! Chapter markers: the skip regions (intro, credits, next-episode preview)
-//! a file's own chapters imply, the timeline annotation sets they are
-//! persisted as, and the bounded ffprobe chapter read. Nothing here needs
+//! a file's own chapters imply, the timeline annotation identity they are
+//! persisted under, and the bounded ffprobe chapter read. Nothing here needs
 //! AppState: the HTTP routes (`http::stream`) and the state layer both call it.
 
+use plurx_core::domain::MediaFile;
 use serde::Serialize;
 use std::path::Path;
 #[cfg(test)]
@@ -11,8 +12,6 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 
 use crate::ffmpeg::ffprobe_bin;
-// S3b moves this to vod::annotation_identity (coordinator #8053).
-use crate::http::stream::CHAPTER_ANNOTATION_VERSION;
 
 /// A skippable region of the timeline (opening titles, end credits). Derived
 /// from a chapter title that names it when the file has one, otherwise inferred
@@ -555,6 +554,64 @@ pub(crate) fn markers_from_chapters(
 
     out.sort_by_key(|m| m.start_ms);
     out
+}
+
+/// The file's skippable regions, from the chapters captured at scan time.
+///
+/// This used to run its own `ffprobe -show_chapters` on every single `/decision`
+/// — i.e. on every press of Play, against a file that is usually on a NAS, for
+/// a fact that only changes when the file does. On a cold attribute cache that
+/// is seconds of dead time at the front of the click-to-first-frame path.
+///
+/// Chapters now come from the scan probe. A file probed before that landed has
+/// no `chapters` key at all (a chapterless file has an empty array, which is a
+/// different and perfectly good answer), so those get the old live probe
+/// exactly once and the result is written back — the next play reads it like
+/// any other. A file whose probe never succeeded has no document to graft
+/// onto and simply keeps probing live; it has larger problems, and the
+/// reanalyze button is the fix for them.
+///
+/// **It is deliberately NOT bumped for the 2026-08-31 preview split**, and the
+/// reason is the one thing about this constant that is easy to get wrong twice
+/// — as this branch did, in both directions, before checking.
+///
+/// It is not a label. `annotation_source_identity` hashes it into the
+/// `argv_fingerprint`, and both store backends select the set with
+/// `WHERE … AND argv_fingerprint = ?`. So bumping it does not mark old sets
+/// stale; it makes them **invisible**. Three consequences follow, and only the
+/// first is the intended one:
+///
+/// 1. every automatic set re-derives on next play and is overwritten, because
+///    the `ON CONFLICT … WHERE … argv_fingerprint <> ?` clause now fires;
+/// 2. **every manual override is orphaned.** `set_manual_timeline_annotation`
+///    keys on this same identity (`http/analysis.rs`), so a viewer's own
+///    correction stops being found — silently, with the row still in the
+///    table and nothing in the UI to say it was dropped;
+/// 3. a queued job still carrying the old version is refused terminally as
+///    `pipeline_version_unavailable` rather than producing old output on a new
+///    node (`state.rs`).
+///
+/// Trading (2) for (1) is a bad trade. A stale automatic marker is wrong and
+/// visibly wrong and one `POST /api/v1/files/{file}/analysis` fixes it; a
+/// silently discarded manual correction is the viewer's own work, and they
+/// have no way to tell it happened. So files analysed before this deploy keep
+/// their old markers — with a trailing preview still labelled credits — until
+/// re-analysed through that endpoint, which is the documented remedy and the
+/// only one that respects the manual-wins invariant #700 established.
+///
+/// Bump it when the *identity* of the analysis genuinely changes and orphaning
+/// overrides is the point. A classifier correction is not that.
+pub(crate) const CHAPTER_ANNOTATION_VERSION: &str = "chapter-classifier-v1";
+
+pub(crate) fn annotation_source_identity(file: &MediaFile) -> plurx_core::segplan::SourceIdentity {
+    plurx_core::segplan::SourceIdentity::new(
+        u64::try_from(file.size).unwrap_or_default(),
+        file.mtime,
+        plurx_core::segplan::argv_fingerprint(&[
+            "timeline-annotations".to_owned(),
+            CHAPTER_ANNOTATION_VERSION.to_owned(),
+        ]),
+    )
 }
 
 pub(crate) fn annotation_set_from_markers(
