@@ -324,11 +324,12 @@ literal re-keys only its reader.
 
 ## 4a. Development checks count
 
-`ci-fleet compile submit --units 'crate …' [--units-filter FILTERSET]` runs
-those tests in the compile workflow with this stage's harness and publishes
-receipts under the same names. `select` adopts them by the same rule, with the
-forge's record of the dispatch in place of the run's commit, and only when the
-whole workspace's inputs match: [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
+`ci-fleet compile submit --units 'crate …' [--units-filter FILTERSET]` builds the
+named packages and runs the selected tests with this stage's harness. Add
+`--units-scope workspace` to match the lane's feature selection and publish
+receipts under the same names. The lane uses the recorded dispatch in place of
+the run's commit and adopts passes when the workspace inputs match.
+See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
 It lists what both paths still trust: the warm Cargo target cache, and code
 outside a crate's closure beside it.
 

@@ -25,13 +25,15 @@ time, at about 3.3 lane runs per landing.
 ```bash
 ci-fleet compile submit --units 'plurxd plurx-core' --wait
 ci-fleet compile submit --units plurxd --units-filter 'test(/fel_requalification/)' --wait
+ci-fleet compile submit --units plurxd --units-scope workspace --wait
 ```
 
 `--units` names unit crates. `--units-filter` takes a nextest filterset and
 runs only the tests of those crates it matches. Omitting the filter runs each
-selected package's whole test listing. Choose `workspace` for `units_scope`
-when dispatching the Forgejo Compile workflow if you need the requested lane
-to adopt eligible passes. The resulting receipts bind to the snapshot's content.
+selected package's whole test listing. Choose `--units-scope workspace` if you
+need the requested lane to adopt eligible passes. The Forgejo Compile workflow
+also exposes this as the `units_scope` input. The resulting receipts bind to
+the snapshot's content.
 A units check runs the CI test harness and reports its own test result.
 
 ## What the check runs
