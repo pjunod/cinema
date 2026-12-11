@@ -777,6 +777,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
+    "retire_dv_fel_requalification",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
     "retire_obsolete_dv_fel",
@@ -23439,7 +23440,11 @@ fn contract_inventory_matches_every_store_method() {
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 689, "review the Store method count");
+    // 689 -> 690: `retire_dv_fel_requalification` ends a node's own
+    // stale-verdict sweep reopens once it can no longer measure (upkeep ends
+    // a removed node's). Exercised on both backends by
+    // stale_sweep_reopen_waits_for_its_node_without_lapsing.
+    assert_eq!(declared.len(), 690, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
