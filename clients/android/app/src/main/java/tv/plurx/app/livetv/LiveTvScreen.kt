@@ -697,7 +697,9 @@ fun LiveTvScreen(
             // are hidden on a television the picture itself holds focus.
             val pictureFocus = remember { FocusRequester() }
             val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)
-            RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, reinforce = false)
+            // The controls can hide behind the captions picker or programme
+            // details; when either closes, focus must come back here too.
+            RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, token = remoteCaptions to (detail != null), reinforce = false)
             val picture = if (fullscreen || isInPip) {
                 Modifier.weight(1f).fillMaxWidth().background(Color.Black)
             } else {
