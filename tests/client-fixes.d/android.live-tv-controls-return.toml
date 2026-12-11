@@ -5,3 +5,11 @@ source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
 source_anchor = "val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)"
 test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyTest.kt"
 test_anchor = "fun `a remote press brings hidden controls back`()"
+
+[[fixes]]
+id = "android.live-tv-stop-is-a-main-control"
+commits = ["f6295d1eeb8fb535545d82110ee2bdbdc2e32881"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag(\"live-tv-leave\"))"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvStopControlsTest.kt"
+test_anchor = "fun theWideBrowserLeadsWithLeaveAndStop()"
