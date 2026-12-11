@@ -1180,13 +1180,13 @@ fn measured_index_budget_secs(
 }
 
 pub(crate) struct OriginalDisposableSourceRead {
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     pressure: Arc<crate::admission::DisposableBackground>,
 }
 
 impl OriginalDisposableSourceRead {
     pub(crate) fn register(
-        admission: Arc<crate::transcode::FragmentAdmission>,
+        admission: Arc<crate::fragment_admission::FragmentAdmission>,
     ) -> Option<Arc<Self>> {
         let pressure = admission.register_disposable_background()?;
         Some(Arc::new(Self {
@@ -10562,7 +10562,7 @@ impl JobManager {
     async fn wait_for_fragment_worker_stop(
         &self,
         transcode: &TranscodeManager,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         lost: &tokio_util::sync::CancellationToken,
     ) {
         loop {
@@ -10707,7 +10707,7 @@ impl JobManager {
         job: plurx_core::store::ClusterFragmentIndexJob,
         worker: ClusterFragmentIndexWorker,
         fence: crate::background_jobs::JobFence,
-        admission: &Arc<crate::transcode::FragmentAdmission>,
+        admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     ) -> bool {
         const LOCAL_REFUSAL_MS: i64 = 30_000;
         /// Hard background I/O budget. HEVC copy proof hashes the full source;
@@ -11339,7 +11339,7 @@ impl JobManager {
         transcode: &TranscodeManager,
         lead: &plurx_core::store::ClusterFragmentIndexJob,
         worker: &ClusterFragmentIndexWorker,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         file: &MediaFile,
         attested: &crate::fragment_index_cluster::AttestedSource,
         node_id: &str,
@@ -11508,7 +11508,7 @@ impl JobManager {
         job: &plurx_core::store::ClusterFragmentIndexJob,
         worker: &ClusterFragmentIndexWorker,
         fence: &crate::background_jobs::JobFence,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         file: &MediaFile,
         video: plurx_core::transcode::CopyVideoOptions,
         attested: &crate::fragment_index_cluster::AttestedSource,

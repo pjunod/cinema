@@ -332,7 +332,10 @@ impl JobManager {
         job: BackgroundJob,
         active: ActiveBackgroundJob,
         runtime_cache: &Path,
-        background: Option<(&TranscodeManager, &crate::transcode::FragmentAdmission)>,
+        background: Option<(
+            &TranscodeManager,
+            &crate::fragment_admission::FragmentAdmission,
+        )>,
         keeper: Arc<dyn OriginalWorkKeeper>,
         cancellation: CancellationToken,
     ) -> bool {

@@ -3,8 +3,9 @@ use super::truehd_artifact::{self as artifact, SplitTrueHdDemand};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     copyrange::truehd::TrueHdDemux,
+    fragment_admission::FragmentAdmission,
     source_input::SourceInput,
-    transcode::{FragmentAdmission, TranscodeManager},
+    transcode::TranscodeManager,
 };
 use plurx_core::{
     cluster::coordination::ClusterJobAuthority,

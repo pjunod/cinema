@@ -1,3 +1,12 @@
+//! Capacity admissions a background job holds while it runs on the heavy
+//! lane: the fragment admission (with an optional second bundle for a
+//! heavier step), the encoded-preparation admission, and the producer poll
+//! interval. A leaf below transcode: the transcode manager admits them;
+//! background, subtitle, probe and library work only carries them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
 /// How often a running producer checks whether a viewer wants its slot.
 ///
 /// Short, because this interval *is* the latency a viewer pays to preempt it:
@@ -7,26 +16,26 @@ pub(crate) const PRODUCER_POLL: Duration = Duration::from_millis(250);
 
 pub(crate) struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
-    pub(super) playback_qualification: bool,
+    playback_qualification: bool,
     /// Maintenance work yields to explicit playback-qualification demand.
     /// Captions and playback qualification share the lane but do not yield to
     /// this maintenance-only signal.
-    pub(super) maintenance: bool,
-    pub(super) threads: usize,
+    maintenance: bool,
+    threads: usize,
     /// Runs beside live sessions instead of only on an idle node (the F+
     /// fit): it yields when a viewer waits for capacity, not whenever one
     /// holds some ([`super::TranscodeManager::fragment_worker_idle`]).
-    pub(super) coexist: bool,
+    coexist: bool,
     /// A second bundle the same background job admitted for a heavier step
     /// (the FEL qualification's GPU graph inside a title scan). It is the
     /// job's own capacity, so the idle check counts it as the job's.
-    pub(super) extension: std::sync::Mutex<Option<FragmentExtension>>,
+    extension: std::sync::Mutex<Option<FragmentExtension>>,
     // Release resources before handing the shared gate to the next waiter.
     // Both are absent only for a probe admission.
-    pub(super) _permit: Option<crate::admission::TranscodePermit>,
-    pub(super) _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<crate::admission::TranscodePermit>,
+    _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     // Last: release original physical permits before the admission barrier.
-    pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
+    _restart_admission: crate::serving_fence::RestartAdmission,
 }
 
 impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
@@ -37,12 +46,46 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
 }
 
 pub(crate) struct FragmentExtension {
-    pub(super) hardware: usize,
-    pub(super) threads: usize,
-    pub(super) _permit: crate::vodencode::EncodePermit,
+    hardware: usize,
+    threads: usize,
+    // Held only for its Drop: the encode permit (crate::vodencode), whose
+    // release returns the GPU slot and CPU threads.
+    _permit: Box<dyn Send + Sync>,
 }
 
 impl FragmentAdmission {
+    /// A heavy-lane admission holding `permit` and `heavy`.
+    pub(crate) fn admitted(
+        restart_admission: crate::serving_fence::RestartAdmission,
+        permit: crate::admission::TranscodePermit,
+        heavy: tokio::sync::OwnedSemaphorePermit,
+        threads: usize,
+        playback_qualification: bool,
+        maintenance: bool,
+        coexist: bool,
+    ) -> Self {
+        Self {
+            playback_qualification,
+            maintenance,
+            threads,
+            coexist,
+            extension: std::sync::Mutex::new(None),
+            _permit: Some(permit),
+            _heavy: Some(heavy),
+            _restart_admission: restart_admission,
+        }
+    }
+
+    /// Bounded qualification for an active playback successor.
+    pub(crate) fn playback_qualification(&self) -> bool {
+        self.playback_qualification
+    }
+
+    /// Maintenance work, which yields to playback-qualification demand.
+    pub(crate) fn is_maintenance(&self) -> bool {
+        self.maintenance
+    }
+
     pub(crate) fn cpu_threads(&self) -> usize {
         self.threads
     }
@@ -59,7 +102,7 @@ impl FragmentAdmission {
     /// heavy lane is busy and dropping it releases nothing. Fragment index,
     /// Dolby Vision title scan and cache work for what it places still queue
     /// on the heavy lane as before.
-    pub(super) fn probe_only(restart_admission: crate::serving_fence::RestartAdmission) -> Self {
+    pub(crate) fn probe_only(restart_admission: crate::serving_fence::RestartAdmission) -> Self {
         Self {
             threads: 1,
             coexist: false,
@@ -106,31 +149,31 @@ impl FragmentAdmission {
             .is_some()
     }
 
+    /// Record a second bundle this job admitted for a heavier step.
+    /// `keeper` holds the bundle until [`Self::release_extension`] or until
+    /// the admission drops. Returns false, dropping `keeper`, when the job
+    /// already holds one.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn install_extension(
+    pub(crate) fn set_extension(
         &self,
-        permit: crate::admission::TranscodePermit,
-    ) -> Option<crate::vodencode::EncodePermit> {
-        let resources = permit.retained_resources();
-        let hardware = usize::from(resources.hardware.is_some());
-        let threads = resources
-            .software
-            .map_or(0, crate::admission::SwPermit::threads);
-        let permit_handle = crate::vodencode::EncodePermit::from(permit);
+        hardware: usize,
+        threads: usize,
+        keeper: Box<dyn Send + Sync>,
+    ) -> bool {
         let extension = FragmentExtension {
             hardware,
             threads,
-            _permit: permit_handle.clone(),
+            _permit: keeper,
         };
         let mut slot = self
             .extension
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.is_some() {
-            return None;
+            return false;
         }
         *slot = Some(extension);
-        Some(permit_handle)
+        true
     }
 
     /// Release the extension's capacity (the job's heavier step is over).
@@ -146,6 +189,18 @@ impl FragmentAdmission {
 /// One original encoded preparation claim retains both gates through its
 /// publication/cleanup, even while the caller waits on a Store outcome.
 pub(crate) struct EncodedPreparationAdmission {
-    pub(super) _heavy: tokio::sync::OwnedSemaphorePermit,
-    pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
+    _heavy: tokio::sync::OwnedSemaphorePermit,
+    _restart_admission: crate::serving_fence::RestartAdmission,
+}
+
+impl EncodedPreparationAdmission {
+    pub(crate) fn new(
+        heavy: tokio::sync::OwnedSemaphorePermit,
+        restart_admission: crate::serving_fence::RestartAdmission,
+    ) -> Self {
+        Self {
+            _heavy: heavy,
+            _restart_admission: restart_admission,
+        }
+    }
 }

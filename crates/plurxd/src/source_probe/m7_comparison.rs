@@ -12,11 +12,11 @@ use crate::{
     admission::TranscodeResourceEstimate,
     background_jobs::JobFence,
     dv_tools::ToolSet,
+    fragment_admission::FragmentAdmission,
     fragment_index_cluster::SourceFence,
     producer_spawn::{ChildStdio, ChildStdios, Descriptors},
     source_input::SourceInput,
     state::AppState,
-    transcode::FragmentAdmission,
 };
 use plurx_core::{
     domain::MediaFile,

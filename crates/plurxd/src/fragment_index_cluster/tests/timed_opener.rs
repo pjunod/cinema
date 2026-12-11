@@ -1,8 +1,9 @@
 // Identity assertions below use files opened in local test scratch.
 use super::super::{open_source_playback_fence, PlaybackOpenAfterOpen, PLAYBACK_OPEN_AFTER_OPEN};
 use crate::{
+    fragment_admission::FragmentAdmission,
     serving_fence::{OwnedWorkInventory, OwnedWorkUnknown, ServingFence},
-    transcode::{FragmentAdmission, TranscodeManager},
+    transcode::TranscodeManager,
 };
 use plurx_core::{
     process::bounded::{self, OriginalWorkKeeper, OriginalWorkUncertainty},

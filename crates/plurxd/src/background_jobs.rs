@@ -180,7 +180,7 @@ pub(crate) async fn watch_copy_preparation(
                     return Err(PreparationError::Yield("lease_lost"));
                 }
             },
-            _ = tokio::time::sleep(crate::transcode::PRODUCER_POLL) => {
+            _ = tokio::time::sleep(crate::fragment_admission::PRODUCER_POLL) => {
                 if !still_idle() {
                     return Err(PreparationError::Yield("preempted"));
                 }
@@ -2568,7 +2568,7 @@ pub(crate) enum PreparationClaim {
     Encoded(
         plurx_core::store::background_jobs::BackgroundJob,
         ActiveBackgroundJob,
-        crate::transcode::EncodedPreparationAdmission,
+        crate::fragment_admission::EncodedPreparationAdmission,
     ),
     Transcode(
         plurx_core::domain::PretranscodeJob,
@@ -2578,7 +2578,7 @@ pub(crate) enum PreparationClaim {
     Copy(
         plurx_core::store::background_jobs::BackgroundJob,
         ActiveBackgroundJob,
-        crate::transcode::FragmentAdmission,
+        crate::fragment_admission::FragmentAdmission,
     ),
 }
 
@@ -2934,7 +2934,7 @@ pub(crate) async fn claim_fragment(
     Option<(
         plurx_core::store::ClusterFragmentIndexJob,
         ActiveBackgroundJob,
-        crate::transcode::FragmentAdmission,
+        crate::fragment_admission::FragmentAdmission,
     )>,
     StoreError,
 > {
@@ -3539,7 +3539,7 @@ pub(crate) async fn claim_library(
     Option<(
         BackgroundJob,
         ActiveBackgroundJob,
-        crate::transcode::FragmentAdmission,
+        crate::fragment_admission::FragmentAdmission,
     )>,
     StoreError,
 > {

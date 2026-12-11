@@ -1576,7 +1576,7 @@ async fn admit_model_test(
     state: &AppState,
     fence: &crate::background_jobs::JobFence,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<std::sync::Arc<crate::transcode::FragmentAdmission>, StoreError> {
+) -> Result<std::sync::Arc<crate::fragment_admission::FragmentAdmission>, StoreError> {
     use plurx_core::store::background_jobs_transcription::SubtitlePhase;
     if !fence
         .observe_subtitle(SubtitlePhase::WaitingForCapacity)
@@ -1602,7 +1602,7 @@ async fn hash_admitted_model(
     state: &AppState,
     spec: &CatalogModel,
     cancel: &tokio_util::sync::CancellationToken,
-    admission: &std::sync::Arc<crate::transcode::FragmentAdmission>,
+    admission: &std::sync::Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<artifacts::ManagedModel, StoreError> {
     if !state.transcode.speech_capacity_available(admission) {
         return Err(StoreError::Task("waiting_for_playback_capacity".into()));

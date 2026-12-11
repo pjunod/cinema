@@ -630,7 +630,7 @@ async fn run_admitted_probe_pass(
     shutdown: &CancellationToken,
     authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     page: CandidatePage,
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<bool, StoreError> {
     if shutdown.is_cancelled() || !state.transcode.fragment_worker_idle(&admission) {
         return Ok(false);
@@ -768,7 +768,7 @@ async fn execute(
     payload: JobPayload,
     file: plurx_core::domain::MediaFile,
     active: crate::background_jobs::ActiveBackgroundJob,
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     shutdown: &CancellationToken,
 ) -> bool {
     let JobPayload::MediaProbe {
@@ -994,7 +994,7 @@ async fn execute(
 #[cfg(any(test, not(target_os = "linux")))]
 async fn run_admitted_probe<F, T, E>(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &Arc<crate::transcode::FragmentAdmission>,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -1033,7 +1033,7 @@ where
 )]
 pub(crate) async fn run_source_admitted_probe<F, T, E, V, VF>(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &Arc<crate::transcode::FragmentAdmission>,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     progress: Option<&crate::state::AnalysisProgressGuard>,

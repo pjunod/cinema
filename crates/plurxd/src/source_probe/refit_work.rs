@@ -574,7 +574,7 @@ pub(super) async fn execute(
     file: plurx_core::domain::MediaFile,
     source: RefitSource,
     tools: Arc<ToolSet>,
-    admission: crate::transcode::FragmentAdmission,
+    admission: crate::fragment_admission::FragmentAdmission,
     job: plurx_core::store::background_jobs::BackgroundJob,
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
