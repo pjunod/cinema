@@ -34,10 +34,7 @@ use std::collections::HashMap;
 
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
-// Old-path shim (PLAN.md): moved to live_tv/dvr/guide_rows.rs.
-pub(crate) use crate::live_tv::dvr::guide_rows::{
-    recording_from_programme, rule_matches, ResolvedChannel,
-};
+use crate::live_tv::dvr::guide_rows::{recording_from_programme, ResolvedChannel};
 use crate::live_tv::{DvrConfig, GuideWindow, LiveTvConfig, LiveTvProgramme};
 use crate::state::AppState;
 
