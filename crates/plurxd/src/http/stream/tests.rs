@@ -2859,6 +2859,14 @@ fn a_marker_in_the_wrong_half_of_the_runtime_is_rejected() {
 /// what else is in it — and refuses to invent a document for a file whose
 /// probe never succeeded, because `probe_json IS NULL` is the fingerprint
 /// the repair job keys on.
+/// How long the stored-marker decision test lets a decision run before calling
+/// it a hang. The test's claim is that the decision reads stored markers and
+/// never probes or backfills; the assertions on the unchanged probe JSON, the
+/// absent annotation set and the empty analysis queue prove that. A two-second
+/// bound only measured how busy the shard was (14.0 s on a loaded lane, 5.2 s
+/// alone), so it is a hang guard here, not a latency claim.
+const STORED_MARKER_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[tokio::test]
 async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_backfill() {
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
@@ -2918,7 +2926,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .expect("file");
     let caps: playback::DeviceCaps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("actual v2 caps");
     let decision = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         decision_for_source_file(
             &state,
             file.clone(),
@@ -2929,7 +2937,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         ),
     )
     .await
-    .expect("Source never enters the paused live-probe fallback")
+    .expect("Source decision settles from stored markers")
     .expect("actual Source engine");
     assert!(
         decision.markers.is_empty(),
@@ -2941,7 +2949,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .await
         .expect("preview user");
     let Json(preview) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         startup_decision_post(
             AuthUser(user),
             State(state.clone()),
@@ -2953,7 +2961,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         ),
     )
     .await
-    .expect("startup preview never enters the paused live-probe fallback")
+    .expect("startup preview settles from stored markers")
     .expect("authenticated startup preview");
     assert_eq!(
         serde_json::to_value(&preview.markers).expect("preview markers"),

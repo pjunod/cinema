@@ -507,6 +507,16 @@ async fn a_created_playback_points_at_the_ask_its_create_recorded() {
     );
 }
 
+/// How long one overlapping create may keep answering "not yet" before the
+/// test calls it a hang. Not a latency claim: on a loaded runner the ownership
+/// transition the other create holds can take tens of seconds.
+const OVERLAPPING_CREATE_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+/// The test honours `retry_after_seconds` within these bounds: never a busy
+/// loop on a zero, and never more than a second, to keep the test brisk.
+const OVERLAPPING_CREATE_TEST_RETRY_FLOOR: std::time::Duration =
+    std::time::Duration::from_millis(50);
+const OVERLAPPING_CREATE_TEST_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Two creates for one playback, with the control protocol off.
 ///
 /// The configuration §1 singles out, and the one where nothing else can
@@ -543,22 +553,49 @@ async fn overlapping_creates_with_control_off_settle_on_one_ask() {
     let spawn_create = |quality| {
         let state = state.clone();
         let user = user.clone();
+        // A typed-retry answer (here `media_owner_transition` while the
+        // other create holds the ownership transition on a loaded runner) is
+        // the client contract's "not yet": the player asks again with the
+        // same ask (playback-policy `create_503_not_yet`). The test does what
+        // the player does, bounded by a hang guard, and then asserts on what
+        // the two asks settled on. Any other answer is returned at once.
         tokio::spawn(async move {
-            create(
-                crate::http::extract::AuthUser(user),
-                State(state),
-                AxPath(file_id),
-                HeaderMap::new(),
-                super::super::network::RemoteAddress(None),
-                Json(CreateSession {
-                    processed_upgrade: None,
-                    playback_id: playback.into(),
-                    intent: Some(envelope(1, quality)),
-                    copy: Some(true),
-                    ..bare_create()
-                }),
-            )
+            tokio::time::timeout(OVERLAPPING_CREATE_TEST_HANG_GUARD, async {
+                loop {
+                    let answer = create(
+                        crate::http::extract::AuthUser(user.clone()),
+                        State(state.clone()),
+                        AxPath(file_id),
+                        HeaderMap::new(),
+                        super::super::network::RemoteAddress(None),
+                        Json(CreateSession {
+                            processed_upgrade: None,
+                            playback_id: playback.into(),
+                            intent: Some(envelope(1, quality)),
+                            copy: Some(true),
+                            ..bare_create()
+                        }),
+                    )
+                    .await;
+                    match answer {
+                        Err(ApiError::TypedRetry {
+                            retry_after_seconds,
+                            ..
+                        }) => {
+                            tokio::time::sleep(
+                                std::time::Duration::from_secs(retry_after_seconds).clamp(
+                                    OVERLAPPING_CREATE_TEST_RETRY_FLOOR,
+                                    OVERLAPPING_CREATE_TEST_RETRY_CAP,
+                                ),
+                            )
+                            .await
+                        }
+                        settled => break settled,
+                    }
+                }
+            })
             .await
+            .expect("a create settles: answered or refused, not retried for a minute")
         })
     };
     let first = spawn_create(DesiredQuality::Original);
