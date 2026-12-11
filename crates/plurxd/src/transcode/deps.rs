@@ -60,17 +60,27 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
     ) -> Result<crate::http::hls::StartResponse, crate::http::error::ApiError>;
 }
 
+// Owner and coordinator tasks hold `Arc<TranscodeDeps>` where they held
+// `Arc<AppState>` or `AppState` before, so measured and admitted future
+// frames never grow. The hook futures are boxed outside those frames.
 impl TranscodeDeps {
-    /// Shared deps for an owner or coordinator task. Tasks hold the `Arc`
-    /// where they held `Arc<AppState>` or `AppState` before, so the
-    /// measured and admitted future frames never grow.
-    pub(crate) fn shared(state: &crate::state::AppState) -> Arc<Self> {
-        Arc::new(Self::from(state))
+    /// Deps whose hooks reach the caller's own `AppState` instance, for
+    /// callers that handed transcode an `Arc<AppState>`.
+    pub(crate) fn shared(state: &Arc<crate::state::AppState>) -> Arc<Self> {
+        Arc::new(Self::with_app(
+            state,
+            Arc::clone(state) as Arc<dyn TranscodeAppHooks>,
+        ))
     }
-}
 
-impl From<&crate::state::AppState> for TranscodeDeps {
-    fn from(state: &crate::state::AppState) -> Self {
+    /// Deps that own an `AppState` copy, for callers that handed transcode
+    /// `state.clone()`.
+    pub(crate) fn owned(state: crate::state::AppState) -> Arc<Self> {
+        let state = Arc::new(state);
+        Arc::new(Self::with_app(&state, state.clone()))
+    }
+
+    fn with_app(state: &crate::state::AppState, app: Arc<dyn TranscodeAppHooks>) -> Self {
         Self {
             store: Arc::clone(&state.store),
             sharing: Arc::clone(&state.sharing),
@@ -81,8 +91,15 @@ impl From<&crate::state::AppState> for TranscodeDeps {
             node_id: state.node_id.clone(),
             subs_dir: state.subs_dir.clone(),
             shutdown: state.shutdown.clone(),
-            app: Arc::new(state.clone()),
+            app,
         }
+    }
+}
+
+impl From<&crate::state::AppState> for TranscodeDeps {
+    /// Deps for a borrowed `AppState`. The hooks own a copy of it.
+    fn from(state: &crate::state::AppState) -> Self {
+        Self::with_app(state, Arc::new(state.clone()))
     }
 }
 

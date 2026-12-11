@@ -554,7 +554,7 @@ async fn adaptive_attempt_causal_prepare(
                     state
                         .transcode
                         .begin_remote_adaptive_registration(
-                            crate::transcode::TranscodeDeps::shared(state),
+                            crate::transcode::TranscodeDeps::owned(state.clone()),
                             prepare,
                             admission,
                         )
