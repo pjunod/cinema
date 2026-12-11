@@ -187,7 +187,9 @@ pub(crate) struct LocalCopyAuthority {
     playback_id: String,
 }
 impl LocalCopyAuthority {
-    pub(crate) fn of(viewer: &crate::state::PlaybackViewerDemand) -> Result<Self, &'static str> {
+    pub(crate) fn of(
+        viewer: &crate::playback_viewer_demand::PlaybackViewerDemand,
+    ) -> Result<Self, &'static str> {
         viewer.require_local_authority()?;
         match &viewer.principal {
             plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id } => Ok(Self {
@@ -297,7 +299,7 @@ impl CopyIndexDemand {
     /// A local viewer's demand for the index of the file it is playing on
     /// this node. Refused for anything but a local user's own playback.
     pub(crate) fn local(
-        viewer: &crate::state::PlaybackViewerDemand,
+        viewer: &crate::playback_viewer_demand::PlaybackViewerDemand,
         file: Arc<plurx_core::domain::MediaFile>,
         catalog_namespace: String,
         source: AnalysisCoordinationSource,
@@ -404,7 +406,7 @@ impl Default for CopyAnalysisRegistry {
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
             pending: Default::default(),
-            created_ms: crate::state::clock_ms(),
+            created_ms: crate::clock::clock_ms(),
             stranded_retired: tokio::sync::OnceCell::new(),
             asked: Default::default(),
         }

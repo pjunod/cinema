@@ -487,7 +487,7 @@ pub(crate) struct StoreAccess {
     node_id: Option<String>,
     calls: Option<PeerTransport>,
     directory: Option<crate::cluster::Directory>,
-    jobs: Option<std::sync::Arc<crate::state::JobManager>>,
+    jobs: Option<std::sync::Arc<crate::job_manager::JobManager>>,
 }
 
 #[derive(Clone)]
@@ -556,7 +556,10 @@ impl StoreAccess {
         self
     }
 
-    pub(crate) fn with_jobs(mut self, jobs: std::sync::Arc<crate::state::JobManager>) -> Self {
+    pub(crate) fn with_jobs(
+        mut self,
+        jobs: std::sync::Arc<crate::job_manager::JobManager>,
+    ) -> Self {
         self.jobs = Some(jobs);
         self
     }
@@ -579,7 +582,7 @@ impl StoreAccess {
             .and_then(|jobs| jobs.foreground_source_request(file, lifetime))
     }
 
-    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<crate::state::JobManager>> {
+    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<crate::job_manager::JobManager>> {
         self.jobs.as_ref()
     }
 

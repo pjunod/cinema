@@ -335,7 +335,7 @@ fn enqueue_request_selected(
         pipeline_digest: pipeline_digest(config, command, model, audio_index),
     };
     let key = artifact_key(&payload)?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     Ok(EnqueueJob {
         id: uuid::Uuid::new_v4().to_string(),
         payload,
@@ -1428,7 +1428,7 @@ pub(crate) async fn transcribe_managed(
                 engine_sha256: engine.binary_sha256.clone(),
                 platform: engine.platform.clone(),
             }),
-            generated_at_ms: crate::state::clock_ms(),
+            generated_at_ms: crate::clock::clock_ms(),
         }),
         language: language.clone(),
         title: "Machine transcription (whisper.cpp)".into(),
@@ -1688,7 +1688,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
             if let Err(error) = state
                 .store
-                .supersede_whole_file_subtitle_jobs(crate::state::clock_ms())
+                .supersede_whole_file_subtitle_jobs(crate::clock::clock_ms())
                 .await
             {
                 tracing::debug!(%error, "retiring old whole-file subtitle jobs stopped");
@@ -2982,7 +2982,7 @@ for last do :; done
                 .await
                 .expect("job query")
                 .expect("job");
-            let now = crate::state::clock_ms();
+            let now = crate::clock::clock_ms();
             let (job, deadline) = crate::background_jobs::claim_with_resolution(
                 store.as_ref(),
                 &candidate,
@@ -3114,7 +3114,7 @@ for last do :; done
                     .settle(JobSettlement::Yield {
                         error_code: Some("worker_interrupted".into()),
                         checkpoint: None,
-                        not_before_ms: crate::state::clock_ms() + 5000,
+                        not_before_ms: crate::clock::clock_ms() + 5000,
                     })
                     .await
                     .expect("yield after original join"));
@@ -3191,7 +3191,7 @@ for last do :; done
         let state = AppState::new(
             "Managed shutdown test".into(),
             Arc::clone(&store),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: root.path().join("artwork"),
                 transcode: root.path().join("transcode"),
                 cache: root.path().join("cache"),
@@ -3248,7 +3248,7 @@ for last do :; done
             adapter_contract: engine.adapter_contract.clone(),
             target_node_id: state.node_id.clone(),
         };
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let job_id = uuid::Uuid::new_v4().to_string();
         let outcome = store
             .enqueue_job(EnqueueJob {

@@ -144,7 +144,7 @@ impl ActivePhase {
                 owner: attempted_owner,
             },
         };
-        let began_at_ms = crate::state::clock_ms();
+        let began_at_ms = crate::clock::clock_ms();
         let phase = match store
             .begin_analysis_source_phase(
                 attempted.claim.clone(),
@@ -271,7 +271,7 @@ pub(super) async fn attest_full_source(
             source_mtime: source.source_mtime,
             source_sha256: attested.observation.source_sha256.clone(),
             regime_revision: 1,
-            completed_at_ms: crate::state::clock_ms(),
+            completed_at_ms: crate::clock::clock_ms(),
             analysis_request_id: phase.claim.request_id.clone(),
             analysis_fence: phase.claim.fence,
             phase_sequence: phase.phase_sequence,
@@ -283,7 +283,7 @@ pub(super) async fn attest_full_source(
             .record_copy_index_source_attestation(
                 phase.clone(),
                 receipt.clone(),
-                crate::state::clock_ms(),
+                crate::clock::clock_ms(),
             )
             .await
             .map_err(|e| e.to_string())?
@@ -339,7 +339,7 @@ async fn close_unstarted_claim(
     // Retry's CAS requires a live lease relative to its supplied operation
     // clock, and retry_at must be strictly later. Retain the original clock:
     // closing metadata is not permission to activate or read any Source Input.
-    let retry_at_ms = began_at_ms.saturating_add(1).max(crate::state::clock_ms());
+    let retry_at_ms = began_at_ms.saturating_add(1).max(crate::clock::clock_ms());
     loop {
         match store
             .retry_analysis_request(

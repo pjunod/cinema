@@ -54,7 +54,7 @@ fn conflict(code: &'static str, message: &str) -> ApiError {
 }
 
 fn now() -> i64 {
-    crate::state::clock_ms()
+    crate::clock::clock_ms()
 }
 
 fn audio_quality(quality: settings::Quality, viewer: bool) -> settings::Quality {

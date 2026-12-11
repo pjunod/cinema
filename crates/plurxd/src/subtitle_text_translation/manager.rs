@@ -355,7 +355,7 @@ async fn execute(
                     .settle(JobSettlement::Yield {
                         error_code: None,
                         checkpoint: Some(checkpoint),
-                        not_before_ms: crate::state::clock_ms() + 1,
+                        not_before_ms: crate::clock::clock_ms() + 1,
                     })
                     .await?
                 {
@@ -409,7 +409,7 @@ async fn execute(
                     model_sha256: model_sha256.clone(),
                     adapter_contract: ADAPTER_CONTRACT.into(),
                     engine_sha256: engine.0,
-                    generated_at_ms: crate::state::clock_ms(),
+                    generated_at_ms: crate::clock::clock_ms(),
                 }),
                 language: target_language.clone(),
                 title: format!("English · translated from {source_language}"),
@@ -440,7 +440,7 @@ pub(crate) async fn worker_pass(
                 JobKind::SubtitleTextTranslateArtifact,
             ],
             after: None,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: false,
         })
@@ -462,7 +462,7 @@ pub(crate) async fn worker_pass(
         } else {
             None
         };
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
             state.store.as_ref(),
             &candidate,
@@ -516,7 +516,7 @@ pub(crate) async fn worker_pass(
                         JobSettlement::Yield {
                             error_code: Some(reason.into()),
                             checkpoint: None,
-                            not_before_ms: crate::state::clock_ms() + 1000,
+                            not_before_ms: crate::clock::clock_ms() + 1000,
                         }
                     } else {
                         JobSettlement::Fail {

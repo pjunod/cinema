@@ -157,7 +157,7 @@ fn media_support(inventory: &Inventory) -> Vec<MediaSupport> {
 /// acceptance evidence into a feature switch. Per-source eligibility remains
 /// the resolver's responsibility.
 pub fn transcoding_facts(
-    system: &crate::state::SystemInfo,
+    system: &crate::system_info::SystemInfo,
     support: &SupportReport,
     encoder: Encoder,
     mac_enabled: bool,
@@ -189,7 +189,7 @@ fn apply_decode_compatibility(facts: &mut [TranscodingFact], compatibility: Opti
 }
 
 fn transcoding_facts_for_platform(
-    system: &crate::state::SystemInfo,
+    system: &crate::system_info::SystemInfo,
     support: &SupportReport,
     encoder: Encoder,
     mac_enabled: bool,
@@ -959,7 +959,7 @@ async fn inspect(ffmpeg: &str, ffprobe: &str, caps: &EncoderCaps) -> SupportRepo
 
 /// Inventory is collected once at startup. Reads project the boot and current
 /// compatibility results; no Settings poll launches another subprocess.
-pub async fn report(system: &crate::state::SystemInfo) -> SupportReport {
+pub async fn report(system: &crate::system_info::SystemInfo) -> SupportReport {
     let mut report = REPORT
         .get_or_init(|| inspect(&system.ffmpeg, &system.ffprobe, &system.encoders))
         .await
@@ -1088,7 +1088,7 @@ mod tests {
 
     #[test]
     fn six_facts_separate_cpu_fallback_from_saved_mac_enablement_and_acceptance() {
-        let mut system = crate::state::SystemInfo::default();
+        let mut system = crate::system_info::SystemInfo::default();
         system.encoders.videotoolbox = true;
         let mut support = SupportReport {
             hwaccels: BTreeSet::from(["videotoolbox".to_owned()]),
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn saved_mac_preference_requires_build_facilities_and_processing_never_borrows_encoder_binding()
     {
-        let mut system = crate::state::SystemInfo::default();
+        let mut system = crate::system_info::SystemInfo::default();
         system.encoders.videotoolbox = true;
         system
             .encoders
@@ -1304,7 +1304,7 @@ mod tests {
 
     #[test]
     fn system_fact_examples_share_production_projection() {
-        let mut mac = crate::state::SystemInfo::default();
+        let mut mac = crate::system_info::SystemInfo::default();
         mac.encoders.videotoolbox = true;
         let mac_support = SupportReport {
             hwaccels: BTreeSet::from(["videotoolbox".to_owned()]),
@@ -1324,7 +1324,7 @@ mod tests {
             .collect(),
             ..SupportReport::default()
         };
-        let mut linux = crate::state::SystemInfo::default();
+        let mut linux = crate::system_info::SystemInfo::default();
         linux.encoders.nvenc = true;
         linux.tone_map.selected = Pipeline::TonemapCuda.name().to_owned();
         let linux_support = SupportReport {
@@ -1342,7 +1342,7 @@ mod tests {
             .collect(),
             ..SupportReport::default()
         };
-        let empty = crate::state::SystemInfo::default();
+        let empty = crate::system_info::SystemInfo::default();
         let empty_support = SupportReport::default();
         for (name, platform, system, support, encoder) in [
             ("macos", "macos", &mac, &mac_support, Encoder::VideoToolbox),

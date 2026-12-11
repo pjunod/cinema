@@ -267,12 +267,12 @@ impl SourceReadBudget {
         if let Some(phase) = &self.analysis_phase {
             return self
                 .store
-                .analysis_source_phase_current(phase, crate::state::clock_ms())
+                .analysis_source_phase_current(phase, crate::clock::clock_ms())
                 .await
                 .map_err(|error| format!("source phase observation: {error}"));
         }
         self.store
-            .background_source_may_continue(self.owner.clone(), crate::state::clock_ms())
+            .background_source_may_continue(self.owner.clone(), crate::clock::clock_ms())
             .await
             .map_err(|error| format!("source authority observation: {error}"))
     }
@@ -284,7 +284,7 @@ impl SourceReadBudget {
         match &self.owner {
             BackgroundSourceOwner::Job { token } => self
                 .store
-                .pause_background_source(token.clone(), crate::state::clock_ms())
+                .pause_background_source(token.clone(), crate::clock::clock_ms())
                 .await
                 .map_err(|error| format!("source pause authority: {error}")),
             _ => Ok(true),
@@ -295,7 +295,7 @@ impl SourceReadBudget {
         match &self.owner {
             BackgroundSourceOwner::Job { token } => self
                 .store
-                .resume_background_source(token.clone(), crate::state::clock_ms())
+                .resume_background_source(token.clone(), crate::clock::clock_ms())
                 .await
                 .map_err(|error| format!("source resume authority: {error}")),
             _ => self.source_may_continue().await,
@@ -306,7 +306,7 @@ impl SourceReadBudget {
             if self.cancel.is_cancelled()
                 || !self
                     .store
-                    .background_source_may_continue(self.owner.clone(), crate::state::clock_ms())
+                    .background_source_may_continue(self.owner.clone(), crate::clock::clock_ms())
                     .await
                     .unwrap_or(false)
             {
@@ -465,7 +465,7 @@ impl SourceReadBudget {
             {
                 *cached = None;
             }
-            let now = crate::state::clock_ms();
+            let now = crate::clock::clock_ms();
             if let Some(grant) = cached.as_ref() {
                 if let Some(count) = reserve(grant, max, now)? {
                     return Ok(count);
@@ -481,7 +481,7 @@ impl SourceReadBudget {
                     granted=self.claim_service(now)=>granted.map_err(|error|format!("source byte grant: {error}"))?,
                 };
                 if let Some(grant) = cached.as_ref() {
-                    if let Some(count) = reserve(grant, max, crate::state::clock_ms())? {
+                    if let Some(count) = reserve(grant, max, crate::clock::clock_ms())? {
                         return Ok(count);
                     }
                 }
@@ -489,7 +489,7 @@ impl SourceReadBudget {
             let wait = cached.as_ref().map_or(250, |grant| {
                 grant
                     .expires_at_ms
-                    .saturating_sub(crate::state::clock_ms())
+                    .saturating_sub(crate::clock::clock_ms())
                     .clamp(1, 250)
             });
             // Enter only after a successful finite receipt with no bytes
@@ -498,7 +498,7 @@ impl SourceReadBudget {
             let _pacing = cached
                 .as_ref()
                 .filter(|grant| {
-                    grant.byte_allowance.is_some() && crate::state::clock_ms() < grant.expires_at_ms
+                    grant.byte_allowance.is_some() && crate::clock::clock_ms() < grant.expires_at_ms
                 })
                 .map(|_| self.pacing_wait());
             tokio::select! {
@@ -547,7 +547,7 @@ pub(crate) async fn settle_read_lease(
 ) {
     loop {
         match store
-            .close_read_attestation_source_lease(owner.clone(), crate::state::clock_ms())
+            .close_read_attestation_source_lease(owner.clone(), crate::clock::clock_ms())
             .await
         {
             Ok(_) => break,
@@ -568,7 +568,7 @@ pub(crate) async fn settle_read_lease(
         } else {
             use plurx_core::store::background_jobs_resources::BackgroundSourceRegistration;
             match store
-                .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+                .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
                 .await
             {
                 Ok(BackgroundSourceRegistration::Registered(held)) => {
@@ -724,7 +724,7 @@ mod tests {
                         // admission and the initial source-authority check.
                         // Their latency must not consume this test receipt.
                         let mut grant = budget.grant.lock().await;
-                        let now = crate::state::clock_ms();
+                        let now = crate::clock::clock_ms();
                         *grant = Some(BackgroundSourceServiceGrant {
                             receipt_id: uuid::Uuid::new_v4().to_string(),
                             epoch_id: now / 5000,
@@ -904,7 +904,7 @@ mod tests {
     ) {
         let (_store, _job, active) = crate::background_jobs::tests::active().await;
         let budget = active.fence().source_budget();
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         // Inject only the allocator's issued receipt. Core Store tests cover
         // allocation/conjunction; this case exercises the real HTTP and file
         // hooks. A generous fixture expiry isolates byte limits from timing.
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn renewing_permission_inside_the_same_epoch_never_forgets_spent_bytes() {
-        let epoch = crate::state::clock_ms() / 5000;
+        let epoch = crate::clock::clock_ms() / 5000;
         let now = epoch * 5000;
         let mut grant = BackgroundSourceServiceGrant {
             receipt_id: uuid::Uuid::new_v4().to_string(),
@@ -1012,7 +1012,7 @@ mod tests {
 
     #[test]
     fn replayed_epoch_receipts_share_spend_and_never_reset_finite_allowance() {
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let grant = BackgroundSourceServiceGrant {
             receipt_id: uuid::Uuid::new_v4().to_string(),
             epoch_id: now / 5000,

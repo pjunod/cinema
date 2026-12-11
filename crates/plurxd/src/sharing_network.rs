@@ -1,9 +1,6 @@
 //! External connectivity belongs to the Cinema invitation lifecycle.
 //! Only user-owned API authorization reaches the fixed Tailscale control API.
-use crate::{
-    sharing_host,
-    state::{clock_ms, AppState},
-};
+use crate::{clock::clock_ms, sharing_host, state::AppState};
 use plurx_core::{
     secrets::{SealedSecret, Secret, SharingSecretPurpose},
     sharing::{ConnectionInvitation, Endpoint, Invitation, NetworkShare},
@@ -967,7 +964,7 @@ mod abandonment_test {
         let root = tempfile::tempdir().expect("owned failed issue fixture");
         let database = root.path().join("store.sqlite");
         let store = plurx_core::store::SqliteStore::open(&database).expect("fixture store");
-        let dirs = crate::state::Dirs {
+        let dirs = crate::dirs::Dirs {
             artwork: root.path().join("artwork"),
             transcode: root.path().join("transcode"),
             cache: root.path().join("cache"),
