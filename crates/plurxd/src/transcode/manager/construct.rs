@@ -493,7 +493,9 @@ impl TranscodeManager {
             _ => access,
         };
         match &self.subtitle_jobs {
-            Some(jobs) => access.with_jobs(Arc::clone(jobs)),
+            Some(jobs) => {
+                access.with_jobs(Arc::clone(jobs) as Arc<dyn crate::subtitle_source::JobsPort>)
+            }
             None => access,
         }
     }

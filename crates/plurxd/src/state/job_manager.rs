@@ -13018,6 +13018,25 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
             .is_some()
 }
 
+#[async_trait::async_trait]
+impl crate::subtitle_source::JobsPort for JobManager {
+    fn request_foreground_source(
+        &self,
+        file: &MediaFile,
+        lifetime: &str,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        JobManager::foreground_source_request(self, file, lifetime)
+    }
+
+    async fn source_queue_enabled(&self) -> bool {
+        JobManager::subtitle_source_queue_enabled(self).await
+    }
+
+    async fn claim_queued_source(self: Arc<Self>, request_id: &str, runtime_cache: &Path) -> bool {
+        JobManager::self_claim_subtitle_source(&self, request_id, runtime_cache).await
+    }
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

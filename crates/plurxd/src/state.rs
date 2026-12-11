@@ -848,7 +848,7 @@ impl AppState {
         )
         .on_node(Some(&self.node_id))
         .with_cluster(self.cluster.calls(), self.cluster.directory())
-        .with_jobs(Arc::clone(&self.jobs))
+        .with_jobs(Arc::clone(&self.jobs) as Arc<dyn crate::subtitle_source::JobsPort>)
     }
 
     pub(crate) async fn subtitle_backfill_status(
