@@ -115,6 +115,9 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
         pairs = []
         for substitution in [s for s in substitutions if s['package'] == name]:
             consumed.append(substitution)
+            if not substitution['substitute_for']:
+                raise ValueError('recorded substitute stands in for no omitted test: '
+                                 + substitution['target'])
             units = sorted(v for v in default_only if unit(v) == (substitution['target'], True))
             if not units:
                 raise ValueError('recorded substitute unit missing from the default build: '
@@ -209,21 +212,30 @@ def audit_feature_bridge(workspace_messages, narrow_messages, workspace_metadata
             # workspace set of the package, and recorded.
             existing = first['variants'].get(variant, first['sets'])
             # Cargo's target/profile key has no host/target field, so one key
-            # can hold two feature sets whose pairing is unknown. Such a key
-            # may not shrink: its sets must be exactly the workspace's.
-            if variant in first['variants'] and (len(existing) > 1 or len(narrowed) > 1):
-                if narrowed != existing:
-                    raise ValueError('narrowed default build changed an ambiguous multi-set '
-                                     'target/profile: ' + package + ': ' + variant)
-                continue
+            # can hold a host and a target build of the dependency whose
+            # pairing nothing in the stream records (Fable ruling, 14462:
+            # hashbrown, serde, proc-macro2 on main). Such a key may hold at
+            # most two sets; every narrowed set must lie within some workspace
+            # set, two against two must match one-to-one, and any change is
+            # recorded as an ambiguous pairing.
+            ambiguous = variant in first['variants'] and (len(existing) > 1 or len(narrowed) > 1)
+            if ambiguous and (len(existing) > 2 or len(narrowed) > 2):
+                raise ValueError('more than two feature sets under one target/profile: '
+                                 + package + ': ' + variant)
             for features in narrowed:
                 if not any(features <= candidate for candidate in existing):
                     raise ValueError('narrowed default build gained third-party features: '
                                      + package + ': ' + variant + ': '
                                      + repr(sorted(features - set().union(*existing))))
+            if ambiguous and len(existing) == 2 and len(narrowed) == 2:
+                (a, b), (x, y) = sorted(narrowed, key=sorted), sorted(existing, key=sorted)
+                if not ((a <= x and b <= y) or (a <= y and b <= x)):
+                    raise ValueError('narrowed default build has no one-to-one pairing under an '
+                                     'ambiguous multi-set target/profile: ' + package + ': ' + variant)
             if variant not in first['variants'] or narrowed != first['variants'][variant]:
                 changed.append({'variant': json.loads(variant),
                                 'in_workspace_build': variant in first['variants'],
+                                'ambiguous_pairing': ambiguous,
                                 'workspace_feature_sets': sorted(map(sorted, existing)),
                                 'narrowed_feature_sets': sorted(map(sorted, narrowed)),
                                 'removed_features': sorted(set().union(*existing) - set().union(*narrowed))})

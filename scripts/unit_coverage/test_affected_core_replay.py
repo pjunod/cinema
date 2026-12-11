@@ -167,6 +167,9 @@ class ReplayTests(unittest.TestCase):
             'a second default-only unit': (
                 [bin_default, stand_in, ('uncapped_node', 'test', True, ['base'])],
                 [bin_augmented, omitted], recorded, 'disappeared'),
+            'substitute standing in for nothing': (
+                [bin_default, stand_in], [bin_augmented, omitted],
+                [dict(recorded[0], substitute_for=[])], 'stands in for no omitted test'),
             'substitution for a package outside the builds': (
                 [bin_default, stand_in], [bin_augmented, omitted],
                 recorded + [{'package': 'absent', 'target': 'x', 'substitute_for': ['y']}],
@@ -215,6 +218,7 @@ class ReplayTests(unittest.TestCase):
             'package_id': 'unchanged-dependency',
             'removed_features': ['unified-from-another-member'],
             'variants': [{'variant': {'profile': None, 'target': None}, 'in_workspace_build': True,
+                          'ambiguous_pairing': False,
                           'workspace_feature_sets': [['base', 'unified-from-another-member']],
                           'narrowed_feature_sets': [['base']],
                           'removed_features': ['unified-from-another-member']}]}])
@@ -310,23 +314,50 @@ class ReplayTests(unittest.TestCase):
                            [(v['variant']['target']['name'], v['removed_features']) for v in row['variants']])
                           for row in shrinks], [('dep', ['b'], [('host', ['b'])])])
 
-    def test_feature_bridge_refuses_any_change_under_a_multi_set_key(self):
-        # Regression (Fable, 9dab383ad): host and target builds of one
-        # dependency can share a Cargo target/profile key, so a key holding
-        # {a,b} and {a} cannot say which set a narrowed {a,b} belongs to.
-        shared = {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]}
-        for label, narrowed in {
-                'one set left': {'dep': [('dep', False, ['a', 'b'])]},
-                'the other set left': {'dep': [('dep', False, ['a'])]},
-                'shrunk': {'dep': [('dep', False, ['a']), ('dep', False, [])]}}.items():
+    def test_feature_bridge_bounds_an_ambiguous_multi_set_key(self):
+        # Host and target builds of one dependency share a Cargo target/profile
+        # key, and nothing says which set is which (Fable rulings on 9dab383ad
+        # and e964d082e; proof 14462 met it on hashbrown, serde and quote).
+        recorded = lambda shrinks: [(v['ambiguous_pairing'], v['workspace_feature_sets'],
+                                     v['narrowed_feature_sets'], v['removed_features'])
+                                    for row in shrinks for v in row['variants']]
+        with self.subTest('two to one (hashbrown) passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, []), ('dep', False, ['default-hasher'])]},
+                {'dep': [('dep', False, [])]})), [(True, [[], ['default-hasher']], [[]], ['default-hasher'])])
+        with self.subTest('one to two (quote) passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, ['default', 'proc-macro'])]},
+                {'dep': [('dep', False, ['default', 'proc-macro']), ('dep', False, ['proc-macro'])]})),
+                [(True, [['default', 'proc-macro']], [['default', 'proc-macro'], ['proc-macro']], [])])
+        with self.subTest('two to two within a one-to-one pairing passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['c'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['c'])]})), [(True, [['a', 'b'], ['c']], [['a'], ['c']], ['b'])])
+        cases = {
+            'two to two gaining a feature neither workspace set has': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]},
+                {'dep': [('dep', False, ['a', 'z']), ('dep', False, ['a'])]}, 'gained third-party features'),
+            'two to two with no one-to-one pairing': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['c'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b'])]}, 'no one-to-one pairing'),
+            'three workspace sets': (
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b']), ('dep', False, [])]},
+                {'dep': [('dep', False, ['a'])]}, 'more than two feature sets'),
+            'three narrowed sets': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b']), ('dep', False, [])]},
+                'more than two feature sets'),
+            'one narrowed set beyond both workspace sets': (
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b'])]},
+                {'dep': [('dep', False, ['a', 'b'])]}, 'gained third-party features'),
+        }
+        for label, (workspace, narrowed, message) in cases.items():
             with self.subTest(label):
-                with self.assertRaisesRegex(ValueError, 'ambiguous multi-set'):
-                    self.variant_bridge(shared, narrowed)
-        with self.subTest('narrow side holds two sets'):
-            with self.assertRaisesRegex(ValueError, 'ambiguous multi-set'):
-                self.variant_bridge({'dep': [('dep', False, ['a', 'b'])]},
-                                    {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]})
+                with self.assertRaisesRegex(ValueError, message):
+                    self.variant_bridge(workspace, narrowed)
         # Identical sets under the shared key are no change and pass unrecorded.
+        shared = {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]}
         self.assertEqual(self.variant_bridge(shared, shared), [])
 
     def test_feature_bridge_records_a_third_party_variant_absent_from_the_workspace_build(self):
