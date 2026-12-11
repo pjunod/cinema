@@ -204,9 +204,10 @@ class HistoryReport:
     # failing the change (`audit_history`'s `merge_target`).
     inherited: tuple[str, ...] = ()
     merge_target: str | None = None
-    # The state's reviewed point losses (validation/moves.toml), for the
-    # merge-target point-loss guard; never written to the report file.
-    acknowledged_point_loss: tuple[PointLossAck, ...] = ()
+    # The state's catalog and move table, for the merge-target point-loss
+    # guard (`_point_losses`); never written to the report file.
+    catalog: Catalog | None = dataclasses.field(default=None, compare=False, repr=False)
+    moves: MoveTable | None = dataclasses.field(default=None, compare=False, repr=False)
 
     @property
     def direct_count(self) -> int:
@@ -1582,13 +1583,21 @@ def audit_history(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
                 target, target, memo, moves_path=moves_path,
             )
-        except HistoryError:
+        except HistoryError as exc:
             # Main cannot be audited at all; the landing check on main says
-            # so. Nothing can be subtracted, so every candidate error counts.
+            # so. Nothing can be subtracted, so every candidate error counts,
+            # and the point-loss guard, which needs main's point sets, fails
+            # closed rather than passing what it never compared (Fable, B2).
             target_report, target_errors = None, _Errors()
+            unaudited = str(exc)
         own, inherited = _own_errors(candidate_errors, target_errors)
         if target_report is not None:
             own = own + _point_losses(candidate_report, target_report, merge_target)
+        else:
+            own = own + (
+                f"the point-loss guard could not run: {merge_target} could not be audited "
+                f"({unaudited})",
+            )
         relative = _inside(root, moves_path)
         if relative is not None:
             target_has = TreeFiles(root, target, memo.cat).is_file(relative)
@@ -1608,6 +1617,23 @@ def audit_history(
         memo.close()
 
 
+def _points_for(paths: tuple[str, ...], catalog: Catalog, moves: MoveTable | None) -> tuple[str, ...]:
+    """The points `paths` map to under one catalog and move table, as `discover_issues` maps them."""
+
+    spellings: list[str] = []
+    for path in paths:
+        spellings.append(path)
+        if moves is not None:
+            current, _ = moves.resolve(path)
+            if current is not None and current != path:
+                spellings.append(current)
+    normalized = [normalize_path(path) for path in spellings]
+    return tuple(
+        point.id for point in catalog.points
+        if any(glob_regex(pattern).match(path) for pattern in point.paths for path in normalized)
+    )
+
+
 def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target: str) -> tuple[str, ...]:
     """The merge-target guard: no corrective commit may lose a point this change does not acknowledge.
 
@@ -1615,38 +1641,76 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
     move table. Every way to make a commit's evidence quietly stop applying
     after a move ends in the same place, a point leaving its set: a shim kept
     at the old path while the glob moves on, a deleted or narrowed table, a
-    bumped `since`, a retirement of a file that moved, or a glob simply
-    dropped. So the guard compares sets, not mechanisms: each commit the
-    target audits must keep every point it had there, unless a
+    bumped `since`, a retirement of a file that moved, a glob dropped, a point
+    renamed or removed. So the guard compares sets, not mechanisms.
+
+    The baseline is each commit as the merge target maps it: the target's
+    audit for the commits it has, and, for a commit new in this change, its
+    paths under the target's catalog and table (a fix added and then shimmed
+    away in the same pull request). A commit the candidate no longer audits
+    at all has lost every point. A loss passes only when an
     `[[acknowledged_point_loss]]` row in validation/moves.toml, new in this
-    change, names the point (and the commit, or every commit). A row already
-    on the target acknowledged a loss that has landed; it acknowledges no new
-    one. Gaining points is never an error here.
+    change, names the point and the commit; a row naming no commits
+    acknowledges a point the candidate catalog no longer has. A row is new
+    when its (point, commits) is not on the target, so rewording a landed
+    row admits nothing. A new row that admits no loss is an error, so a row
+    cannot name an unknown point or commit and sit unread. Gains are never
+    errors.
     """
 
-    before = {issue.sha: issue.point_ids for issue in target.issues}
-    known = {(ack.point, ack.commits, ack.reason) for ack in target.acknowledged_point_loss}
-    acks = [ack for ack in candidate.acknowledged_point_loss
-            if (ack.point, ack.commits, ack.reason) not in known]
+    after = {issue.sha: issue.point_ids for issue in candidate.issues}
+    before: dict[str, tuple[str, ...]] = {issue.sha: issue.point_ids for issue in target.issues}
+    subjects = {issue.sha: issue.subject for issue in (*target.issues, *candidate.issues)}
+    if target.catalog is not None:
+        for issue in candidate.issues:
+            if issue.sha not in before:
+                before[issue.sha] = _points_for(issue.paths, target.catalog, target.moves)
+
+    def identity(ack: PointLossAck) -> tuple[str, tuple[str, ...]]:
+        return ack.point, tuple(sorted(ack.commits))
+
+    landed = {identity(ack) for ack in (target.moves.acknowledged if target.moves else ())}
+    acks = [ack for ack in (candidate.moves.acknowledged if candidate.moves else ())
+            if identity(ack) not in landed]
+    current_points = {point.id for point in candidate.catalog.points} if candidate.catalog else set()
     errors: list[str] = []
-    for issue in candidate.issues:
-        if issue.sha not in before:
-            continue
-        lost = [
-            point for point in before[issue.sha]
-            if point not in issue.point_ids and not any(
-                ack.point == point and (not ack.commits or any(issue.sha.startswith(c) for c in ack.commits))
-                for ack in acks
-            )
-        ]
-        if lost:
+    for ack in acks:
+        if not ack.commits and ack.point in current_points:
             errors.append(
-                f"corrective commit {issue.sha[:8]} loses point(s) {', '.join(lost)} that it has on "
-                f"{merge_target}: record the move in validation/moves.toml, keep the glob, or add an "
-                f"[[acknowledged_point_loss]] row with a reason: {issue.subject}"
+                f"validation/moves.toml acknowledges losing {ack.point} for every commit, but the "
+                f"catalog still has {ack.point}: name the commits"
+            )
+    admitted: set[tuple[str, tuple[str, ...]]] = set()
+    for sha, points in before.items():
+        now = after.get(sha, ())
+        lost: list[str] = []
+        for point in points:
+            if point in now:
+                continue
+            covering = [
+                ack for ack in acks if ack.point == point and (
+                    any(sha.startswith(prefix) for prefix in ack.commits)
+                    if ack.commits else point not in current_points
+                )
+            ]
+            if covering:
+                admitted.update(identity(ack) for ack in covering)
+            else:
+                lost.append(point)
+        if lost:
+            gone = "" if sha in after else " (it is no longer audited at all)"
+            errors.append(
+                f"corrective commit {sha[:8]} loses point(s) {', '.join(lost)} that it has on "
+                f"{merge_target}{gone}: record the move in validation/moves.toml, keep the glob, "
+                f"or add an [[acknowledged_point_loss]] row with a reason: {subjects[sha]}"
+            )
+    for ack in acks:
+        if identity(ack) not in admitted and (ack.commits or ack.point not in current_points):
+            errors.append(
+                f"validation/moves.toml acknowledges losing {ack.point} for "
+                f"{', '.join(ack.commits) or 'every commit'}, and no commit loses it"
             )
     return tuple(errors)
-
 
 def _audit_tree(
     root: Path,
@@ -2049,7 +2113,8 @@ def _audit(
         merges=landing.rows,
         pending=tuple(sorted(pending)),
         covered_by_trailer=tuple(sorted(trailer_covered)),
-        acknowledged_point_loss=moves.acknowledged if moves is not None else (),
+        catalog=catalog,
+        moves=moves,
     ), errors
 
 

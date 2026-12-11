@@ -2547,7 +2547,7 @@ class PointLossGuardCase(MoveTableCase):
         return [error for error in report.errors if " loses point(s) " in error]
 
     def assert_lost(self, root, coverage, moves, fix):
-        losses = self.losses(root, coverage, moves)
+        losses = [loss for loss in self.losses(root, coverage, moves) if f"commit {fix[:8]} " in loss]
         self.assertEqual(len(losses), 1, losses)
         self.assertIn(f"corrective commit {fix[:8]} loses point(s) reader that it has on main", losses[0])
 
@@ -2628,6 +2628,99 @@ class PointLossGuardCase(MoveTableCase):
         record_moves(root, moves)
         self.commit(root, "chore: record the move")
         self.assertEqual(self.losses(root, coverage, moves), [])
+
+    def test_a_target_that_cannot_be_audited_fails_the_guard_closed(self):
+        # Fable's B2: with the target unaudited the guard compared nothing and
+        # the change passed with its loss. A shallow fetch does the same.
+        from validation import history
+
+        root, catalog, coverage, moves, _ = self.split_repository()
+        main = subprocess.run(["git", "rev-parse", "main"], cwd=root, check=True, text=True,
+                              stdout=subprocess.PIPE).stdout.strip()
+        real = history._audit_tree
+
+        def broken(*args, **kwargs):
+            if args[6] == main:
+                raise HistoryError("fatal: missing object")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(history, "_audit_tree", side_effect=broken):
+            report = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        self.assertIn("the point-loss guard could not run: main could not be audited "
+                      "(fatal: missing object)", report.errors)
+
+    def test_a_commit_that_stops_being_audited_loses_its_points(self):
+        # Fable's N7: a commit audited only through its ledger row vanishes
+        # when the row goes with the glob; absence is a loss.
+        root, _, coverage, moves, _ = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        (root / "crates/plurxd/src/reader.rs").write_text("pub fn read() -> u8 { 3 }\n", encoding="utf-8")
+        mapped = self.commit(root, "chore(reader): tune the reader")
+        self.write_coverage(coverage, f"{mapped[:8]}-reader.toml", f"""
+            commits = ["{mapped[:8]}"]
+            points = ["reader"]
+            checks = ["baseline"]
+            reason = "a chore that changed behaviour"
+            """)
+        self.commit(root, "chore: map the tuning")
+        subprocess.run(["git", "checkout", "-q", "split"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-edit", "main", "-X", "ours"], cwd=root, check=True)
+        (coverage / f"{mapped[:8]}-reader.toml").unlink()
+        self.commit(root, "chore: drop the tuning's mapping")
+        losses = [loss for loss in self.losses(root, coverage, moves) if mapped[:8] in loss]
+        self.assertEqual(len(losses), 1, self.losses(root, coverage, moves))
+        self.assertIn("(it is no longer audited at all)", losses[0])
+
+    def test_a_fix_new_in_the_change_is_judged_against_the_targets_mapping(self):
+        # Fable's (c): a fix added and shimmed away in the same pull request
+        # has no target audit; its baseline is its paths under the target's
+        # catalog and table.
+        root, _, coverage, moves, _ = self.split_repository()
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 4 }\n", encoding="utf-8")
+        new_fix = self.commit(root, "fix(reader): read the fourth byte at the old path")
+        self.assert_lost(root, coverage, moves, new_fix)
+
+    def test_acknowledgements_must_name_commits_and_admit_a_loss(self):
+        # Fable's N8 and (b): a row admitting nothing is an error; a row with
+        # no commits is only for a point the catalog no longer has.
+        root, _, coverage, moves, fix = self.split_repository()
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write('\n[[acknowledged_point_loss]]\npoint = "reader"\nreason = "everything"\n'
+                         '\n[[acknowledged_point_loss]]\npoint = "nosuch"\ncommits = ["abcdef12"]\n'
+                         'reason = "a typo"\n')
+        self.commit(root, "chore: two bad acknowledgements")
+        catalog = load_catalog(root / "points.toml")
+        errors = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main").errors
+        self.assertIn("validation/moves.toml acknowledges losing reader for every commit, but the "
+                      "catalog still has reader: name the commits", errors)
+        self.assertIn("validation/moves.toml acknowledges losing nosuch for abcdef12, and no commit "
+                      "loses it", errors)
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_a_removed_point_may_be_acknowledged_for_every_commit(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        catalog_path = root / "points.toml"
+        text = catalog_path.read_text(encoding="utf-8")
+        catalog_path.write_text(text[:text.index("[[points]]\nid = \"reader\"")], encoding="utf-8")
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write('\n[[acknowledged_point_loss]]\npoint = "reader"\nreason = "the point was retired"\n')
+        self.commit(root, "chore: retire the reader point")
+        self.assertEqual(self.losses(root, coverage, moves), [])
+
+    def test_rewording_a_landed_acknowledgement_admits_nothing(self):
+        # Fable's (a): identity is (point, commits); the reason is outside it.
+        root, _, coverage, moves, fix = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                         'reason = "first wording"\n')
+        self.commit(root, "chore: an acknowledgement on main")
+        subprocess.run(["git", "checkout", "-q", "split"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+        moves.write_text(moves.read_text(encoding="utf-8").replace("first wording", "second wording"),
+                         encoding="utf-8")
+        self.commit(root, "chore: reword it")
+        self.assert_lost(root, coverage, moves, fix)
 
     def test_malformed_acknowledgements_are_refused(self):
         from validation.history import load_moves

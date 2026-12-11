@@ -980,9 +980,13 @@ commits = ["45e2da44"]   # omit to acknowledge the point's loss for every commit
 reason = "the Windows child supervisor was removed with its tests"
 ```
 
-Only a row new in the change counts: one already on the merge target
-acknowledged a loss that has landed, and admits nothing new. Gaining points is
-never an error.
+The baseline is each commit as the merge target maps it; a fix new in the
+change is mapped under the target's catalog and table, and a commit that is no
+longer audited at all has lost every point. A row is new when its point and
+commits are not on the merge target (rewording a landed row admits nothing); a
+new row must admit a loss, and a row without `commits` is only for a point the
+catalog no longer has. If the merge target cannot be audited, the guard fails
+rather than passing what it never compared. Gaining points is never an error.
 
 ### One mapping, one file
 
