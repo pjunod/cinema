@@ -170,6 +170,9 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    // Full screen and picture-in-picture are full-bleed video: the shell hides
+    // its chrome and inset, and the system bars hide, while either holds.
+    tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip)
     val wideBrowser = formFactor != FormFactor.Compact
     // `backFocus` is attached to the phone nav bar's Back button, which no
     // longer exists on television. Asking for it there is a silent no-op that
