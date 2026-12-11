@@ -77,8 +77,10 @@ impl TranscodeAppHooks for crate::state::AppState {
         deadline: std::time::Instant,
         mode: crate::sharing_connection_custody::DriverCloseMode,
     ) -> Result<(), crate::http::error::ApiError> {
-        crate::http::shared_source_playback::settle_ingress_custody(self, assignment, deadline, mode)
-            .await
+        crate::http::shared_source_playback::settle_ingress_custody(
+            self, assignment, deadline, mode,
+        )
+        .await
     }
 
     async fn source_start_response(
