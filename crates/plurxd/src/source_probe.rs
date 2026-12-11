@@ -3,6 +3,8 @@
 mod dv_refit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dv_title;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod equivalence_work;
 #[cfg(target_os = "linux")]
 pub(crate) mod fel_qualification;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -207,6 +209,9 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
+    // The audio equivalence pass shares that lane, after the levels pass.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut equivalence_after = 0;
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -508,6 +513,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
+                }
+            }
+            if title.is_none() && refit.is_none() && levels.is_none() {
+                match equivalence_work::start(&state, &mut equivalence_after, &boot).await {
+                    Ok(work) => levels = work,
+                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
                 }
             }
         }

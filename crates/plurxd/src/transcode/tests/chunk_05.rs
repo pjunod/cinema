@@ -4206,7 +4206,7 @@ async fn a_retry_that_keeps_its_encoder_keeps_its_slot_and_pays_for_its_decode()
 }
 
 fn execution_file_for_retry() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 91,
         item_id: 3,

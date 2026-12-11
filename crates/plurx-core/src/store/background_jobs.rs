@@ -576,6 +576,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
         AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.probe_json IS NOT NULL AND "#,
+    crate::scan::audio_equivalence::needs_measure_sql!("f.probe_json", "f.audio_streams"),
+    r#") THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='audio_equivalence_scan'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
       SELECT 1 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
       WHERE d.revision=json_extract(body,'$.payload.probe_revision') AND d.file_id=json_extract(body,'$.payload.file_id')
@@ -1764,6 +1773,9 @@ pub enum JobKind {
     MediaProbe,
     DvTitleScan,
     DvLevelsScan,
+    /// Whether two soundtracks of a source are one program: decodes centre
+    /// channels over windows of the title (`scan::audio_equivalence`).
+    AudioEquivalenceScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
 }
@@ -1796,6 +1808,8 @@ impl JobKind {
             | Self::DvTitleScan
             | Self::DvRefit => true,
             Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
+            // A catalogue graft, like the levels pass.
+            Self::AudioEquivalenceScan => false,
         }
     }
 }
@@ -2140,6 +2154,11 @@ pub enum JobPayload {
         source_size: i64,
         source_mtime: i64,
     },
+    AudioEquivalenceScan {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    },
     DvTitleScan {
         file_id: i64,
         source_size: i64,
@@ -2225,6 +2244,7 @@ impl JobPayload {
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
             Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
+            Self::AudioEquivalenceScan { .. } => JobKind::AudioEquivalenceScan,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
         }
@@ -2593,6 +2613,11 @@ impl JobPayload {
                     && identifier(target_node_id)
             }
             Self::DvLevelsScan {
+                file_id,
+                source_size,
+                ..
+            }
+            | Self::AudioEquivalenceScan {
                 file_id,
                 source_size,
                 ..
@@ -3861,6 +3886,18 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Graft the measured record and complete the job under its running
+    /// fence, atomically; `false` when the fence or the source moved.
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     async fn publish_dv_title_job(
@@ -5450,6 +5487,22 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::dv_levels_jobs::publish(self, token, record, now_ms).await
+    }
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='audio_equivalence_scan' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::audio_equivalence_jobs::publish(self, token, record, now_ms).await
     }
     async fn publish_dv_title_job(
         &self,

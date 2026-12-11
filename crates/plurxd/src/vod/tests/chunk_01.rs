@@ -529,7 +529,7 @@ pub(super) fn media_file_at(path: PathBuf, duration_ms: i64) -> MediaFile {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|t| t.as_secs() as i64)
         .unwrap_or(1);
-    MediaFile {
+    MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

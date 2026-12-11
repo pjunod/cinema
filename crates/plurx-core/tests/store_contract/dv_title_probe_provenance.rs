@@ -535,6 +535,117 @@ async fn dv_levels_graft_is_source_fenced_and_dropped_by_a_probe_republish() {
     .await;
 }
 
+fn two_soundtracks() -> Vec<plurx_core::domain::AudioStream> {
+    let track = |index: i64, codec: &str, channels: i64, profile: &str| {
+        let mut stream: plurx_core::domain::AudioStream =
+            serde_json::from_value(serde_json::json!({
+                "index": index, "codec": codec, "channels": channels,
+                "language": "eng", "title": null, "default": index == 1
+            }))
+            .expect("stream");
+        stream.profile = Some(profile.into());
+        stream
+    };
+    vec![
+        track(1, "truehd", 8, "Dolby TrueHD + Dolby Atmos"),
+        track(2, "eac3", 6, "Dolby Digital Plus + Dolby Atmos"),
+    ]
+}
+
+async fn probe_with_two_soundtracks(store: &Arc<dyn Store>, file: &MediaFile) {
+    store
+        .upsert_file(
+            file.item_id,
+            file.path.to_str().expect("path"),
+            file.size,
+            file.mtime,
+            &ProbeResult {
+                container: Some("mkv".into()),
+                audio_streams: two_soundtracks(),
+                raw_json: Some(r#"{"streams":[]}"#.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("probe with two soundtracks");
+}
+
+fn equivalence_record(lag_us: i64) -> plurx_core::scan::audio_equivalence::AudioEquivalenceRecord {
+    use plurx_core::scan::audio_equivalence::{
+        AudioEquivalenceRecord, PairVerdict, TrackIdentity, Verdict,
+    };
+    let streams = two_soundtracks();
+    AudioEquivalenceRecord::measured(
+        "ffmpeg 9.1",
+        vec![PairVerdict {
+            a: TrackIdentity::of(&streams[0]).expect("identity"),
+            b: TrackIdentity::of(&streams[1]).expect("identity"),
+            verdict: Verdict::Equivalent,
+            lag_us,
+            lag_spread_us: 250,
+            min_score_milli: 940,
+            max_residual_decibel_tenths: -160,
+            windows: 12,
+            voiced: 11,
+        }],
+    )
+}
+
+#[tokio::test]
+async fn audio_equivalence_graft_reaches_the_file_and_is_dropped_by_a_republish() {
+    use plurx_core::scan::audio_equivalence::AudioEquivalence;
+    for_each_backend(|store, backend| async move {
+        let file = seed(&store, "audio-equivalence-graft").await;
+        probe_with_two_soundtracks(&store, &file).await;
+        let record = equivalence_record(1_500);
+        let read = |store: Arc<dyn Store>| async move {
+            store
+                .get_file(file.id)
+                .await
+                .expect("file")
+                .expect("file")
+                .audio_equivalence
+        };
+        assert!(
+            read(store.clone()).await.is_empty(),
+            "{backend}: no record, no proof"
+        );
+        assert!(!store
+            .merge_file_probe_audio_equivalence(file.id, file.size + 1, file.mtime, &record)
+            .await
+            .expect("fenced graft"));
+        assert!(read(store.clone()).await.is_empty());
+        assert!(store
+            .merge_file_probe_audio_equivalence(file.id, file.size, file.mtime, &record)
+            .await
+            .expect("current graft"));
+        assert_eq!(
+            read(store.clone()).await,
+            vec![AudioEquivalence {
+                a: 1,
+                b: 2,
+                lag_us: 1_500
+            }],
+            "{backend}: the measured pair reaches every file read"
+        );
+        let listed = store
+            .files_for_item(file.item_id)
+            .await
+            .expect("item files");
+        assert_eq!(
+            listed[0].audio_equivalence.len(),
+            1,
+            "{backend}: listings too"
+        );
+        reprobe(&store, &file).await;
+        assert!(
+            read(store.clone()).await.is_empty(),
+            "{backend}: an ordinary probe republish drops the record"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn dv_levels_selection_pages_only_ungrafted_dolby_vision_hevc_sources() {
     for_each_backend(|store, backend| async move {
@@ -604,6 +715,165 @@ async fn dv_levels_selection_pages_only_ungrafted_dolby_vision_hevc_sources() {
 
 async fn seed_unprobed(store: &Arc<dyn Store>, name: &str) -> i64 {
     super::super::seed_file(store, name).await.1
+}
+
+#[tokio::test]
+async fn audio_equivalence_jobs_page_claim_once_and_fence_publication() {
+    for fixture in super::super::sqlite_fixtures() {
+        equivalence_job_contract(&fixture.store, fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        use super::super::{open_contract_hiqlite_store, ContractCluster, HIQLITE_CASE};
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store: Arc<dyn Store> = Arc::new(open_contract_hiqlite_store(&cluster).await);
+        equivalence_job_contract(&store, "hiqlite-3-voter").await;
+    }
+}
+
+async fn equivalence_job_contract(store: &Arc<dyn Store>, backend: &str) {
+    use plurx_core::scan::audio_equivalence::{job_key, AudioEquivalenceRecord};
+    let file = seed(store, "equivalence-job").await;
+    let plain = seed(store, "equivalence-plain").await;
+    assert!(
+        !missing_ids(
+            &store
+                .files_missing_audio_equivalence(0, 100)
+                .await
+                .expect("page")
+        )
+        .contains(&file.id),
+        "{backend}: a source without object audio beside another track is not measured"
+    );
+    probe_with_two_soundtracks(store, &file).await;
+    let page = missing_ids(
+        &store
+            .files_missing_audio_equivalence(0, 100)
+            .await
+            .expect("page"),
+    );
+    assert!(
+        page.contains(&file.id) && !page.contains(&plain.id),
+        "{backend}: {page:?}"
+    );
+    let id = uuid::Uuid::new_v4().to_string();
+    let request = EnqueueJob {
+        id: id.clone(),
+        payload: JobPayload::AudioEquivalenceScan {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        dedupe_key: job_key(file.id, file.size, file.mtime),
+        priority: 0,
+        not_before_ms: 1000,
+        now_ms: 1000,
+        request: JobRequest {
+            scope: "audio-equivalence".into(),
+            request_id: "one".into(),
+            request_digest: "a".repeat(64),
+            consumer_kind: "audio_equivalence_scan".into(),
+            consumer_ref: file.id.to_string(),
+            target_node_id: None,
+            deadline_ms: None,
+            retain_identity: false,
+        },
+    };
+    assert!(matches!(
+        store.enqueue_job(request.clone()).await.expect("enqueue"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    let candidate = store
+        .active_audio_equivalence_job(&request.dedupe_key)
+        .await
+        .expect("lookup")
+        .expect("active");
+    let claim = |node: &str| ClaimJob {
+        job_id: id.clone(),
+        expected_revision: candidate.revision,
+        node_id: node.into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::AudioEquivalenceScan,
+        payload_version: 1,
+        now_ms: 1000,
+        dispatched_at_ms: 1000,
+    };
+    let (a, b) = tokio::join!(
+        store.claim_job(claim("equivalence-a")),
+        store.claim_job(claim("equivalence-b"))
+    );
+    let outcomes = [a.expect("claim a"), b.expect("claim b")];
+    let mut won = outcomes.iter().filter_map(|reply| match reply {
+        ClaimOutcome::Claimed { job } => job.token.clone(),
+        _ => None,
+    });
+    let token = won.next().expect("one winner");
+    assert!(won.next().is_none(), "{backend}: one winner per generation");
+    let mut stale = token.clone();
+    stale.claim_id = uuid::Uuid::new_v4().to_string();
+    assert!(!store
+        .publish_audio_equivalence_job(stale, &equivalence_record(2_000), 1002)
+        .await
+        .expect("refused"));
+    assert!(store
+        .publish_audio_equivalence_job(token.clone(), &equivalence_record(2_000), 1003)
+        .await
+        .expect("published"));
+    assert!(store
+        .publish_audio_equivalence_job(token.clone(), &equivalence_record(2_000), 1004)
+        .await
+        .expect("replay"));
+    assert_eq!(
+        AudioEquivalenceRecord::from_probe_json(&probe_text(store, file.id).await),
+        Some(equivalence_record(2_000)),
+        "{backend}"
+    );
+    assert_eq!(
+        store
+            .get_file(file.id)
+            .await
+            .expect("file")
+            .expect("file")
+            .audio_equivalence
+            .len(),
+        1,
+        "{backend}: the published fact reaches the file"
+    );
+    assert!(!missing_ids(
+        &store
+            .files_missing_audio_equivalence(0, 100)
+            .await
+            .expect("page")
+    )
+    .contains(&file.id));
+    let mut late = request;
+    late.id = uuid::Uuid::new_v4().to_string();
+    late.request.request_id = "late".into();
+    assert!(matches!(
+        store.enqueue_job(late).await.expect("stale candidate"),
+        EnqueueOutcome::NoDemand
+    ));
+    probe_with_two_soundtracks(store, &file).await;
+    assert!(
+        missing_ids(
+            &store
+                .files_missing_audio_equivalence(0, 100)
+                .await
+                .expect("page")
+        )
+        .contains(&file.id),
+        "{backend}: a republish asks for a new measurement"
+    );
+    assert!(store
+        .publish_audio_equivalence_job(token, &equivalence_record(2_000), 1005)
+        .await
+        .expect("committed receipt"));
+    assert!(
+        AudioEquivalenceRecord::from_probe_json(&probe_text(store, file.id).await).is_none(),
+        "{backend}: a replay leaves the fresh probe alone"
+    );
 }
 
 #[tokio::test]

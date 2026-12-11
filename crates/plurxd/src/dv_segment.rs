@@ -2151,6 +2151,7 @@ pub(crate) async fn physical_probe() {
         PathBuf::from(std::env::var("PLURX_DV_SEGMENT_SOURCE").expect("actual finite source"));
     let metadata = std::fs::metadata(&source_path).expect("source metadata");
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 1,
         path: source_path,
@@ -2655,6 +2656,7 @@ mod tests {
 
     fn encoded_recipe_source(hdr: bool) -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

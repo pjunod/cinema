@@ -248,6 +248,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("artifact fixture");
         let path = directory.path().join("absent-media.mkv");
         let mut file = MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

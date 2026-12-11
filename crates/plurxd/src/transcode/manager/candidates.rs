@@ -586,6 +586,7 @@ impl TranscodeManager {
         );
         let mut audio = plurx_core::playback::audio::resolve_program_audio(
             &snapshot.file.audio_streams,
+            &snapshot.file.audio_equivalence,
             selected,
             &claim.profile(),
             AudioRoute::EncodedVod,
@@ -896,6 +897,7 @@ impl TranscodeManager {
             };
             resolved.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 selected,
                 &claim.profile(),
                 route,
@@ -1155,6 +1157,7 @@ impl TranscodeManager {
                     );
                     plurx_core::playback::audio::resolve_program_audio(
                         &file.audio_streams,
+                        &file.audio_equivalence,
                         selected,
                         &claim.profile(),
                         claim.muxed_copy_route(),
@@ -1659,6 +1662,7 @@ impl TranscodeManager {
                         };
                         plurx_core::playback::audio::resolve_program_audio(
                             &file.audio_streams,
+                            &file.audio_equivalence,
                             selected,
                             &claim.profile(),
                             route,

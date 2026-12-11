@@ -1573,6 +1573,7 @@ mod tests {
 
         let src = testfixtures::source("clean-cra");
         let file = MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -2402,6 +2403,7 @@ mod tests {
 
     fn synthetic_media_file() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

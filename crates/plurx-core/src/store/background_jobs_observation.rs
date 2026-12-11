@@ -178,7 +178,7 @@ ORDER BY job.id
 "#;
 
 /// Closed metric labels: persisted unknown kinds never become labels.
-pub const JOB_METRIC_KINDS: [&str; 25] = [
+pub const JOB_METRIC_KINDS: [&str; 26] = [
     "transcode_prepare",
     "fragment_index_build",
     "artifact_hydrate",
@@ -204,6 +204,7 @@ pub const JOB_METRIC_KINDS: [&str; 25] = [
     "dv_refit",
     "split_true_hd_prepare",
     "dv_levels_scan",
+    "audio_equivalence_scan",
 ];
 pub const JOB_METRIC_STATES: [&str; 6] = [
     "queued",
@@ -315,7 +316,8 @@ pub fn job_group(kind: &str) -> &'static str {
         "fragment_index_build"
         | "fragment_index_publish"
         | "media_probe"
-        | "semantic_embedding" => "analysis",
+        | "semantic_embedding"
+        | "audio_equivalence_scan" => "analysis",
         "transcode_prepare"
         | "encoded_output_prepare"
         | "copy_output_prepare"
@@ -347,7 +349,7 @@ macro_rules! job_group_sql {
     ($kind:literal) => {
         concat!(
             "(CASE WHEN ", $kind, " IN ('library_scan','metadata_refresh') THEN 'library'",
-            " WHEN ", $kind, " IN ('fragment_index_build','fragment_index_publish','media_probe','semantic_embedding') THEN 'analysis'",
+            " WHEN ", $kind, " IN ('fragment_index_build','fragment_index_publish','media_probe','semantic_embedding','audio_equivalence_scan') THEN 'analysis'",
             " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
             " WHEN substr(", $kind, ",1,3) = 'dv_' THEN 'dv'",
             " WHEN substr(", $kind, ",1,9) = 'subtitle_' THEN 'subtitles'",
@@ -1279,7 +1281,7 @@ const REQUESTED_BY_SQL: &str = r#"(SELECT CASE
       OR json_extract(intent.input_json, '$.trigger') = 'manual' THEN 'manual'
     WHEN json_extract(intent.input_json, '$.trigger') IN ('scheduled','startup') THEN 'schedule'
     WHEN waiter.consumer_kind IN ('library_work','probe','pretranscode','hot_copy','semantic','artwork',
-      'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','dv_refit','metadata','scan')
+      'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','audio_equivalence_scan','dv_refit','metadata','scan')
       THEN 'discovery'
     ELSE waiter.consumer_kind END
   FROM background_job_waiters waiter

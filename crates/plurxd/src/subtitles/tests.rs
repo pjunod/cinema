@@ -458,6 +458,7 @@ async fn downloaded_captions_rebuild_cache_without_embedded_streams_or_provider(
 
 fn media_file(path: PathBuf) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 77,
         item_id: 1,

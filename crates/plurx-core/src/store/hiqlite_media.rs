@@ -465,6 +465,8 @@ const FILE_COLS: &str = concat!(
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      (probe_json IS NOT NULL) AS probed, video_codec_tag, field_order, \
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    crate::scan::audio_equivalence::file_graft_projection!(),
+    ", ",
     super::downloaded_subtitles::file_track_projection!()
 );
 
@@ -559,6 +561,7 @@ struct FileRow {
     max_fall: Option<i64>,
     mastering_max_luminance: Option<i64>,
     luminance_source: Option<String>,
+    audio_equivalence: Option<String>,
 }
 
 impl From<&mut Row<'_>> for FileRow {
@@ -596,6 +599,7 @@ impl From<&mut Row<'_>> for FileRow {
             max_fall: row.get("max_fall"),
             mastering_max_luminance: row.get("mastering_max_luminance"),
             luminance_source: row.get("luminance_source"),
+            audio_equivalence: row.get("audio_equivalence"),
         }
     }
 }
@@ -641,7 +645,9 @@ impl TryFrom<FileRow> for MediaFile {
             max_fall: row.max_fall,
             mastering_max_luminance: row.mastering_max_luminance,
             luminance_source: row.luminance_source,
+            audio_equivalence: Vec::new(),
         }
+        .with_audio_equivalence(row.audio_equivalence.as_deref())
         .with_downloaded_subtitles(&row.downloaded_subtitles)
         .map_err(database_error)
     }
@@ -4504,6 +4510,58 @@ impl MediaStore for HiqliteAuthStore {
             .await
             .map_err(database_error)?;
         Ok(changed == 1)
+    }
+
+    async fn merge_file_probe_audio_equivalence(
+        &self,
+        file_id: i64,
+        size: i64,
+        mtime: i64,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
+    ) -> Result<bool, StoreError> {
+        let record = serde_json::to_string(record).map_err(|error| {
+            StoreError::Task(format!("encode audio equivalence record: {error}"))
+        })?;
+        let changed = self
+            .client()
+            .execute(
+                "merge_file_probe_audio_equivalence",
+                "UPDATE files \
+                    SET probe_json = json_set(probe_json, '$.plurx_audio_equivalence_v1', json($1)) \
+                  WHERE id = $2 AND size = $3 AND mtime = $4 AND probe_json IS NOT NULL",
+                params!(record, file_id, size, mtime),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        // A local replica read: it only picks candidates. The publication is
+        // fenced on the source and on the record still being needed.
+        files(
+            self.client()
+                .query_map::<FileRow, _>(
+                    "files_missing_audio_equivalence",
+                    format!(
+                        "SELECT {FILE_COLS} FROM files \
+                          WHERE probe_json IS NOT NULL AND {needs} \
+                            AND id > $1 \
+                          ORDER BY id LIMIT $2",
+                        needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                            "probe_json",
+                            "audio_streams"
+                        ),
+                    ),
+                    params!(after_id, limit.max(0)),
+                )
+                .await
+                .map_err(database_error)?,
+        )
     }
 
     async fn files_missing_dv_levels(

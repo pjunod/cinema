@@ -496,6 +496,7 @@ mod tests {
             .expect("epoch")
             .as_secs() as i64;
         MediaFile {
+            audio_equivalence: Vec::new(),
             id: 41,
             item_id: 7,
             path,

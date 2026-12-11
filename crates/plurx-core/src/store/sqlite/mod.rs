@@ -1550,6 +1550,8 @@ const FILE_COLS: &str = concat!(
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      video_codec_tag, field_order, \
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    crate::scan::audio_equivalence::file_graft_projection!(),
+    ", ",
     super::downloaded_subtitles::file_track_projection!()
 );
 
@@ -1594,9 +1596,11 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        audio_equivalence: Vec::new(),
     }
-    .with_downloaded_subtitles(&row.get::<_, String>(31)?)
-    .map_err(|e| conversion_err(31, format!("downloaded_subtitles: {e}")))
+    .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
+    .with_downloaded_subtitles(&row.get::<_, String>(32)?)
+    .map_err(|e| conversion_err(32, format!("downloaded_subtitles: {e}")))
 }
 
 const REMOTE_SCHEMA: &str = r#"CREATE TABLE remote_schema (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL CHECK(version=1)) STRICT;

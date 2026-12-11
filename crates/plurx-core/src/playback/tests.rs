@@ -3,6 +3,7 @@ use crate::domain::{AudioStream, DolbyVisionFacts, MediaFile};
 
 fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

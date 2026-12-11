@@ -9,6 +9,7 @@ use sha2::Digest;
 fn file_at(id: i64, path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id,
         item_id: 1,

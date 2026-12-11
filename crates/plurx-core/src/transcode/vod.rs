@@ -2668,6 +2668,7 @@ mod tests {
 
     fn encoded_recipe_source(hdr: bool) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

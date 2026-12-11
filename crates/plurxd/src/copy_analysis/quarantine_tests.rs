@@ -704,6 +704,7 @@ fn local_viewer(user_id: i64) -> crate::state::PlaybackViewerDemand {
 /// The catalogue row of the fixture's file. Its path is never opened here.
 fn media_file() -> plurx_core::domain::MediaFile {
     plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 100,
         item_id: 10,

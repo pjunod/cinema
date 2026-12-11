@@ -817,6 +817,7 @@ mod tests {
 
     fn hevc_file(path: &std::path::Path, duration_ms: i64) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 4190,
             item_id: 1,
@@ -850,6 +851,7 @@ mod tests {
 
     fn hevc_file_at(path: std::path::PathBuf) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 4191,
             item_id: 1,

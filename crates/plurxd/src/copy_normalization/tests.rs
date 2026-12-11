@@ -34,6 +34,7 @@ fn core_authored_mp4_head() -> (Init, Fragment) {
 
 pub(crate) fn non_dolby_file() -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

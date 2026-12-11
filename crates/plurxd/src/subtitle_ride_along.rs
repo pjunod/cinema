@@ -3081,6 +3081,7 @@ pub(crate) fn synthetic_media_file(
     let metadata =
         std::fs::metadata(source).map_err(|error| format!("stat the synthetic source: {error}"))?;
     Ok(plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 0,
         item_id: 0,

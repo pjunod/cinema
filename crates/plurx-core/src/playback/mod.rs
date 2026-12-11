@@ -944,6 +944,7 @@ pub fn resolve_audio_for_method(
     }
     audio::resolve_program_audio(
         &file.audio_streams,
+        &file.audio_equivalence,
         selected,
         profile,
         if method == PlaybackMethod::Transcode {

@@ -884,6 +884,7 @@ mod tests {
 
     fn context_free_file() -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

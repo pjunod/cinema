@@ -1003,6 +1003,7 @@ impl TranscodeManager {
             claim.map(|claim| {
                 plurx_core::playback::audio::resolve_program_audio(
                     &file.audio_streams,
+                    &file.audio_equivalence,
                     options
                         .audio_index
                         .and_then(|index| {

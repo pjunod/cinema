@@ -5,6 +5,7 @@
 //! prevents a video-only quality change from silently deciding that every
 //! receiver is stereo.
 
+use crate::scan::audio_equivalence::AudioEquivalence;
 use serde::Serialize;
 
 use crate::domain::AudioStream;
@@ -680,19 +681,23 @@ impl AudioDelivery {
 /// [`resolve_audio`] decides it, unless that would encode lossily and a
 /// companion proven to carry the same program can be copied instead.
 ///
-/// Proof is deterministic only: a companion shares the selected stream's
+/// A companion is proven one of two ways: it shares the selected stream's
 /// container stream id, which a demuxer gives two streams only when it split
-/// one elementary stream (an HDMV TrueHD stream and its interleaved AC-3).
-/// Same language, role or duration never proves the same program, so
-/// separate tracks are not candidates until an equivalence fact exists, and
-/// a track marked as commentary or audio description never is. Clients
-/// without the versioned claim keep the selected stream's answer exactly.
+/// one elementary stream (an HDMV TrueHD stream and its interleaved AC-3), or
+/// a recorded equivalence measured the two tracks' centre channels as one
+/// program within a lag a copy can carry
+/// ([`crate::scan::audio_equivalence`]). Same language, role or duration
+/// never proves the same program, and a track marked as commentary or audio
+/// description never is a companion. Clients without the versioned claim
+/// keep the selected stream's answer exactly.
 ///
 /// `source` is the selected stream as the caller looked it up in `streams`
 /// (the file's audio streams), exactly as it would pass it to
-/// [`resolve_audio`].
+/// [`resolve_audio`]; `equivalence` is the file's
+/// [`crate::domain::MediaFile::audio_equivalence`].
 pub fn resolve_program_audio(
     streams: &[AudioStream],
+    equivalence: &[AudioEquivalence],
     source: Option<&AudioStream>,
     profile: &DeviceProfile,
     route: AudioRoute,
@@ -708,13 +713,19 @@ pub fn resolve_program_audio(
     if !carries_companions || !profile.audio_sink_version_claimed() || !delivery.is_lossy_encode() {
         return delivery;
     }
-    same_program_companions(streams, source)
+    same_program_companions(streams, equivalence, source)
         .find_map(|companion| {
             let copied = resolve_audio(Some(companion), profile, route, audio_offset_ms);
+            let proof = if companion.stream_id.is_some() && companion.stream_id == source.stream_id
+            {
+                "its same-program companion is copied"
+            } else {
+                "its measured same-program track is copied"
+            };
             matches!(copied.action, AudioAction::Copy { .. }).then(|| AudioDelivery {
                 reason: format!(
                     "{} (the selected {} would encode: {})",
-                    "its same-program companion is copied",
+                    proof,
                     source.codec.trim().to_ascii_lowercase(),
                     delivery.reason
                 )
@@ -731,13 +742,18 @@ pub fn resolve_program_audio(
 /// Streams proven to carry the same program as `selected`, in source order.
 fn same_program_companions<'a>(
     streams: &'a [AudioStream],
+    equivalence: &'a [AudioEquivalence],
     selected: &'a AudioStream,
 ) -> impl Iterator<Item = &'a AudioStream> + 'a {
     let id = selected.stream_id.as_deref();
+    let measured = move |stream: &AudioStream| {
+        equivalence
+            .iter()
+            .any(|pair| pair.sibling_of(selected.index) == Some(stream.index))
+    };
     streams.iter().filter(move |stream| {
         stream.index != selected.index
-            && id.is_some()
-            && stream.stream_id.as_deref() == id
+            && ((id.is_some() && stream.stream_id.as_deref() == id) || measured(stream))
             && !stream.commentary
             && !stream.descriptions
             && !selected.commentary
@@ -1586,6 +1602,68 @@ mod tests {
         profile
     }
 
+    /// Ranked fallback, rank 2: a separate track measured as the same
+    /// program (The Wild Robot: TrueHD Atmos and E-AC-3 Atmos, no shared
+    /// stream id) is copied instead of encoding the selected TrueHD. Only a
+    /// recorded equivalence for exactly that pair proves it.
+    #[test]
+    fn a_measured_same_program_track_is_copied_before_a_lossy_encode() {
+        let mut truehd = source("truehd", 8);
+        truehd.index = 0;
+        let mut eac3 = source("eac3", 6);
+        eac3.index = 1;
+        let streams = vec![truehd, eac3];
+        let tv = versioned(&[("aac", 2), ("ac3", 6), ("eac3", 6)]);
+        let measured = [AudioEquivalence {
+            a: 0,
+            b: 1,
+            lag_us: 2_000,
+        }];
+        let alone = resolve_audio(Some(&streams[0]), &tv, AudioRoute::RollingHls, 0);
+        assert!(alone.is_lossy_encode());
+        for route in [AudioRoute::Progressive, AudioRoute::RollingHls] {
+            let delivery =
+                resolve_program_audio(&streams, &measured, Some(&streams[0]), &tv, route, 0);
+            assert_eq!(
+                delivery.action,
+                AudioAction::Copy {
+                    codec: "eac3".into(),
+                    channels: 6
+                },
+                "{route:?}"
+            );
+            assert_eq!(delivery.source_index, Some(1));
+            assert!(delivery.valid_snapshot());
+            assert!(delivery
+                .reason
+                .starts_with("its measured same-program track is copied"));
+        }
+        // No record, a record for another pair, a sibling marked as
+        // commentary, or a route that seals the selected index: unchanged.
+        let mut commentary = streams.clone();
+        commentary[1].commentary = true;
+        let other = [AudioEquivalence {
+            a: 1,
+            b: 2,
+            lag_us: 0,
+        }];
+        for (streams, equivalence, route) in [
+            (streams.clone(), &[][..], AudioRoute::RollingHls),
+            (streams.clone(), &other[..], AudioRoute::RollingHls),
+            (commentary, &measured[..], AudioRoute::RollingHls),
+            (streams.clone(), &measured[..], AudioRoute::SplitAudio),
+            (streams.clone(), &measured[..], AudioRoute::EncodedVod),
+        ] {
+            let delivery =
+                resolve_program_audio(&streams, equivalence, Some(&streams[0]), &tv, route, 0);
+            assert_eq!(
+                delivery,
+                resolve_audio(Some(&streams[0]), &tv, route, 0),
+                "{route:?}"
+            );
+        }
+    }
+
     /// Ranked fallback, rank 4: an HDMV TrueHD stream's interleaved AC-3,
     /// proven the same program by its shared container stream id, is copied
     /// instead of encoding the TrueHD lossily, and the delivery names it.
@@ -1604,7 +1682,7 @@ mod tests {
         let streams = hdmv(Some("0x1100"));
         let tv = versioned(&[("aac", 2), ("ac3", 6), ("eac3", 6)]);
         for route in [AudioRoute::Progressive, AudioRoute::RollingHls] {
-            let delivery = resolve_program_audio(&streams, Some(&streams[0]), &tv, route, 0);
+            let delivery = resolve_program_audio(&streams, &[], Some(&streams[0]), &tv, route, 0);
             assert_eq!(
                 delivery.action,
                 AudioAction::Copy {
@@ -1627,8 +1705,14 @@ mod tests {
 
         // The selected stream wins whenever it is not a lossy encode: the
         // AC-3 selected on its own copies as itself.
-        let copied =
-            resolve_program_audio(&streams, Some(&streams[1]), &tv, AudioRoute::Progressive, 0);
+        let copied = resolve_program_audio(
+            &streams,
+            &[],
+            Some(&streams[1]),
+            &tv,
+            AudioRoute::Progressive,
+            0,
+        );
         assert_eq!(copied.source_index, None);
         assert_eq!(
             copied,
@@ -1663,7 +1747,7 @@ mod tests {
         ] {
             let expected = resolve_audio(Some(&streams[0]), &profile, route, offset);
             let delivery =
-                resolve_program_audio(&streams, Some(&streams[0]), &profile, route, offset);
+                resolve_program_audio(&streams, &[], Some(&streams[0]), &profile, route, offset);
             assert_eq!(delivery, expected, "{route:?} offset {offset}");
             assert_eq!(delivery.source_index, None);
         }

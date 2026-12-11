@@ -2742,7 +2742,7 @@ fn fmp4_media_segments_use_the_iso_segment_mime_type() {
 }
 
 fn hls_file(subtitle_streams: Vec<SubtitleStream>) -> MediaFile {
-    MediaFile {
+    MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5615,
         item_id: 1,

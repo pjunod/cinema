@@ -780,6 +780,7 @@ async fn content_analysis_ffmpeg_accepts_complete_video_with_a_longer_audio_tail
     let size =
         i64::try_from(source.metadata().expect("fixture metadata").len()).expect("fixture size");
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 1,
@@ -1370,6 +1371,7 @@ async fn a_shared_pass_that_runs_out_of_budget_fails_every_identity() {
 
 pub(super) fn hevc_file(hdr: Option<&str>, hdr_format: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 77,
         item_id: 1,

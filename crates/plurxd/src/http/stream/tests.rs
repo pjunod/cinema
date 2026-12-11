@@ -177,6 +177,7 @@ fn decision_source_frame_rate_preserves_probe_rational_and_absence() {
 
 fn hevc_file(hdr: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 1,
@@ -1264,6 +1265,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
     use plurx_core::domain::AudioStream;
 
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5698,
         item_id: 1,
@@ -3124,6 +3126,7 @@ fn native_is_not_the_same_question_as_text() {
         }
     }
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -3290,6 +3293,7 @@ fn native_is_not_the_same_question_as_text() {
 #[test]
 fn the_subtitle_route_names_how_the_cues_are_produced() {
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

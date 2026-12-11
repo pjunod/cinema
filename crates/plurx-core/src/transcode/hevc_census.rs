@@ -329,6 +329,7 @@ mod tests {
 
     fn hevc() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 4190,
             item_id: 1,

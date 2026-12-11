@@ -2472,7 +2472,7 @@ fn staged_predecessor_recipe(route: &MediaSessionRoute) -> RemoteStartRequest {
 /// "this placement never saw the file" sentinel and would refuse the
 /// successor a takeover forever, so the fixture carries a readable one.
 fn staged_source_file() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 11,
         item_id: 1,

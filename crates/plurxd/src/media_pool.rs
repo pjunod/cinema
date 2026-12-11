@@ -5396,6 +5396,7 @@ mod tests {
 
     fn media_file_with_tracks() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

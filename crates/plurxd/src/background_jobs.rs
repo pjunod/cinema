@@ -1970,6 +1970,30 @@ impl JobFence {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn publish_audio_equivalence(
+        &self,
+        record: &plurx_core::scan::audio_equivalence::AudioEquivalenceRecord,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.state.lock().await;
+        if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let published = self
+            .0
+            .store
+            .publish_audio_equivalence_job(token.clone(), record, unix_ms()?)
+            .await?;
+        if published {
+            state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
+            state.token = None;
+        }
+        Ok(published)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) async fn publish_dv_title(
         &self,
         output: plurx_core::store::dv_title_jobs::TitleOutput,

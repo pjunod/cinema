@@ -661,6 +661,7 @@ mod finite_hevc_init_tests {
 
     fn source() -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 5,
             item_id: 1,

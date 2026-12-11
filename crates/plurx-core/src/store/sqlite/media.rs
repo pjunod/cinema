@@ -2200,6 +2200,49 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn merge_file_probe_audio_equivalence(
+        &self,
+        file_id: i64,
+        size: i64,
+        mtime: i64,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
+    ) -> Result<bool, StoreError> {
+        let record = serde_json::to_string(record).map_err(|error| {
+            StoreError::Task(format!("encode audio equivalence record: {error}"))
+        })?;
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE files
+                    SET probe_json = json_set(probe_json, '$.plurx_audio_equivalence_v1', json(?1))
+                  WHERE id = ?2 AND size = ?3 AND mtime = ?4 AND probe_json IS NOT NULL",
+                params![record, file_id, size, mtime],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE probe_json IS NOT NULL AND {needs}
+                    AND id > ?1
+                  ORDER BY id LIMIT ?2",
+                needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                    "probe_json",
+                    "audio_streams"
+                ),
+            ))?;
+            let rows = stmt.query_map(params![after_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,

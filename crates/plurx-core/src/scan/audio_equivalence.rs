@@ -1,0 +1,802 @@
+//! Whether two audio tracks of one source carry the same program: the
+//! recorded equivalence fact that lets a playback decision deliver a sibling
+//! track instead of re-encoding the selected one (brief 3.2, rank 2 and
+//! rank 5; decision A-3BB547CF, revised by A-A30056E5).
+//!
+//! Language, role and duration never prove the same program: a dub, a
+//! commentary mixed over the film and a descriptive track all share them.
+//! What differs between those is the centre channel, where dialogue,
+//! commentary and narration live, so the measurement correlates the centre
+//! channels of both tracks across windows spread over the whole title and
+//! requires one lag that holds everywhere.
+//!
+//! The record is an application graft on the probe document (`plurx_` root
+//! key), like [`super::dv_levels`]: an ordinary probe republish drops it, and
+//! that is right, because the track indices it names only mean anything
+//! against the probe they were measured on. Every verdict also names the
+//! identity (index, codec, channels, profile) of both tracks, and a verdict
+//! whose identities no longer match the probe is ignored.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{AudioStream, ObjectAudio};
+
+pub const PROBE_FIELD: &str = "plurx_audio_equivalence_v1";
+pub const SCHEMA: u32 = 1;
+/// The measurement revision. A record from an earlier revision is measured
+/// again (see [`needs_read_sql`]); thresholds and windows below belong to it.
+pub const ALGORITHM: u32 = 1;
+
+/// Sample rate the centre channels are decoded to.
+pub const SAMPLE_RATE: u32 = 8_000;
+/// Windows measured per pair, at [`window_starts`].
+pub const WINDOWS: usize = 12;
+/// Seconds per window.
+pub const WINDOW_SECONDS: u32 = 30;
+/// A copy may only replace an encode within this lag (below one E-AC-3
+/// frame and below lip-sync perception). A larger constant lag is recorded
+/// but does not make the sibling deliverable.
+pub const MAX_COPY_LAG_US: i64 = 10_000;
+
+const MIN_VOICED_WINDOWS: usize = 8;
+const MIN_SCORE: f64 = 0.85;
+const MAX_RESIDUAL_DB: f64 = -10.0;
+const MAX_LAG_SPREAD_US: i64 = 1_000;
+/// Coarse search range: ±2 s.
+const COARSE_RANGE_US: i64 = 2_000_000;
+/// Envelope hop: 10 ms.
+const ENVELOPE_HOP: usize = (SAMPLE_RATE / 100) as usize;
+/// Fine search around the coarse peak: ± one envelope hop and a half.
+const FINE_RANGE: i64 = (ENVELOPE_HOP + ENVELOPE_HOP / 2) as i64;
+/// Mean-square level, full scale 1.0, below which a window is silence
+/// (-45 dBFS).
+const VOICED_POWER: f64 = 3.16e-5;
+const MAX_REASON: usize = 256;
+const MAX_PAIRS: usize = 16;
+
+/// One track as the probe describes it when the verdict was measured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackIdentity {
+    pub index: i64,
+    pub codec: String,
+    pub channels: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl TrackIdentity {
+    pub fn of(stream: &AudioStream) -> Option<Self> {
+        Some(Self {
+            index: stream.index,
+            codec: stream.codec.clone(),
+            channels: stream.channels?,
+            profile: stream.profile.clone(),
+        })
+    }
+
+    fn matches(&self, stream: &AudioStream) -> bool {
+        self.index == stream.index
+            && self.codec == stream.codec
+            && Some(self.channels) == stream.channels
+            && self.profile == stream.profile
+    }
+
+    fn well_formed(&self) -> bool {
+        self.index >= 0
+            && !self.codec.is_empty()
+            && self.codec.len() <= 64
+            && (1..=32).contains(&self.channels)
+            && self
+                .profile
+                .as_ref()
+                .is_none_or(|profile| profile.len() <= 128)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The same program: every voiced window correlates at one lag.
+    Equivalent,
+    /// Enough voiced windows, and at least one disagrees.
+    Different,
+    /// Too little dialogue to decide. Terminal for this algorithm revision.
+    Inconclusive,
+}
+
+/// The verdict for one pair, with the evidence behind it. Scores are
+/// integers so the record compares exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairVerdict {
+    pub a: TrackIdentity,
+    pub b: TrackIdentity,
+    pub verdict: Verdict,
+    /// How much later `b` presents the same content than `a`, median over
+    /// voiced windows. Zero unless the windows agreed on one lag.
+    pub lag_us: i64,
+    /// Largest distance of a voiced window's lag from the median.
+    pub lag_spread_us: i64,
+    /// Lowest normalised correlation of a voiced window, ×1000.
+    pub min_score_milli: i32,
+    /// Highest residual energy after gain matching, in tenths of a dB.
+    pub max_residual_decibel_tenths: i32,
+    pub windows: u8,
+    pub voiced: u8,
+}
+
+/// The stored record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AudioEquivalenceRecord {
+    Measured {
+        schema: u32,
+        algorithm: u32,
+        /// The decoder that produced the samples, for an operator.
+        ffmpeg: String,
+        pairs: Vec<PairVerdict>,
+    },
+    /// The pass could not read the source; it is not retried for this
+    /// algorithm revision.
+    Unreadable {
+        schema: u32,
+        algorithm: u32,
+        reason: String,
+    },
+}
+
+/// A deliverable equivalence for the playback decision: `b` may be copied in
+/// place of `a`, and the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEquivalence {
+    pub a: i64,
+    pub b: i64,
+    pub lag_us: i64,
+}
+
+impl AudioEquivalence {
+    /// The other index of a pair that names `index`.
+    pub fn sibling_of(&self, index: i64) -> Option<i64> {
+        if self.a == index {
+            Some(self.b)
+        } else if self.b == index {
+            Some(self.a)
+        } else {
+            None
+        }
+    }
+}
+
+fn bounded(mut text: String) -> String {
+    text.retain(|c| !c.is_control());
+    if text.len() > MAX_REASON {
+        let mut end = MAX_REASON;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+impl AudioEquivalenceRecord {
+    pub fn measured(ffmpeg: impl Into<String>, pairs: Vec<PairVerdict>) -> Self {
+        Self::Measured {
+            schema: SCHEMA,
+            algorithm: ALGORITHM,
+            ffmpeg: bounded(ffmpeg.into()),
+            pairs,
+        }
+    }
+
+    pub fn unreadable(reason: impl Into<String>) -> Self {
+        Self::Unreadable {
+            schema: SCHEMA,
+            algorithm: ALGORITHM,
+            reason: bounded(reason.into()),
+        }
+    }
+
+    /// Whether the record is one the pass could have written. A record that
+    /// is not is treated as absent, never as evidence.
+    fn well_formed(&self) -> bool {
+        match self {
+            Self::Measured {
+                schema,
+                algorithm,
+                ffmpeg,
+                pairs,
+            } => {
+                *schema == SCHEMA
+                    && *algorithm >= 1
+                    && ffmpeg.len() <= MAX_REASON
+                    && pairs.len() <= MAX_PAIRS
+                    && pairs.iter().all(|pair| {
+                        pair.a.well_formed()
+                            && pair.b.well_formed()
+                            && pair.a.index != pair.b.index
+                            && usize::from(pair.windows) <= WINDOWS
+                            && pair.voiced <= pair.windows
+                            && pair.lag_spread_us >= 0
+                            && (pair.verdict != Verdict::Equivalent
+                                || (usize::from(pair.voiced) >= MIN_VOICED_WINDOWS
+                                    && pair.lag_us.abs() <= COARSE_RANGE_US))
+                    })
+            }
+            Self::Unreadable {
+                schema,
+                algorithm,
+                reason,
+            } => *schema == SCHEMA && *algorithm >= 1 && reason.len() <= MAX_REASON,
+        }
+    }
+
+    pub fn from_probe_json(document: &str) -> Option<Self> {
+        let document: serde_json::Value = serde_json::from_str(document).ok()?;
+        Self::from_probe_value(&document)
+    }
+
+    pub fn from_probe_value(document: &serde_json::Value) -> Option<Self> {
+        let record: Self = serde_json::from_value(document.get(PROBE_FIELD)?.clone()).ok()?;
+        record.well_formed().then_some(record)
+    }
+}
+
+/// The equivalences a playback decision may act on: equivalent verdicts
+/// whose tracks still match the probe exactly and whose lag a copy can
+/// carry. Absent, malformed or stale records prove nothing.
+pub fn deliverable_equivalences(
+    document: Option<&str>,
+    streams: &[AudioStream],
+) -> Vec<AudioEquivalence> {
+    deliverable(
+        document.and_then(AudioEquivalenceRecord::from_probe_json),
+        streams,
+    )
+}
+
+/// [`deliverable_equivalences`] from the graft alone, as a store projects it
+/// next to the file's audio streams (`json_extract` of [`PROBE_FIELD`]).
+pub fn deliverable_from_graft(
+    graft: Option<&str>,
+    streams: &[AudioStream],
+) -> Vec<AudioEquivalence> {
+    let record = graft
+        .and_then(|graft| serde_json::from_str::<AudioEquivalenceRecord>(graft).ok())
+        .filter(AudioEquivalenceRecord::well_formed);
+    deliverable(record, streams)
+}
+
+fn deliverable(
+    record: Option<AudioEquivalenceRecord>,
+    streams: &[AudioStream],
+) -> Vec<AudioEquivalence> {
+    let Some(AudioEquivalenceRecord::Measured { pairs, .. }) = record else {
+        return Vec::new();
+    };
+    let current = |identity: &TrackIdentity| {
+        streams
+            .iter()
+            .find(|stream| stream.index == identity.index)
+            .is_some_and(|stream| identity.matches(stream))
+    };
+    pairs
+        .iter()
+        .filter(|pair| {
+            pair.verdict == Verdict::Equivalent
+                && pair.lag_us.abs() <= MAX_COPY_LAG_US
+                && current(&pair.a)
+                && current(&pair.b)
+        })
+        .map(|pair| AudioEquivalence {
+            a: pair.a.index,
+            b: pair.b.index,
+            lag_us: pair.lag_us,
+        })
+        .collect()
+}
+
+fn has_centre(stream: &AudioStream) -> bool {
+    // Every layout of six or more channels a Cinema source carries (5.1,
+    // 6.1, 7.1) has a front centre.
+    stream.channels.is_some_and(|channels| channels >= 6)
+}
+
+fn carries_objects(stream: &AudioStream) -> bool {
+    stream
+        .object_audio()
+        .is_some_and(|objects| objects != ObjectAudio::None)
+}
+
+/// The pairs worth measuring, as (lower index, higher index): two tracks in
+/// different codecs, the same stated language, neither commentary nor
+/// description, both with a centre channel, at least one carrying object
+/// audio. Two tracks in one codec are never each other's better delivery.
+pub fn candidate_pairs(streams: &[AudioStream]) -> Vec<(i64, i64)> {
+    let eligible = |stream: &&AudioStream| {
+        !stream.commentary
+            && !stream.descriptions
+            && has_centre(stream)
+            && stream
+                .language
+                .as_deref()
+                .is_some_and(|language| !language.trim().is_empty())
+    };
+    let mut pairs = Vec::new();
+    let streams: Vec<&AudioStream> = streams.iter().filter(eligible).collect();
+    for (at, a) in streams.iter().enumerate() {
+        for b in &streams[at + 1..] {
+            let same_language = a
+                .language
+                .as_deref()
+                .zip(b.language.as_deref())
+                .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()));
+            if same_language
+                && a.codec != b.codec
+                && (carries_objects(a) || carries_objects(b))
+                && pairs.len() < MAX_PAIRS
+            {
+                pairs.push((a.index.min(b.index), a.index.max(b.index)));
+            }
+        }
+    }
+    pairs
+}
+
+/// Window start times, in seconds, for a title of `duration_seconds`: spread
+/// evenly from 3% to 97% of the title, the first and last included. `None`
+/// when the title is too short to hold them apart.
+pub fn window_starts(duration_seconds: f64) -> Option<Vec<f64>> {
+    let window = f64::from(WINDOW_SECONDS);
+    let first = duration_seconds * 0.03;
+    let last = duration_seconds * 0.97 - window;
+    if !duration_seconds.is_finite() || last - first < window * (WINDOWS as f64 - 1.0) {
+        return None;
+    }
+    let step = (last - first) / (WINDOWS as f64 - 1.0);
+    Some((0..WINDOWS).map(|at| first + step * at as f64).collect())
+}
+
+/// One measured window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowMeasure {
+    pub voiced: bool,
+    /// Positive when `b` presents the content later than `a`.
+    pub lag_us: i64,
+    pub score: f64,
+    pub residual_db: f64,
+}
+
+fn mean_square(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / samples.len() as f64
+}
+
+fn log_envelope(samples: &[f32]) -> Vec<f64> {
+    samples
+        .chunks_exact(ENVELOPE_HOP)
+        .map(|hop| (mean_square(hop) + 1e-10).log10())
+        .collect()
+}
+
+/// Normalised cross-correlation of `a[i]` with `b[i + lag]` over the overlap.
+fn ncc(a: &[f64], b: &[f64], lag: i64) -> f64 {
+    let (start_a, start_b) = if lag >= 0 {
+        (0, lag as usize)
+    } else {
+        ((-lag) as usize, 0)
+    };
+    if start_a >= a.len() || start_b >= b.len() {
+        return 0.0;
+    }
+    let length = (a.len() - start_a).min(b.len() - start_b);
+    if length < 2 {
+        return 0.0;
+    }
+    let a = &a[start_a..start_a + length];
+    let b = &b[start_b..start_b + length];
+    let mean_a = a.iter().sum::<f64>() / length as f64;
+    let mean_b = b.iter().sum::<f64>() / length as f64;
+    let (mut cross, mut energy_a, mut energy_b) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (x - mean_a, y - mean_b);
+        cross += x * y;
+        energy_a += x * x;
+        energy_b += y * y;
+    }
+    if energy_a <= 0.0 || energy_b <= 0.0 {
+        return 0.0;
+    }
+    cross / (energy_a * energy_b).sqrt()
+}
+
+/// Measure one window of two centre channels decoded from the same seek,
+/// both mono at [`SAMPLE_RATE`].
+pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
+    let silent = WindowMeasure {
+        voiced: false,
+        lag_us: 0,
+        score: 0.0,
+        residual_db: 0.0,
+    };
+    let length = a.len().min(b.len());
+    if length < SAMPLE_RATE as usize
+        || mean_square(&a[..length]) < VOICED_POWER
+        || mean_square(&b[..length]) < VOICED_POWER
+    {
+        return silent;
+    }
+    let (a, b) = (&a[..length], &b[..length]);
+    // Coarse: log-energy envelopes, 10 ms hops, ±2 s.
+    let (envelope_a, envelope_b) = (log_envelope(a), log_envelope(b));
+    let hop_us = 1_000_000 / (SAMPLE_RATE as i64) * ENVELOPE_HOP as i64;
+    let range = COARSE_RANGE_US / hop_us;
+    let coarse = (-range..=range)
+        .map(|lag| (lag, ncc(&envelope_a, &envelope_b, lag)))
+        .fold(
+            (0, f64::MIN),
+            |best, next| if next.1 > best.1 { next } else { best },
+        )
+        .0
+        * ENVELOPE_HOP as i64;
+    // Fine: waveform correlation around the coarse peak, then a parabola
+    // through the best sample and its neighbours.
+    let a64: Vec<f64> = a.iter().map(|&s| f64::from(s)).collect();
+    let b64: Vec<f64> = b.iter().map(|&s| f64::from(s)).collect();
+    let scores: Vec<(i64, f64)> = (coarse - FINE_RANGE..=coarse + FINE_RANGE)
+        .map(|lag| (lag, ncc(&a64, &b64, lag)))
+        .collect();
+    let best = scores
+        .iter()
+        .enumerate()
+        .max_by(|x, y| x.1 .1.total_cmp(&y.1 .1))
+        .map(|(at, _)| at)
+        .unwrap_or(0);
+    let (lag, score) = scores[best];
+    let offset = if best > 0 && best + 1 < scores.len() {
+        let (left, right) = (scores[best - 1].1, scores[best + 1].1);
+        let curve = left - 2.0 * score + right;
+        if curve < 0.0 {
+            0.5 * (left - right) / curve
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let lag_us = ((lag as f64 + offset) * 1_000_000.0 / f64::from(SAMPLE_RATE)).round() as i64;
+    // Residual after matching gain at the best integer lag.
+    let (start_a, start_b) = if lag >= 0 {
+        (0, lag as usize)
+    } else {
+        ((-lag) as usize, 0)
+    };
+    let overlap = (length - start_a).min(length - start_b);
+    let (x, y) = (
+        &a64[start_a..start_a + overlap],
+        &b64[start_b..start_b + overlap],
+    );
+    let cross: f64 = x.iter().zip(y).map(|(x, y)| x * y).sum();
+    let energy_b: f64 = y.iter().map(|y| y * y).sum();
+    let energy_a: f64 = x.iter().map(|x| x * x).sum();
+    let gain = if energy_b > 0.0 {
+        cross / energy_b
+    } else {
+        0.0
+    };
+    let residual: f64 = x.iter().zip(y).map(|(x, y)| (x - gain * y).powi(2)).sum();
+    let residual_db = 10.0 * ((residual + 1e-12) / (energy_a + 1e-12)).log10();
+    WindowMeasure {
+        voiced: true,
+        lag_us,
+        score,
+        residual_db,
+    }
+}
+
+/// The verdict for one pair from its windows.
+pub fn judge(a: TrackIdentity, b: TrackIdentity, windows: &[WindowMeasure]) -> PairVerdict {
+    let voiced: Vec<&WindowMeasure> = windows.iter().filter(|window| window.voiced).collect();
+    let mut lags: Vec<i64> = voiced.iter().map(|window| window.lag_us).collect();
+    lags.sort_unstable();
+    let median = lags.get(lags.len() / 2).copied().unwrap_or(0);
+    let spread = lags
+        .iter()
+        .map(|lag| (lag - median).abs())
+        .max()
+        .unwrap_or(0);
+    let min_score = voiced
+        .iter()
+        .map(|window| window.score)
+        .fold(f64::INFINITY, f64::min);
+    let max_residual = voiced
+        .iter()
+        .map(|window| window.residual_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let verdict = if voiced.len() < MIN_VOICED_WINDOWS {
+        Verdict::Inconclusive
+    } else if min_score >= MIN_SCORE
+        && max_residual <= MAX_RESIDUAL_DB
+        && spread <= MAX_LAG_SPREAD_US
+    {
+        Verdict::Equivalent
+    } else {
+        Verdict::Different
+    };
+    let finite = |value: f64, scale: f64| {
+        if value.is_finite() {
+            (value * scale).round() as i32
+        } else {
+            0
+        }
+    };
+    PairVerdict {
+        a,
+        b,
+        verdict,
+        lag_us: if verdict == Verdict::Equivalent {
+            median
+        } else {
+            0
+        },
+        lag_spread_us: spread,
+        min_score_milli: finite(min_score, 1000.0),
+        max_residual_decibel_tenths: finite(max_residual, 10.0),
+        windows: windows.len().min(WINDOWS) as u8,
+        voiced: voiced.len().min(WINDOWS) as u8,
+    }
+}
+
+/// The graft as a store selects it next to a file's columns: the record's
+/// JSON text, or NULL. `instr` first, so a listing of files that were never
+/// measured does not parse their probe documents.
+macro_rules! file_graft_projection {
+    () => {
+        "CASE WHEN instr(probe_json,'plurx_audio_equivalence_v1')>0 \
+         THEN json_extract(probe_json,'$.plurx_audio_equivalence_v1') END AS audio_equivalence"
+    };
+}
+pub(crate) use file_graft_projection;
+
+/// The equivalence job's dedupe key for one source revision, naming the
+/// [`ALGORITHM`] it measures with.
+pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
+    format!("audio-equivalence-v1:{file_id}:{size}:{mtime}:algorithm{ALGORITHM}")
+}
+
+/// An SQLite predicate over a probe-document expression `$probe` and an
+/// audio-streams expression `$streams`: the pass should measure this source.
+/// True for a source with at least two audio tracks, one of them object
+/// audio by its probed profile, and no record from the current
+/// [`ALGORITHM`]. The pass itself decides the exact pairs and records a
+/// source with none as measured with no pairs, so the predicate never
+/// selects it again. The `1` is pinned to [`ALGORITHM`] by a test.
+macro_rules! needs_measure_sql {
+    ($probe:literal, $streams:literal) => {
+        concat!(
+            "(json_array_length(",
+            $streams,
+            ") >= 2 AND (",
+            $streams,
+            " LIKE '%Atmos%' OR ",
+            $streams,
+            " LIKE '%DTS:X%') AND (json_type(",
+            $probe,
+            ",'$.plurx_audio_equivalence_v1') IS NULL OR ",
+            "COALESCE(json_extract(",
+            $probe,
+            ",'$.plurx_audio_equivalence_v1.algorithm'),0) < 1))"
+        )
+    };
+}
+pub(crate) use needs_measure_sql;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(index: i64, codec: &str, channels: i64, profile: Option<&str>) -> AudioStream {
+        let mut stream: AudioStream = serde_json::from_value(serde_json::json!({
+            "index": index, "codec": codec, "channels": channels,
+            "language": "eng", "title": null, "default": index == 0
+        }))
+        .expect("stream");
+        stream.profile = profile.map(str::to_owned);
+        stream
+    }
+
+    fn wild_robot() -> Vec<AudioStream> {
+        vec![
+            stream(0, "truehd", 8, Some("Dolby TrueHD + Dolby Atmos")),
+            stream(1, "eac3", 6, Some("Dolby Digital Plus + Dolby Atmos")),
+            stream(2, "ac3", 6, None),
+        ]
+    }
+
+    #[test]
+    fn candidates_pair_object_audio_with_a_same_language_track_in_another_codec() {
+        let mut streams = wild_robot();
+        assert_eq!(candidate_pairs(&streams), vec![(0, 1), (0, 2), (1, 2)]);
+        streams[2].commentary = true;
+        streams.push({
+            let mut dub = stream(3, "eac3", 6, Some("Dolby Digital Plus + Dolby Atmos"));
+            dub.language = Some("fre".into());
+            dub
+        });
+        streams.push(stream(4, "aac", 2, None));
+        assert_eq!(
+            candidate_pairs(&streams),
+            vec![(0, 1)],
+            "no commentary, dub or stereo"
+        );
+        // Without object audio there is nothing a sibling could add.
+        let plain = vec![
+            stream(0, "truehd", 8, Some("Dolby TrueHD")),
+            stream(1, "ac3", 6, None),
+        ];
+        assert!(candidate_pairs(&plain).is_empty());
+    }
+
+    /// Deterministic "dialogue": a noise carrier under a syllable envelope.
+    fn programme(seconds: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..seconds * SAMPLE_RATE as usize)
+            .map(|at| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((state >> 33) as f64 / f64::from(1u32 << 31)) - 1.0;
+                let t = at as f64 / f64::from(SAMPLE_RATE);
+                let syllable = (0.5 + 0.5 * (t * 2.0 * std::f64::consts::PI * 3.1).sin()).powi(2)
+                    * (0.5 + 0.5 * (t * 2.0 * std::f64::consts::PI * 0.37 + seed as f64).sin());
+                (0.3 * noise * syllable) as f32
+            })
+            .collect()
+    }
+
+    fn delayed(samples: &[f32], by: usize, gain: f32) -> Vec<f32> {
+        let mut out = vec![0.0; by];
+        out.extend(samples.iter().map(|s| s * gain));
+        out.truncate(samples.len());
+        out
+    }
+
+    fn identities() -> (TrackIdentity, TrackIdentity) {
+        let streams = wild_robot();
+        (
+            TrackIdentity::of(&streams[0]).expect("a"),
+            TrackIdentity::of(&streams[1]).expect("b"),
+        )
+    }
+
+    #[test]
+    fn the_same_centre_channel_is_equivalent_at_its_lag_and_a_dub_is_not() {
+        let film = programme(4, 7);
+        // The same programme, re-encoded: quieter and a little noisy, 2 ms late.
+        let mut copy = delayed(&film, 16, 0.8);
+        for (at, sample) in copy.iter_mut().enumerate() {
+            *sample += 0.002 * ((at as f32) * 0.7).sin();
+        }
+        let window = measure_window(&film, &copy);
+        assert!(window.voiced);
+        assert!(window.score > 0.95, "{window:?}");
+        assert!((window.lag_us - 2_000).abs() <= 125, "{window:?}");
+        assert!(window.residual_db < -20.0, "{window:?}");
+
+        let (a, b) = identities();
+        let same = judge(a.clone(), b.clone(), &[window; WINDOWS]);
+        assert_eq!(same.verdict, Verdict::Equivalent);
+        assert!((same.lag_us - 2_000).abs() <= 125);
+
+        // Another dialogue track over the same timing: different.
+        let dub = programme(4, 99);
+        let other = measure_window(&film, &dub);
+        assert!(other.voiced && other.score < MIN_SCORE, "{other:?}");
+        let mut windows = [window; WINDOWS];
+        windows[5] = other;
+        assert_eq!(
+            judge(a.clone(), b.clone(), &windows).verdict,
+            Verdict::Different
+        );
+
+        // Mostly silence: not enough to decide either way.
+        let quiet = measure_window(&vec![0.0; film.len()], &vec![0.0; film.len()]);
+        assert!(!quiet.voiced);
+        let mut windows = [quiet; WINDOWS];
+        windows[..MIN_VOICED_WINDOWS - 1].fill(window);
+        assert_eq!(
+            judge(a.clone(), b.clone(), &windows).verdict,
+            Verdict::Inconclusive
+        );
+
+        // A lag that drifts between windows is a different cut, not a copy.
+        let mut drifting = [window; WINDOWS];
+        drifting[11].lag_us += 40_000;
+        assert_eq!(judge(a, b, &drifting).verdict, Verdict::Different);
+    }
+
+    #[test]
+    fn only_current_equivalences_within_a_copyable_lag_are_deliverable() {
+        let streams = wild_robot();
+        let (a, b) = identities();
+        let pair = |lag_us: i64, verdict: Verdict| PairVerdict {
+            a: a.clone(),
+            b: b.clone(),
+            verdict,
+            lag_us,
+            lag_spread_us: 0,
+            min_score_milli: 970,
+            max_residual_decibel_tenths: -180,
+            windows: 12,
+            voiced: 11,
+        };
+        let document = |pairs: Vec<PairVerdict>| {
+            serde_json::json!({ PROBE_FIELD: AudioEquivalenceRecord::measured("ffmpeg 9.1", pairs) })
+                .to_string()
+        };
+        let found = deliverable_equivalences(
+            Some(&document(vec![pair(2_000, Verdict::Equivalent)])),
+            &streams,
+        );
+        assert_eq!(
+            found,
+            vec![AudioEquivalence {
+                a: 0,
+                b: 1,
+                lag_us: 2_000
+            }]
+        );
+        assert_eq!(found[0].sibling_of(1), Some(0));
+        assert_eq!(found[0].sibling_of(2), None);
+        // A lag a copy cannot carry, another verdict, or a probe that no
+        // longer describes the measured tracks proves nothing.
+        for (pairs, streams) in [
+            (vec![pair(40_000, Verdict::Equivalent)], streams.clone()),
+            (vec![pair(0, Verdict::Different)], streams.clone()),
+            (vec![pair(0, Verdict::Equivalent)], {
+                let mut changed = streams.clone();
+                changed[1].channels = Some(8);
+                changed
+            }),
+        ] {
+            assert!(deliverable_equivalences(Some(&document(pairs)), &streams).is_empty());
+        }
+        assert!(deliverable_equivalences(None, &streams).is_empty());
+        let graft = serde_json::to_string(&AudioEquivalenceRecord::measured(
+            "ffmpeg 9.1",
+            vec![pair(2_000, Verdict::Equivalent)],
+        ))
+        .expect("graft");
+        assert_eq!(deliverable_from_graft(Some(&graft), &streams), found);
+        assert!(deliverable_from_graft(Some("not json"), &streams).is_empty());
+        assert!(deliverable_equivalences(Some("{}"), &streams).is_empty());
+        let unreadable =
+            serde_json::json!({ PROBE_FIELD: AudioEquivalenceRecord::unreadable("no decoder") })
+                .to_string();
+        assert!(deliverable_equivalences(Some(&unreadable), &streams).is_empty());
+    }
+
+    #[test]
+    fn windows_span_the_title_and_short_titles_are_not_measured() {
+        let starts = window_starts(6_000.0).expect("a feature");
+        assert_eq!(starts.len(), WINDOWS);
+        assert!((starts[0] - 180.0).abs() < 1e-9);
+        assert!((starts[WINDOWS - 1] + f64::from(WINDOW_SECONDS) - 5_820.0).abs() < 1e-9);
+        assert!(window_starts(300.0).is_none());
+        assert!(window_starts(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn the_needs_measure_predicate_names_the_current_algorithm() {
+        assert_eq!(ALGORITHM, 1, "update the literal in needs_measure_sql");
+        assert!(needs_measure_sql!("p", "s").contains("< 1"));
+        assert!(job_key(7, 100, 200).ends_with("algorithm1"));
+    }
+}

@@ -826,6 +826,7 @@ impl TranscodeManager {
         if !claim.valid_snapshot()
             || !audio_delivery.same_bytes(&plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 selected_audio,
                 &claim.profile(),
                 claim.muxed_copy_route(),
@@ -1047,6 +1048,7 @@ impl TranscodeManager {
             .ok_or(PreparationError::Fail("copy_audio_claim_unavailable"))?;
         let audio = plurx_core::playback::audio::resolve_program_audio(
             &file.audio_streams,
+            &file.audio_equivalence,
             selected_audio,
             &claim.profile(),
             claim.muxed_copy_route(),

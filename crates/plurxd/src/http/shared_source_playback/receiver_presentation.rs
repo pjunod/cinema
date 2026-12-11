@@ -580,6 +580,7 @@ mod dolby_vision_relay_tests {
         let withheld = typed(&normalize_wire(&raw, false, false).expect("unaffirmed"));
         let affirmed = typed(&normalize_wire(&raw, false, true).expect("affirmed"));
         let mut file = plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 9,
             item_id: 7,

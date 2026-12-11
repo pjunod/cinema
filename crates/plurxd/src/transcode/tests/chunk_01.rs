@@ -2741,7 +2741,7 @@ async fn activity_telemetry_wait_never_holds_the_session_map() {
 }
 
 fn profile5_file() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5,
         item_id: 1,

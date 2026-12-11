@@ -2929,6 +2929,7 @@ async fn decision_for_file(
         {
             decision.delivered_audio = plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 selected_audio
                     .and_then(|index| {
                         file.audio_streams

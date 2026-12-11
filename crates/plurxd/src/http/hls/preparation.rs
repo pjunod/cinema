@@ -1434,6 +1434,7 @@ pub(super) fn preserve_prepared_audio(
             .or_else(|| source.audio_streams.first());
         candidate.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
             &source.audio_streams,
+            &source.audio_equivalence,
             selected,
             &claim.profile(),
             if full_encode {
