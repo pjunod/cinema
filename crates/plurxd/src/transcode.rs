@@ -122,6 +122,9 @@ pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_se
 #[cfg(target_os = "linux")]
 #[path = "transcode/adaptive_attempts.rs"]
 pub(crate) mod adaptive_attempts;
+#[path = "transcode/deps.rs"]
+mod deps;
+pub(crate) use deps::TranscodeDeps;
 #[cfg(target_os = "linux")]
 #[path = "transcode/adaptive_planning.rs"]
 mod adaptive_planning;
@@ -520,8 +523,11 @@ pub(crate) mod session_description;
 #[allow(dead_code)] // Finite owned actor API; ordinary Shared ingress remains closed.
 #[path = "transcode/source_actor.rs"]
 pub(crate) mod source_actor;
+pub(crate) mod source_playback;
 pub(crate) mod source_preparation;
 mod source_subtitles;
+pub(crate) mod start_plan;
+pub(crate) mod start_response;
 pub(crate) mod subtitle_names;
 
 // split: begin cluster-adoption

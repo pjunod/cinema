@@ -1,5 +1,6 @@
 //! Private Source decision ingress. Reads do not allocate a media session.
 use super::{error::ApiError, hls::SourcePlaybackTarget, shared_library, stream};
+pub(crate) use crate::sharing::decision_wire::{SourceDecisionReply, SourceDecisionRequest};
 use crate::state::AppState;
 use axum::{
     body::{to_bytes, Body},
@@ -13,7 +14,6 @@ use plurx_core::{
     sharing::SourceId, sharing_catalogue_details::CatalogueRevisionKey,
     store::sharing_catalogue_details::SourceDetailsRead,
 };
-use serde::Deserialize;
 use serde_json::json;
 use std::{
     sync::{Arc, LazyLock},
@@ -22,16 +22,6 @@ use std::{
 static DECISIONS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 
-#[derive(serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceDecisionRequest {
-    pub reference: SourcePlaybackTarget,
-    pub caps: plurx_core::playback::DeviceCaps,
-    pub audio: Option<i64>,
-    pub subtitle: Option<i64>,
-    pub audio_offset_ms: Option<i64>,
-    pub force: Option<String>,
-}
 fn refused() -> ApiError {
     let code = "sharing_decision_unavailable";
     ApiError::typed(
@@ -273,15 +263,6 @@ pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) ->
     // process's retained artifacts. They are not part of the private peer wire.
     decision.measured_candidate_outputs = None;
     json!(decision)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceDecisionReply {
-    pub protocol: u8,
-    pub reference: SourcePlaybackTarget,
-    #[serde(deserialize_with = "super::sharing_decision_decode::bounded_decision_value")]
-    pub decision: serde_json::Value,
 }
 
 pub(crate) fn viewer_router(state: AppState) -> Router<AppState> {
