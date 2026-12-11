@@ -3051,8 +3051,8 @@ impl EncodedEngine {
             }
             let (native, native_object) = clock_package_document(native_path).await?;
             let (parser, parser_object) = clock_package_document(parser_path).await?;
-            const SOURCE: &str = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140";
-            const COMMIT: &str = "253db2a7b0a8045c54ce68ce33d7f601229b1822";
+            const SOURCE: &str = "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078";
+            const COMMIT: &str = "7250de8375a4959ac1c25c139ce9789fdac199fb";
             for document in [&native, &parser] {
                 if document["source_sha256"].as_str() != Some(SOURCE)
                     || document["source_commit"].as_str() != Some(COMMIT)
@@ -3063,7 +3063,7 @@ impl EncodedEngine {
             let quilt = parser["source_patch_sha256"]
                 .as_object()
                 .ok_or("clock parser quilt provenance missing")?;
-            if quilt.len() != 100
+            if quilt.len() != 106
                 || quilt.iter().any(|(name, digest)| {
                     native["source_recipe_sha256"][format!("debian/patches/{name}")] != *digest
                 })

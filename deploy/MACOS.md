@@ -65,7 +65,7 @@ A verified media cache or supplied complete package needs no media rebuild and
 skips this Xcode installation fallback.
 
 You do not install ffmpeg yourself. The installer fetches the exact build
-plurx needs — see [the media engine](#the-media-engine-jellyfin-ffmpeg-813-1).
+plurx needs — see [the media engine](#the-media-engine-jellyfin-ffmpeg-813-2).
 
 ## 2. Install
 
@@ -116,9 +116,9 @@ needs no Rust or Swift build. Its optional `--prefix <dir>` puts the daemon and
 media engine in a custom prefix. Default desktop installs use the fixed native
 layout and reject `--prefix` rather than silently ignoring it.
 
-### The media engine: Jellyfin FFmpeg 8.1.3-1
+### The media engine: Jellyfin FFmpeg 8.1.3-2
 
-Native desktop installs use the **Plurx-patched Jellyfin FFmpeg 8.1.3-1**
+Native desktop installs use the **Plurx-patched Jellyfin FFmpeg 8.1.3-2**
 package. A Jellyfin version banner alone is insufficient: the stock upstream
 portable archive lacks the bounded Metal Hable reference-white option and
 Vulkan/libplacebo required by this runtime.

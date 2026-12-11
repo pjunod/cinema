@@ -204,9 +204,9 @@
     "sha256": "9f673cadf27f04a4ab4208d534f9e7a5b3edb09b48bb08977f48aeecca3cc946"
   },
   "svtav1": {
-    "commit": "9292ec8e32bce26f781f277ec8739b53426c4300",
+    "commit": "e3d63405f9ba8219913a7276c2c47d10e5d022fe",
     "kind": "git-source-archive",
-    "sha256": "5ea887efb65619f8d4113b882e96590b28e96af5295ae577d2cc6f7e13970736"
+    "sha256": "e168f062423a88c93af23bc4e278279b551ebb9f8707445bdca2db489e4cbd65"
   },
   "theora": {
     "commit": "014bc312d05241ff2d06fd52ee7cbbec3768bfd6",

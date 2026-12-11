@@ -300,7 +300,7 @@ async fn held_clock_matched_package_rejects_swapped_module_foreign_reporter_and_
     let foreign = EncodedExecutable::capture_at(root.join("foreign"))
         .await
         .expect("foreign");
-    let quilt: serde_json::Map<String, serde_json::Value> = (0..100)
+    let quilt: serde_json::Map<String, serde_json::Value> = (0..106)
         .map(|i| {
             (
                 format!("{i:04}-test.patch"),
@@ -312,8 +312,8 @@ async fn held_clock_matched_package_rejects_swapped_module_foreign_reporter_and_
         .iter()
         .map(|(name, digest)| (format!("debian/patches/{name}"), digest.clone()))
         .collect();
-    let source = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140";
-    let commit = "253db2a7b0a8045c54ce68ce33d7f601229b1822";
+    let source = "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078";
+    let commit = "7250de8375a4959ac1c25c139ce9789fdac199fb";
     let mut manifest = serde_json::json!({"source_sha256":source,"source_commit":commit,
             "source_recipe_sha256":recipes,"binaries":{"ffmpeg":{"sha256":producer.digest},"ffprobe":{"sha256":native.digest}},
             "source_parser":{"sha256":module.digest},"compiled_source":{"local_patches":{}}});

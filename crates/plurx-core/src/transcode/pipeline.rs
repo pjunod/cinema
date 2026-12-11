@@ -815,7 +815,7 @@ impl Pipeline {
     }
 
     /// Translate absolute nits into this filter's explicit peak option.
-    /// Jellyfin 8.1.3-1 Metal converts that option as `peak / 10 * 100 / 203`,
+    /// Jellyfin 8.1.3-2 Metal converts that option as `peak / 10 * 100 / 203`,
     /// while its PQ linearizer uses nits / 203. Supplying the CPU's nits / 100
     /// therefore loses a factor of ten. Its <=100-nit fallback masks this at
     /// exactly 1,000 nits, but not at the 1,179-nit real-title control.

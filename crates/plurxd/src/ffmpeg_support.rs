@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn package_contract_separates_package_and_executable_versions() {
         let contract: Contract = serde_json::from_str(CONTRACT).expect("contract");
-        assert_eq!(contract.required_package, "8.1.3-1");
+        assert_eq!(contract.required_package, "8.1.3-2");
         assert_eq!(contract.expected_version, "8.1.3-Jellyfin");
         assert_eq!(
             package_verification_status("linux", true),
