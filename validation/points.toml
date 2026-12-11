@@ -2236,10 +2236,11 @@ depends_on = ["server.api", "playback.pipeline"]
 [[points]]
 id = "validation.plurxd-split-tools"
 title = "plurxd crate split measurements"
-contract = "scripts/plurxd-split reports, from source text alone, the plurxd module tree as rustc builds it (#[path] mounts, include!, cfg(test) subtrees), per-edge references and items with the largest SCC and a delta against a baseline; proves a commit only moves code or lists every edited line; counts #[test] and #[tokio::test] per crate and target and fails when the workspace total drops; lists every path-keyed reference to plurxd source with its stale entries and the rewrites a move needs; and lists the cfg(test) helpers used across subsystems."
+contract = "scripts/plurxd-split reports, from source text alone, the plurxd module tree as rustc builds it (#[path] mounts, include!, cfg(test) subtrees), per-edge references and items with the largest SCC and a delta against a baseline; proves a commit only moves code or lists every edited line; counts #[test] and #[tokio::test] per crate and target and fails when the workspace total drops; lists every path-keyed reference to plurxd source with its stale entries and the rewrites a move needs; lists the cfg(test) helpers used across subsystems; and warns (exit 1) when a shell command runs a single-process cargo test that selects a source_actor test, or names a package or quoting it cannot read."
 paths = [
   "scripts/plurxd-split",
   "scripts/plurxd_split/**",
+  "tests/operations/test_plurxd_split_cargo_test_check.py",
   "tests/operations/test_plurxd_split_census.py",
   "tests/operations/test_plurxd_split_move_proof.py",
   "tests/operations/test_plurxd_split_registries.py",
