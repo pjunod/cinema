@@ -524,6 +524,7 @@ pub(crate) mod source_actor;
 pub(crate) mod source_preparation;
 mod source_subtitles;
 pub(crate) mod session_description;
+pub(crate) mod control_response;
 
 // split: begin cluster-adoption
 #[path = "transcode/cluster_adoption.rs"]
