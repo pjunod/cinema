@@ -6,8 +6,7 @@ pub(crate) use crate::transcode::session_description::{
     session_title_scan_in,
 };
 pub(super) use crate::transcode::session_description::{
-    session_delivered_dolby_vision_profile, session_delivered_dynamic_range,
-    session_delivered_processing_shape, session_delivery_shape,
+    session_delivered_dynamic_range, session_delivered_processing_shape, session_delivery_shape,
 };
 
 /// Consuming response custody; no Clone, Deref, or raw funded DTO accessor.

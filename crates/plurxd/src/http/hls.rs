@@ -196,7 +196,6 @@ use context::*;
 
 // split: begin hls-subtitle-names
 pub(crate) use crate::transcode::subtitle_names;
-use subtitle_names::*;
 // split: end hls-subtitle-names
 
 // split: begin hls-playlist-text
