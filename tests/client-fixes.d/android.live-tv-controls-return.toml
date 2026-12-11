@@ -1,6 +1,6 @@
 [[fixes]]
 id = "android.live-tv-hidden-controls-return"
-commits = ["82fe27c52a775733b2b22566247f4341dd398052"]
+commits = ["82fe27c52a775733b2b22566247f4341dd398052", "6cb5788bc3ec5d4bf1c5d0b31a49a5f2ca2646c4"]
 source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
 source_anchor = "val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)"
 test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyTest.kt"
