@@ -351,7 +351,7 @@
       },
       {
         "table": "42 daemon schedule loop no token",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
         "scope": "item",
         "item": "impl JobManager > fn schedule_loop",
@@ -359,7 +359,7 @@
       },
       {
         "table": "43 daemon worker loop no token",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "pub(crate) async fn background_work_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop",
@@ -999,7 +999,7 @@
       },
       {
         "table": "same-file dependency of schedule_loop: state.rs fn schedule_tick",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "async fn schedule_tick(self: &Arc<Self>, transcode: &Arc<TranscodeManager>) -> bool {",
         "scope": "item",
         "item": "impl JobManager > fn schedule_tick",
@@ -1007,7 +1007,7 @@
       },
       {
         "table": "same-file dependency of schedule_loop: state.rs fn scan_on_startup",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "async fn scan_on_startup(self: &Arc<Self>) {",
         "scope": "item",
         "item": "impl JobManager > fn scan_on_startup",
@@ -1015,7 +1015,7 @@
       },
       {
         "table": "same-file dependency of background_work_loop: state.rs fn background_work_loop_with_ready",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "async fn background_work_loop_with_ready(",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop_with_ready",
