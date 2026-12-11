@@ -1031,6 +1031,25 @@ impl SessionRequest {
             })
     }
 
+    pub(crate) async fn pin_dv_refit(
+        &mut self,
+        store: &dyn plurx_core::store::Store,
+        file: &plurx_core::domain::MediaFile,
+        platform: Option<crate::playback_control::ClientPlatform>,
+    ) -> Result<(), String> {
+        let converts = matches!(
+            self.kind,
+            SessionKind::Copy {
+                convert_dolby_vision: true,
+                ..
+            }
+        );
+        self.dv_refit_digest =
+            crate::dv_refit_serving::session_digest_for_platform(store, file, converts, platform)
+                .await?;
+        Ok(())
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio

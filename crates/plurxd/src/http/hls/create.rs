@@ -4342,14 +4342,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
             Some(previous) => state.transcode.refit_platform_for_session(previous).await,
             None => None,
         };
-        crate::dv_refit_serving::pin_for_session(
-            state.store.as_ref(),
-            file,
-            &mut request,
-            platform,
-        )
-        .await
-        .map_err(ApiError::Internal)?;
+        request
+            .pin_dv_refit(state.store.as_ref(), file, platform)
+            .await
+            .map_err(ApiError::Internal)?;
     }
     if !passive_compatibility
         && matches!(
