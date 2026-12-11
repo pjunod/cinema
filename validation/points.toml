@@ -946,6 +946,7 @@ paths = [
   "crates/plurxd/src/http/activity_starts/**",
   "crates/plurxd/src/http/activity_controls.rs",
   "crates/plurxd/src/http/activity_controls/**",
+  "crates/plurxd/src/fragment_admission.rs",
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/transcode/**",
   "crates/plurxd/fixtures/macos-processing/**",
@@ -1062,6 +1063,7 @@ paths = [
   "crates/plurxd/src/background_job_metrics.rs",
   "crates/plurxd/src/background_job_faults.rs",
   "crates/plurxd/src/background_job_controller_tests.rs",
+  "crates/plurxd/src/fragment_admission.rs",
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/transcode/**",
 ]
