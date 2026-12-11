@@ -89,12 +89,11 @@ use production_progress::ProgressCoalescer;
 mod production_job_lease;
 use production_job_lease::ActiveJobLease;
 
-// Compile the production daemon serving fence directly. The partition proof
-// below is a separate live process, but its readiness decision must remain the
-// exact projection used by plurxd rather than a harness imitation.
-#[allow(dead_code)]
-#[path = "../../plurxd/src/serving_fence.rs"]
-mod production_serving_fence;
+// Use the production daemon serving fence itself (plurxd-cluster, which
+// plurxd re-exports). The partition proof below is a separate live process,
+// but its readiness decision must remain the exact projection used by plurxd
+// rather than a harness imitation.
+use plurxd_cluster::serving_fence as production_serving_fence;
 use production_serving_fence::ServingFence;
 
 mod cluster_activity;
