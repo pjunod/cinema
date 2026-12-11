@@ -2004,7 +2004,7 @@ pub(crate) const HDR10PLUS_GENERATED_TRANSFORM_REVISION: &str = "hdr10plus-gener
 
 pub(crate) fn output_transform_identity(
     file: &MediaFile,
-    video: transcode::CopyVideoOptions,
+    video: plurx_core::transcode::CopyVideoOptions,
 ) -> Option<&'static str> {
     (video.converts_dolby_vision() && file.hdr.as_deref() == Some("dolby_vision")).then_some(
         if video.dolby_vision_refit().is_some() {
