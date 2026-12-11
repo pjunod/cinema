@@ -78,14 +78,14 @@ use tokio::time::Instant as TokioInstant;
 // Compile the production daemon policy directly. This avoids a test-only
 // coalescer and keeps the already-governed plurxd source path as its sole home.
 #[allow(dead_code)] // Response fields are consumed by HTTP, not this load driver.
-#[path = "../../plurxd/src/progress.rs"]
+#[path = "../../plurxd-base/src/progress.rs"]
 mod production_progress;
 use production_progress::ProgressCoalescer;
 
 // Compile the production daemon lease lifecycle directly. A harness-only
 // heartbeat would not prove that a paused provider job self-fences in plurxd.
 #[allow(dead_code)] // Fixed production policy is used by plurxd; the harness injects a short one.
-#[path = "../../plurxd/src/job_lease.rs"]
+#[path = "../../plurxd-base/src/job_lease.rs"]
 mod production_job_lease;
 use production_job_lease::ActiveJobLease;
 

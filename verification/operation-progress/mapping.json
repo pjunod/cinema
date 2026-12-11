@@ -103,31 +103,31 @@
       },
       {
         "table": "12 domain lease ttl heartbeat",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "anchor": "pub(crate) const JOB_LEASE_TTL:",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "anchor": "pub const JOB_LEASE_TTL:",
         "scope": "item",
         "item": "const JOB_LEASE_TTL",
-        "item_sha256": "27aac644caf9df48915f083ee7ca81d991986763360f6a407c864184788ea46a"
+        "item_sha256": "91a16b14d2ad2498ca394000a2ed6dd47daee6a04d2a32c587f122665fa5a5cb"
       },
       {
         "table": "13 expiry still drains renewal",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "_ = &mut expiry => {\n                        // Revocation and loss notification are synchronous,",
         "scope": "item",
         "item": "impl ActiveJobLease > fn start_with_policy",
-        "item_sha256": "a06d04621d609537f55d56897f57bb8f0a9fbcdb14bc7461eeae32349b9c553c"
+        "item_sha256": "55eb796f14f0cbda96541ef374fc182710a06b0c5491e1952991c972667c819c"
       },
       {
         "table": "14 domain release join and retries",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "anchor": "pub(crate) async fn release(mut self) -> Result<(), StoreError> {",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "anchor": "pub async fn release(mut self) -> Result<(), StoreError> {",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       {
         "table": "15 domain drop abort",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "impl Drop for ActiveJobLease {",
         "scope": "item",
         "item": "impl Drop for ActiveJobLease",
@@ -679,23 +679,23 @@
       },
       {
         "table": "same-file dependency of release, start_with_policy: job_lease.rs fn new",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "anchor": "pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
         "scope": "item",
         "item": "impl AdmittedRoleJobAuthority > fn new",
-        "item_sha256": "19c234f23a889165393f015976d40ff16a781b90790ced473fb9eb967eb786df"
+        "item_sha256": "e7ed09b221614d507a6f4fd41693dd171059d468ff3f37c6c6d9fabfb4a91f86"
       },
       {
         "table": "same-file dependency of ActiveJobLease, release, start_with_policy: job_lease.rs fn revoke",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "anchor": "pub(crate) fn revoke(&self) {",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "anchor": "pub fn revoke(&self) {",
         "scope": "item",
         "item": "impl ActiveJobLease > fn revoke",
-        "item_sha256": "828d5fae74020bbde1fe91296fec67dab31b77bff84a4b50768bbdea7e9c8121"
+        "item_sha256": "764b12a16959005497c94d67c0b1a02776586e0f7689f1107eb52fed2180557f"
       },
       {
         "table": "same-file dependency of start_with_policy: job_lease.rs fn lease_time_remaining",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "fn lease_time_remaining(expires_at_unix_ms: i64) -> Duration {",
         "scope": "item",
         "item": "fn lease_time_remaining",
@@ -703,7 +703,7 @@
       },
       {
         "table": "same-file dependency of release: job_lease.rs const RELEASE_ATTEMPTS",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "const RELEASE_ATTEMPTS:",
         "scope": "item",
         "item": "const RELEASE_ATTEMPTS",
@@ -711,7 +711,7 @@
       },
       {
         "table": "same-file dependency of release: job_lease.rs const RELEASE_RETRY_DELAY",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "const RELEASE_RETRY_DELAY:",
         "scope": "item",
         "item": "const RELEASE_RETRY_DELAY",

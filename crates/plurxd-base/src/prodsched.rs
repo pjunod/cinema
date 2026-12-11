@@ -272,7 +272,7 @@ impl WorkingSet {
         (self.used_bytes > enter).then(|| self.used_bytes.saturating_sub(release))
     }
 
-    pub(crate) fn release_limit(&self) -> u64 {
+    pub fn release_limit(&self) -> u64 {
         self.budget_bytes / 2
     }
 }

@@ -64,7 +64,7 @@ pub struct GlobalSchedule {
 /// from a backup taken on another machine — would otherwise park the job for as
 /// long as the jump was large. Treating it as due costs one extra scan and
 /// unsticks the schedule, which is the better failure.
-pub(crate) fn due(now: i64, last: Option<i64>, interval_mins: i64) -> bool {
+pub fn due(now: i64, last: Option<i64>, interval_mins: i64) -> bool {
     if interval_mins <= 0 {
         return false;
     }
@@ -79,7 +79,7 @@ pub(crate) fn due(now: i64, last: Option<i64>, interval_mins: i64) -> bool {
 /// `None` when the interval is off, `now` when it is already due. Activity uses
 /// it to say when the next pass will start, so the page and the scheduler
 /// cannot disagree.
-pub(crate) fn next_due(now: i64, last: Option<i64>, interval_mins: i64) -> Option<i64> {
+pub fn next_due(now: i64, last: Option<i64>, interval_mins: i64) -> Option<i64> {
     if interval_mins <= 0 {
         return None;
     }

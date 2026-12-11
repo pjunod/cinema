@@ -849,7 +849,7 @@ from a node that did not produce them — **no full-source extraction runs**
 | `analysis_requests` schema and v42 rebuild | `crates/plurx-core/src/store/fragment_index_cluster.rs:88–115`, `:295–330` |
 | hiqlite twin: `valid_request`, claim SQL, active unique index, `foreground` precedent | `crates/plurx-core/src/store/hiqlite_fragment_index_cluster.rs:1154`, `:1467`, `:668`, `:238`/`:253` |
 | schema versions, `AUTH_SCHEMA_VERSION = 46` (file grants on base `44cdfccc7`) | `crates/plurx-core/src/store/hiqlite.rs:73–117` |
-| downloaded captions (#498) | `crates/plurx-core/src/store/downloaded_subtitles.rs`, `crates/plurxd/src/online_subtitles.rs` |
+| downloaded captions (#498) | `crates/plurx-core/src/store/downloaded_subtitles.rs`, `crates/plurxd-base/src/online_subtitles.rs` |
 | `subtitle_file` (ASS exclusion), `ensure_text_subtitle`, `ensure_burn_source` call | `crates/plurxd/src/transcode.rs:15617`, `:15635`, `:19375` |
 | `session_start_error` → `startup_timeout`; rendition `whole_track_state` | `crates/plurxd/src/http/hls.rs:3917`, `:11444` |
 | direct text endpoint | `crates/plurxd/src/http/stream.rs:2496` |
