@@ -2080,9 +2080,6 @@ pub struct JobManager {
     dv_disk_working: std::sync::atomic::AtomicBool,
     /// Boot-time availability of the two pinned destructive-media tools.
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
-    /// Throttle bounded, replicated analysis-history pruning so an idle queue
-    /// does not produce a Raft write on every scheduler tick.
-    last_analysis_prune_ms: AtomicI64,
     /// The peer activity inventory (shared with `AppState`'s client, so one
     /// fan-out serves both) that carries each worker's engine digest.
     peer_activity: Option<crate::http::internal_activity::PeerActivityClient>,
@@ -2765,6 +2762,62 @@ const INDEX_FILE_HEADROOM_SECS: u64 = 30;
 /// under the slowest disk rate measured there, so a healthy first read is not
 /// cut off at the very end.
 const INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC: u64 = 24 * 1024 * 1024;
+/// The slowest rate a by-size budget will plan for, however slow this node's
+/// measured reads have been: below it the 6-hour ceiling governs anyway.
+const INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// Smallest pass worth measuring: short reads are dominated by open and seek.
+const INDEX_RATE_SAMPLE_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const INDEX_RATE_SAMPLE_MIN_SECS: f64 = 30.0;
+
+/// Whole-file read rate this node's index passes have measured, in bytes per
+/// second (an exponentially weighted mean; 0 until the first sample).
+///
+/// The by-size budget used to plan for a fixed 24 MiB/s. Shared network
+/// storage serving several background readers can sustain a third of that
+/// (Cinema, December 2026: 7-10 MB/s per stream), so every large first pass
+/// was killed with `index_budget_exceeded` a third of the way in and reread
+/// from byte 0 with a measured budget, taking any ride-along title scan down
+/// with it. Planning from the rate this node actually sees removes that
+/// wasted read without loosening the bound on a pass that stops progressing
+/// relative to its peers.
+static INDEX_READ_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record what one index pass read in its active (unpaused) time.
+pub(crate) fn observe_index_read_rate(bytes: u64, active: Duration) {
+    let secs = active.as_secs_f64();
+    if bytes < INDEX_RATE_SAMPLE_MIN_BYTES || secs < INDEX_RATE_SAMPLE_MIN_SECS {
+        return;
+    }
+    let sample = (bytes as f64 / secs) as u64;
+    let _ = INDEX_READ_RATE.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| {
+            Some(if current == 0 {
+                sample
+            } else {
+                // Weight 1/4: a few passes move it, one outlier does not.
+                current - current / 4 + sample / 4
+            })
+        },
+    );
+}
+
+/// The rate a first attempt plans its by-size budget for: the expected
+/// minimum, or three quarters of what this node has measured if that is lower.
+fn planned_index_read_rate() -> u64 {
+    planned_index_read_rate_from(INDEX_READ_RATE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn planned_index_read_rate_from(measured: u64) -> u64 {
+    if measured == 0 {
+        return INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC;
+    }
+    (measured / 4 * 3).clamp(
+        INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC,
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC,
+    )
+}
 /// The ceiling a budget derived from the file's size or from a measured read
 /// may reach. The 30-minute ceiling is a guess about time; these budgets are
 /// derived from what the file and this node actually are, and both local and
@@ -2775,7 +2828,8 @@ const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = 6 * 60 * 60;
 ///
 /// Three bounds, the largest wins: the film's length read at eight times real
 /// time (capped at 30 minutes, as before); the file's size read at the slowest
-/// rate a network mount is expected to sustain; and, after an attempt that ran
+/// rate a network mount is expected to sustain, or this node's measured rate
+/// when that is slower (`planned_index_read_rate`); and, after an attempt that ran
 /// out of budget, what that attempt measured. The last two are capped
 /// separately and higher, because they are derived from this file and this
 /// node rather than guessed.
@@ -2783,6 +2837,15 @@ fn index_file_budget(
     duration_ms: Option<i64>,
     size_bytes: i64,
     previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
+) -> Duration {
+    index_file_budget_at(duration_ms, size_bytes, previous, planned_index_read_rate())
+}
+
+fn index_file_budget_at(
+    duration_ms: Option<i64>,
+    size_bytes: i64,
+    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
+    read_bytes_per_sec: u64,
 ) -> Duration {
     let film_secs = duration_ms
         .filter(|milliseconds| *milliseconds > 0)
@@ -2793,7 +2856,7 @@ fn index_file_budget(
         .clamp(INDEX_FILE_BUDGET_FLOOR_SECS, INDEX_FILE_BUDGET_CEILING_SECS);
     let by_size = u64::try_from(size_bytes.max(0))
         .unwrap_or(0)
-        .div_ceil(INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC)
+        .div_ceil(read_bytes_per_sec.max(1))
         .saturating_add(INDEX_FILE_HEADROOM_SECS)
         .min(INDEX_MEASURED_BUDGET_CEILING_SECS);
     let measured = previous
@@ -4442,7 +4505,6 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
-            last_analysis_prune_ms: AtomicI64::new(0),
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
             last_analysis_reconcile_ms: AtomicI64::new(0),
@@ -10014,6 +10076,12 @@ impl JobManager {
         transcode: Arc<TranscodeManager>,
     ) {
         const BACKFILL_PER_TICK: i64 = 8;
+        // Backfill is maintenance: it uses capacity left over (JOB-QUEUE
+        // §5.1). Workers drain a few dozen of these a day, at the speed the
+        // shared source storage allows, so queueing the whole uncovered
+        // library only fills the shared analysis ceiling that fragment-index
+        // discovery and viewers also need. Keep a short runway and top it up.
+        const BACKFILL_QUEUE_DEPTH: i64 = 32;
         if !self.subtitle_source_queue_enabled().await
             || !setting_enabled(
                 self.store
@@ -10039,10 +10107,20 @@ impl JobManager {
         };
         let lost = lease.loss_token();
         let now = clock_ms();
-        let candidates = self
-            .store
-            .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, BACKFILL_PER_TICK)
-            .await;
+        let room = match self.store.subtitle_backfill_queued().await {
+            Ok(queued) => BACKFILL_QUEUE_DEPTH.saturating_sub(queued),
+            Err(error) => {
+                tracing::warn!(%error, "counting queued subtitle-source backfill");
+                0
+            }
+        };
+        let candidates = if room > 0 {
+            self.store
+                .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, room.min(BACKFILL_PER_TICK))
+                .await
+        } else {
+            Ok(Vec::new())
+        };
         let pipeline_version = subtitle_source_pipeline_version().await;
         let mut enqueued = 0_i64;
         let mut considered = 0_i64;
@@ -10433,31 +10511,6 @@ impl JobManager {
         if may_produce {
             if let Err(error) = self.store.settle_analysis_requests(now).await {
                 tracing::warn!(%error, "settling analysis requests");
-            }
-        }
-        const ANALYSIS_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1_000;
-        const ANALYSIS_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
-        let last_prune = self.last_analysis_prune_ms.load(Ordering::Relaxed);
-        if may_produce
-            && now.saturating_sub(last_prune) >= ANALYSIS_PRUNE_INTERVAL_MS
-            && self
-                .last_analysis_prune_ms
-                .compare_exchange(last_prune, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            match self
-                .store
-                .prune_analysis_requests(now.saturating_sub(ANALYSIS_RETENTION_MS), 256)
-                .await
-            {
-                Ok(removed) if removed > 0 => {
-                    tracing::info!(removed, "pruned analysis request history")
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.last_analysis_prune_ms.store(0, Ordering::Relaxed);
-                    tracing::warn!(%error, "pruning analysis request history");
-                }
             }
         }
         if fragment_engine_current {

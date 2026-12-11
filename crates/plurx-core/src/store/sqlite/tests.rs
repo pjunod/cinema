@@ -889,9 +889,11 @@ async fn v6_rebuild_preserves_everything() {
     // v155 sweeps terminal analysis history behind a replicated cursor.
     // v156 drives F+ curve retention from the expired tables.
     // v157 lets AI subtitles bind a provisional node-local source proof.
-    // v158 records native storage identity and generation.
+    // v158 carries the whole terminal-history retention rule in the sweep.
+    // v159 indexes the Activity view's later-run lookups.
+    // v160 records native storage identity and generation.
     assert_eq!(
-        version, 158,
+        version, 160,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2705,6 +2707,69 @@ fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity()
             );
             super::super::subtitle_translation_schema::verify_sqlite(&db)
                 .expect("published provisional proof catalogue");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v158 predecessor");
+        if native_preview {
+            // The private native v158 put the identity table at v158, before
+            // published main took v158 (sweep v2) and v159 (later-run indexes).
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+            )
+            .expect("stamp preview schema");
+            assert_eq!(
+                super::super::analysis_history_sweep::sqlite_version(&db).expect("sweep version"),
+                Some(1)
+            );
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v158");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep v2");
+            assert_eq!(
+                SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
+                2
+            );
             let binding: Option<(String, String, String)> = db
                 .query_row(
                     "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",

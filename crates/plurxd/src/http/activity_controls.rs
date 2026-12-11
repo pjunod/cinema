@@ -272,6 +272,17 @@ pub(crate) async fn set_intake(
     Path(node_id): Path<String>,
     Json(body): Json<IntakeBody>,
 ) -> Result<Json<Value>, ApiError> {
+    // Maintenance hands this node's work to the others; a standalone server
+    // has none, and its maintenance fence lives in a replicated store it
+    // does not have. Pause all is its way to stop taking work.
+    if !super::system::replicated_cluster(&state) {
+        return Err(ApiError::Typed {
+            status: axum::http::StatusCode::CONFLICT,
+            code: "intake_needs_cluster",
+            message: "A standalone server has no other node to take its work; use Pause all."
+                .into(),
+        });
+    }
     match route(&state.node_id, Some(&node_id)) {
         Route::Local => intake_here(state, body.accepting).await.map(Json),
         Route::Remote(node_id) => {

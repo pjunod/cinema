@@ -498,6 +498,13 @@ impl DeviceCaps {
             .any(|token| token == HLS_SPLIT_AV_TRANSPORT)
     }
 
+    /// Native FEL split HLS carries its HEVC configuration in-band.
+    pub fn accepts_in_band_hevc_hls(&self) -> bool {
+        self.hls_hevc_sample_entries
+            .as_ref()
+            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
+    }
+
     /// True when this document claims nothing at all — the shape a client
     /// that sent only a named profile produces, which must keep taking the
     /// named-profile path rather than being read as "decodes nothing".

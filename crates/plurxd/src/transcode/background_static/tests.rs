@@ -79,6 +79,7 @@ fn fixture() -> (
         block_budget_secs: None,
         transport: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         accepted_processed_ask: None,
         hdr10plus_known_peak: false,
     };

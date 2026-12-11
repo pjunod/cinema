@@ -1,19 +1,25 @@
 //! Terminal analysis-request history, swept a window at a time
-//! (`analysis_history_sweep.sql` says what it replaces and why).
+//! (`analysis_history_sweep.sql` says what it replaces and why). Version 2
+//! (`analysis_history_sweep_v2.sql`) carries the whole retention rule, so the
+//! hourly prune command it replaces is gone.
 //!
-//! SQLite installs it as v155. Hiqlite's version ladder is frozen, so it
-//! arrives there as a guarded extension with its own marker, recognized only
-//! in its exact shape. Before it is installed the shape is the trigger the
-//! v47 step published under the same name, and nothing else.
+//! SQLite installs version 1 as v155 and version 2 as v158. Hiqlite's
+//! version ladder is frozen, so it arrives there as a guarded extension with
+//! its own marker, recognized only in the exact shape of a version. Before it
+//! is installed the shape is the trigger the v47 step published under the
+//! same name, and nothing else.
 use crate::error::StoreError;
 use std::sync::LazyLock;
 
 pub(crate) const SCHEMA: &str = include_str!("analysis_history_sweep.sql");
-pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history') AND sql IS NOT NULL ORDER BY name";
-/// The marker and the one cursor row: without the cursor the sweep would
-/// silently examine nothing.
+pub(crate) const MIGRATION_V2: &str = include_str!("analysis_history_sweep_v2.sql");
+/// The generation every install reaches.
+pub(crate) const VERSION: i64 = 2;
+pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history','analysis_requests_bound_terminal_generations','analysis_requests_terminal_generation') AND sql IS NOT NULL ORDER BY name";
+/// The marker's version when the one cursor row stands beside it, else 0:
+/// without the cursor the sweep would silently examine nothing.
 pub(crate) const MARKER_SQL: &str =
-    "SELECT (SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=1) \
+    "SELECT coalesce((SELECT version FROM analysis_history_sweep_schema WHERE singleton=1), 0) \
      * (SELECT count(*) FROM analysis_history_sweep WHERE id=1) AS count";
 /// Requests one firing examines (the SQL's `OFFSET 63`).
 #[cfg(test)]
@@ -37,10 +43,17 @@ pub(crate) fn legacy_trigger() -> &'static str {
     *LEGACY
 }
 
+/// The statements that bring a catalogue at `version` to [`VERSION`].
 #[cfg(feature = "hiqlite-store")]
-pub(crate) fn statements() -> Vec<String> {
-    SCHEMA
-        .split("-- next statement")
+pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
+    let migrations: &[&str] = match version {
+        None => &[SCHEMA, MIGRATION_V2],
+        Some(1) => &[MIGRATION_V2],
+        _ => unreachable!("validated terminal history sweep version"),
+    };
+    migrations
+        .iter()
+        .flat_map(|migration| migration.split("-- next statement"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -54,23 +67,24 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
         .map_err(StoreError::from)
 }
 
-fn shape_of(install: &str) -> Vec<(String, String)> {
+fn shape_of(migrations: &[&str]) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open_in_memory().expect("history sweep fixture");
     conn.execute_batch(DEPENDENCIES)
         .expect("history sweep dependencies");
     conn.execute_batch(legacy_trigger())
         .expect("published terminal-history trigger");
-    if !install.is_empty() {
-        conn.execute_batch(install).expect("history sweep schema");
+    for migration in migrations {
+        conn.execute_batch(migration).expect("history sweep schema");
     }
     rows(&conn).expect("history sweep shape")
 }
 
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(SCHEMA));
-static LEGACY_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(""));
+static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
+static V1_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA]));
+static LEGACY_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[]));
 
-/// `None` when only the published v47 trigger stands, `Some(1)` when the
-/// extension's exact shape does; anything else is refused rather than
+/// `None` when only the published v47 trigger stands, `Some(n)` when the
+/// exact shape of version `n` does; anything else is refused rather than
 /// repaired.
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     let canonical = |rows: &[(String, String)]| {
@@ -86,6 +100,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     if canonical(shape) == canonical(&LEGACY_SHAPE) {
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
+        Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V1_SHAPE) {
         Ok(Some(1))
     } else {
         Err(StoreError::Migration(
@@ -94,23 +110,32 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 
-pub(crate) fn sqlite_installed(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
-    if version(&rows(conn)?)?.is_none() {
-        return Ok(false);
-    }
+/// The installed sweep version on SQLite: `None` while only the published v47
+/// trigger stands, else the exact version whose marker and cursor agree with
+/// its shape. A shape without its marker and cursor is refused.
+pub(crate) fn sqlite_version(conn: &rusqlite::Connection) -> Result<Option<i64>, StoreError> {
+    let Some(installed) = version(&rows(conn)?)? else {
+        return Ok(None);
+    };
     let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != 1 {
+    if count != installed {
         return Err(StoreError::Migration(
             "terminal history sweep marker or cursor missing".into(),
         ));
     }
-    Ok(true)
+    Ok(Some(installed))
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if !sqlite_installed(conn)? {
+    if version(&rows(conn)?)? != Some(VERSION) {
         return Err(StoreError::Migration(
             "terminal history sweep schema missing".into(),
+        ));
+    }
+    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
+    if count != VERSION {
+        return Err(StoreError::Migration(
+            "terminal history sweep marker or cursor missing".into(),
         ));
     }
     Ok(())

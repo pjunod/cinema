@@ -477,10 +477,13 @@ pub(super) fn speaker_atmos_source_key(version: &str) -> String {
 }
 
 /// Resolve only a published speaker render for this admitted source generation.
-async fn speaker_atmos_asset(
+/// With `expected_source`, the current source object version must also equal
+/// that pin (an HLS session's create fence); a replaced source is a 404.
+pub(super) async fn speaker_atmos_asset(
     state: &AppState,
     id: i64,
     track: usize,
+    expected_source: Option<&str>,
 ) -> Result<(String, std::path::PathBuf), ApiError> {
     let missing = || ApiError::NotFound("speaker Atmos render");
     let file = super::stream::load_file(state, id).await?;
@@ -505,6 +508,9 @@ async fn speaker_atmos_asset(
     let source = crate::fragment_index_cluster::inspect_source(&file)
         .await
         .map_err(|_| missing())?;
+    if expected_source.is_some_and(|expected| expected != source) {
+        return Err(missing());
+    }
     let source_key = speaker_atmos_source_key(&source);
     let wave = directory.join(format!("{source_key}.wav"));
     if !tokio::fs::symlink_metadata(&wave)
@@ -523,7 +529,7 @@ pub async fn scoped_speaker_atmos(
     AxPath((id, track)): AxPath<(i64, usize)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     principal.require_file(id)?;
-    let (version, _) = speaker_atmos_asset(&state, id, track).await?;
+    let (version, _) = speaker_atmos_asset(&state, id, track, None).await?;
     Ok(Json(serde_json::json!({ "version": version })))
 }
 
@@ -536,7 +542,7 @@ pub async fn scoped_speaker_atmos_media(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     principal.require_file(id)?;
-    let (current, wave) = speaker_atmos_asset(&state, id, track).await?;
+    let (current, wave) = speaker_atmos_asset(&state, id, track, None).await?;
     if requested != current {
         return Err(ApiError::NotFound("speaker Atmos render"));
     }

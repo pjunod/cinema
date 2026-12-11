@@ -31,6 +31,8 @@ pub(crate) const QUALITY_CANDIDATES_PATH: &str = "/internal/v1/media/quality-can
 pub(crate) const QUALITY_CATALOG_DEADLINE: Duration =
     plurx_core::cluster::timing::pool::QUALITY_CATALOG_DEADLINE;
 pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
+/// Protocol 23 adds the optional speaker-Atmos source pin to the strict
+/// SessionRequest; an older worker would reject the recipe outright.
 /// Protocol 22 lets an audio delivery name the same-program companion stream
 /// whose bytes it carries (`source_index`); an older worker would map the
 /// selected stream instead.
@@ -52,7 +54,7 @@ pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub(crate) const PROTOCOL_VERSION: i64 = 22;
+pub(crate) const PROTOCOL_VERSION: i64 = 23;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every

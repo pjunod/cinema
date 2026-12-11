@@ -914,6 +914,33 @@ pub struct SessionRequest {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_telemetry: Option<SourceTelemetry>,
+    /// The source object version (`fragment_index_cluster::inspect_source`)
+    /// this session's create fenced, pinned for speaker-sidecar eligibility
+    /// only: `/api/v1/hls/{session}/speaker-atmos` serves a render solely
+    /// while the current source still equals it. Absence never fails
+    /// playback; it only means the session has no speaker sidecar. Carried in
+    /// the durable recipe so a successor or remote owner binds the same pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_atmos_source: Option<String>,
+}
+
+/// The longest source object version a request may pin. Real versions are
+/// short `device:inode:generation`-style strings; the bound lets a rolling
+/// session reserve the pin's heap before the pin is bound.
+pub(crate) const SPEAKER_ATMOS_SOURCE_MAX_BYTES: usize = 256;
+
+/// What a speaker sidecar for one HLS session is bound to: the session's own
+/// file, its pinned source version, its selected source soundtrack and the
+/// achieved media origin its responses report as `media_origin_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpeakerAtmosSessionFacts {
+    pub(crate) file_id: i64,
+    pub(crate) source_version: String,
+    /// The soundtrack the session's producer resolved (0-based among the
+    /// file's audio streams). A session whose soundtrack is unknown has no
+    /// facts at all.
+    pub(crate) audio_index: i64,
+    pub(crate) media_origin_seconds: f64,
 }
 
 /// How long a retired presentation is kept readable after the exact viewer
@@ -986,6 +1013,27 @@ pub(crate) fn session_transport_is_valid(transport: &str) -> bool {
         && transport
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
+/// Whether a Dolby Vision conversion copy may start as native FEL split
+/// output. Planning, the worker and intent identity all ask this one question
+/// before the audio carrier is chosen, so a muxed soundtrack claim admitted
+/// at planning matches the route the worker takes.
+///
+/// `split_audio` is the normalized request value: HTTP reads omission as the
+/// client's split capability, and an explicit false is a split-capable
+/// client's muxed retry. Tokenless `hev1` clients keep the legacy admission
+/// rule, which does not consult the split flag.
+pub(crate) fn native_fel_eligible(
+    caps: &plurx_core::playback::DeviceCaps,
+    transport: Option<&str>,
+    automatic: bool,
+    split_audio: bool,
+) -> bool {
+    transport.filter(|value| session_transport_is_valid(value)) == Some("native")
+        && automatic
+        && (split_audio || !caps.plays_split_av())
+        && caps.accepts_in_band_hevc_hls()
 }
 
 /// The retired object promise, shared between the session and its cleanup
@@ -1198,22 +1246,17 @@ impl SessionKind {
 
 impl SessionRequest {
     pub(crate) fn native_fel_split_requested(&self) -> bool {
-        self.transport.as_deref() == Some("native")
-            && self.automatic
-            && self
-                .candidate_context
-                .as_deref()
-                .and_then(|context| context.canonical_caps.as_ref())
-                .is_some_and(|caps| {
-                    // For a split-capable client, HTTP normalizes omission to true.
-                    // A false value is its muxed retry. Tokenless HEV1 clients
-                    // still use the legacy native FEL admission rule.
-                    (self.split_audio || !caps.plays_split_av())
-                        && caps
-                            .hls_hevc_sample_entries
-                            .as_ref()
-                            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
-                })
+        self.candidate_context
+            .as_deref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .is_some_and(|caps| {
+                native_fel_eligible(
+                    caps,
+                    self.transport.as_deref(),
+                    self.automatic,
+                    self.split_audio,
+                )
+            })
     }
 
     /// The browser's HLS decoder and display capabilities for a PQ video
@@ -2153,6 +2196,7 @@ impl SessionRequest {
             block_budget_secs: _,
             transport,
             source_telemetry: _,
+            speaker_atmos_source,
         } = self;
         let mut bytes = playback_id
             .capacity()
@@ -2160,6 +2204,7 @@ impl SessionRequest {
             .checked_add(requested_optional_string_bytes(request_id))?
             .checked_add(requested_optional_string_bytes(previous_session_id))?
             .checked_add(requested_optional_string_bytes(transport))?
+            .checked_add(requested_optional_string_bytes(speaker_atmos_source))?
             .checked_add(audio_heap_bytes(audio_claim, audio_delivery)?)?;
         if let Some(layout) = vod_copy_layout {
             bytes = bytes.checked_add(vod_copy_layout_heap_bytes(layout)?)?;
@@ -2583,6 +2628,10 @@ mod requested_heap_tests {
             Some(request.playback_id.capacity())
         );
         let base = request.requested_heap_bytes().expect("bare bytes");
+
+        request.speaker_atmos_source = Some(String::with_capacity(40));
+        assert_eq!(request.requested_heap_bytes(), Some(base + 40));
+        request.speaker_atmos_source = None;
 
         let mut soundtracks = Vec::with_capacity(2);
         soundtracks.push(VodSoundtrackIdentity {

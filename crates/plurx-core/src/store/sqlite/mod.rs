@@ -171,7 +171,12 @@ pub(crate) const PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION: i64 =
     ANALYSIS_HISTORY_SWEEP_VERSION;
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION: i64 =
     super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
-const NATIVE_AUTHORITY_VERSION: i64 = 158;
+const HISTORY_SWEEP_V2_VERSION: i64 = 158;
+const LATER_RUN_INDEXES_VERSION: i64 = 159;
+/// The private native v158 carried the identity table, with the history sweep
+/// still at version 1, before published main took v158 and v159.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION: i64 = HISTORY_SWEEP_V2_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 160;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -184,6 +189,14 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     ANALYSIS_HISTORY_SWEEP_VERSION,
     super::analysis_history_sweep::SCHEMA
+));
+const _: () = assert!(migration_is(
+    HISTORY_SWEEP_V2_VERSION,
+    super::analysis_history_sweep::MIGRATION_V2
+));
+const _: () = assert!(migration_is(
+    LATER_RUN_INDEXES_VERSION,
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA
 ));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1466,7 +1479,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v157: AI subtitles bind a node-local provisional source proof that a
     // later complete content digest promotes.
     super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
-    // v158: database identity and generation bound by the native storage manifest.
+    // v158: the terminal history sweep carries the whole retention rule; the
+    // hourly prune that ranked all terminal history is gone.
+    super::analysis_history_sweep::MIGRATION_V2,
+    // v159: indexes for the Activity view's later-run lookups.
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
+    // v160: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2016,6 +2034,15 @@ impl SqliteStore {
         )?)
     }
 
+    fn later_run_index_count(conn: &Connection) -> Result<i64, StoreError> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' \
+             AND name IN ('background_jobs_later_run', 'analysis_requests_later_run')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     fn native_authority_schema_exists(conn: &Connection) -> Result<bool, StoreError> {
         let shape: Option<(String, Option<String>)> = conn
             .query_row(
@@ -2041,6 +2068,13 @@ impl SqliteStore {
     pub(super) fn is_native_preview_v157(conn: &Connection) -> Result<bool, StoreError> {
         Ok(Self::native_authority_schema_exists(conn)?
             && super::subtitle_translation_schema::sqlite_has_finish_shape(conn)?)
+    }
+
+    /// The private native v158 put the identity table at the ordinal
+    /// published main later gave history sweep version 2.
+    pub(super) fn is_native_preview_v158(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::analysis_history_sweep::sqlite_version(conn)? == Some(1))
     }
 
     /// Apply one migration step and stamp its `user_version` in the same
@@ -2149,8 +2183,20 @@ impl SqliteStore {
             ) {
                 super::apply_indexes::verify_sqlite(&tx)?;
             }
+            if version == HISTORY_SWEEP_V2_VERSION {
+                // The first step after v157 refuses a missing provisional
+                // proof catalogue before any later step can commit.
+                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+            }
+            if version == HISTORY_SWEEP_V2_VERSION
+                && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
+            {
+                return Err(StoreError::Migration(
+                    "terminal history sweep version 2 needs version 1 installed".into(),
+                ));
+            }
             if version == ANALYSIS_HISTORY_SWEEP_VERSION
-                && super::analysis_history_sweep::sqlite_installed(&tx)?
+                && super::analysis_history_sweep::sqlite_version(&tx)?.is_some()
             {
                 return Err(StoreError::Migration(
                     "incompatible terminal history sweep predecessor".into(),
@@ -2158,6 +2204,14 @@ impl SqliteStore {
             }
             let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
                 super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                // Published v158 and v159 precede the identity table; a
+                // private native predecessor must have replayed both.
+                super::analysis_history_sweep::verify_sqlite(&tx)?;
+                if Self::later_run_index_count(&tx)? != 2 {
+                    return Err(StoreError::Migration(
+                        "Activity later-run indexes are missing".into(),
+                    ));
+                }
                 Self::native_authority_schema_exists(&tx)?
             } else {
                 false
@@ -2179,8 +2233,20 @@ impl SqliteStore {
         if version == APPLY_INDEXES_VERSION {
             super::apply_indexes::verify_sqlite(&tx)?;
         }
-        if version == ANALYSIS_HISTORY_SWEEP_VERSION {
+        if version == ANALYSIS_HISTORY_SWEEP_VERSION
+            && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
+        {
+            return Err(StoreError::Migration(
+                "terminal history sweep version 1 missing".into(),
+            ));
+        }
+        if version == HISTORY_SWEEP_V2_VERSION {
             super::analysis_history_sweep::verify_sqlite(&tx)?;
+        }
+        if version == LATER_RUN_INDEXES_VERSION && Self::later_run_index_count(&tx)? != 2 {
+            return Err(StoreError::Migration(
+                "Activity later-run indexes are missing".into(),
+            ));
         }
         // Foreign keys are OFF for the step (see the caller), so integrity is
         // checked here, before the step can commit.
@@ -2267,7 +2333,7 @@ impl SqliteStore {
             // Install the published v154 indexes before preserving the native binding.
             APPLY_INDEXES_VERSION - 1
         } else if current == ANALYSIS_HISTORY_SWEEP_VERSION {
-            if super::analysis_history_sweep::sqlite_installed(conn)? {
+            if super::analysis_history_sweep::sqlite_version(conn)?.is_some() {
                 current
             } else if Self::native_authority_schema_exists(conn)? {
                 // The prior native candidate used v155 for its identity table.
@@ -2283,6 +2349,13 @@ impl SqliteStore {
         {
             // The private native v157 preview predates the published provisional
             // proof migration. Replay it with the original identity row intact.
+            current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+            && Self::is_native_preview_v158(conn)?
+        {
+            // The private native v158 carried the identity table before
+            // published main took v158 (history sweep version 2) and v159
+            // (later-run indexes). Replay both with the identity row intact.
             current - 1
         } else {
             current

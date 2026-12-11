@@ -377,6 +377,8 @@ pub struct Caps {
     pub dvstatus: Option<String>,
     /// Manual override: `auto` (default) | `original` | `transcode`.
     pub force: Option<String>,
+    /// Planned session transport, using the same values as session creation.
+    pub transport: Option<String>,
     /// Request-local audio choice (`a:{index}`). Absent keeps the shared
     /// playback-default policy; it never writes the server setting.
     pub audio: Option<i64>,
@@ -2903,6 +2905,18 @@ async fn decision_for_file(
                 file.audio_offset_ms,
                 caps.plays_split_av(),
                 hls_copy_scope,
+                // The preview knows neither the quality mode nor a muxed
+                // retry, so it asks for the automatic default start: the
+                // case that can still be native FEL. Clients that omit the
+                // transport here may still send `native` at create, so an
+                // unknown transport previews as native and only
+                // under-promises a source-audio copy.
+                crate::transcode::native_fel_eligible(
+                    caps,
+                    Some(q.transport.as_deref().unwrap_or("native")),
+                    true,
+                    caps.plays_split_av(),
+                ),
             )
         })
         .transpose()
@@ -3813,6 +3827,7 @@ impl StreamQuery {
             dvraw: None,
             dvstatus: None,
             force: self.force.clone(),
+            transport: None,
             audio: None,
             audio_offset_ms: None,
             subtitle: None,

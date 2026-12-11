@@ -49,7 +49,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The Store query-efficiency change adds only a cluster-wal-check run.
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
-MAKEFILE_SHA256 = 'ca811c3bf5b3998604e6a76367d509c48058d38aeaaa0a879678bbbba41cdf00'
+# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
+MAKEFILE_SHA256 = '8a5eeb0253926025b1293eec3b110dc57180a1a94579800afc8969f2daed73e4'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

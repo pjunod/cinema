@@ -3627,6 +3627,13 @@ fn open_validated_source(
         // Preserve the immutable source and report its actual version. The
         // preview has the v156 source columns and no provisional proofs.
         provisional_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        && super::SqliteStore::is_native_preview_v158(&source)?
+    {
+        // The private native v158 has the published v157 proofs, the version-1
+        // history sweep and no later-run indexes: project it as v157.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
     } else {
         if schema_version >= provisional_version {
             super::subtitle_translation_schema::verify_sqlite(&source)?;

@@ -1,6 +1,32 @@
 use super::*;
 
 impl TranscodeManager {
+    /// Speaker-sidecar facts for one session this node serves: a muxed VOD
+    /// session, else a live muxed rolling one. A split rendition, a failed
+    /// rolling producer, an origin not known exactly, an unknown soundtrack
+    /// and an unpinned session have none.
+    pub(crate) async fn speaker_atmos_facts(
+        &self,
+        session_id: &str,
+    ) -> Option<super::SpeakerAtmosSessionFacts> {
+        if let Some(facts) = self.vod.speaker_atmos_facts(session_id).await {
+            return Some(facts);
+        }
+        let session = self.sessions.lock().await.get(session_id).cloned()?;
+        if session.native_split.is_some()
+            || !session.media_origin_exact
+            || session.failed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(super::SpeakerAtmosSessionFacts {
+            file_id: session.file_id,
+            source_version: session.speaker_atmos_source.get()?.clone(),
+            audio_index: session.source_audio_index?,
+            media_origin_seconds: session.media_origin_seconds,
+        })
+    }
+
     /// Facts from the exact primed attachment, fenced for their caller's
     /// synchronous projection. A durable response is not fresh processing
     /// authority; the guard keeps these owner-local facts bound to the
@@ -713,6 +739,14 @@ impl TranscodeManager {
     pub(crate) fn test_manifests_published(&self) -> usize {
         self.test_hooks()
             .manifests_published
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many VOD rebuilds from a durable recipe public requests began.
+    #[cfg(test)]
+    pub(crate) fn test_vod_recipe_resurrections(&self) -> usize {
+        self.test_hooks()
+            .vod_recipe_resurrections
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

@@ -3978,3 +3978,90 @@ async fn single_voter_create_publishes_its_local_route() {
     }
     drop(node);
 }
+
+/// Activity › Nodes "Stop taking work" and "Take work again": node A
+/// forwards an intake change for node B to B (`/cluster/nodes/B/intake`),
+/// and B fences itself into maintenance, then leaves it. Three voters, so
+/// fencing one keeps quorum; with two, maintenance is refused
+/// (`maintenance_would_lose_quorum`) by design.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let mut cluster = ThreeVoters::start(&client, root.path()).await;
+    let token = cluster.voters.token.clone();
+    let a_base = cluster.bases[0].clone();
+    let b_base = cluster.bases[1].clone();
+    let own: Value = client
+        .get(format!("{b_base}/api/v1/cluster/nodes"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("node B roster")
+        .json()
+        .await
+        .expect("node B roster JSON");
+    let b_id = own["local_node_id"].as_str().expect("node B id").to_owned();
+    for (accepting, fenced) in [(false, true), (true, false)] {
+        // The first answer can name a condition the cluster clears on its
+        // own (a fresh voter's preflight); anything else fails at once.
+        let ready_by = Instant::now() + Duration::from_secs(90);
+        loop {
+            // Longer than node A's 120 s forward deadline, so a slow entry
+            // comes back as A's typed answer, not a client timeout.
+            let response = client
+                .post(format!("{a_base}/api/v1/cluster/nodes/{b_id}/intake"))
+                .bearer_auth(&token)
+                .timeout(Duration::from_secs(150))
+                .json(&json!({"accepting": accepting}))
+                .send()
+                .await
+                .expect("intake through node A");
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or_default();
+            if status == StatusCode::OK {
+                break;
+            }
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::CONFLICT
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ) && Instant::now() < ready_by,
+                "intake accepting={accepting} answered {status} {body}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let settled_by = Instant::now() + Duration::from_secs(30);
+        loop {
+            cluster.daemon(1).assert_running("after the intake change");
+            let roster: Value = client
+                .get(format!("{a_base}/api/v1/cluster/nodes"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("node A roster")
+                .json()
+                .await
+                .expect("node A roster JSON");
+            let maintenance = roster["nodes"]
+                .as_array()
+                .expect("node rows")
+                .iter()
+                .find(|node| node["node_id"] == b_id.as_str())
+                .map(|node| node["maintenance"].clone());
+            if maintenance == Some(json!(fenced)) {
+                break;
+            }
+            assert!(
+                Instant::now() < settled_by,
+                "node B maintenance never became {fenced}: {roster}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}

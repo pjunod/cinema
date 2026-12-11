@@ -31,6 +31,8 @@ impl TranscodeManager {
             active_session_count: Arc::clone(&self.active_session_count),
             store: Arc::clone(&self.store),
             recent_marker_ambiguities: Arc::clone(&self.recent_marker_ambiguities),
+            terminal_producer_failures: Arc::clone(&self.terminal_producer_failures),
+            serving_authority: self.serving_authority.clone(),
         }
     }
 
@@ -139,7 +141,7 @@ impl TranscodeManager {
             #[cfg(target_os = "linux")]
             reconstruction_qualification: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
-            fel_requalification_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fel_requalification: std::sync::Mutex::new(Default::default()),
             #[cfg(target_os = "linux")]
             fel_stale_pass_at: std::sync::Mutex::new(None),
             pipeline,
@@ -167,6 +169,7 @@ impl TranscodeManager {
             recent_marker_ambiguities: Arc::new(std::sync::Mutex::new(
                 RecentMarkerAmbiguityLedger::default(),
             )),
+            terminal_producer_failures: Arc::default(),
             terminal_controls: std::sync::Mutex::new(HashMap::new()),
             cluster_replacement_gates: Arc::new(ClusterReplacementGates::default()),
             session_release_gates: Arc::new(SessionReleaseGates::default()),
@@ -185,6 +188,7 @@ impl TranscodeManager {
             background_heavy: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_HEAVY_LIMIT)),
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
+            progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
             dv_convertible: false,
@@ -1423,6 +1427,8 @@ impl TranscodeManager {
             return None;
         }
         let mut waiting = self.admissions.software_pool().queue_for_capacity();
+        self.progressive_speech_waiters.send_modify(|n| *n += 1);
+        let _heavy_wait = HeavyTurnWait(&self.progressive_speech_waiters);
         let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
         loop {
             if cancel.is_cancelled()
@@ -1455,7 +1461,7 @@ impl TranscodeManager {
                             maintenance: false,
                             _heavy: Some(heavy),
                             threads,
-                            _permit: Some(permit),
+                            _permit: Some(permit).into(),
                             extension: std::sync::Mutex::new(None),
                         };
                         // Our registration may not reject its own reservation.
@@ -1532,7 +1538,7 @@ impl TranscodeManager {
                 maintenance: false,
                 _heavy: Some(heavy),
                 threads,
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
                 extension: std::sync::Mutex::new(None),
             })
     }
@@ -1718,7 +1724,7 @@ impl TranscodeManager {
                 _heavy: Some(heavy),
                 threads: 1,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
             })
     }
 
@@ -1762,7 +1768,7 @@ impl TranscodeManager {
                 _heavy: Some(heavy),
                 threads,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
             })
     }
 
@@ -1821,9 +1827,58 @@ impl TranscodeManager {
                 _heavy: Some(heavy),
                 threads,
                 extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+                _permit: Some(permit).into(),
                 _restart_admission: restart_admission,
             })
+    }
+
+    /// Park `admission` for a viewer: its owner's children are verified
+    /// stopped, so give its CPU permit back (see [`FragmentAdmission::park`]).
+    /// False when it cannot be parked.
+    pub(crate) fn park_fragment(&self, admission: &FragmentAdmission) -> bool {
+        admission.park()
+    }
+
+    /// Reacquire a parked admission's CPU bundle under the same idle-node rule
+    /// that admitted it. Its heavy lane was never released, so no other
+    /// background job can have taken the capacity first. True when it holds
+    /// the bundle again.
+    pub(crate) async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool {
+        if !admission.is_parked() {
+            return true;
+        }
+        if !self.pretranscode_worker_idle() {
+            return false;
+        }
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        let Some(permit) = self.admissions.try_admit_bundle(
+            hardware_max,
+            software_budget,
+            &TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: admission.threads,
+                decoder_threads: None,
+            },
+            Priority::Background,
+        ) else {
+            return false;
+        };
+        admission.unpark(permit);
+        true
+    }
+
+    /// Foreground demand a parked job must not wait out: an upgrade's
+    /// background pause, or a viewer's qualification or caption speech
+    /// waiting for the heavy lane the parked job holds. Any of them cancels
+    /// instead of parking. A waiting interactive library job does not: its
+    /// admission needs an idle node, so it cannot run beside the viewer
+    /// either way, and once the viewer leaves the scan finishes first, as it
+    /// would have without the park.
+    pub(crate) fn background_park_refused(&self) -> bool {
+        self.admissions.background_paused()
+            || *self.playback_qualification_waiters.borrow() > 0
+            || *self.progressive_speech_waiters.borrow() > 0
     }
 
     /// Admit a heavier bundle for a step of the background job that holds

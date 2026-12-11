@@ -584,7 +584,7 @@ paths = [
   "crates/plurx-core/src/store/sqlite/{cache,pretranscode}.rs",
   "crates/plurx-core/src/store/hiqlite_pretranscode.rs",
   "crates/plurx-core/src/store/background_jobs{,_tests,_activity_tests,_maintenance,_publication,_copy_output,_pretranscode,_fragment,_delivery,_fragment_admission,_observation,_migration,_offline,_domain,_library,_resources,_provider,_subtitle,_transcription,_artwork,_transcode,_preparation,_predictions,_embeddings,_probe,_integrity}.rs",
-  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity}.sql",
+  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity,_activity_indexes}.sql",
   "crates/plurx-core/src/store/storage_domain_pending{,_api}.rs",
   "crates/plurx-core/src/store/storage_domain_pending.sql",
   "crates/plurx-core/src/store/background_job_turns.{rs,sql}",
@@ -719,6 +719,7 @@ paths = [
   "crates/plurx-core/src/store/apply_indexes.sql",
   "crates/plurx-core/src/store/analysis_history_sweep{,_tests}.rs",
   "crates/plurx-core/src/store/analysis_history_sweep.sql",
+  "crates/plurx-core/src/store/analysis_history_sweep_v2.sql",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "database-upgrades", "cluster-auth"]
@@ -824,7 +825,7 @@ paths = [
   "crates/plurx-core/src/store/hiqlite_publication.rs",
   "crates/plurx-core/src/store/hiqlite_pretranscode.rs",
   "crates/plurx-core/src/store/background_jobs{,_tests,_activity_tests,_maintenance,_publication,_copy_output,_pretranscode,_fragment,_delivery,_fragment_admission,_observation,_migration,_offline,_domain,_library,_resources,_provider,_subtitle,_transcription,_artwork,_transcode,_preparation,_predictions,_embeddings,_probe,_integrity}.rs",
-  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity}.sql",
+  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity,_activity_indexes}.sql",
   "crates/plurx-core/src/store/storage_domain_pending{,_api}.rs",
   "crates/plurx-core/src/store/storage_domain_pending.sql",
   "crates/plurx-core/src/store/background_job_turns.{rs,sql}",

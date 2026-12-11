@@ -237,6 +237,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
     let mut task = TitleTask {
         work: Box::pin(std::future::pending()),
         cancel: CancellationToken::new(),
+        yield_reason: Default::default(),
         job_id: title_id.clone(),
         probe_pipeline: "a".repeat(64),
         probe_after: None,
@@ -247,6 +248,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task
         .should_yield(&state)
@@ -260,6 +262,11 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .should_yield(&state)
         .await
         .expect("runnable next page preempts"));
+    assert_eq!(
+        interruption_code(&task.yield_reason),
+        "title_yielded_to_probe",
+        "the yielded attempt records which work it gave way to"
+    );
     // Offline/expired coordinators are not runnable, even with readable media.
     store
         .release_lease(&lease, now_ms())
@@ -438,6 +445,7 @@ async fn title_stop_awaits_owned_work_instead_of_dropping_it() {
             false
         }),
         cancel,
+        yield_reason: Default::default(),
         job_id: uuid::Uuid::new_v4().to_string(),
         probe_pipeline: "a".repeat(64),
         probe_after: None,
@@ -448,6 +456,7 @@ async fn title_stop_awaits_owned_work_instead_of_dropping_it() {
         playback_requested: false,
         playback_recipe: None,
         live_after: 0,
+        requalify: false,
     };
     assert!(!task.stop().await);
     assert!(reaped.load(std::sync::atomic::Ordering::Acquire));
@@ -808,6 +817,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         job,
         active,
         CancellationToken::new(),
+        Default::default(),
     )
     .await;
     assert!(published, "the title job published");
@@ -872,6 +882,7 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
     for dispatch in [
         TitleDispatch::Prepared(9),
         TitleDispatch::NativePrewarm(9),
+        TitleDispatch::Requalify(9),
         TitleDispatch::Maintenance,
     ] {
         assert!(
@@ -899,6 +910,99 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
         .expect("prepared dispatch arm");
     assert!(arm.contains("dv_title_demand_for_file"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
+}
+
+/// A stale-FEL title is requested and claimed in the same turn: the arm asks
+/// for the measurement (never the prewarm's rendered head) and takes only the
+/// demand reopened for this node. A request left for the maintenance walk
+/// lapsed at its waiter deadline behind the title backlog.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
+    let source = include_str!("title_work.rs");
+    let arm = source
+        .split("TitleDispatch::Requalify(file_id) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("TitleDispatch::Prepared(file_id) => {").next())
+        .expect("requalify dispatch arm");
+    let request = arm
+        .find("request_native_fel_measurement")
+        .expect("the turn requests the measurement");
+    let lookup = arm
+        .find("dv_title_demand_for_file")
+        .expect("the turn looks up its own demand");
+    assert!(request < lookup, "request first, then claim");
+    // The last argument is render_admitted: measurement only, no rendered head.
+    let call: String = arm[request..lookup]
+        .split(".await")
+        .next()
+        .expect("request call")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        call.ends_with("now_ms(),false,)"),
+        "measurement only, no rendered head: {call}"
+    );
+    assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
+    assert!(!arm.contains("queue_missing_native_fel_head"));
+    // Nothing reopened anywhere: the long retry, not the turn backoff.
+    let unrequestable = arm
+        .find("fel_requalification_unrequestable(file_id)")
+        .expect("an unrequestable title waits the long retry");
+    assert!(lookup < unrequestable);
+    assert!(arm[lookup..unrequestable].contains("open.is_none()"));
+    // The stale pass lists titles; it issues no request of its own, and
+    // honours both switches the request checks.
+    let pass = source
+        .split("async fn stale_fel_pass(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL pass");
+    assert!(pass.contains("list_stale_fel_titles"));
+    assert!(!pass.contains("request_native_fel_measurement"));
+    let listing = source
+        .split("async fn stale_fel_listing(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale FEL listing");
+    assert!(listing.contains("(keys::DV_FEL_REENCODE, false)"));
+    assert!(listing.contains("(keys::DV_CONVERT, true)"));
+    assert!(!listing.contains("return;"), "every exit yields a listing");
+}
+
+/// A Requalify turn starts only at the ordinary maintenance boundary (after
+/// the probe pass, with no probe page pending), alternating with the walk,
+/// and a yielded turn keeps its reopen for the next one.
+#[cfg(target_os = "linux")]
+#[test]
+fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
+    let source = include_str!("../source_probe.rs");
+    let requalify = source
+        .find("title_work::TitleDispatch::Requalify(file_id)")
+        .expect("requalify dispatch");
+    let boundary = source
+        .find("&& cursor.is_none()\n            && !yielded\n            && !published")
+        .expect("maintenance boundary");
+    let probes = source
+        .find("let published = if ordinary_idle")
+        .expect("probe pass");
+    let maintenance = source
+        .find("title_work::TitleDispatch::Maintenance")
+        .expect("maintenance dispatch");
+    assert!(probes < boundary && boundary < requalify && requalify < maintenance);
+    assert_eq!(source.matches("TitleDispatch::Requalify(").count(), 1);
+    let turn = &source[requalify..maintenance];
+    assert!(turn.contains("prefer_requalify = work.is_none();"));
+    assert!(source[boundary..requalify]
+        .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    let yielded = source
+        .find("fel_requalification_yielded(file_id)")
+        .expect("a yielded Requalify keeps its reopen");
+    let should_yield = source
+        .find("work.should_yield(&state)")
+        .expect("title yield");
+    assert!(should_yield < yielded && yielded < probes);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this
@@ -1759,5 +1863,183 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
     assert!(row.elapsed_ms >= 900, "{row:?}");
     drop(progress);
     assert!(jobs.analysis_progress_snapshot().is_empty());
+    active.finish().await;
+}
+
+/// A viewer that needs the node takes a parked title scan's CPU. The scan
+/// keeps the heavy lane, so no other background job starts into the lent
+/// capacity, and it takes its CPU back only once the node is idle again. A
+/// viewer's caption speech or qualification, which need that lane, refuse
+/// the park.
+#[tokio::test]
+async fn a_parked_title_scan_lends_its_capacity_and_takes_it_back_when_idle() {
+    use crate::admission::Priority;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    let dir = crate::test_tempdir().expect("scratch");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "4")
+        .await
+        .expect("budget");
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admissions = manager.admissions();
+    let scan = manager
+        .admit_dv_title(false)
+        .await
+        .expect("idle maintenance");
+    assert_eq!(manager.test_software_threads_in_use(), 1);
+    let waiting = admissions.wait_for_slot();
+    assert!(!manager.fragment_worker_idle(&scan), "a waiting viewer");
+    assert!(manager.park_fragment(&scan));
+    assert!(scan.is_parked());
+    assert!(!scan.is_probe_only(), "a parked scan is not a probe");
+    assert_eq!(scan.claimed(), (0, 0));
+    assert_eq!(manager.test_software_threads_in_use(), 0);
+    assert_eq!(
+        manager.background_heavy_gate().available_permits(),
+        0,
+        "the parked scan keeps the heavy lane"
+    );
+    assert!(!manager.background_park_refused());
+    drop(waiting);
+    let viewer = admissions
+        .try_admit_software(4, 4, Priority::Live)
+        .expect("the viewer gets the whole pool");
+    assert!(!manager.fragment_worker_idle(&scan), "still busy");
+    assert!(!manager.try_unpark_fragment(&scan).await, "never beside it");
+    drop(viewer);
+    assert!(
+        manager.admit_dv_title(false).await.is_none(),
+        "the parked scan resumes before any new source work"
+    );
+    assert!(manager.fragment_worker_idle(&scan));
+    assert!(manager.try_unpark_fragment(&scan).await);
+    assert!(!scan.is_parked());
+    assert_eq!(scan.claimed(), (0, 1));
+    assert_eq!(manager.test_software_threads_in_use(), 1);
+    {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let speech = manager.admit_progressive_speech(&cancel);
+        tokio::pin!(speech);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut speech)
+                .await
+                .is_err(),
+            "a viewer's caption speech waits for the scan's heavy lane"
+        );
+        assert!(
+            manager.background_park_refused(),
+            "so the scan cancels rather than parking in its way"
+        );
+    }
+    assert!(!manager.background_park_refused(), "the waiter left");
+    #[cfg(target_os = "linux")]
+    {
+        let qualification = manager.admit_dv_title(true);
+        tokio::pin!(qualification);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut qualification)
+                .await
+                .is_err(),
+            "the qualification waits for the scan's heavy lane"
+        );
+        assert!(
+            manager.background_park_refused(),
+            "so the scan cancels rather than parking in its way"
+        );
+    }
+    drop(scan);
+    // A parked admission that is dropped (a cancel) frees the node as well.
+    let scan = manager.admit_dv_title(false).await.expect("admitted again");
+    assert!(manager.park_fragment(&scan));
+    drop(scan);
+    assert!(manager.admit_dv_title(false).await.is_some());
+}
+
+/// A viewer parks a running scan instead of killing it: the same child
+/// stays stopped for longer than its whole active budget and still
+/// finishes, because a capacity hold is not active execution.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_viewer_parks_a_running_title_scan_and_the_same_child_finishes() {
+    use crate::admission::Priority;
+    use plurx_core::process::bounded;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::time::Duration;
+    let (store, _job, active) = crate::background_jobs::tests::active().await;
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "4")
+        .await
+        .expect("budget");
+    let fence = active.fence();
+    let dir = crate::test_tempdir().expect("scratch");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admissions = manager.admissions();
+    let admission = Arc::new(
+        manager
+            .admit_dv_title(false)
+            .await
+            .expect("idle maintenance"),
+    );
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let scan = super::super::run_source_admitted_parkable(
+        &manager,
+        &admission,
+        &cancel,
+        &shutdown,
+        None,
+        &fence,
+        || async { true },
+        bounded::output(
+            "/bin/sh",
+            &["-c", "sleep 1; echo scanned"],
+            // Unproved stop time is active by design: the owner's 250 ms
+            // wake, two stop observations and the slot RPCs each way. Leave
+            // room for them on a loaded test host.
+            Duration::from_secs(5),
+            1024,
+            plurx_core::process::ChildWork::background("parked title scan"),
+        ),
+    );
+    let viewer = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waiting = admissions.wait_for_slot();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !admission.is_parked() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the scan parks for the waiting viewer");
+        drop(waiting);
+        let playing = admissions
+            .try_admit_software(4, 4, Priority::Live)
+            .expect("the viewer starts while the scan is parked");
+        // Longer than the child's whole 5 s active budget.
+        tokio::time::sleep(Duration::from_millis(6000)).await;
+        assert!(admission.is_parked(), "parked while the viewer plays");
+        drop(playing);
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(scan, viewer)
+    })
+    .await
+    .expect("the scan finishes");
+    let output = output.expect("the same child finished, neither killed nor timed out");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "scanned");
+    assert!(!cancel.is_cancelled());
+    assert!(!admission.is_parked());
     active.finish().await;
 }
