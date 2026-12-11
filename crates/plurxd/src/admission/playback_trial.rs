@@ -11,10 +11,20 @@ use std::{
 };
 use tokio::sync::Notify;
 
+/// Capture authority supplied by the ranked local playback opportunity.
+#[async_trait::async_trait]
+pub(crate) trait LocalTrialAuthority: Send + Sync {
+    async fn capture_exclusion_before(
+        &self,
+        deadline: Instant,
+        serving_generation: Option<u64>,
+    ) -> Option<CaptureTrialProof>;
+}
+
 tokio::task_local! {
     // The origin considers a trial only in the actual ranked local opportunity.
     // The private finite permit and atomic affected-lane owner decide admission.
-    pub(crate) static CONSIDER_LOCAL_PLAYBACK_TRIAL: Option<crate::live_tv::LocalDvrTrialAuthority>;
+    pub(crate) static CONSIDER_LOCAL_PLAYBACK_TRIAL: Option<Arc<dyn LocalTrialAuthority>>;
 }
 
 #[derive(Debug, Default)]
