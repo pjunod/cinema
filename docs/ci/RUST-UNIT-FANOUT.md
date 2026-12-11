@@ -324,14 +324,10 @@ literal re-keys only its reader.
 
 ## 4a. Development checks count
 
-`ci-fleet compile submit --units 'crate …' [--units-filter FILTERSET]` builds the
-named packages and runs the selected tests with this stage's harness. Add
-`--units-scope workspace` to match the lane's feature selection and publish
-receipts under the same names. The lane uses the recorded dispatch in place of
-the run's commit and adopts passes when the workspace inputs match.
+`ci-fleet compile submit --units 'crate …'` builds the named packages and runs
+their selected tests. Add `--units-scope workspace` to use the lane's feature
+selection and publish adoptable receipts when workspace inputs match.
 See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
-It lists what both paths still trust: the warm Cargo target cache, and code
-outside a crate's closure beside it.
 
 ## 5. Continuing after a failure
 
