@@ -3,6 +3,7 @@
 //! the held file is the fence. HTTP callers only wait.
 use super::*;
 use crate::sharing::direct_wire::SourceDirectStart;
+use crate::transcode::source_playback::{SourceCopyPresentation, SourcePlaybackTarget};
 #[cfg(target_os = "linux")]
 use futures_util::FutureExt;
 #[cfg(target_os = "linux")]
@@ -12,8 +13,10 @@ use plurx_core::adaptive_resources::runtime::direct_source::{
 };
 #[cfg(target_os = "linux")]
 use plurx_core::adaptive_resources::{ResourceVector, WorkloadDemand};
+use plurx_core::playback_principal::PlaybackPrincipal;
 #[cfg(target_os = "linux")]
 use plurx_core::process::observation::Metric;
+use plurx_core::sharing_source_sessions::SourceBindingHandle;
 #[cfg(target_os = "linux")]
 use std::future::Future;
 #[cfg(target_os = "linux")]
@@ -64,6 +67,118 @@ impl<F: Future> Future for BudgetedSourceWorker<F> {
 /// this long retires, the same idle bound the VOD presentation uses. Status
 /// renews the lease but is never viewer activity.
 pub(crate) const SOURCE_DIRECT_IDLE: Duration = Duration::from_secs(300);
+
+/// Prepared by current Source authority and the actual decision engine with
+/// the player's real capabilities. Carries neither wire nor admission authority.
+pub(crate) struct PreparedSourceDirect {
+    target: SourcePlaybackTarget,
+    principal: PlaybackPrincipal,
+    playback_id: String,
+    request_id: String,
+    fingerprint: String,
+    invocation_fingerprint: Option<String>,
+    file: plurx_core::domain::MediaFile,
+    object_version: Option<String>,
+    length: u64,
+    mime: &'static str,
+    recipe_json: String,
+}
+
+impl PreparedSourceDirect {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        target: SourcePlaybackTarget,
+        principal: PlaybackPrincipal,
+        playback_id: String,
+        request_id: String,
+        fingerprint: String,
+        file: plurx_core::domain::MediaFile,
+        object_version: Option<String>,
+        length: u64,
+        mime: &'static str,
+        recipe_json: String,
+    ) -> Self {
+        Self {
+            target,
+            principal,
+            playback_id,
+            request_id,
+            fingerprint,
+            invocation_fingerprint: None,
+            file,
+            object_version,
+            length,
+            mime,
+            recipe_json,
+        }
+    }
+
+    pub(crate) fn principal(&self) -> &PlaybackPrincipal {
+        &self.principal
+    }
+
+    pub(crate) fn playback_id(&self) -> &str {
+        &self.playback_id
+    }
+
+    pub(crate) fn fingerprint(&self) -> &str {
+        self.invocation_fingerprint
+            .as_deref()
+            .unwrap_or(&self.fingerprint)
+    }
+
+    pub(crate) fn bind_source_invocation(
+        &mut self,
+        binding: &SourceBindingHandle,
+        presentation: SourceCopyPresentation,
+    ) -> Result<(), ()> {
+        if presentation != SourceCopyPresentation::FullVod || !self.matches_binding(binding) {
+            return Err(());
+        }
+        self.invocation_fingerprint = Some(binding.request_fingerprint().to_owned());
+        Ok(())
+    }
+
+    fn matches_binding(&self, binding: &SourceBindingHandle) -> bool {
+        binding.principal() == &self.principal
+            && binding.source_server_id() == self.target.server_id
+            && binding.catalogue_epoch() == self.target.catalogue_epoch
+            && binding.library_id() == &self.target.library_id
+            && binding.item_id() == &self.target.item_id
+            && binding.file_id() == &self.target.file_id
+            && binding.file_revision() == &self.target.revision
+            && binding.playback_id() == self.playback_id
+            && binding.request_id() == self.request_id
+    }
+
+    fn matches_assignment(&self, assignment: &SourceDispatchAssignment) -> bool {
+        let binding = assignment.binding();
+        self.matches_binding(binding)
+            && self.invocation_fingerprint.as_deref() == Some(binding.request_fingerprint())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persistent_direct_heap_bytes(&self) -> Option<usize> {
+        self.file
+            .requested_heap_bytes()?
+            .checked_add(self.recipe_json.capacity())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn source_file(&self) -> &plurx_core::domain::MediaFile {
+        &self.file
+    }
+
+    fn into_direct_file(self) -> SourceDirectFile {
+        SourceDirectFile::new(
+            self.file,
+            self.object_version,
+            self.length,
+            self.mime,
+            self.recipe_json,
+        )
+    }
+}
 
 /// The file a direct owner may serve, frozen by current Source authority at
 /// preparation. Only the HTTP preparation constructs it; nothing on the wire
@@ -466,7 +581,6 @@ impl TranscodeManager {
     /// compact private core ticket perform typed resource settlement/refund.
     #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_source_direct_tasks(self: &Arc<Self>) {
-        self.source_http_starts.reconcile_direct_applications();
         enum Transition {
             None,
             ToSettling {
@@ -634,7 +748,7 @@ impl TranscodeManager {
     fn source_direct_application_bytes(
         assignment: &SourceDispatchAssignment,
         ingress: &SourceIngressAdmissionPermission,
-        prepared: &crate::http::shared_source_playback::direct::PreparedSourceDirect,
+        prepared: &PreparedSourceDirect,
     ) -> Option<u64> {
         use std::mem::{align_of, size_of};
         fn arc_layout<T>() -> Option<usize> {
@@ -707,7 +821,7 @@ impl TranscodeManager {
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
-        prepared: crate::http::shared_source_playback::direct::PreparedSourceDirect,
+        prepared: PreparedSourceDirect,
         deadline: Instant,
     ) -> Result<SourceViewerActor, SourceWorkerNoAdmission> {
         if !Arc::ptr_eq(&self.store, &deps.store)

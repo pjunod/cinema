@@ -826,7 +826,10 @@ impl TranscodeManager {
 
     /// Background loop: kill and remove sessions idle beyond the timeout,
     /// prune played-past segments, and hold sessions that have run ahead.
-    pub async fn reap_loop(self: Arc<Self>) {
+    pub async fn reap_loop(
+        self: Arc<Self>,
+        #[cfg(target_os = "linux")] compact_source_starts: Box<dyn Fn() + Send + Sync>,
+    ) {
         let mut ticker = tokio::time::interval(FLOW_CONTROL_REPAIR_INTERVAL);
         #[cfg(target_os = "linux")]
         let application_release = self.vod.finite_close_progress_signal();
@@ -855,9 +858,13 @@ impl TranscodeManager {
                 }
             }
             #[cfg(target_os = "linux")]
-            self.reconcile_local_direct_owners();
-            #[cfg(target_os = "linux")]
-            self.reconcile_source_direct_tasks();
+            {
+                self.reconcile_local_direct_owners();
+                // Drop the daemon's settled Start aliases before reconciling
+                // the workers.
+                compact_source_starts();
+                self.reconcile_source_direct_tasks();
+            }
             #[cfg(target_os = "linux")]
             self.reconcile_adaptive_attempt_tasks().await;
             #[cfg(target_os = "linux")]
