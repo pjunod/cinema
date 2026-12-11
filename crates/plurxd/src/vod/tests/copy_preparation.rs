@@ -710,7 +710,7 @@ async fn disabled_queued_rows_are_cancelled_without_a_claim() {
     // Schedule off, no capacity, and a target node that does not exist: a
     // claim could never take this row. The drain still cancels it.
     let id = d2_queue_copy_row(&store, &file, "absent-node", "absent").await;
-    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art")));
     assert_eq!(jobs.drain_disabled_output_preparation(crate::vodserve::OutputPreparation::Off).await, 1);
     assert_eq!(d2_job_state(&store, &id).await, JobState::Cancelled);
     // A second node (or tick) finds nothing left.
@@ -732,7 +732,7 @@ async fn the_output_drain_acts_on_the_store_switch_not_the_view() {
     let (store, file, base) = d2_store_with_file().await;
     let view: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("view store"));
     let jobs = Arc::new(
-        crate::state::JobManager::new(Arc::clone(&store), base.path().join("art"))
+        crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art"))
             .with_applied_view(plurx_core::store::AppliedView::authority(Arc::clone(&view))),
     );
     let key = plurx_core::store::keys::VOD_OUTPUT_PREPARATION;
@@ -761,7 +761,7 @@ async fn the_output_drain_cancels_copies_the_budget_can_never_hold() {
     use plurx_core::store::background_jobs::{JobKind, JobState};
     use crate::vodserve::OutputPreparation;
     let (store, file, base) = d2_store_with_file().await;
-    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art")));
     store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
         .await.expect("output preparation on");
     store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "50").await.expect("budget");
@@ -807,7 +807,7 @@ async fn the_oversized_copy_drain_waits_while_the_cache_is_off() {
     use plurx_core::store::background_jobs::JobState;
     use crate::vodserve::OutputPreparation;
     let (store, file, base) = d2_store_with_file().await;
-    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art")));
     store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
         .await.expect("output preparation on");
     let row = d2_queue_copy_row_sized(&store, &file, "test-local", "small", 1 << 30, 3 << 30).await;
@@ -825,7 +825,7 @@ async fn the_oversized_copy_drain_reaches_rows_behind_a_full_tick_of_fitting_one
     use plurx_core::store::background_jobs::JobState;
     use crate::vodserve::OutputPreparation;
     let (store, file, base) = d2_store_with_file().await;
-    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art")));
     store.put_setting(plurx_core::store::keys::VOD_OUTPUT_PREPARATION, OutputPreparation::COPY)
         .await.expect("output preparation on");
     store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "50").await.expect("budget");
@@ -852,7 +852,7 @@ async fn the_oversized_copy_drain_reaches_rows_behind_a_full_tick_of_fitting_one
 async fn a_row_claimed_during_the_drain_settles_and_never_stays_cancelling() {
     use plurx_core::store::background_jobs::*;
     let (store, file, base) = d2_store_with_file().await;
-    let jobs = Arc::new(crate::state::JobManager::new(Arc::clone(&store), base.path().join("art")));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(Arc::clone(&store), base.path().join("art")));
     // The drain lists the row as queued; a node claims it in the window
     // between that list and the drain's cancel. The hook is that window.
     let token = Arc::new(std::sync::Mutex::new(None));
@@ -1221,7 +1221,7 @@ async fn indexed_resume_preparation_reaps_before_releasing_custody_and_play_uses
         source_mtime: file.mtime,
     };
     let BackgroundSourceRegistration::Registered(custody) = store
-        .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+        .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
         .await
         .expect("register source custody")
     else {

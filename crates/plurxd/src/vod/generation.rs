@@ -396,7 +396,7 @@ async fn spawn_generation_with_input(
         match source {
             Ok(source) => match crate::source_input::SourceInput::open_background_held(
                 source,
-                crate::http::stream::file_content_type(&rendition.recipe.file.path),
+                crate::source_input::file_range::file_content_type(&rendition.recipe.file.path),
                 background_budget,
             )
             .await

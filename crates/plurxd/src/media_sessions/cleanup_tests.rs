@@ -1,5 +1,5 @@
+use super::tests::test_deps;
 use super::*;
-use crate::state::{AppState, Dirs};
 use plurx_core::{
     domain::{MediaSessionActivation, MediaSessionActivationSettlement},
     playback_principal::PlaybackPrincipal,
@@ -9,7 +9,7 @@ use plurx_core::{
 struct Fixture {
     _root: tempfile::TempDir,
     store: Arc<SqliteStore>,
-    state: AppState,
+    state: MediaSessionDeps,
     principal: PlaybackPrincipal,
 }
 
@@ -21,33 +21,7 @@ impl Fixture {
             .create_user("release-viewer", "hash", false)
             .await
             .expect("viewer");
-        let dirs = Dirs {
-            artwork: root.path().join("artwork"),
-            transcode: root.path().join("transcode"),
-            cache: root.path().join("cache"),
-            subs: root.path().join("subs"),
-            runtime_cache: root.path().join("runtime"),
-            renditions: root.path().join("renditions"),
-        };
-        for directory in [
-            &dirs.artwork,
-            &dirs.transcode,
-            &dirs.cache,
-            &dirs.subs,
-            &dirs.runtime_cache,
-            &dirs.renditions,
-        ] {
-            std::fs::create_dir(directory).expect("owned directory");
-        }
-        let state = AppState::new_unhooked(
-            "release-test".into(),
-            store.clone(),
-            dirs,
-            "entry-node".into(),
-            Default::default(),
-            Default::default(),
-            Arc::new(crate::logbuf::LogBuffer::new(16)),
-        );
+        let state = test_deps(store.clone(), root.path(), "entry-node");
         Self {
             _root: root,
             store,

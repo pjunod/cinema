@@ -2584,7 +2584,7 @@ pattern = "terminal_reason"
 # the durable reason. Test-only.
 [module_symbols.occurrences]
 "crates/plurxd/src/http/analysis.rs" = 3
-"crates/plurxd/src/http/browse.rs" = 2
+"crates/plurxd/src/http/browse.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 7
 "crates/plurxd/src/http/hls/control/terminal_memory.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 3
@@ -2605,6 +2605,7 @@ pattern = "terminal_reason"
 "crates/plurxd/src/transcode/source_actor.rs" = 1
 "crates/plurxd/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd/src/transcode/tests/source_actor.rs" = 1
+"crates/plurxd/src/vod/index_refusal.rs" = 1
 "crates/plurxd/src/vod/serve/end.rs" = 1
 "crates/plurxd/src/vod/session.rs" = 1
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 1
@@ -3278,7 +3279,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The fixture runs the superseded direct-source reconciler.
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 5
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 5
-"crates/plurxd/src/http/shared_source_playback.rs" = 10
+"crates/plurxd/src/http/shared_source_playback.rs" = 9
 # Fixture-only server for authorized finite and growing split child
 # requests.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 41
@@ -3461,6 +3462,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/vod/tests/finite_software_restart.rs" = 3
 "crates/plurxd/src/vod/tests/preparation_storage.rs" = 1
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 6
+"crates/plurxd/src/vod/tests/source_store.rs" = 1
 "crates/plurxd/src/vodencode.rs" = 3
 # run 9504 A1 fallback test spawns the commit's Live create to observe its wait over background.
 "crates/plurxd/src/vodencode_manager_tests.rs" = 3
@@ -4897,7 +4899,6 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/http/internal_auth_revocation.rs" = 1
 "crates/plurxd/src/http/internal_clock.rs" = 1
 "crates/plurxd/src/http/shared_receiver_ingress_custody.rs" = 1
-"crates/plurxd/src/http/shared_source_playback.rs" = 1
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1
 "crates/plurxd/src/http/stream/tests.rs" = 2
@@ -4932,6 +4933,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/vod/copy_preparation.rs" = 1
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 11
+"crates/plurxd/src/vod/tests/source_store.rs" = 1
 "crates/plurxd/src/vodencode_tests.rs" = 2
 "crates/plurxd/src/vodgen.rs" = 2
 # DV levels pass: the lane future is boxed and owned by LevelsTask; stop()
@@ -8011,7 +8013,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 13
 "crates/plurxd/src/http/shared_source_ingress.rs" = 1
-"crates/plurxd/src/http/shared_source_playback.rs" = 10
+"crates/plurxd/src/http/shared_source_playback.rs" = 9
 # Includes the fixture-only split HTTP client.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 88
 "crates/plurxd/src/http/sharing.rs" = 1
@@ -8118,6 +8120,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/vod/tests/finite_software/actor_application.rs" = 2
 "crates/plurxd/src/vod/tests/finite_software_restart.rs" = 2
 "crates/plurxd/src/vod/tests/retained_durable.rs" = 1
+"crates/plurxd/src/vod/tests/source_store.rs" = 1
 "crates/plurxd/src/vodencode_manager_tests.rs" = 11
 "crates/plurxd/src/vodencode_tests.rs" = 28
 "crates/plurxd/src/vodgen.rs" = 3

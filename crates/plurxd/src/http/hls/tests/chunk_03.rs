@@ -2674,9 +2674,12 @@ async fn a_fresh_takeover_engine_discards_the_departed_owners_preparation() {
         .await;
     // This owner has never seen the old engine or its ControlState. Use
     // the same reconciliation invoked before takeover adoption publishes.
-    crate::media_sessions::abort_inherited_preparation_for_test(&next, &adopted)
-        .await
-        .expect("cleanup before publication");
+    crate::media_sessions::abort_inherited_preparation_for_test(
+        &crate::media_session_deps(&next),
+        &adopted,
+    )
+    .await
+    .expect("cleanup before publication");
     assert!(fixture
         .store
         .staged_media_session_for_playback(&route.principal, &route.playback_id)
