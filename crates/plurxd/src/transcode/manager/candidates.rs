@@ -2843,6 +2843,10 @@ mod tests {
                 "http/hls/create.rs",
                 include_str!("../../http/hls/create.rs"),
             ),
+            (
+                "transcode/session_description.rs",
+                include_str!("../session_description.rs"),
+            ),
             ("media_pool.rs", include_str!("../../media_pool.rs")),
             (
                 "subtitle_source.rs",
