@@ -2264,6 +2264,14 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
 
     /// Background (backfill) subtitle requests that are queued and not yet
     /// claimed, cluster-wide.
+    ///
+    /// The count is a local replica read and may lag the committed queue. It
+    /// only sizes the backfill's runway, a soft depth rather than a limit:
+    /// the one leased backfill tick enqueues a small batch at a time, and
+    /// each enqueue is a deduplicating replicated write. A stale answer can
+    /// overshoot the depth only by the batches enqueued while this replica
+    /// lags (normally the last one), or skip one tick's top-up, so no
+    /// quorum read is spent on it.
     async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError>;
 
     /// Atomically join or create a request. `None` means the bounded repair
