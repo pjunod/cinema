@@ -18,6 +18,24 @@ The baselines for the effort branch's base are in
 `/Volumes/Untitled/agent/handoffs/plurxd-crate-split/census/` (agent storage,
 outside the repository).
 
+### Build-memory baseline (86335e8ec, before the split)
+
+`BASELINE.md` there records it in full. Local compile VMs have 4 CPUs, a
+20 GiB cgroup (22 GiB VM), one cargo job and a cold `target/`.
+
+| Stage | Command | Run | Peak | Wall |
+|---|---|---|---|---|
+| A | `cargo test --no-run -p plurxd` | 14045 | rustc RSS 18.00 GiB, container 19.22 GiB | 22 min |
+| B | `cargo check -p plurxd --tests` | 14200 | anon 11.63 GiB, memory.current 13.19 GiB | 9 min |
+| C–F | `-Z time-passes`, codegen-units=4, clippy, release | 14479 | does not complete: the VM died silently in C at 25 min | — |
+
+The whole-crate plurxd rustc is at the edge of a local VM. Stage A ran within
+about 0.8 GiB of the limit. In run 14479 the VM died in stage C (which adds
+`-Z time-passes` overhead) before a MemAvailable < 1.5 GiB / rustc RSS > 18.5 GiB
+guard, sampled every 2 s, fired. Measuring C–F needs a larger host. A slice
+compares its build against A and B: the split should lower the largest
+single-rustc peak.
+
 | Command | Answers | A slice's PR |
 |---|---|---|
 | `census [--depth N] --out DIR [--compare BASE/census.json]` | Per module edge: references (written paths plus use sites of imported names) and distinct items, split into prod and test. Also the largest SCC (prod, prod+test, crate root left out), who imports `http`, who names `AppState`, and item lists for the media core. | Paste `delta.md`: SCC size, edges removed or added, and media-core items no longer named. `--compare` refuses a baseline taken at another `--depth`. |
