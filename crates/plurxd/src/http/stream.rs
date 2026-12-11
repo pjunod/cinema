@@ -22,11 +22,11 @@ use super::extract::AuthUser;
 use crate::chapter_markers::markers_from_annotation_set;
 // Old paths (PLAN.md shims): the chapter cluster moved to crate::chapter_markers.
 #[cfg(test)]
-pub(super) use crate::chapter_markers::pause_next_chapter_probe_for_test;
+pub(super) use crate::chapter_markers::{
+    annotation_set_from_markers, pause_next_chapter_probe_for_test, CHAPTER_EVIDENCE_VERSION,
+};
 pub(crate) use crate::chapter_markers::{
-    annotation_set_from_markers, annotation_source_identity, bounded_chapter_array,
-    markers_from_chapters, probe_chapters_until, ChapterProbeFailure, Marker,
-    CHAPTER_ANNOTATION_VERSION, CHAPTER_EVIDENCE_VERSION,
+    annotation_source_identity, bounded_chapter_array, markers_from_chapters, Marker,
 };
 use crate::ffmpeg::{ffmpeg_bin, pacing_caps, PacingCaps};
 use crate::state::AppState;
