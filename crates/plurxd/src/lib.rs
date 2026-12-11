@@ -25,6 +25,7 @@ mod sharing_fixture_clock;
 mod test_runtime;
 
 mod ai_subtitles;
+mod analysis_progress;
 mod artifact_integrity;
 mod background_jobs;
 mod background_work;

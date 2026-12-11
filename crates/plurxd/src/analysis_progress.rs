@@ -1,5 +1,12 @@
 //! Progress reports from admitted analysis workers.
 
+/// The running worker can report a stage or refresh its current report.
+/// Its caller retains the owner that removes the report at the end of work.
+pub(crate) trait AnalysisProgressSink: Sync {
+    fn stage(&self, stage: &str);
+    fn keep_fresh(&self);
+}
+
 /// The stages a running Dolby Vision title job reports, in the plain words
 /// Activity shows. The job's scanner and renderers stream no byte or frame
 /// counts, so a title row carries its stage and elapsed time and nothing that

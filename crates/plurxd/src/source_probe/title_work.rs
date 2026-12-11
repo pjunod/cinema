@@ -11,10 +11,11 @@ mod tests;
 
 use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
+    analysis_progress::{dv_title_stage, AnalysisProgressSink},
     background_jobs::ActiveBackgroundJob,
     background_work::box_background_work,
     dv_tools::ToolSet,
-    state::{dv_title_stage, AppState},
+    state::AppState,
 };
 use plurx_core::{
     error::StoreError,
@@ -1139,10 +1140,13 @@ async fn execute(
     // fence. Dropping it on any return (published, failed, yielded, fenced
     // out, or unwound) removes the row, so no finished attempt reads as
     // running.
-    let progress = job
+    let progress_guard = job
         .token
         .as_ref()
         .map(|token| state.jobs.start_title_progress(token, file.id));
+    let progress = progress_guard
+        .as_ref()
+        .map(|guard| guard as &dyn AnalysisProgressSink);
     let reused = reused.or_else(|| {
         job.checkpoint
             .as_ref()
@@ -1181,7 +1185,7 @@ async fn execute(
             &admission,
             &cancel,
             &shutdown,
-            progress.as_ref(),
+            progress,
             &fence,
             || async {
                 source_version.is_some()
@@ -1194,7 +1198,7 @@ async fn execute(
             // Reported when the scan first runs: a reused aggregate or a
             // viewer's qualification-only turn never reaches it.
             async {
-                report_stage(progress.as_ref(), dv_title_stage::SCANNING);
+                report_stage(progress, dv_title_stage::SCANNING);
                 super::dv_title::scan(
                     &file,
                     &demand.probe_json,
@@ -1216,7 +1220,7 @@ async fn execute(
                 &shutdown,
                 &fence,
                 &source_version,
-                progress.as_ref(),
+                progress,
             )
         }),
         #[cfg(not(target_os = "linux"))]
@@ -1326,7 +1330,7 @@ async fn execute(
                         fence: &fence,
                         cancel: &cancel,
                         shutdown: &shutdown,
-                        progress: progress.as_ref(),
+                        progress: progress,
                     };
                     let identity = super::m7_title::identity(&tools);
                     let outcome = complete_title(
@@ -1336,7 +1340,7 @@ async fn execute(
                         super::m7_title::evaluate(&context, &stats),
                         || cancel.is_cancelled() || shutdown.is_cancelled(),
                         |output, m7| {
-                            report_stage(progress.as_ref(), dv_title_stage::PUBLISHING);
+                            report_stage(progress, dv_title_stage::PUBLISHING);
                             fence.publish_dv_title(output, m7)
                         },
                         || {
@@ -1386,7 +1390,7 @@ async fn qualify_owned(
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn AnalysisProgressSink>,
 ) {
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
@@ -1485,7 +1489,7 @@ async fn qualify_owned(
 }
 
 /// Report a phase boundary of the running title attempt, when it has a row.
-pub(super) fn report_stage(progress: Option<&crate::state::AnalysisProgressGuard>, stage: &str) {
+pub(super) fn report_stage(progress: Option<&dyn AnalysisProgressSink>, stage: &str) {
     if let Some(progress) = progress {
         progress.stage(stage);
     }

@@ -57,6 +57,7 @@ use crate::job_lease::{acquire_cluster_job, ActiveJobLease};
 use crate::schedule::{due_jobs, DueJob, GlobalSchedule};
 use crate::transcode::{PretranscodeProduceOutcome, TranscodeManager};
 
+use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
 use crate::playback_viewer_demand::PlaybackViewerDemand;
 
@@ -1012,6 +1013,16 @@ impl AnalysisProgressGuard {
                 row.durable_fence = Some(token.fence);
             }
         }
+    }
+}
+
+impl AnalysisProgressSink for AnalysisProgressGuard {
+    fn stage(&self, stage: &str) {
+        AnalysisProgressGuard::stage(self, stage);
+    }
+
+    fn keep_fresh(&self) {
+        AnalysisProgressGuard::keep_fresh(self);
     }
 }
 

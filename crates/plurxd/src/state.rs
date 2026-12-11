@@ -6,8 +6,8 @@ pub(crate) use crate::system_info::node_hwaccel_key;
 pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
-    analysis_completed_prometheus, dv_title_stage, fragment_index_validation_prometheus,
-    fragment_index_video_identity_options, AnalysisProgressGuard, AnalysisRuntimeMetrics,
+    analysis_completed_prometheus, fragment_index_validation_prometheus,
+    fragment_index_video_identity_options, AnalysisRuntimeMetrics,
 };
 pub use crate::job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,

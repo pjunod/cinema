@@ -82,7 +82,7 @@ pub(crate) use dv_title::launch_scanner;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use dv_title::{publish_title_for_control, publish_title_with_tools_for_control};
 
-use crate::state::AppState;
+use crate::{analysis_progress::AnalysisProgressSink, state::AppState};
 use plurx_core::store::background_jobs_probe::{ProbeOutput, MAX_PROBE_RESULT_BYTES};
 use plurx_core::{
     error::{ProbeError, StoreError},
@@ -802,7 +802,9 @@ async fn execute(
         &admission,
         &cancel,
         shutdown,
-        progress.as_ref(),
+        progress
+            .as_ref()
+            .map(|guard| guard as &dyn AnalysisProgressSink),
         &fence,
         || async {
             source_version.is_some()
@@ -997,7 +999,7 @@ async fn run_admitted_probe<F, T, E>(
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn AnalysisProgressSink>,
     work: F,
 ) -> Result<T, E>
 where
@@ -1036,7 +1038,7 @@ pub(crate) async fn run_source_admitted_probe<F, T, E, V, VF>(
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn AnalysisProgressSink>,
     fence: &crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
