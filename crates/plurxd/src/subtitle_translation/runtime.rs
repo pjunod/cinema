@@ -8,10 +8,10 @@
 use super::artifacts;
 use crate::{
     background_jobs::JobFence,
+    fragment_admission::FragmentAdmission,
     fragment_index_cluster::{open_source_playback_fence, SourceFence},
     state::AppState,
     subtitle_models::artifacts::{Engine, ManagedModel},
-    transcode::FragmentAdmission,
 };
 use plurx_core::{
     domain::MediaFile,

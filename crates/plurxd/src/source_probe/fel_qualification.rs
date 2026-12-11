@@ -1210,7 +1210,7 @@ pub(super) async fn qualify_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Qualification, String> {
     qualify_maintenance_if_due(
@@ -1232,7 +1232,7 @@ pub(super) async fn qualify_maintenance_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     maintenance: MaintenanceRecipe<'_>,
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -1258,7 +1258,7 @@ pub(super) async fn qualify_requested_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     recipe_identity: &str,
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -1282,7 +1282,7 @@ async fn qualify_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     (requested_recipe, maintenance): (Option<&str>, MaintenanceRecipe<'_>),
     progress: Option<&crate::state::AnalysisProgressGuard>,
@@ -1334,7 +1334,7 @@ async fn qualify_due(
 }
 
 /// Releases the title job's admission extension when the qualification ends.
-struct Extension<'a>(&'a crate::transcode::FragmentAdmission);
+struct Extension<'a>(&'a crate::fragment_admission::FragmentAdmission);
 
 impl Drop for Extension<'_> {
     fn drop(&mut self) {
@@ -1349,7 +1349,7 @@ pub(crate) async fn qualify_with(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     renderer: &Renderer<'_>,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
 ) -> Result<Qualification, String> {
@@ -1373,7 +1373,7 @@ async fn qualify_with_mode(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     renderer: &Renderer<'_>,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
     (requested_recipes, maintenance): (Option<&[String]>, MaintenanceRecipe<'_>),

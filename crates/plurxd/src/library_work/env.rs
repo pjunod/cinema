@@ -81,7 +81,7 @@ pub(super) struct TokioEnvironment<'a> {
     lease: Option<Arc<ActiveJobLease>>,
     // Same original admission, shared with existing native/FS workers.
     // One requested Arc allocation is not a native/allocator peak bound.
-    admission: Option<Arc<crate::transcode::FragmentAdmission>>,
+    admission: Option<Arc<crate::fragment_admission::FragmentAdmission>>,
     active: Option<crate::background_jobs::ActiveBackgroundJob>,
     // Plain data and borrows: no release order to preserve.
     manager: &'a Arc<JobManager>,
@@ -107,7 +107,7 @@ impl<'a> TokioEnvironment<'a> {
         job: plurx_core::store::background_jobs::BackgroundJob,
         library_id: i64,
         active: crate::background_jobs::ActiveBackgroundJob,
-        admission: crate::transcode::FragmentAdmission,
+        admission: crate::fragment_admission::FragmentAdmission,
     ) -> Self {
         Self {
             manager,

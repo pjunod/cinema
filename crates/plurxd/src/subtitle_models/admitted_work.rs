@@ -1,5 +1,5 @@
 //! Lifetime carriers for existing admitted subtitle workers, never admission or closure proof.
-use crate::transcode::FragmentAdmission;
+use crate::fragment_admission::FragmentAdmission;
 use plurx_core::process::bounded::{self, OriginalWorkKeeper};
 use std::{future::Future, sync::Arc};
 

@@ -238,7 +238,7 @@ struct LevelsRead {
 async fn run(
     state: AppState,
     input: LevelsRead,
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     shutdown: CancellationToken,
     job: BackgroundJob,
     active: ActiveBackgroundJob,
