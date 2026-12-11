@@ -218,20 +218,17 @@ pub(crate) fn spawn_job_custodied(
         }
     };
     #[allow(clippy::disallowed_methods)] // the launcher itself
-    let spawned = spawn_on_owner(
-        command,
-        move |command| {
-            #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
-            if let Some(fault) = spawn_fault.filter(|fault| fault.after_std_spawn()) {
-                // SAME command, on spawn_on_owner's existing thread. A genuine
-                // std child is retained only by fixture teardown before any
-                // Tokio registration; runtime receives the generic no-handle
-                // error below and must keep its original obligation Unknown.
-                return fault.fail_after_std_spawn(command.as_std_mut());
-            }
-            command.spawn()
-        },
-    );
+    let spawned = spawn_on_owner(command, move |command| {
+        #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+        if let Some(fault) = spawn_fault.filter(|fault| fault.after_std_spawn()) {
+            // SAME command, on spawn_on_owner's existing thread. A genuine
+            // std child is retained only by fixture teardown before any
+            // Tokio registration; runtime receives the generic no-handle
+            // error below and must keep its original obligation Unknown.
+            return fault.fail_after_std_spawn(command.as_std_mut());
+        }
+        command.spawn()
+    });
     if descriptor_handoff {
         source_lifetime::restore_descriptor_handoff(command.as_std_mut());
     }
@@ -402,10 +399,7 @@ pub fn output_job_owned_blocking(
         }
     };
     #[allow(clippy::disallowed_methods)] // the blocking launcher itself
-    let spawned = spawn_on_owner(
-        command,
-        |command| command.spawn(),
-    );
+    let spawned = spawn_on_owner(command, |command| command.spawn());
     if descriptor_handoff {
         source_lifetime::restore_descriptor_handoff(command);
     }
@@ -480,9 +474,8 @@ pub(crate) fn run_on_owner<'work, R: Send + 'work>(
     // sender, so `recv` below returns only after the owner thread has run or
     // dropped the request (a refused `send` drops it here first). Nothing it
     // borrows can therefore outlive this call.
-    let request = unsafe {
-        std::mem::transmute::<Box<dyn FnOnce() + Send + 'work>, Request>(request)
-    };
+    let request =
+        unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'work>, Request>(request) };
     owner
         .send(request)
         .map_err(|_| io::Error::other("child owner thread stopped"))?;
@@ -597,14 +590,13 @@ mod tests {
         // retires. Borrowed caller data is usable for the call's duration.
         let marker = String::from("borrowed");
         let ran_on = std::thread::spawn(|| {
-            run_on_owner(|| std::thread::current().name().map(str::to_owned))
-                .expect("owner thread")
+            run_on_owner(|| std::thread::current().name().map(str::to_owned)).expect("owner thread")
         })
         .join()
         .expect("caller thread");
         assert_eq!(ran_on.as_deref(), Some("plurx-child-owner"));
-        let again = run_on_owner(|| (marker.len(), std::thread::current().id()))
-            .expect("owner thread");
+        let again =
+            run_on_owner(|| (marker.len(), std::thread::current().id())).expect("owner thread");
         let first = run_on_owner(|| std::thread::current().id()).expect("owner thread");
         assert_eq!(again, (8, first), "one owner thread serves every caller");
         let panicked = std::panic::catch_unwind(|| {

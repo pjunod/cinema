@@ -875,8 +875,8 @@ fn launch_prepared(
     // fork on the process-lifetime owner thread, never a retiring worker.
     let fork = OwnerFork(&child);
     let directory = seed.directory_fd();
-    let result = crate::process::run_on_owner(move || fork.spawn(directory))
-        .and_then(|spawned| spawned);
+    let result =
+        crate::process::run_on_owner(move || fork.spawn(directory)).and_then(|spawned| spawned);
     scratch.close_uncertain |= seed.close_original().is_err();
     domain.seal_entry();
     match result {
