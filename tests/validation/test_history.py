@@ -2146,5 +2146,274 @@ class ClientFixFragmentCase(unittest.TestCase):
                 load_client_fixes(root / "client-fixes.toml")
 
 
+
+MOVES_CATALOG = """
+version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "app"
+title = "Application"
+contract = "The app works."
+paths = ["src/**", "tests/**", "docs/**"]
+checks = ["baseline"]
+
+[[points]]
+id = "reader"
+title = "Reader"
+contract = "The reader reads."
+paths = ["{reader}"]
+checks = ["baseline"]
+"""
+
+OLD_READER = "crates/plurxd/src/reader.rs"
+NEW_READER = "crates/plurxd-base/src/reader.rs"
+
+
+class MoveTableCase(RepositoryFixture):
+    """validation/moves.toml: a moved file keeps its points, and an unrecorded move fails.
+
+    The audit maps a corrective commit to points by the paths it touched,
+    with no rename detection. Before the table, the plurxd crate split's
+    S1b (#2418) kept each moved file's former path in points.toml, and in
+    `allow_unmatched_globs`, by hand; its gate run 14308 failed where one was
+    missed, and a miss whose ledger row still intersected passed unseen.
+    """
+
+    def split_repository(self, since: bool = True):
+        """A fix to the reader, then the reader moved to a new crate by `git mv`."""
+
+        root, _, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        catalog_path = root / "points.toml"
+        catalog_path.write_text(MOVES_CATALOG.format(reader=OLD_READER), encoding="utf-8")
+        (root / "crates/plurxd/src").mkdir(parents=True)
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 1 }\n", encoding="utf-8")
+        seed = self.commit(root, "feat: seed the reader")
+        (root / OLD_READER).write_text(
+            "pub fn read() -> u8 { 2 }\n\n#[test]\nfn reads_two() { assert_eq!(read(), 2); }\n",
+            encoding="utf-8",
+        )
+        fix = self.commit(root, "fix(reader): read the second byte")
+        moves = root / "moves.toml"
+        moves.write_text(
+            "version = 1\n"
+            + (f'since = "{seed}"\n' if since else "")
+            + 'watch = ["crates/plurxd/**", "crates/plurxd-*/**"]\n',
+            encoding="utf-8",
+        )
+        self.commit(root, "chore: start the move table")
+        subprocess.run(["git", "checkout", "-q", "-b", "split"], cwd=root, check=True)
+        (root / "crates/plurxd-base/src").mkdir(parents=True)
+        subprocess.run(["git", "mv", OLD_READER, NEW_READER], cwd=root, check=True)
+        # What a split slice does to points.toml: the glob follows the file,
+        # and the former path is NOT kept beside it.
+        catalog_path.write_text(MOVES_CATALOG.format(reader=NEW_READER), encoding="utf-8")
+        self.commit(root, "refactor(plurxd): move the reader to plurxd-base")
+        return root, load_catalog(catalog_path), coverage, moves, fix
+
+    def test_without_the_table_a_moved_file_loses_its_points(self):
+        # The gap this table closes, shown on the same history: no table, so
+        # the fix's only path matches no point and its inline test is unseen.
+        root, catalog, coverage, moves, fix = self.split_repository()
+        moves.unlink()
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        issue = next(issue for issue in report.issues if issue.sha == fix)
+        self.assertEqual(issue.point_ids, ())
+        self.assertFalse(issue.direct_test_evidence)
+
+    def test_an_unrecorded_move_is_refused(self):
+        root, catalog, coverage, moves, fix = self.split_repository()
+
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+
+        self.assertEqual(
+            report.errors,
+            (
+                f"{OLD_READER} is gone from the tree, and corrective commit {fix[:8]} touched it: "
+                "record where it went in validation/moves.toml "
+                "(`python3 -m validation.history --record-moves`), or retire it",
+                # Its consequence, which the move table exists to prevent: the
+                # fix's only path matches no point any more.
+                f"corrective commit {fix[:8]} has no functionality point: "
+                "fix(reader): read the second byte",
+            ),
+        )
+
+    def test_an_unrecorded_move_fails_the_pull_request_that_makes_it(self):
+        # In pull request mode the gap is the change's own: main has the file.
+        root, catalog, coverage, moves, fix = self.split_repository()
+
+        scoped = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+
+        self.assertEqual(len(scoped.errors), 2, scoped.errors)
+        self.assertIn(f"{OLD_READER} is gone from the tree", scoped.errors[0])
+        self.assertIn(fix[:8], scoped.errors[0])
+        self.assertEqual(scoped.inherited, ())
+
+    def test_a_recorded_move_keeps_the_fix_on_its_point_with_no_hand_edit(self):
+        from validation.history import record_moves
+
+        root, catalog, coverage, moves, fix = self.split_repository()
+        catalog_text = (root / "points.toml").read_text(encoding="utf-8")
+
+        rows = record_moves(root, moves)
+        self.commit(root, "chore: record the reader's move")
+
+        self.assertEqual(rows, [(OLD_READER, NEW_READER)])
+        self.assertIn(f'from = "{OLD_READER}"\nto = "{NEW_READER}"\n', moves.read_text(encoding="utf-8"))
+        # points.toml was not touched: it names only the reader's new path.
+        self.assertEqual((root / "points.toml").read_text(encoding="utf-8"), catalog_text)
+        self.assertNotIn(OLD_READER, catalog_text)
+        for report in (
+            audit_history(root, catalog, coverage, moves_path=moves),
+            audit_history(root, catalog, coverage, moves_path=moves, merge_target="main"),
+        ):
+            self.assertEqual(report.errors, ())
+            issue = next(issue for issue in report.issues if issue.sha == fix)
+            self.assertEqual(issue.point_ids, ("reader",))
+            # Its inline test is still found, in the file where it lives now.
+            self.assertTrue(issue.direct_test_evidence)
+        # Recording again finds nothing new.
+        self.assertEqual(record_moves(root, moves), [])
+
+    def test_recording_follows_a_chain_and_skips_a_path_born_after_the_base(self):
+        from validation.history import record_moves
+
+        root, _, _, moves, _ = self.split_repository()
+        (root / "crates/plurxd-io/src").mkdir(parents=True)
+        subprocess.run(["git", "mv", NEW_READER, "crates/plurxd-io/src/reader.rs"], cwd=root, check=True)
+        (root / "crates/plurxd-base/src/scratch.rs").write_text("pub fn s() {}\n", encoding="utf-8")
+        self.commit(root, "refactor(plurxd): move the reader again, add a scratch module")
+        subprocess.run(["git", "mv", "crates/plurxd-base/src/scratch.rs", "crates/plurxd/src/scratch.rs"],
+                       cwd=root, check=True)
+        self.commit(root, "refactor(plurxd): move the scratch module")
+
+        self.assertEqual(record_moves(root, moves), [(OLD_READER, "crates/plurxd-io/src/reader.rs")])
+
+    def test_a_fix_mapped_by_the_ledger_keeps_the_point_it_claims(self):
+        # The case that used to pass silently: a ledger row claims the
+        # reader's point, the move empties the fix's points, and an empty
+        # set skipped the intersection check. With the move recorded, the
+        # point is the fix's again and the claim is checked.
+        root, catalog, coverage, moves, fix = self.split_repository()
+        self.write_coverage(coverage, f"{fix[:8]}-reader.toml", f"""
+            commits = ["{fix[:8]}"]
+            points = ["app"]
+            checks = ["baseline"]
+            reason = "claims the wrong point"
+            """)
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nto = "{NEW_READER}"\n')
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        self.assertTrue(
+            any(f"commit {fix[:8]} maps to reader; entry claims app" in error for error in report.errors),
+            report.errors,
+        )
+
+    def test_a_folder_move_and_a_chain_resolve_to_the_current_path(self):
+        from validation.history import load_moves
+
+        root, _, _, moves, _ = self.split_repository()
+        moves.write_text(
+            'version = 1\nwatch = ["crates/**"]\n'
+            '[[moves]]\nfrom = "crates/plurxd/src/"\nto = "crates/plurxd-base/src/"\n'
+            '[[moves]]\nfrom = "crates/plurxd-base/src/reader.rs"\nto = "crates/plurxd-io/src/reader.rs"\n',
+            encoding="utf-8",
+        )
+        table = load_moves(moves)
+        self.assertEqual(table.resolve(OLD_READER)[0], "crates/plurxd-io/src/reader.rs")
+        self.assertEqual(table.resolve("crates/plurxd/src/a/b.rs")[0], "crates/plurxd-base/src/a/b.rs")
+        self.assertEqual(table.resolve("crates/other.rs"), ("crates/other.rs", None))
+
+    def test_a_retired_path_needs_no_new_home(self):
+        root, catalog, coverage, moves, _ = self.split_repository()
+        (root / NEW_READER).unlink()
+        self.commit(root, "refactor(plurxd): drop the reader")
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nretired = "the reader was removed"\n')
+        errors = audit_history(root, catalog, coverage, moves_path=moves).errors
+        # Retiring answers the table; the fix, whose code is gone, still needs
+        # its evidence by the ordinary rules.
+        self.assertFalse([error for error in errors if "moves.toml" in error or "is gone" in error], errors)
+
+    def test_a_row_that_points_outside_the_tree_is_refused(self):
+        root, catalog, coverage, moves, _ = self.split_repository()
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nto = "crates/plurxd-typo/src/reader.rs"\n')
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        self.assertEqual(
+            report.errors[0],
+            f"validation/moves.toml sends {OLD_READER} to crates/plurxd-typo/src/reader.rs, "
+            "which is not in the tree",
+        )
+        self.assertFalse([error for error in report.errors if "is gone" in error], report.errors)
+
+    def test_a_path_already_gone_at_since_is_outside_the_rule(self):
+        root, _, coverage, moves, _ = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        (root / "crates/plurxd/src/early.rs").write_text("pub fn e() {}\n", encoding="utf-8")
+        self.commit(root, "feat: an early module")
+        (root / "crates/plurxd/src/early.rs").write_text("pub fn e() { }\n", encoding="utf-8")
+        early_fix = self.commit(root, "fix: an early fix")
+        (root / "crates/plurxd/src/early.rs").unlink()
+        since = self.commit(root, "refactor: drop the early module")
+        catalog = load_catalog(root / "points.toml")
+        moves.write_text(f'version = 1\nsince = "{since}"\nwatch = ["crates/plurxd/**"]\n', encoding="utf-8")
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        self.assertFalse([error for error in report.errors if "moves.toml" in error or "gone" in error],
+                         report.errors)
+        # Without `since`, the same path is in the rule.
+        moves.write_text('version = 1\nwatch = ["crates/plurxd/**"]\n', encoding="utf-8")
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        self.assertTrue(any("crates/plurxd/src/early.rs is gone" in error and early_fix[:8] in error
+                            for error in report.errors), report.errors)
+
+    def test_malformed_tables_are_refused(self):
+        from validation.history import load_moves
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "moves.toml"
+            head = 'version = 1\nwatch = ["crates/**"]\n'
+            for body, message in (
+                ('[[moves]]\nfrom = "crates/a/**"\nto = "crates/b.rs"\n', "not a glob"),
+                ('[[moves]]\nfrom = "crates/a.rs"\nto = "crates/b.rs"\nretired = "x"\n', "exactly one of"),
+                ('[[moves]]\nfrom = "crates/a.rs"\n', "exactly one of"),
+                ('[[moves]]\nfrom = "crates/a/"\nto = "crates/b.rs"\n', "only to a folder"),
+                ('[[moves]]\nfrom = "crates/a.rs"\nto = "crates/b.rs"\n'
+                 '[[moves]]\nfrom = "crates/a.rs"\nto = "crates/c.rs"\n', "a second time"),
+                ('[[moves]]\nfrom = "crates/a.rs"\nto = "crates/b.rs"\n'
+                 '[[moves]]\nfrom = "crates/b.rs"\nto = "crates/a.rs"\n', "cycle"),
+                ('[[moves]]\nfrom = "crates/../a.rs"\nto = "crates/b.rs"\n', "not a glob"),
+            ):
+                path.write_text(head + body, encoding="utf-8")
+                with self.assertRaisesRegex(HistoryError, message):
+                    load_moves(path)
+            path.write_text('version = 1\nwatch = []\n', encoding="utf-8")
+            with self.assertRaisesRegex(HistoryError, "watch must be"):
+                load_moves(path)
+            path.write_text('version = 1\nsince = "abc1234"\nwatch = ["x/**"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(HistoryError, "since must be a full"):
+                load_moves(path)
+
+    def test_the_repository_table_loads(self):
+        from validation.history import DEFAULT_MOVES, load_moves
+
+        table = load_moves(DEFAULT_MOVES)
+        self.assertIsNotNone(table)
+        self.assertTrue(table.watches("crates/plurxd/src/main.rs"))
+        self.assertTrue(table.watches("crates/plurxd-base/src/lib.rs"))
+        self.assertFalse(table.watches("crates/plurx-core/src/lib.rs"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,17 @@
+# Where the files corrective commits touched went: the history audit's move table
+# (validation/history.py `MoveTable`, docs/VALIDATION.md).
+#
+# The audit maps each corrective commit to points by the paths it touched. A row
+# here lets a moved file keep its history's points: the old path is matched under
+# its own spelling and under its new one, so points.toml names only current paths.
+#
+# Fail-closed: a path under `watch` that a corrective commit touched and that is
+# gone from the tree must be moved here to a path that is in the tree, or retired
+# (`retired = "<why>"`). Paths already gone at `since` are outside the rule.
+#
+# After a move: `python3 -m validation.history --record-moves --merge-target <base>`
+# appends the rows Git's rename detection finds; review them like any other diff.
+# `from`/`to` ending in `/` move a whole folder.
+version = 1
+since = "86335e8ec3f9b118d08566c41401c0c05e96a84a"  # main before the plurxd crate split (S0)
+watch = ["crates/plurxd/**", "crates/plurxd-*/**"]

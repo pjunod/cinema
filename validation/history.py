@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from validation.test_markers import TEST_ADDITION_RE, defines_test
 DEFAULT_COVERAGE = REPO_ROOT / "validation" / "regressions.d"
 DEFAULT_CLIENT_FIXES = REPO_ROOT / "tests" / "client-fixes.toml"
 DEFAULT_MERGE_LEDGER = REPO_ROOT / "validation" / "merge-errata.toml"
+DEFAULT_MOVES = REPO_ROOT / "validation" / "moves.toml"
 COVERAGE_FIELDS = frozenset({"commits", "points", "checks", "reason", "ignore"})
 ISSUE_RE = re.compile(
     r"(^fix(?:\b|[(:])|^(?:perf(?:\([^)]*\))?:|address|hide|align|bind|delay|do not|fit|"
@@ -583,6 +585,145 @@ def load_merge_ledger(path: Path = DEFAULT_MERGE_LEDGER) -> MergeLedger:
         landings.append(VerifiedLanding(item["commit"], item["tree"], tuple(parents),
                                         item["title"], item["pull"], item["reason"]))
     return MergeLedger(enforce_after=enforce_after, errata=tuple(errata), landings=tuple(landings))
+
+
+@dataclasses.dataclass(frozen=True)
+class Move:
+    """One recorded move: `source` now lives at `target`, or was retired.
+
+    A source ending in `/` is a folder, and its target is one too: every
+    path below the source lives at the same relative path below the target.
+    """
+
+    source: str
+    target: str | None
+    retired: str | None
+    origin: str
+
+
+@dataclasses.dataclass(frozen=True)
+class MoveTable:
+    """Where the files corrective commits touched went (`validation/moves.toml`).
+
+    The audit maps a corrective commit to points by the paths it touched,
+    without rename detection, so a move took that commit's points away unless
+    points.toml kept the old spelling beside the new one (and the old one in
+    `allow_unmatched_globs`), and nothing noticed a move that did neither
+    unless a ledger row's points stopped intersecting. With the table, each
+    path is matched under its own spelling and under the one the table
+    resolves it to, so point globs name only current paths.
+
+    The table is fail-closed (`_check_moves`): a path under `watch` that a
+    corrective commit touched and that is gone from the tree must be resolved
+    by a move to a path in the tree, or retired. Paths already gone when the
+    table started (`since`) are outside the rule.
+    """
+
+    since: str | None
+    watch: tuple[str, ...]
+    moves: tuple[Move, ...]
+
+    def resolve(self, path: str) -> tuple[str | None, Move | None]:
+        """The path's current spelling, and the last move that gave it.
+
+        `(path, None)` when no move names it; `(None, move)` when the chain
+        ends in a retirement, or never ends (a cycle, which `load_moves`
+        refuses). A file moved twice is followed to the end.
+        """
+
+        current, last = path, None
+        for _ in range(len(self.moves) + 1):
+            move = self._move_for(current)
+            if move is None:
+                return current, last
+            last = move
+            if move.target is None:
+                return None, move
+            current = (
+                move.target + current[len(move.source):]
+                if move.source.endswith("/") else move.target
+            )
+        return None, last
+
+    def _move_for(self, path: str) -> Move | None:
+        for move in self.moves:
+            if move.source == path:
+                return move
+        folders = [
+            move for move in self.moves
+            if move.source.endswith("/") and path.startswith(move.source)
+        ]
+        return max(folders, key=lambda move: len(move.source)) if folders else None
+
+    def watches(self, path: str) -> bool:
+        normalized = normalize_path(path)
+        return any(pattern.match(normalized) for pattern in _watch_patterns(self.watch))
+
+
+@functools.lru_cache(maxsize=16)
+def _watch_patterns(watch: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(glob_regex(pattern) for pattern in watch)
+
+
+_MOVE_PATH_RE = re.compile(r"[A-Za-z0-9_.@+-][A-Za-z0-9_.@+/-]*")
+
+
+def load_moves(path: Path = DEFAULT_MOVES) -> MoveTable | None:
+    """Read the move table. A checkout without one has no table and no rule."""
+
+    if not path.exists():
+        return None
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise HistoryError(f"cannot read {path}: {exc}") from exc
+    if raw.get("version") != 1:
+        raise HistoryError(f"{path.name} version must be 1")
+    stray = set(raw) - {"version", "since", "watch", "moves"}
+    if stray:
+        raise HistoryError(f"{path.name} has unknown keys {', '.join(sorted(stray))}")
+    since = raw.get("since")
+    if since is not None and (not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{40}", since)):
+        raise HistoryError(f"{path.name} since must be a full Git SHA")
+    watch = raw.get("watch")
+    if (not isinstance(watch, list) or not watch
+            or any(not isinstance(item, str) or not item.strip() for item in watch)):
+        raise HistoryError(f"{path.name} watch must be a nonempty list of globs")
+    rows = raw.get("moves", [])
+    if not isinstance(rows, list):
+        raise HistoryError(f"{path.name} moves must be an array of tables")
+    moves: list[Move] = []
+    seen: set[str] = set()
+    for index, item in enumerate(rows):
+        where = f"{path.name} moves[{index}]"
+        if (not isinstance(item, dict) or "from" not in item
+                or not set(item) - {"from"} <= {"to", "retired"}
+                or ("to" in item) == ("retired" in item)):
+            raise HistoryError(f"{where} must contain from and exactly one of to, retired")
+        source, target, retired = item["from"], item.get("to"), item.get("retired")
+        for field, value in (("from", source), ("to", target)):
+            if value is None:
+                continue
+            if (not isinstance(value, str) or not _MOVE_PATH_RE.fullmatch(value)
+                    or "//" in value or any(part in (".", "..") for part in value.split("/"))):
+                raise HistoryError(f"{where}.{field} must be a repository path, not a glob: {value!r}")
+        if retired is not None and (not isinstance(retired, str) or not retired.strip() or "\n" in retired):
+            raise HistoryError(f"{where}.retired must be a nonempty single-line reason")
+        if target is not None and source.endswith("/") != target.endswith("/"):
+            raise HistoryError(f"{where} moves a folder (ending in /) only to a folder")
+        if source == target:
+            raise HistoryError(f"{where} moves {source} to itself")
+        if source in seen:
+            raise HistoryError(f"{where} moves {source} a second time; move its later spelling instead")
+        seen.add(source)
+        moves.append(Move(source=source, target=target, retired=retired, origin=where))
+    table = MoveTable(since=since, watch=tuple(watch), moves=tuple(moves))
+    for move in table.moves:
+        current, last = table.resolve(move.source + ("x" if move.source.endswith("/") else ""))
+        if current is None and last is not None and last.target is not None:
+            raise HistoryError(f"{move.origin} is part of a cycle of moves")
+    return table
 
 
 def landing_commit_title(subject: str) -> tuple[str, str] | None:
@@ -1193,9 +1334,23 @@ def discover_issues(
     post_boundary: frozenset[str] = frozenset(),
     files: Files | None = None,
     memo: _Memo | None = None,
+    moves: MoveTable | None = None,
 ) -> tuple[IssueCommit, ...]:
     files = files or WorktreeFiles(root)
     heads = history_heads if history_heads is not None else _history_heads(root)
+
+    resolved: dict[str, tuple[str, ...]] = {}
+
+    def spellings(path: str) -> tuple[str, ...]:
+        """The path as the commit touched it, and where the move table says it is now."""
+
+        if moves is None:
+            return (path,)
+        if path not in resolved:
+            current, _ = moves.resolve(path)
+            resolved[path] = (path,) if current is None or current == path else (path, current)
+        return resolved[path]
+
     # One `git log` names every commit's paths; a `diff-tree` per corrective
     # commit (6,000 of them) was most of the audit's seven minutes.
     history = _git(
@@ -1218,8 +1373,14 @@ def discover_issues(
     evidence: dict[str, bool] = {}
     needs_patch: list[str] = []
     for sha, _, paths in found:
-        evidence[sha] = any(files.is_file(path) for path in paths if _is_test_path(path))
-        if not evidence[sha] and any(files.is_file(path) for path in paths):
+        # A test that moved is still the commit's test where it lives now.
+        evidence[sha] = any(
+            files.is_file(spelling)
+            for path in paths if _is_test_path(path) for spelling in spellings(path)
+        )
+        if not evidence[sha] and any(
+            files.is_file(spelling) for path in paths for spelling in spellings(path)
+        ):
             needs_patch.append(sha)
     patches = memo.patches if memo is not None else {}
     patches.update(_patches(root, [sha for sha in needs_patch if sha not in patches]))
@@ -1240,14 +1401,17 @@ def discover_issues(
     issues: list[IssueCommit] = []
     for sha, subject, paths in found:
         affected_points: set[str] = set()
-        for path in paths:
-            if (shape, path) not in points_for_path:
-                normalized = normalize_path(path)
-                points_for_path[(shape, path)] = frozenset(
+        # A path keeps the points of its old spelling and gains those of the
+        # one the move table resolves it to: a moved file keeps its history's
+        # points without points.toml spelling its former path.
+        for spelling in (spelling for path in paths for spelling in spellings(path)):
+            if (shape, spelling) not in points_for_path:
+                normalized = normalize_path(spelling)
+                points_for_path[(shape, spelling)] = frozenset(
                     point_id for point_id, patterns in compiled
                     if any(pattern.match(normalized) for pattern in patterns)
                 )
-            affected_points.update(points_for_path[(shape, path)])
+            affected_points.update(points_for_path[(shape, spelling)])
         points = tuple(point.id for point in catalog.points if point.id in affected_points)
         issues.append(
             IssueCommit(
@@ -1302,6 +1466,7 @@ def audit_history(
     landed_baseline: str | None = None,
     merge_target: str | None = None,
     candidate: str | None = None,
+    moves_path: Path | None = None,
 ) -> HistoryReport:
     """The corrective-history audit.
 
@@ -1324,6 +1489,7 @@ def audit_history(
 
     client_fixes_path = client_fixes_path or root / "tests" / "client-fixes.toml"
     merge_ledger_path = merge_ledger_path or root / "validation" / "merge-errata.toml"
+    moves_path = moves_path or root / "validation" / "moves.toml"
     memo = _Memo(root)
     try:
         if merge_target is None and candidate is None:
@@ -1331,6 +1497,7 @@ def audit_history(
             report, _ = _audit(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
                 landed_baseline, _history_heads(root), WorktreeFiles(root), memo,
+                moves_path=moves_path,
             )
             return report
         try:
@@ -1353,7 +1520,7 @@ def audit_history(
         try:
             candidate_report, candidate_errors = _audit_tree(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
-                landed_baseline, candidate, memo,
+                landed_baseline, candidate, memo, moves_path=moves_path,
             )
         except HistoryError as exc:
             if target is None:
@@ -1363,7 +1530,7 @@ def audit_history(
             # judged. It fails, closed, whether or not main is broken too.
             try:
                 _audit_tree(root, catalog, coverage_path, client_fixes_path,
-                            merge_ledger_path, target, target, memo)
+                            merge_ledger_path, target, target, memo, moves_path=moves_path)
             except HistoryError as broken:
                 raise HistoryError(
                     f"{exc} -- {merge_target} cannot be audited either ({broken}), so this "
@@ -1376,7 +1543,7 @@ def audit_history(
         try:
             _, target_errors = _audit_tree(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
-                target, target, memo,
+                target, target, memo, moves_path=moves_path,
             )
         except HistoryError:
             # Main cannot be audited at all; the landing check on main says
@@ -1399,6 +1566,7 @@ def _audit_tree(
     landed_baseline: str | None,
     commit: str | None,
     memo: _Memo,
+    moves_path: Path | None = None,
 ) -> tuple[HistoryReport, _Errors]:
     """`_audit` of the worktree (`commit` None), or of one commit's tree and history.
 
@@ -1415,6 +1583,7 @@ def _audit_tree(
         return _audit(
             root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
             landed_baseline, _history_heads(root), WorktreeFiles(root), memo,
+            moves_path=moves_path,
         )
     files = TreeFiles(root, commit, memo.cat)
     catalog_path = catalog.path if catalog is not None else root / "validation" / "points.toml"
@@ -1427,6 +1596,8 @@ def _audit_tree(
         "merge_ledger": merge_ledger_path,
         "catalog": catalog_path,
     }
+    if moves_path is not None:
+        paths["moves"] = moves_path
     with tempfile.TemporaryDirectory(prefix="plurx-history-") as scratch:
         into = Path(scratch)
         located: dict[str, Path] = {}
@@ -1449,12 +1620,76 @@ def _audit_tree(
             return _audit(
                 root, tree_catalog, located["coverage"], located["client_fixes"],
                 located["merge_ledger"], landed_baseline, (commit,), files, memo,
+                moves_path=located.get("moves"),
             )
         except (HistoryError, CatalogError) as exc:
             message = str(exc).replace(f"{into.resolve()}/", "").replace(f"{into}/", "")
             if isinstance(exc, HistoryError) and message == str(exc):
                 raise
             raise HistoryError(message) from exc
+
+
+def _check_moves(
+    root: Path, moves: MoveTable, issues: tuple[IssueCommit, ...], files: Files, errors: _Errors,
+) -> None:
+    """The move table's fail-closed rule, and its targets' existence, in one state.
+
+    Every path under `watch` that a corrective commit touched and that this
+    tree no longer has must resolve, through the table, to a path the tree
+    has, or to a retirement. One error per path, naming the first commit (in
+    `git log` order) that touched it, so the two sides of a pull request
+    word a shared gap identically and only a gap the change opens is its own.
+    Paths already gone at `since` are exempt; so is a path no audited commit
+    touched, because no point mapping depends on it.
+    """
+
+    found: dict[str, None] = {}  # ordered, so a row and a path never say it twice
+    # A row whose file chain ends outside the tree is stale or mistyped,
+    # whether or not a corrective commit touched it. Worded by path, not by
+    # row index, which moves when rows are added above it.
+    for move in moves.moves:
+        current, _ = moves.resolve(move.source)
+        if move.target is not None and not move.source.endswith("/") and current is not None \
+                and not files.is_file(current):
+            found[f"validation/moves.toml sends {move.source} to {current}, which is not in the tree"] = None
+    first: dict[str, IssueCommit] = {}
+    for issue in issues:
+        for path in issue.paths:
+            if path not in first and moves.watches(path) and not files.is_file(path):
+                first[path] = issue
+    at_since: set[str] = set()
+    before_since: set[str] = set()
+    if moves.since is not None:
+        try:
+            at_since = set(_git(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree",
+                                moves.since).split("\0"))
+            before_since = set(_git(root, "rev-list", moves.since, "--").split())
+        except HistoryError:
+            errors.append(f"validation/moves.toml since does not resolve: {moves.since}")
+            return
+    if not first:
+        for message in found:
+            errors.append(message)
+        return
+    touched_before: set[str] = {
+        path for issue in issues if issue.sha in before_since for path in issue.paths
+    }
+    for path, issue in first.items():
+        if moves.since is not None and path not in at_since and path in touched_before:
+            continue  # already gone when the table started
+        current, move = moves.resolve(path)
+        if move is not None and move.target is None:
+            continue  # retired
+        if move is None:
+            found[
+                f"{path} is gone from the tree, and corrective commit {issue.sha[:8]} "
+                f"touched it: record where it went in validation/moves.toml "
+                f"(`python3 -m validation.history --record-moves`), or retire it"
+            ] = None
+        elif not files.is_file(current):
+            found[f"validation/moves.toml sends {path} to {current}, which is not in the tree"] = None
+    for message in found:
+        errors.append(message)
 
 
 def _audit(
@@ -1467,6 +1702,7 @@ def _audit(
     history_heads: tuple[str, ...],
     files: Files,
     memo: _Memo,
+    moves_path: Path | None = None,
 ) -> tuple[HistoryReport, _Errors]:
     """One audit of one state: the history behind `history_heads`, the files in `files`."""
 
@@ -1477,6 +1713,7 @@ def _audit(
     entries = load_coverage(coverage_path)
     client_fixes = load_client_fixes(client_fixes_path)
     merge_ledger = load_merge_ledger(merge_ledger_path)
+    moves = load_moves(moves_path) if moves_path is not None else None
     errors = _Errors()
     post_boundary: frozenset[str] = frozenset()
     boundary: str | None = None
@@ -1503,7 +1740,10 @@ def _audit(
         post_boundary,
         files,
         memo,
+        moves,
     )
+    if moves is not None:
+        _check_moves(root, moves, issues, files, errors)
     landing = audit_merge_regressions(
         root, history_heads, merge_ledger, boundary, post_boundary, landed_baseline, memo
     )
@@ -1716,6 +1956,74 @@ def _audit(
     ), errors
 
 
+def record_moves(root: Path = REPO_ROOT, moves_path: Path | None = None,
+                 merge_target: str | None = None) -> list[tuple[str, str]]:
+    """Append to the move table every move under `watch` that it does not resolve yet.
+
+    Git's rename detection proposes the moves, commit by commit (a file
+    edited before it moved is still one commit's rename), over the commits
+    since `since` and, with a merge target, since HEAD's fork point with it.
+    It only proposes: the rows are data the pull request shows and its review
+    reads, and the audit judges the table, never the detection. A move
+    detection does not see (a file rewritten as it moved) is still the
+    audit's error, and its row is written by hand.
+    """
+
+    moves_path = moves_path or root / "validation" / "moves.toml"
+    moves = load_moves(moves_path)
+    if moves is None:
+        raise HistoryError(f"{moves_path} does not exist: there is no table to record into")
+    bases = [moves.since] if moves.since else []
+    if merge_target is not None:
+        bases.append(_git(root, "merge-base", "HEAD", merge_target).strip())
+    if not bases:
+        raise HistoryError("recording moves needs the table's since or a merge target")
+    listing = _git(
+        root, "-c", "core.quotePath=false", "log", "--no-merges", "--reverse", "-M",
+        "--diff-filter=R", "--name-status", "-z", "--no-ext-diff", "--format=", "HEAD",
+        *(f"^{base}" for base in bases), "--",
+    )
+    # Each path as a base had it, followed through every rename after it:
+    # a chain (moved, then moved again) is one row to where it is now, and a
+    # path born inside the range is no row, because no commit's history
+    # can name it under a spelling the bases lack.
+    at_base: set[str] = set()
+    for base in bases:
+        at_base.update(_git(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base).split("\0"))
+    where: dict[str, str] = {}
+    fields = [field.strip("\n") for field in listing.split("\0")]
+    index = 0
+    while index + 2 < len(fields):
+        status, old, new = fields[index:index + 3]
+        if not re.fullmatch(r"R[0-9]{3}", status):
+            index += 1
+            continue
+        index += 3
+        followed = [start for start, current in where.items() if current == old]
+        for start in followed:
+            where[start] = new
+        if not followed and old in at_base:
+            where[old] = new
+    rows = []
+    for old, new in sorted(where.items()):
+        _, move = moves.resolve(old)
+        if (old == new or not moves.watches(old) or move is not None
+                or not _MOVE_PATH_RE.fullmatch(old) or not _MOVE_PATH_RE.fullmatch(new)):
+            continue  # moved back, outside the table, already recorded or retired, or unholdable
+        if (root / old).is_file():
+            continue  # copied, not moved: the old path is still here
+        rows.append((old, new))
+    if rows:
+        text = moves_path.read_text(encoding="utf-8")
+        if not text.endswith("\n"):
+            text += "\n"
+        for old, new in rows:
+            text += f'\n[[moves]]\nfrom = "{old}"\nto = "{new}"\n'
+        moves_path.write_text(text, encoding="utf-8")
+        load_moves(moves_path)  # what was written must still load
+    return rows
+
+
 def _write_report(path: Path, report: HistoryReport) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mapped = set(report.covered_by_entry)
@@ -1886,12 +2194,25 @@ def main(argv: list[str] | None = None) -> int:
         metavar="COMMIT",
     )
     parser.add_argument(
+        "--record-moves",
+        action="store_true",
+        help=(
+            "append to validation/moves.toml every move under its `watch` that Git's rename "
+            "detection finds since its `since` (and since the fork point with --merge-target) "
+            "and the table does not resolve yet; then rerun the audit"
+        ),
+    )
+    parser.add_argument(
         "--compare-legacy",
         type=Path,
         help="prove the fragment ledger is semantically identical to a legacy ledger",
     )
     args = parser.parse_args(argv)
     try:
+        if args.record_moves:
+            for old, new in record_moves(REPO_ROOT, DEFAULT_MOVES, args.merge_target):
+                print(f"recorded {old} -> {new}")
+            return 0
         if args.compare_legacy:
             verify_migration_fidelity(args.compare_legacy, DEFAULT_COVERAGE)
             print("regression-ledger migration preserves every legacy entry")
