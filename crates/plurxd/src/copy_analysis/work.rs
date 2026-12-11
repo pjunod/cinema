@@ -450,7 +450,7 @@ pub(crate) struct CopyAnalysisContext {
     pub(crate) lease_ms: i64,
     pub(crate) renew_every: Duration,
     pub(crate) retry_ms: i64,
-    pub(crate) metrics: Arc<crate::state::AnalysisRuntimeMetrics>,
+    pub(crate) metrics: Arc<crate::job_manager::AnalysisRuntimeMetrics>,
     /// The node's copy memory pool, which gap fills charge.
     pub(crate) copy_memory: Arc<crate::admission::CopyMemoryPool>,
 }
@@ -1562,7 +1562,7 @@ fn heartbeat(
     let request_id = request.request_id.clone();
     let node_id = context.node_id.clone();
     let fence = request.fence;
-    let beat = crate::state::LeaseHeartbeat {
+    let beat = crate::job_manager::LeaseHeartbeat {
         queue: "analysis-request",
         row: request.request_id.clone(),
         fence,

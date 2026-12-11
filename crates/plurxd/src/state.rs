@@ -2,12 +2,13 @@
 
 pub(crate) use crate::clock::clock_ms;
 pub use crate::dirs::Dirs;
+pub(crate) use crate::system_info::node_hwaccel_key;
 pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
     analysis_completed_prometheus, dv_title_stage, fragment_index_validation_prometheus,
-    fragment_index_video_identity_options, wake_fragment_analysis, AnalysisProgressGuard,
-    AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
+    fragment_index_video_identity_options, AnalysisProgressGuard, AnalysisRuntimeMetrics,
+    OriginalDisposableSourceRead,
 };
 pub use crate::job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,
@@ -33,10 +34,6 @@ use crate::logbuf::{LogBuffer, LogBuffers};
 use crate::offline::OfflineManager;
 use crate::trakt::TraktManager;
 use crate::transcode::TranscodeManager;
-
-pub(crate) fn node_hwaccel_key(node_id: &str) -> String {
-    format!("node.{node_id}.transcode.hwaccel")
-}
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SubtitleBackfillStatus {

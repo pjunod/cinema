@@ -4741,7 +4741,7 @@ async fn sweep_recordings_library(
         if tokio::fs::metadata(&path).await.is_err() {
             continue;
         }
-        let request = crate::state::ScanRequest {
+        let request = crate::job_manager::ScanRequest {
             id: uuid::Uuid::new_v4().to_string(),
             library_id: library.id,
             path,
