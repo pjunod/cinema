@@ -4183,7 +4183,7 @@ fn spawn_background_loops(
         state.runtime_cache_dir.clone(),
         background_shutdown.clone(),
     ));
-    let media_session_deps = media_session_deps(&state);
+    let media_session_deps = media_session_deps(state);
     tokio::spawn(crate::media_sessions::lease_loop(
         media_session_deps.clone(),
         state.cluster.clone(),
@@ -4192,7 +4192,7 @@ fn spawn_background_loops(
         media_session_deps,
         state.cluster.clone(),
         state.settings_changes.clone(),
-        media_session_takeover_placement(&state),
+        media_session_takeover_placement(state),
     ));
     tokio::spawn(crate::media_sessions::maintenance_loop(Arc::clone(
         &state.store,
