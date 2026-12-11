@@ -29,8 +29,8 @@ Limits: it knows `cargo test` (as `cargo`, a path to it, or `$CARGO`), not
 cargo subcommands that run tests themselves (`cargo llvm-cov`, `miri`,
 `hack`, `watch -x`) nor a command held in another variable (`$x`). A helper
 reached through a trait object, a closure stored elsewhere or a macro, or
-named by a name defined more than once and called unqualified, is not
-followed. An ok is not proof of safety; PLAN's units-mode rule governs.
+named by a name defined more than once and called unqualified (`f()`,
+`Self::m()`, `.m()`), is not followed. An ok is not proof of safety; PLAN's units-mode rule governs.
 """
 
 from __future__ import annotations
