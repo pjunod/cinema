@@ -948,6 +948,7 @@ paths = [
   "crates/plurxd/src/http/activity_controls/**",
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/fixtures/macos-processing/**",
   "crates/plurxd/src/macos_video.rs",
   "crates/plurxd/src/macos_video/live.rs",
@@ -1063,6 +1064,7 @@ paths = [
   "crates/plurxd/src/background_job_faults.rs",
   "crates/plurxd/src/background_job_controller_tests.rs",
   "crates/plurxd/src/transcode.rs",
+  "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/src/transcode/**",
 ]
 checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "security-boundaries"]
@@ -1413,6 +1415,7 @@ paths = [
   "crates/plurx-core/src/copy_segmenter.rs",
   "crates/plurxd/src/pipeprobe/**",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/src/source_custody.rs",
   "crates/plurxd/src/source_custody/**",
   "crates/plurxd/src/source_input.rs",
