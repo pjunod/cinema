@@ -110,6 +110,7 @@ pub(crate) use sharing_start_decode::{
 pub(crate) mod stream;
 pub(crate) mod subtitle_downloads;
 mod subtitle_models;
+mod subtitle_text_translation;
 pub(crate) mod system;
 mod trakt;
 pub(crate) mod transcode_copies;
@@ -2087,11 +2088,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/subtitle-text-translation/jobs/{id}",
-            get(crate::subtitle_text_translation::api::job),
+            get(subtitle_text_translation::job),
         )
         .route(
             "/subtitle-text-translation/jobs/{id}/retry",
-            post(crate::subtitle_text_translation::api::retry),
+            post(subtitle_text_translation::retry),
         )
         .route(
             "/files/{id}/ai-subtitles",

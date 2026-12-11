@@ -1,13 +1,7 @@
 //! Closed, authenticated DTOs for translating existing text subtitles.
 use super::{artifacts, ADAPTER_CONTRACT, MODEL_ID};
-use crate::{
-    http::{error::ApiError, extract::AuthUser},
-    state::AppState,
-};
-use axum::{
-    extract::{Path, State},
-    Json,
-};
+use crate::{api_error::ApiError, state::AppState};
+use plurx_core::domain::User;
 use plurx_core::store::background_jobs::{
     BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
 };
@@ -71,25 +65,26 @@ fn request(version: u8, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 pub(crate) async fn create(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path((file_id, index)): Path<(i64, i64)>,
-    Json(input): Json<CreateRequest>,
-) -> Result<Json<Value>, ApiError> {
+    state: &AppState,
+    user: &User,
+    file_id: i64,
+    index: i64,
+    input: CreateRequest,
+) -> Result<Value, ApiError> {
     request(input.version, &input.request_id)?;
     let digest = plurx_core::store::subtitle_translation::digest(
         &json!({"file_id":file_id,"subtitle_index":index,"body":input}),
     )?;
-    if let Some(reply) = replay(&state, user.id, &input.request_id, &digest).await? {
-        return Ok(Json(reply));
+    if let Some(reply) = replay(state, user.id, &input.request_id, &digest).await? {
+        return Ok(reply);
     }
     if input.model_id != MODEL_ID || input.target_language != "en" {
         return Err(ApiError::BadRequest(
             "Choose English text translation with the supported model".into(),
         ));
     }
-    crate::ai_subtitles::may_start(&state, &user).await?;
-    if !crate::ai_subtitles::settings::read(&state)
+    crate::ai_subtitles::may_start(state, user).await?;
+    if !crate::ai_subtitles::settings::read(state)
         .await?
         .settings
         .translate_text
@@ -125,7 +120,7 @@ pub(crate) async fn create(
         ));
     }
     submit(
-        &state,
+        state,
         &file,
         index,
         language,
@@ -144,7 +139,7 @@ pub(crate) async fn schedule(
     file: &plurx_core::domain::MediaFile,
     index: i64,
     language: String,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Value, ApiError> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let digest = plurx_core::store::subtitle_translation::digest(&json!({
         "file_id":file.id, "source_size":file.size, "source_mtime":file.mtime,
@@ -178,7 +173,7 @@ async fn submit(
     index: i64,
     language: String,
     request: Submission<'_>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Value, ApiError> {
     if file.downloaded_subtitles.len() >= plurx_core::store::MAX_DOWNLOADED_SUBTITLES {
         return Err(conflict(
             "quota_exceeded",
@@ -252,17 +247,17 @@ pub(crate) async fn translation_payload(
 }
 
 pub(crate) async fn retry(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path(job_id): Path<String>,
-    Json(input): Json<RetryRequest>,
-) -> Result<Json<Value>, ApiError> {
+    state: &AppState,
+    user: &User,
+    job_id: String,
+    input: RetryRequest,
+) -> Result<Value, ApiError> {
     request(input.version, &input.request_id)?;
     let digest = plurx_core::store::subtitle_translation::digest(
         &json!({"retry_job_id":job_id,"body":input}),
     )?;
-    if let Some(reply) = replay(&state, user.id, &input.request_id, &digest).await? {
-        return Ok(Json(reply));
+    if let Some(reply) = replay(state, user.id, &input.request_id, &digest).await? {
+        return Ok(reply);
     }
     let job = state
         .store
@@ -298,8 +293,8 @@ pub(crate) async fn retry(
             target_node_id,
             ..
         } => {
-            crate::ai_subtitles::may_start(&state, &user).await?;
-            if !crate::ai_subtitles::settings::read(&state)
+            crate::ai_subtitles::may_start(state, user).await?;
+            if !crate::ai_subtitles::settings::read(state)
                 .await?
                 .settings
                 .translate_text
@@ -309,7 +304,7 @@ pub(crate) async fn retry(
                     "Enable text subtitle translation in Settings",
                 ));
             }
-            if !super::workers(&state)
+            if !super::workers(state)
                 .await?
                 .iter()
                 .any(|worker| worker["status"] == "verified")
@@ -327,7 +322,7 @@ pub(crate) async fn retry(
                 .ok_or_else(|| conflict("source_changed", "The media source changed"))?;
             // Retry is the explicit acquisition boundary. A claimed translation
             // never regenerates missing/evicted input from the media source.
-            let bytes = super::input_bytes(&state, &file, *subtitle_index)
+            let bytes = super::input_bytes(state, &file, *subtitle_index)
                 .await
                 .map_err(|_| {
                     invalid(
@@ -368,7 +363,7 @@ pub(crate) async fn retry(
     }
 
     enqueue(
-        &state,
+        state,
         user.id,
         &input.request_id,
         digest,
@@ -412,7 +407,7 @@ async fn enqueue(
     request_id: &str,
     digest: String,
     payload: JobPayload,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Value, ApiError> {
     let key = plurx_core::store::subtitle_translation::digest(&payload)?;
     let now = crate::clock::clock_ms();
     let outcome = state
@@ -469,16 +464,12 @@ async fn enqueue(
         .await?
         .ok_or(ApiError::NotFound("text translation job"))?;
     state.subtitle_models.translation.wake.notify_one();
-    Ok(Json(json!({"version":1,"job_id":id,"state":job.state})))
+    Ok(json!({"version":1,"job_id":id,"state":job.state}))
 }
-pub(crate) async fn job(
-    _user: AuthUser,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn job(state: &AppState, id: &str) -> Result<Value, ApiError> {
     let job = state
         .store
-        .background_job(&id)
+        .background_job(id)
         .await?
         .ok_or(ApiError::NotFound("text translation job"))?;
     // Same local authenticated catalogue scope as ordinary /files/{id}/subs reads.
@@ -492,7 +483,7 @@ pub(crate) async fn job(
     ) {
         return Err(ApiError::NotFound("text translation job"));
     }
-    projection(&state, &job, &payload).await.map(Json)
+    projection(state, &job, &payload).await
 }
 async fn projection(
     state: &AppState,
