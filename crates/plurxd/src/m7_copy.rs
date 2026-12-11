@@ -1,6 +1,5 @@
 //! Copy policy, muxer-head validation and source landing probes.
 
-use crate::fragment_index_cluster::HeldSource as _;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use plurx_core::vod_generation::LandingClock;
 use plurx_core::{
