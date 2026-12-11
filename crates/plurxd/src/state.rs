@@ -2,7 +2,6 @@
 
 pub(crate) use crate::clock::clock_ms;
 pub use crate::dirs::Dirs;
-pub(crate) use crate::playback_viewer_demand::PlaybackViewerDemand;
 pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
