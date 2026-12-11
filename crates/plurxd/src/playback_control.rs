@@ -8031,7 +8031,7 @@ struct SequencedProducerEvent {
 struct ProducerDecodeFault {
     producer_attempt: u64,
     plan_digest: String,
-    fault: crate::decoder_health::DecodeFaultKind,
+    fault: plurx_core::transcode::health::DecodeFaultKind,
     input_video_stream: u32,
     primary_error_records: u64,
     diagnostic_contract: Option<String>,
@@ -8055,7 +8055,7 @@ struct ProducerDecodeFault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProducerDiagnosticsComplete {
     producer_attempt: u64,
-    receipt: crate::decoder_health::ProducerHealthReceipt,
+    receipt: plurx_core::transcode::health::ProducerHealthReceipt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14460,7 +14460,7 @@ impl RollingControlHandle {
         &self,
         producer_attempt: u64,
         plan_digest: String,
-        fault: crate::decoder_health::DecodeFaultKind,
+        fault: plurx_core::transcode::health::DecodeFaultKind,
         input_video_stream: u32,
         primary_error_records: u64,
         diagnostic_contract: Option<String>,
@@ -14498,7 +14498,7 @@ impl RollingControlHandle {
     pub(crate) fn observe_producer_diagnostics_complete(
         &self,
         producer_attempt: u64,
-        receipt: crate::decoder_health::ProducerHealthReceipt,
+        receipt: plurx_core::transcode::health::ProducerHealthReceipt,
     ) {
         let _transition = self
             .producer_transition
@@ -16929,5 +16929,7 @@ pub(crate) fn prometheus() -> String {
     output
 }
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 pub(crate) mod tests;
