@@ -34,7 +34,10 @@ audit_paths = [
   "vendor/**",
 ]
 audit_exclude = []
-allow_unmatched_globs = ["docs/features/METADATA*.md"]
+# Former paths of files the plurxd crate split (S1b, #2418) moved to crates/plurxd-base: the
+# history audit maps corrective commits by the paths they touched (no rename following), so
+# their points keep the old spelling beside the new one.
+allow_unmatched_globs = ["docs/features/METADATA*.md", "crates/plurxd/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs"]
 
 [[checks]]
 id = "catalog-contract"
@@ -1029,6 +1032,7 @@ paths = [
   "crates/plurxd/src/http/peer_transport.rs",
   "crates/plurxd/src/main.rs",
   "crates/plurxd/src/lib.rs",
+  "crates/plurxd-base/src/lib.rs",
   "crates/plurxd/src/media_pool.rs",
   "crates/plurxd/src/playstart.rs",
   "crates/plurxd/src/http/activity_starts.rs",
@@ -1138,6 +1142,7 @@ paths = [
   "crates/plurxd/src/state/tests.rs",
   "crates/plurxd/src/telemetry/tests.rs",
   "crates/plurxd/Cargo.toml",
+  "crates/plurxd-base/Cargo.toml",
   "crates/plurxd/src/availability.rs",
   "crates/plurxd/src/{cachekeep,https,lib,logbuf,main,panics,state,storeprobe,telemetry}.rs",
   "crates/plurxd-base/src/{redact,schedule}.rs",
@@ -1389,6 +1394,7 @@ paths = [
   "vendor/bitvec_helpers/**",
   "crates/plurxd/src/{admission,copyseg,decode_facts,decoder_health,delivery,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,pipeprobe,playback_cache,playback_control,playstart,process_control,prodrun,produce,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_ledger,scratch_put,seam_hooks,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve,waitpool}.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
+  "crates/plurxd/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd/src/playback_control/**",
   "crates/plurxd/src/fragment_index_cluster/**",
   "crates/plurxd/src/prodrun/**",
@@ -1803,6 +1809,8 @@ paths = [
   "crates/plurxd/plurxd.manifest",
   "crates/plurxd/src/windows_service.rs",
   "crates/plurxd-version/src/version.rs",
+  "crates/plurxd-version/src/lib.rs",
+  "crates/plurxd-version/Cargo.toml",
   "scripts/ci-execution-mode",
   "scripts/ci-cargo-cache-prepare",
   "scripts/ci-cargo-jobs",
