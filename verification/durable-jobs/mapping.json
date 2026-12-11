@@ -727,7 +727,7 @@
       },
       {
         "anchor": "    async fn run_targeted(",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5172",
         "scope": "item",
         "item": "impl JobManager > fn run_targeted",
@@ -735,7 +735,7 @@
       },
       {
         "anchor": "        };\n        let Some(lease) = self.acquire_job(\"provider:artwork\".to_owned()).await? else {\n            return Err(StoreError::Task(",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5478",
         "scope": "item",
         "item": "impl JobManager > fn refresh_item_artwork_inner",
@@ -743,7 +743,7 @@
       },
       {
         "anchor": "    async fn run_scan(",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5856",
         "scope": "item",
         "item": "impl JobManager > fn run_scan",
@@ -751,7 +751,7 @@
       },
       {
         "anchor": "        match self.acquire_job(\"provider:artwork\".to_owned()).await {",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6430",
         "scope": "item",
         "item": "impl JobManager > fn artwork_retry_pass",
@@ -759,7 +759,7 @@
       },
       {
         "anchor": "        let lease = match self.acquire_job(\"provider:genres\".to_owned()).await {",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6517",
         "scope": "item",
         "item": "impl JobManager > fn genre_backfill_pass",
@@ -1471,7 +1471,7 @@
       },
       {
         "table": "same-file dependency of artwork_retry_pass, genre_backfill_pass, refresh_item_artwork_inner: state.rs fn acquire_job",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "pub(crate) async fn acquire_job(",
         "scope": "item",
         "item": "impl JobManager > fn acquire_job",
@@ -1479,7 +1479,7 @@
       },
       {
         "table": "same-file dependency of artwork_retry_pass: state.rs fn sweep_artwork_with_publication",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "async fn sweep_artwork_with_publication(",
         "scope": "item",
         "item": "impl JobManager > fn sweep_artwork_with_publication",
@@ -1695,7 +1695,7 @@
       },
       {
         "table": "model ExpireSweep: voter-only caller",
-        "source": "crates/plurxd/src/state.rs",
+        "source": "crates/plurxd/src/state/job_manager.rs",
         "anchor": "self.store.requeue_expired_running_jobs(clock_ms())",
         "scope": "item",
         "item": "impl JobManager > fn maintain_background_queue",

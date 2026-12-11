@@ -429,8 +429,8 @@ class ReviewedEscapeTests(unittest.TestCase):
 
     ESCAPES = (
         # A `let lease = match …` block pin left the publisher after it unpinned.
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn genre_backfill_pass"),
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn artwork_retry_pass"),
+        ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn genre_backfill_pass"),
+        ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn artwork_retry_pass"),
         ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn start"),
         # The claim lives in a same-file function or constant the pinned item reads.
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn decide_cluster_job_authority"),

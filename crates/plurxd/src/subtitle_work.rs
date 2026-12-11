@@ -149,7 +149,7 @@ impl JobManager {
         self: &Arc<Self>,
         transcode: &TranscodeManager,
     ) -> bool {
-        if !crate::state::lane_subtitle_source_queue_enabled(&self.applied).await
+        if !crate::job_manager::lane_subtitle_source_queue_enabled(&self.applied).await
             || !self
                 .job_authority
                 .may_execute_job(JobKind::SubtitleExtract)

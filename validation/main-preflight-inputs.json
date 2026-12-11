@@ -2167,7 +2167,7 @@
         "crates/plurxd/src/transcode/rolling/retention.rs",
         "crates/plurxd/src/transcode/ladder.rs",
         "crates/plurxd/src/transcode/test_support.rs",
-        "crates/plurxd/src/state.rs",
+        "crates/plurxd/src/state/job_manager.rs",
         "crates/plurxd/src/offline.rs",
         "crates/plurx-core/src/store/background_jobs.rs",
         "crates/plurx-core/src/store/background_jobs_pretranscode.rs"
