@@ -703,18 +703,18 @@ impl TranscodeManager {
     /// as VOD owners, so direct sessions consume the same Source slots.
     pub(crate) async fn start_source_direct_worker(
         self: &Arc<Self>,
-        state: Arc<crate::state::AppState>,
+        deps: crate::transcode::TranscodeDeps,
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
         prepared: crate::http::shared_source_playback::direct::PreparedSourceDirect,
         deadline: Instant,
     ) -> Result<SourceViewerActor, SourceWorkerNoAdmission> {
-        if !Arc::ptr_eq(&self.store, &state.store)
+        if !Arc::ptr_eq(&self.store, &deps.store)
             || !prepared.matches_assignment(&assignment)
             || !activation.assignment().same_identity(&assignment)
             || !ingress.assignment().same_identity(&assignment)
-            || ingress.registry_boot_id() != state.sharing.accepted_drivers.boot_id()
+            || ingress.registry_boot_id() != deps.sharing.accepted_drivers.boot_id()
         {
             return Err(SourceWorkerNoAdmission::refused(
                 &assignment,
@@ -740,12 +740,12 @@ impl TranscodeManager {
         {
             return Ok(SourceViewerActor(Arc::clone(owner)));
         }
-        let restart_admission = state.cluster.try_restart_admission().await.ok_or_else(|| {
+        let restart_admission = deps.cluster.try_restart_admission().await.ok_or_else(|| {
             SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
         })?;
         #[cfg(target_os = "linux")]
         let (runtime, epoch, application_owner_bytes, media_file_id, path_len) = {
-            let runtime = state.resource_runtime.as_ref().ok_or_else(|| {
+            let runtime = deps.resource_runtime.as_ref().ok_or_else(|| {
                 SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
             })?;
             let epoch = runtime
@@ -778,7 +778,7 @@ impl TranscodeManager {
                 path_len,
             )
         };
-        let registry_boot_id = state.sharing.accepted_drivers.boot_id();
+        let registry_boot_id = deps.sharing.accepted_drivers.boot_id();
         let mut registry = self.source_workers.entries.lock().expect("Source workers");
         if let Some(owner) = registry
             .iter()
@@ -895,8 +895,8 @@ impl TranscodeManager {
             manager: Arc::downgrade(self),
             gate: Arc::new(SourceProducerAuthority::new(
                 Arc::clone(&self.store),
-                state.cluster.source_members(),
-                Arc::clone(&state.sharing.key),
+                deps.cluster.source_members(),
+                Arc::clone(&deps.sharing.key),
                 registry_boot_id,
                 ingress,
                 activation.preparation_scope(),
@@ -936,7 +936,7 @@ impl TranscodeManager {
             let owner_address = Arc::as_ptr(&owner) as usize;
             let future = Arc::clone(self).run_source_direct_owner_registered(
                 Some(Arc::clone(&owner)),
-                Some(state),
+                Some(deps),
                 deadline,
             );
             let admitted = owner
@@ -961,7 +961,7 @@ impl TranscodeManager {
             let task_owner = Arc::clone(&owner);
             tokio::spawn(Box::pin(async move {
                 manager
-                    .run_source_direct_owner(task_owner, state, deadline)
+                    .run_source_direct_owner(task_owner, deps, deadline)
                     .await;
             }));
         }
@@ -1102,12 +1102,12 @@ impl TranscodeManager {
     async fn run_source_direct_owner_registered(
         self: Arc<Self>,
         owner: Option<Arc<SourceViewerInner>>,
-        state: Option<Arc<crate::state::AppState>>,
+        deps: Option<crate::transcode::TranscodeDeps>,
         deadline: Instant,
     ) -> DirectWorkerResult {
         self.run_source_direct_owner(
             owner.expect("registered Source direct actor"),
-            state.expect("registered Source direct state"),
+            deps.expect("registered Source direct deps"),
             deadline,
         )
         .await
@@ -1116,7 +1116,7 @@ impl TranscodeManager {
     async fn run_source_direct_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        state: Arc<crate::state::AppState>,
+        deps: crate::transcode::TranscodeDeps,
         deadline: Instant,
     ) -> DirectWorkerResult {
         let actor = SourceViewerActor(Arc::clone(&owner));
@@ -1139,7 +1139,7 @@ impl TranscodeManager {
             current.direct_activity = Some(Instant::now());
         }
         owner.changed.notify_waiters();
-        let shutdown = state.shutdown.clone();
+        let shutdown = deps.shutdown.clone();
         if start.is_ok() {
             // The tick is the lease heartbeat and the idle check. Every open,
             // body drop and retirement request notifies `changed`.
@@ -1243,14 +1243,15 @@ impl TranscodeManager {
                 if unowned_existing {
                     break;
                 }
-                let result = if crate::http::shared_source_playback::settle_ingress_custody(
-                    &state,
-                    &owner.assignment,
-                    Instant::now() + Duration::from_secs(305),
-                    mode,
-                )
-                .await
-                .is_err()
+                let result = if deps
+                    .app
+                    .settle_ingress_custody(
+                        &owner.assignment,
+                        Instant::now() + Duration::from_secs(305),
+                        mode,
+                    )
+                    .await
+                    .is_err()
                 {
                     Err(SourceSettlementFault::Transient)
                 } else {
@@ -1284,7 +1285,7 @@ impl TranscodeManager {
         {
             self.finish_source_owner(
                 &owner,
-                &state,
+                &deps,
                 shutdown,
                 unowned_existing,
                 None,

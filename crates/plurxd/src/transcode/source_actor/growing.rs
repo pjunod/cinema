@@ -605,7 +605,7 @@ impl TranscodeManager {
     async fn prepare_source_growing(
         &self,
         owner: &Arc<SourceViewerInner>,
-        state: &crate::state::AppState,
+        deps: &crate::transcode::TranscodeDeps,
         prepared: &crate::http::hls::PreparedSourcePlayback,
         session_id: String,
         deadline: Instant,
@@ -875,7 +875,7 @@ impl TranscodeManager {
         // The cluster's shared catalogue identity: file ids are scoped to it,
         // and every member reports the same value.
         *stage = "growing.catalog_namespace";
-        let namespace = state
+        let namespace = deps
             .store
             .instance_id()
             .await
@@ -891,7 +891,7 @@ impl TranscodeManager {
         )
         .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.observation_root";
-        let observation_root = state.copy_observation_dir.as_ref().ok_or_else(|| {
+        let observation_root = deps.copy_observation_dir.as_ref().ok_or_else(|| {
             *reason = Some("this node has no copy observation directory".to_owned());
             SourceWorkerError::Unavailable
         })?;
@@ -1044,7 +1044,7 @@ impl TranscodeManager {
     pub(super) async fn run_source_growing_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        state: Arc<crate::state::AppState>,
+        deps: crate::transcode::TranscodeDeps,
         prepared: crate::http::hls::PreparedSourcePlayback,
         deadline: Instant,
     ) {
@@ -1094,7 +1094,7 @@ impl TranscodeManager {
                     prepared.file(),
                     &owner.assignment,
                     prepared.native_subtitles().1,
-                    state.subs_dir.clone(),
+                    deps.subs_dir.clone(),
                 )
                 .map_err(|_| SourceWorkerError::Unsupported)?;
                 owner.state.lock().expect("Source native actor").native = Some(Arc::new(tracks));
@@ -1103,7 +1103,7 @@ impl TranscodeManager {
             let actual = self
                 .prepare_source_growing(
                     &owner,
-                    &state,
+                    &deps,
                     &prepared,
                     session_id.clone(),
                     deadline,
@@ -1178,8 +1178,9 @@ impl TranscodeManager {
             };
             startup_stage = "growing.start_response";
             let incarnation = owner.assignment.binding().incarnation_id().to_string();
-            let response = prepared
-                .start_response(&state, &facts, &incarnation, 1)
+            let response = deps
+                .app
+                .source_start_response(&prepared, &facts, &incarnation, 1)
                 .await
                 .map_err(|_| SourceWorkerError::Unavailable)?;
             startup_stage = "growing.physical_fence";
@@ -1367,13 +1368,13 @@ impl TranscodeManager {
                     if let Ok(authority) = owner.gate.current_owned(&owner.assignment).await {
                         let manifest = checkpoint.manifest_sha256.clone();
                         let message=crate::copy_analysis::CompletedCopyRange{file:Arc::clone(&backing.file),catalog_namespace:backing.catalog_namespace.clone(),source:backing.observation_source.clone(),authority:crate::copy_analysis::CopyObservationAuthority::Source{assignment:Box::new(owner.assignment.clone()),authority:plurx_core::store::analysis_coordination::AnalysisSourceInterestAuthority::Active(authority)},range_id:backing.range_id,range_epoch:backing.range_epoch,init,checkpoint,recipe:backing.recipe.clone()};
-                        if state.copy_analysis.notify(message) {
+                        if deps.copy_analysis.notify(message) {
                             notified_manifest = Some(manifest);
                         }
                     }
                 }
                 tokio::select! {
-                    ()=state.shutdown.cancelled()=>break,
+                    ()=deps.shutdown.cancelled()=>break,
                     ()=retirement=>{},
                     // A viewer waited at a held head: apply its re-anchor now.
                     ()=physical=>{
@@ -1402,8 +1403,8 @@ impl TranscodeManager {
         let preparations = SourcePreparationSettlements::default();
         self.finish_source_owner(
             &owner,
-            &state,
-            state.shutdown.clone(),
+            &deps,
+            deps.shutdown.clone(),
             unowned_existing,
             None,
             preparations,

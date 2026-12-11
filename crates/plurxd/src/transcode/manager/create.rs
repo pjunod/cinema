@@ -7204,7 +7204,7 @@ impl TranscodeManager {
                     if let Some(state) = owner
                         .source_authority
                         .as_ref()
-                        .filter(|state| state.node_id == owner.node_id)
+                        .filter(|state| state.quality_node_id() == owner.node_id)
                     {
                         crate::media_pool::prepared_vod_owner(
                             state,
@@ -7509,7 +7509,7 @@ impl TranscodeManager {
             || owner
                 .source_authority
                 .as_ref()
-                .is_none_or(|state| state.node_id != owner.node_id)
+                .is_none_or(|state| state.quality_node_id() != owner.node_id)
             || self.cache_location().map(|(_, node)| node) != Some(owner.node_id.as_str())
         {
             return;

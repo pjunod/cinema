@@ -129,7 +129,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
     eprintln!("Direct unpublished fixture: before original Direct factory");
     let actor = manager
         .start_source_direct_worker(
-            Arc::clone(&state),
+            crate::transcode::TranscodeDeps::from(&*state),
             assignment.clone(),
             *activation,
             permission,
@@ -291,7 +291,7 @@ async fn local_direct_original_worker_and_payload_reference_close_after_response
         .expect("original fixture file");
     let opened = manager
         .open_local_direct(
-            state,
+            &crate::transcode::TranscodeDeps::from(state),
             plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
                 authenticated_user_id: 1,
                 file_id: snapshot.file.id,

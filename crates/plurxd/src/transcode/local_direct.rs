@@ -281,7 +281,7 @@ impl TranscodeManager {
     /// after preparation remains in this manager for same-operation cleanup.
     pub(crate) async fn open_local_direct(
         self: &Arc<Self>,
-        state: &crate::state::AppState,
+        deps: &crate::transcode::TranscodeDeps,
         binding: DirectSourceBinding,
         file: &MediaFile,
         deadline: Instant,
@@ -293,7 +293,7 @@ impl TranscodeManager {
         if Instant::now() >= deadline {
             return Err(direct_refused("request", "deadline elapsed", Unavailable));
         }
-        let runtime = state
+        let runtime = deps
             .resource_runtime
             .as_ref()
             .ok_or_else(|| direct_refused("capacity", "no resource runtime", Unavailable))?;

@@ -2246,7 +2246,7 @@ impl super::TranscodeManager {
 
     pub(crate) async fn begin_remote_adaptive_registration(
         self: &Arc<Self>,
-        state: crate::state::AppState,
+        deps: crate::transcode::TranscodeDeps,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptiveRemoteRegistrationStart, String> {
@@ -2262,11 +2262,10 @@ impl super::TranscodeManager {
         }
         // Actual private W0 precedes original registration. This cutoff only
         // expires inert CONTROL work; it grants no source/image/process entry.
-        let anchor = state
-            .cluster
-            .clock()
-            .capture_continuous()
-            .map_err(|error| format!("insufficient_evidence: original remote clock: {error}"))?;
+        let anchor =
+            deps.cluster.clock().capture_continuous().map_err(|error| {
+                format!("insufficient_evidence: original remote clock: {error}")
+            })?;
         let control = anchor
             .deadline_after(std::time::Duration::from_millis(9_750))
             .map_err(|error| format!("deadline_budget: original registration: {error}"))?;
@@ -2318,7 +2317,7 @@ impl super::TranscodeManager {
                     .load(std::sync::atomic::Ordering::Acquire);
                 let result = manager
                     .run_adaptive_prepare_with_frame(
-                        state,
+                        deps,
                         request,
                         original.clone(),
                         deadline,
@@ -2414,7 +2413,7 @@ impl super::TranscodeManager {
 
     pub(crate) async fn begin_adaptive_prepare(
         self: &Arc<Self>,
-        state: crate::state::AppState,
+        deps: crate::transcode::TranscodeDeps,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         deadline: std::time::Instant,
         restart_admission: crate::serving_fence::RestartAdmission,
@@ -2456,7 +2455,7 @@ impl super::TranscodeManager {
                         .scope(
                             consider_trial,
                             manager.run_adaptive_prepare(
-                                state,
+                                deps,
                                 request,
                                 original.clone(),
                                 deadline,
@@ -2477,7 +2476,7 @@ impl super::TranscodeManager {
 
     async fn run_adaptive_prepare(
         &self,
-        state: crate::state::AppState,
+        deps: crate::transcode::TranscodeDeps,
         request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         entry: AttemptRef,
         deadline: std::time::Instant,
@@ -2497,7 +2496,7 @@ impl super::TranscodeManager {
             }
         };
         self.run_adaptive_prepare_with_frame(
-            state,
+            deps,
             request,
             entry,
             deadline,
@@ -2508,7 +2507,7 @@ impl super::TranscodeManager {
     }
     async fn run_adaptive_prepare_with_frame(
         &self,
-        state: crate::state::AppState,
+        deps: crate::transcode::TranscodeDeps,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         entry: AttemptRef,
         mut deadline: std::time::Instant,
@@ -2516,7 +2515,7 @@ impl super::TranscodeManager {
         remote_grant: Option<RemoteGrantWait>,
     ) -> Result<FundedPreparedReply, String> {
         if std::time::Instant::now() >= deadline
-            || !state
+            || !deps
                 .cluster
                 .authority()
                 .is_current(entry.serving_generation())

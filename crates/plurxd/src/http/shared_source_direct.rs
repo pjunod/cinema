@@ -439,13 +439,25 @@ pub(super) async fn start_prepared_worker(
     match prepared {
         PreparedSourceStart::Hls(prepared) => {
             manager
-                .start_source_worker(state, assignment, activation, ingress, *prepared, deadline)
+                .start_source_worker(
+                    crate::transcode::TranscodeDeps::from(&*state),
+                    assignment,
+                    activation,
+                    ingress,
+                    *prepared,
+                    deadline,
+                )
                 .await
         }
         PreparedSourceStart::Direct(prepared) => {
             manager
                 .start_source_direct_worker(
-                    state, assignment, activation, ingress, *prepared, deadline,
+                    crate::transcode::TranscodeDeps::from(&*state),
+                    assignment,
+                    activation,
+                    ingress,
+                    *prepared,
+                    deadline,
                 )
                 .await
         }

@@ -4338,7 +4338,12 @@ async fn serve_bound_file_range(
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let opened = state
             .transcode
-            .open_local_direct(state, binding, file, deadline)
+            .open_local_direct(
+                &crate::transcode::TranscodeDeps::from(state),
+                binding,
+                file,
+                deadline,
+            )
             .await
             .map_err(|error| match error {
                 crate::transcode::local_direct::LocalDirectFailure::LengthMismatch => {
