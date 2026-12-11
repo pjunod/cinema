@@ -4033,7 +4033,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)] // same admitted Source inputs as the VOD preparation API
     pub(crate) async fn prepare_admitted_source_copy(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4050,7 +4050,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_admitted_source_vod(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4070,7 +4070,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_admitted_source_vod_with_processed_root(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4167,7 +4167,7 @@ impl VodServe {
     #[allow(dead_code)] // Consumed by the finite owned Source actor stage.
     pub(crate) async fn prepare_source_vod_rendition(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         encoding: Option<Arc<crate::vodencode::Encoding>>,
@@ -4181,7 +4181,7 @@ impl VodServe {
 
     async fn prepare_source_vod_rendition_with_processed_root(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         encoding: Option<Arc<crate::vodencode::Encoding>>,
