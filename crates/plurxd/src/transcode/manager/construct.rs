@@ -1859,9 +1859,9 @@ impl TranscodeManager {
             None,
         )
         .map_err(|_| "the GPU slot or CPU this step needs is in use".to_owned())?;
-        let resources = permit.retained_resources();
-        let hardware = usize::from(resources.hardware.is_some());
-        let threads = resources
+        let retained = permit.retained_resources();
+        let hardware = usize::from(retained.hardware.is_some());
+        let threads = retained
             .software
             .map_or(0, crate::admission::SwPermit::threads);
         let permit_handle = crate::vodencode::EncodePermit::from(permit);

@@ -24,7 +24,7 @@ pub(crate) struct FragmentAdmission {
     threads: usize,
     /// Runs beside live sessions instead of only on an idle node (the F+
     /// fit): it yields when a viewer waits for capacity, not whenever one
-    /// holds some ([`super::TranscodeManager::fragment_worker_idle`]).
+    /// holds some (`TranscodeManager::fragment_worker_idle`).
     coexist: bool,
     /// A second bundle the same background job admitted for a heavier step
     /// (the FEL qualification's GPU graph inside a title scan). It is the
@@ -102,6 +102,8 @@ impl FragmentAdmission {
     /// heavy lane is busy and dropping it releases nothing. Fragment index,
     /// Dolby Vision title scan and cache work for what it places still queue
     /// on the heavy lane as before.
+    // pub(crate): its one caller, the transcode manager (admit_targeted_probe),
+    // is outside this leaf, which has no narrower ancestor to name.
     pub(crate) fn probe_only(restart_admission: crate::serving_fence::RestartAdmission) -> Self {
         Self {
             threads: 1,
