@@ -27,6 +27,7 @@ LLVM_COV = '0.9.1'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
+LIBRARY_KINDS = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}
 BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                'augmented-full-integrations']
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
@@ -536,31 +537,57 @@ class Campaign:
 
         A test target whose required-features the default features do not
         enable cannot be named in a default build (Cargo refuses it), and it
-        does not exist there; it is omitted and recorded, never forced on."""
+        does not exist there; it is omitted and recorded, never forced on.
+        A selected package left with no root at all (no library, no surviving
+        test) would vanish from the narrowed build, so the package's first
+        default-buildable test by name stands in for its omitted tests; the
+        feature audit pairs the two explicitly (affected_core_replay)."""
         packages = {package['name']: package for package in metadata['packages']}
+        selected = ('plurx-core', 'plurxd')
+        def enabled(package):
+            on, pending = set(), list(package['features'].get('default', []))
+            while pending:
+                feature = pending.pop()
+                if feature in package['features'] and feature not in on:
+                    on.add(feature)
+                    pending += package['features'][feature]
+            return on
+        def buildable(package, target):
+            return all(feature in enabled(package) for feature in target.get('required-features') or [])
         targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
+        roots = {name: False for name in selected}
         for argument in arguments:
             if argument != '--test':
                 targets.append(argument)
+                if argument == '--lib':
+                    for name in selected:
+                        roots[name] |= any(set(target['kind']) & LIBRARY_KINDS
+                                           for target in packages[name]['targets'])
                 continue
             name = next(arguments)
-            owners = [(package, target) for package in (packages['plurx-core'], packages['plurxd'])
+            owners = [(package, target) for package in (packages[n] for n in selected)
                       for target in package['targets'] if target['name'] == name and 'test' in target['kind']]
             if len(owners) != 1:
                 raise ValueError(f'qualification test target {name} is not exactly one test target')
             package, target = owners[0]
-            enabled, pending = set(), list(package['features'].get('default', []))
-            while pending:
-                feature = pending.pop()
-                if feature in package['features'] and feature not in enabled:
-                    enabled.add(feature)
-                    pending += package['features'][feature]
-            required = target.get('required-features') or []
-            if all(feature in enabled for feature in required):
+            if buildable(package, target):
                 targets += ['--test', name]
+                roots[package['name']] = True
             else:
-                omitted.append({'package': package['name'], 'target': name, 'required_features': required})
-        return targets, omitted
+                omitted.append({'package': package['name'], 'target': name,
+                                'required_features': target.get('required-features') or []})
+        substitutes = []
+        for name in selected:
+            replaced = sorted(item['target'] for item in omitted if item['package'] == name)
+            if roots[name] or not replaced:
+                continue
+            candidates = sorted(target['name'] for target in packages[name]['targets']
+                                if 'test' in target['kind'] and buildable(packages[name], target))
+            if not candidates:
+                raise ValueError(f'{name} has no default-buildable test to stand in for {replaced}')
+            targets += ['--test', candidates[0]]
+            substitutes.append({'package': name, 'target': candidates[0], 'substitute_for': replaced})
+        return targets, omitted, substitutes
 
     def build_narrow(self, directory):
         """The default features over the qualification selection, for the
@@ -568,9 +595,10 @@ class Campaign:
         directory.mkdir(parents=True, exist_ok=True)
         self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1'], stdout=directory / 'metadata.json')
-        targets, omitted = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
+        targets, omitted, substitutes = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
         (directory / 'targets.json').write_text(json.dumps(
-            {'built': targets, 'omitted_for_required_features': omitted}, indent=2, sort_keys=True) + '\n')
+            {'built': targets, 'omitted_for_required_features': omitted, 'substitutes': substitutes},
+            indent=2, sort_keys=True) + '\n')
         self.run('narrowed-default-build', ['cargo', 'test', '--offline', '--locked',
                  *targets, '--no-run', '--message-format=json'],
                  stdout=directory / 'artifacts.jsonl')

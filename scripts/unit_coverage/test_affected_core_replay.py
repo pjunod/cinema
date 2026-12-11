@@ -122,6 +122,71 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'target/profile'):
             self.audit()
 
+    def substituted(self, narrow_units, augmented_units, substitutions):
+        """plurxd as on main: bin-only, so a stand-in test replaces the omitted one."""
+        def stream(units, augmented):
+            records = [r for r in self.artifacts(augmented) if r.get('package_id') != 'plurxd']
+            plurxd = next(r for r in self.artifacts(augmented) if r.get('package_id') == 'plurxd')
+            for name, kind, test, features in units:
+                records.insert(-1, dict(plurxd, target={'name': name, 'kind': [kind]},
+                                        profile={'test': test}, features=features))
+            return records
+        default, augmented = self.campaign / 'subst-default.jsonl', self.campaign / 'subst-augmented.jsonl'
+        self.write_messages(default, stream(narrow_units, False))
+        self.write_messages(augmented, stream(augmented_units, True))
+        return replay.audit_feature_delta(default, augmented, self.metadata, substitutions)
+
+    def test_substitute_test_pairs_with_the_omitted_test_and_nothing_else(self):
+        added = ['base', 'cluster-integration-tests']
+        bin_default, bin_augmented = ('plurxd', 'bin', False, ['base']), ('plurxd', 'bin', False, added)
+        stand_in = ('sharing_daemon_restart', 'test', True, ['base'])
+        omitted = ('live_tv_two_node', 'test', True, added)
+        recorded = [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                     'substitute_for': ['live_tv_two_node']}]
+        rows = self.substituted([bin_default, stand_in], [bin_augmented, omitted], recorded)
+        plurxd = next(row for row in rows if row['package'] == 'plurxd')
+        self.assertEqual(plurxd['substitute_pairs'], [{
+            'substitute': 'sharing_daemon_restart', 'omitted': 'live_tv_two_node',
+            'profile': {'test': True}, 'features': [added]}])
+        cases = {
+            'unrecorded default-only unit': ([bin_default, stand_in], [bin_augmented, omitted], [],
+                                             'disappeared'),
+            'pair gains an unreviewed feature': (
+                [bin_default, stand_in], [bin_augmented, omitted[:3] + (added + ['extra'],)], recorded,
+                'substitute pair changed features'),
+            'pair loses the reviewed addition': (
+                [bin_default, stand_in], [bin_augmented, omitted[:3] + (['base'],)], recorded,
+                'substitute pair changed features'),
+            'omitted test absent from augmented': ([bin_default, stand_in], [bin_augmented], recorded,
+                                                   'no single augmented unit'),
+            'omitted test under another profile': (
+                [bin_default, stand_in], [bin_augmented, omitted[:2] + (False, added)], recorded,
+                'no single augmented unit'),
+            'recorded stand-in never built': ([bin_default], [bin_augmented, omitted], recorded,
+                                              'substitute unit missing'),
+            'a second default-only unit': (
+                [bin_default, stand_in, ('uncapped_node', 'test', True, ['base'])],
+                [bin_augmented, omitted], recorded, 'disappeared'),
+            'substitution for a package outside the builds': (
+                [bin_default, stand_in], [bin_augmented, omitted],
+                recorded + [{'package': 'absent', 'target': 'x', 'substitute_for': ['y']}],
+                'absent from the builds'),
+        }
+        for label, (narrow_units, augmented_units, substitutions, message) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.substituted(narrow_units, augmented_units, substitutions)
+
+    def test_narrowed_selection_passes_its_recorded_substitutions_to_the_audit(self):
+        narrow = self.narrowed()
+        recorded = [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                     'substitute_for': ['live_tv_two_node']}]
+        (narrow / 'targets.json').write_text(json.dumps({'substitutes': recorded}))
+        with patch.object(replay, 'audit_feature_delta', side_effect=ValueError('stop')) as audit:
+            with self.assertRaisesRegex(ValueError, 'stop'):
+                self.prepare_narrow(narrow)
+        self.assertEqual(audit.call_args.args[3], recorded)
+
     def narrowed(self):
         """A qualification layout: the workspace default build carries an extra
         dependency feature that the narrowed default and augmented builds lose."""
@@ -129,6 +194,7 @@ class ReplayTests(unittest.TestCase):
         narrow.mkdir()
         self.narrow_messages = self.artifacts(False)
         self.write_messages(narrow / 'artifacts.jsonl', self.narrow_messages)
+        (narrow / 'targets.json').write_text(json.dumps({'substitutes': []}))
         self.before[3]['features'].append('unified-from-another-member')
         self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
         return narrow

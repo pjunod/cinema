@@ -57,15 +57,27 @@ def cargo_features(path):
     return packages
 
 
-def audit_feature_delta(default_messages, augmented_messages, workspace_metadata):
+def unit(variant):
+    target = json.loads(variant)['target'] or {}
+    return target.get('name'), 'test' in (target.get('kind') or [])
+
+
+def audit_feature_delta(default_messages, augmented_messages, workspace_metadata, substitutions=()):
     """The augmented build may differ from a default build of the same
-    selection only by EXPECTED_ADDITIONS, exactly."""
+    selection only by EXPECTED_ADDITIONS, exactly.
+
+    `substitutions` are the narrowed build's recorded stand-ins
+    (campaign.narrow_targets): a test the default features cannot build is
+    replaced by a default-buildable sibling. Each stand-in unit must pair with
+    the omitted test's augmented unit, same profile, with exactly the expected
+    additions; no other unit may exist in the default build alone."""
     before = cargo_features(default_messages)
     after = cargo_features(augmented_messages)
     if before.keys() != after.keys():
         raise ValueError('package graph changed outside the reviewed feature-only boundary')
     named = {p['id']: p['name'] for p in workspace_metadata['packages']}
     changes = []
+    consumed = []
     observed = set()
     unchanged = set()
     for package in sorted(after):
@@ -99,7 +111,29 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
         expected_sets = {features | additions for features in first['sets']}
         # Compare corresponding target/profile artifacts too; a package-wide
         # union must not hide feature redistribution between existing variants.
-        if first['variants'].keys() - second['variants'].keys():
+        default_only = first['variants'].keys() - second['variants'].keys()
+        pairs = []
+        for substitution in [s for s in substitutions if s['package'] == name]:
+            consumed.append(substitution)
+            units = sorted(v for v in default_only if unit(v) == (substitution['target'], True))
+            if not units:
+                raise ValueError('recorded substitute unit missing from the default build: '
+                                 + substitution['target'])
+            for variant in units:
+                profile = json.loads(variant)['profile']
+                for omitted in substitution['substitute_for']:
+                    match = [v for v in second['variants'].keys() - first['variants'].keys()
+                             if unit(v) == (omitted, True) and json.loads(v)['profile'] == profile]
+                    if len(match) != 1:
+                        raise ValueError('omitted test has no single augmented unit to pair with: ' + omitted)
+                    expected = {values | additions for values in first['variants'][variant]}
+                    if second['variants'][match[0]] != expected:
+                        raise ValueError('substitute pair changed features beyond the reviewed additions: '
+                                         + substitution['target'] + ' for ' + omitted)
+                    pairs.append({'substitute': substitution['target'], 'omitted': omitted,
+                                  'profile': profile, 'features': sorted(map(sorted, expected))})
+            default_only -= set(units)
+        if default_only:
             raise ValueError('existing Cargo target/profile disappeared: ' + package)
         for variant in first['variants'].keys() & second['variants'].keys():
             features = {values | additions for values in first['variants'][variant]}
@@ -122,7 +156,12 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
             changes.append({'package': name, 'package_id': package,
                             'default_feature_sets': sorted(map(sorted, first['sets'])),
                             'augmented_feature_sets': sorted(map(sorted, second['sets'])),
-                            'added_features': sorted(additions)})
+                            'added_features': sorted(additions),
+                            **({'substitute_pairs': pairs} if pairs else {})})
+        elif pairs:
+            raise ValueError('substitution recorded for a package outside the reviewed delta: ' + name)
+    if sorted(map(json.dumps, consumed)) != sorted(map(json.dumps, substitutions)):
+        raise ValueError('recorded substitution names a package absent from the builds')
     if observed != EXPECTED_ADDITIONS.keys():
         raise ValueError('required feature delta missing: ' + repr(EXPECTED_ADDITIONS.keys() - observed))
     if unchanged != UNCHANGED_FEATURES.keys():
@@ -259,7 +298,11 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *,
     if narrow is not None:
         feature_bridge = audit_feature_bridge(default_messages, Path(narrow) / 'artifacts.jsonl', metadata)
         default_messages = Path(narrow) / 'artifacts.jsonl'
-    feature_delta = audit_feature_delta(default_messages, expanded / 'artifacts.jsonl', metadata)
+        substitutions = json.loads((Path(narrow) / 'targets.json').read_text())['substitutes']
+    else:
+        substitutions = ()
+    feature_delta = audit_feature_delta(default_messages, expanded / 'artifacts.jsonl', metadata,
+                                        substitutions)
     default_binary, default_hash = core_object(default_receipt)
     augmented_binary, augmented_hash = core_object(augmented_receipt)
     cwd = next(str(Path(p['manifest_path']).parent) for p in metadata['packages'] if p['name'] == 'plurx-core')
