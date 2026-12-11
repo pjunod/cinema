@@ -15,7 +15,10 @@ EXPECTED_ADDITIONS = {
     'plurx-core': {'cluster-read-cost-validation', 'cluster-validation',
                    'hiqlite-contract-tests'},
     'plurxd': {'cluster-integration-tests'},
-    'hiqlite': {'validation-test-helpers'},
+    # Not hiqlite: since d09179a51 plurx-core's `fixtures` feature enables
+    # hiqlite's `validation-test-helpers`, and plurxd's dev-dependency enables
+    # `fixtures`, so the default workspace test build already carries them.
+    # Its augmented feature sets must therefore equal its default ones.
 }
 
 

@@ -46,7 +46,9 @@ class ReplayTests(unittest.TestCase):
         result = []
         for name in ('plurx-core', 'plurxd', 'hiqlite', 'unchanged-dependency'):
             manifest = self.source / ('vendor' if name == 'hiqlite' else 'crates') / name / 'Cargo.toml'
-            features = ['base'] + (['sqlite'] if name == 'hiqlite' else [])
+            # As in the real default build: plurx-core `fixtures` (through
+            # plurxd's dev-dependency) already enables hiqlite's test helpers.
+            features = ['base'] + (['sqlite', 'validation-test-helpers'] if name == 'hiqlite' else [])
             if augmented:
                 features += sorted(replay.EXPECTED_ADDITIONS.get(name, set()))
             result.append({'reason': 'compiler-artifact', 'package_id': name,
@@ -117,6 +119,19 @@ class ReplayTests(unittest.TestCase):
         self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
         self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
         with self.assertRaisesRegex(ValueError, 'target/profile'):
+            self.audit()
+
+    def test_hiqlite_helpers_in_the_default_build_are_not_an_augmented_change(self):
+        # Regression: the audit expected hiqlite `validation-test-helpers` only
+        # in the augmented build and raised "default already contains augmented
+        # features: hiqlite" on every real campaign since d09179a51.
+        self.assertNotIn('hiqlite', replay.EXPECTED_ADDITIONS)
+        rows = self.audit()
+        self.assertNotIn('hiqlite', {row['package'] for row in rows})
+        # A hiqlite feature the augmented build really adds is still refused.
+        self.after[2]['features'].append('unreviewed')
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'unreviewed feature change.*hiqlite'):
             self.audit()
 
     def test_default_already_augmented_refuses(self):
