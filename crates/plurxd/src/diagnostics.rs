@@ -1,11 +1,5 @@
 //! Node-local incident projection: positive attribution, bounded memory, no control.
-use crate::{
-    http::{
-        extract::AuthUser,
-        peer_transport::{deadline_after, PeerAuthMode},
-    },
-    state::AppState,
-};
+use crate::{http::extract::AuthUser, state::AppState};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -19,6 +13,7 @@ use plurx_core::{
     diagnostics::{strict_json, Component, Event, VERSION},
     domain::{MediaSessionRoute, PlaybackEvent, User},
 };
+use plurxd_cluster::cluster::calls::{deadline_after, PeerAuthMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
