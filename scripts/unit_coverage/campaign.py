@@ -530,12 +530,49 @@ class Campaign:
                 targets += ['--test', target]
         return targets
 
+    @staticmethod
+    def narrow_targets(metadata):
+        """The qualification selection as the default features can build it.
+
+        A test target whose required-features the default features do not
+        enable cannot be named in a default build (Cargo refuses it), and it
+        does not exist there; it is omitted and recorded, never forced on."""
+        packages = {package['name']: package for package in metadata['packages']}
+        targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
+        for argument in arguments:
+            if argument != '--test':
+                targets.append(argument)
+                continue
+            name = next(arguments)
+            owners = [(package, target) for package in (packages['plurx-core'], packages['plurxd'])
+                      for target in package['targets'] if target['name'] == name and 'test' in target['kind']]
+            if len(owners) != 1:
+                raise ValueError(f'qualification test target {name} is not exactly one test target')
+            package, target = owners[0]
+            enabled, pending = set(), list(package['features'].get('default', []))
+            while pending:
+                feature = pending.pop()
+                if feature in package['features'] and feature not in enabled:
+                    enabled.add(feature)
+                    pending += package['features'][feature]
+            required = target.get('required-features') or []
+            if all(feature in enabled for feature in required):
+                targets += ['--test', name]
+            else:
+                omitted.append({'package': package['name'], 'target': name, 'required_features': required})
+        return targets, omitted
+
     def build_narrow(self, directory):
         """The default features over the qualification selection, for the
         feature audit only: its objects are never coverage inputs."""
         directory.mkdir(parents=True, exist_ok=True)
+        self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
+                 '--format-version', '1'], stdout=directory / 'metadata.json')
+        targets, omitted = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
+        (directory / 'targets.json').write_text(json.dumps(
+            {'built': targets, 'omitted_for_required_features': omitted}, indent=2, sort_keys=True) + '\n')
         self.run('narrowed-default-build', ['cargo', 'test', '--offline', '--locked',
-                 *self.qualification_targets(), '--no-run', '--message-format=json'],
+                 *targets, '--no-run', '--message-format=json'],
                  stdout=directory / 'artifacts.jsonl')
         return directory
 
