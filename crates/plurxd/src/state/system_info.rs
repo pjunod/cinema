@@ -1,6 +1,11 @@
 use plurx_core::transcode::EncoderCaps;
 use serde::Serialize;
 
+/// Settings key for a node's hardware-acceleration override.
+pub(crate) fn node_hwaccel_key(node_id: &str) -> String {
+    format!("node.{node_id}.transcode.hwaccel")
+}
+
 /// Encoders as their labels, for the settings page.
 fn encoder_labels<S: serde::Serializer>(
     encoders: &[plurx_core::transcode::Encoder],

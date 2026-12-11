@@ -165,7 +165,7 @@ async fn node_encoder_override_applies_to_playback_without_changing_cluster_pref
     // A newly saved choice is pending restart, not a mismatched new encoder
     // paired with the running manager's old tone-map graph.
     store
-        .put_setting(&crate::state::node_hwaccel_key("test-node"), "nvenc")
+        .put_setting(&crate::system_info::node_hwaccel_key("test-node"), "nvenc")
         .await
         .expect("node preference fixture");
     assert_eq!(manager.encoder().await, Encoder::Qsv);
