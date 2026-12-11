@@ -2312,6 +2312,17 @@ class MoveTableCase(RepositoryFixture):
         subprocess.run(["git", "checkout", "-q", "-b", "rows"], cwd=root, check=True)
         self.assertEqual(record_moves(root, moves, merge_target="main"), [(OLD_READER, NEW_READER)])
 
+    def test_recording_without_since_reads_from_the_fork_point(self):
+        # Fable's NB2 on #2421: a table without `since` records the moves
+        # since HEAD's fork point with the merge target, and needs one.
+        from validation.history import record_moves
+
+        root, _, _, moves, _ = self.split_repository(since=False)
+        self.assertEqual(record_moves(root, moves, merge_target="main"), [(OLD_READER, NEW_READER)])
+        moves.write_text('version = 1\nwatch = ["crates/plurxd/**", "crates/plurxd-*/**"]\n', encoding="utf-8")
+        with self.assertRaisesRegex(HistoryError, "needs the table's since or a merge target"):
+            record_moves(root, moves)
+
     def test_a_fix_mapped_by_the_ledger_keeps_the_point_it_claims(self):
         # The case that used to pass silently: a ledger row claims the
         # reader's point, the move empties the fix's points, and an empty

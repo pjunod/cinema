@@ -2418,7 +2418,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "append to validation/moves.toml every move under its `watch` that Git's rename "
-            "detection finds since its `since` (and since the fork point with --merge-target) "
+            "detection finds since its `since` (or, in a table without one, since the fork "
+            "point with --merge-target) "
             "and the table does not resolve yet; then rerun the audit"
         ),
     )

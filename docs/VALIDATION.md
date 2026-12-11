@@ -953,7 +953,7 @@ the gap is the change's own, so the move's pull request is what fails.
 After a move, let Git propose the rows instead of writing them:
 
 ```bash
-python3 -m validation.history --record-moves --merge-target origin/main
+python3 -m validation.history --record-moves
 ```
 
 It appends a row for each rename, commit by commit, since `since` (or the
