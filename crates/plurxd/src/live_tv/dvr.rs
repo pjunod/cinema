@@ -38,6 +38,7 @@ use plurx_core::resource_observation::{ServiceUnit, ServiceWindow, WorkPhase, Wo
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod capture_owner;
+pub(crate) mod guide_rows;
 use capture_owner::{CaptureLease, JoinState, OriginalTask};
 
 use super::schedule;
