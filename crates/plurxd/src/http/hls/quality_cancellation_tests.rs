@@ -109,7 +109,7 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
     let fixture =
         crate::transcode::HlsDeliveryFixture::publish(work.path(), "waiting-incumbent").await;
     let mut state = fixture.state.clone();
-    state.transcode = Arc::new(
+    state.replace_transcode_for_test(Arc::new(
         crate::transcode::TranscodeManager::new(
             state.store.clone(),
             work.path().join("cached-recovery"),
@@ -117,7 +117,7 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
             plurx_core::transcode::Pipeline::Cpu,
         )
         .with_copy_test_vod(serve.clone()),
-    );
+    ));
     let playback = uuid::Uuid::new_v4().to_string();
     let mut route = crate::media_sessions::takeover_eligible_route(
         "incumbent",
@@ -675,7 +675,7 @@ async fn released_incumbent_retires_only_the_successor_staged_to_replace_it() {
     let fixture =
         crate::transcode::HlsDeliveryFixture::publish(work.path(), "waiting-incumbent").await;
     let mut state = fixture.state.clone();
-    state.transcode = Arc::new(
+    state.replace_transcode_for_test(Arc::new(
         crate::transcode::TranscodeManager::new(
             state.store.clone(),
             work.path().join("cached-recovery"),
@@ -683,7 +683,7 @@ async fn released_incumbent_retires_only_the_successor_staged_to_replace_it() {
             plurx_core::transcode::Pipeline::Cpu,
         )
         .with_copy_test_vod(serve.clone()),
-    );
+    ));
     let playback = uuid::Uuid::new_v4().to_string();
     let mut route = crate::media_sessions::takeover_eligible_route(
         "incumbent",

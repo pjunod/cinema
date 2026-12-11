@@ -2103,7 +2103,10 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         .await
         .contains(&session_id));
 
-    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop());
+    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop(
+        #[cfg(target_os = "linux")]
+        fixture.state.source_start_compactor(),
+    ));
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let map_gone = !fixture
@@ -2991,7 +2994,7 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
     .with_decoders(vec!["h264".into()]);
     manager.scratch_bytes_free.store(1_000_000_000, Relaxed);
     manager.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
-    state.transcode = Arc::new(manager);
+    state.replace_transcode_for_test(Arc::new(manager));
     let request =
         crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
             .expect("valid offer request");

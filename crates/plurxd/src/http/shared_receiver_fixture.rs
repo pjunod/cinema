@@ -152,12 +152,12 @@ async fn build_receiver_fixture(
         .publish_ingress_custody_boot()
         .await
         .expect("actual B fixture registry boot");
-    state.transcode = Arc::new(crate::transcode::TranscodeManager::new(
+    state.replace_transcode_for_test(Arc::new(crate::transcode::TranscodeManager::new(
         Arc::clone(&state.store),
         directory.path().join("workers"),
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
-    ));
+    )));
     let password = "actual-receiver-fixture-password";
     let password_hash = plurx_core::auth::hash_password(password).expect("real password hash");
     let viewer = state
@@ -1558,6 +1558,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     let session = serde_json::to_vec(&original["session"]).expect("CreateSession body");
 
     let transcode = Arc::clone(&fixture.source.state.transcode);
+    let source_http_starts = &fixture.source.state.source_http_starts;
     let file = fixture
         .source
         .state
@@ -1602,7 +1603,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     });
     let held = pause.reached().await;
     assert_eq!(
-        transcode.source_http_starts.live_entries(),
+        source_http_starts.live_entries(),
         1,
         "the Source start holds a registry slot while it prepares"
     );
@@ -1639,13 +1640,13 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
         terminal().is_empty(),
         "the End does not cancel a running index scan"
     );
-    assert_eq!(transcode.source_http_starts.live_entries(), 1);
+    assert_eq!(source_http_starts.live_entries(), 1);
     held.release();
-    while transcode.source_http_starts.live_entries() != 0 || transcode.source_worker_count() != 0 {
+    while source_http_starts.live_entries() != 0 || transcode.source_worker_count() != 0 {
         assert!(
             tokio::time::Instant::now() < bound,
             "the abandoned start still holds its Source slot: entries={} workers={}",
-            transcode.source_http_starts.live_entries(),
+            source_http_starts.live_entries(),
             transcode.source_worker_count()
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -3150,13 +3151,7 @@ async fn actual_pinned_not_yet(
         loop {
             if ends.load(std::sync::atomic::Ordering::SeqCst) > 0
                 && fixture.source.active_source_sessions().await == 0
-                && fixture
-                    .source
-                    .state
-                    .transcode
-                    .source_http_starts
-                    .live_entries()
-                    == 0
+                && fixture.source.state.source_http_starts.live_entries() == 0
                 && fixture.source.state.transcode.source_worker_count() == 0
             {
                 break;
