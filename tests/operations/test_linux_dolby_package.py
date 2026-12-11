@@ -663,8 +663,8 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
         facts = {
             "schema_version": 1,
             "source": {
-                "archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
-                "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
+                "archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
+                "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8",
             },
             "executables": {

@@ -529,8 +529,8 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
         actual = package / member
         if actual.is_symlink() or sha(actual) != row["sha256"]:
             raise ValueError("shipping runtime object changed")
-    expected = {"archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
-                "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
+    expected = {"archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
+                "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"}
     if require_mat or "mat_eof_patch_sha256" in facts["source"]:
         mat = package / "provenance/source-offer/0002-preserve-pending-truehd-mat.patch"
@@ -823,10 +823,10 @@ def package_pipeline(root, jobs, seconds):
         add(role["archive"], role["url"], role["archive_sha256"])
         for name, member in role["source_offer"]["files"].items():
             add(name, member["url"], member["sha256"])
-    add("jellyfin-source.tar.gz", "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/v8.1.3-1",
-        "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140")
-    add("jellyfin-bookworm-amd64.deb", "https://repo.jellyfin.org/debian/pool/main/j/jellyfin-ffmpeg/jellyfin-ffmpeg8_8.1.3-1-bookworm_amd64.deb",
-        "4829b34df16843ecf1aca8b1a600874b5c767396e1d1990c889c761fd143d928")
+    add("jellyfin-source.tar.gz", "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/v8.1.3-2",
+        "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078")
+    add("jellyfin-bookworm-amd64.deb", "https://repo.jellyfin.org/debian/pool/main/j/jellyfin-ffmpeg/jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb",
+        "75558a2282c6f6f3ce88dd10e87c4b4d3af4736a1a1c812a57c1c57f849b58f6")
     deadline = time.monotonic() + seconds
     total = 0
     for name, (url, expected) in sorted(downloads.items()):
