@@ -1,3 +1,12 @@
+plurx-player (0.5.14-1) stonking; urgency=medium
+
+  * Tell the server how many channels the player's decoder takes, apart
+    from the output's channel count, so a stereo output no longer limits
+    a Dolby Vision title to stereo AAC: the server sends surround or the
+    original soundtrack and the player folds it down for the speakers.
+
+ -- Claude <noreply@anthropic.com>  Fri, 11 Dec 2026 07:20:00 +0000
+
 plurx-player (0.5.13-1) stonking; urgency=medium
 
   * Use the server's speaker Atmos render for Dolby Vision HLS sessions on
