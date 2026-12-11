@@ -49,7 +49,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
-MAKEFILE_SHA256 = '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275'
+# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
+MAKEFILE_SHA256 = 'fbbdada916c8c2c62ceca25dcd78a23257ad342c921abd066df6b907ed06fe32'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
