@@ -981,7 +981,7 @@ impl TranscodeManager {
         *stage = "growing.source_observer";
         let observer = input.observer();
         input
-            .publish_source_observer(&owners, 1)
+            .publish_source_observer(owners.as_ref(), 1)
             .await
             .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.primary_spawn";
