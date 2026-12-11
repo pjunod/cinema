@@ -319,7 +319,7 @@ pub struct DecisionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<DecisionSelection>,
     /// Skippable intro/credits regions (chapter-derived where possible).
-    pub markers: Vec<crate::http::stream::Marker>,
+    pub markers: Vec<crate::chapter_markers::Marker>,
     /// Initial manual A/V correction. Always zero: corrections belong to one
     /// active playback and travel on that playback's stream/session requests.
     /// Retained in the response for older client compatibility.
