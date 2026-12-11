@@ -40,6 +40,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::ffmpeg::ffmpeg_bin;
+pub(crate) use crate::fragment_index_cluster::{
+    output_transform_identity, HDR10PLUS_GENERATED_TRANSFORM_REVISION,
+};
 use crate::subtitle_ride_along::{PendingRideAlong, RideAlongGate, RideAlongPlan, StderrScan};
 
 #[cfg(unix)]
@@ -1663,39 +1666,11 @@ pub(crate) fn converted_dolby_vision_record(
         .map_err(|error| error.to_string())
 }
 
-/// Revision of the output-affecting Rust transform behind a converting copy.
-///
-/// FFmpeg never sees this stage: [`crate::dvpipe::Converter`] rewrites the
-/// muxer's fragments after the child emits them.  The recipe identity must
-/// nevertheless move whenever that rewrite changes produced bytes, or a new
-/// binary could consume an index built for the previous transform.  Keep the
-/// token scoped to converting copies so ordinary stripped and preserved
-/// artifacts retain their existing identities.
-pub(crate) const DV_CONVERSION_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v1";
 // The current hvc1 muxer drops in-band parameter sets after the conversion
 // filter. Do not claim a fitted retaining identity, even with known DTS.
 fn fitted_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'static str> {
     (video.dolby_vision_refit().is_some() && video.retains_hevc_parameter_sets())
         .then_some("fitted copy cannot preserve the required in-band HEVC parameter sets with the current muxer")
-}
-
-pub(crate) const DV_REFIT_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v4";
-
-/// The post-muxer transform that writes generated HDR10+ into a stripped
-/// copy's samples. Bound into the identity with the scan's digest.
-pub(crate) const HDR10PLUS_GENERATED_TRANSFORM_REVISION: &str = "hdr10plus-generated-sei-v1";
-
-pub(crate) fn output_transform_identity(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-) -> Option<&'static str> {
-    (video.converts_dolby_vision() && file.hdr.as_deref() == Some("dolby_vision")).then_some(
-        if video.dolby_vision_refit().is_some() {
-            DV_REFIT_TRANSFORM_REVISION
-        } else {
-            DV_CONVERSION_TRANSFORM_REVISION
-        },
-    )
 }
 
 fn identity_for_transform(

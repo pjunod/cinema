@@ -128,6 +128,7 @@ mod sharing_host;
 mod sharing_network;
 #[cfg(test)]
 mod sharing_protocol_fixture;
+mod source_budget;
 mod source_custody;
 mod source_generation;
 mod source_input;
