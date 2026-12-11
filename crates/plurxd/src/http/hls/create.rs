@@ -6011,7 +6011,7 @@ async fn create_with_purpose_attempt(
                 }
                 crate::playstart::note_create_owner(&route.owner_node_id);
                 crate::playstart::note_replayed_create(
-                    &state,
+                    state.playstart_deps(),
                     &user,
                     id,
                     &request_claim_id,
@@ -6120,7 +6120,7 @@ async fn create_with_purpose_attempt(
                     }
                     crate::playstart::note_create_owner(&route.owner_node_id);
                     crate::playstart::note_replayed_create(
-                        &state,
+                        state.playstart_deps(),
                         &user,
                         id,
                         &request_claim_id,
@@ -8075,7 +8075,7 @@ async fn create_with_purpose_attempt(
             .start_attempts
             .tag_session(user.id, id, &tag, Instant::now());
         crate::playstart::note_playback_started(
-            &state,
+            state.playstart_deps(),
             user.id,
             &user.username,
             id,
