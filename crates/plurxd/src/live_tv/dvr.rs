@@ -2278,13 +2278,13 @@ impl LiveTvManager {
                 // pointer current if priorities change later.
                 let Some(rule) = rules
                     .iter()
-                    .filter(|rule| crate::http::dvr::rule_matches(rule, &channel.id, programme))
+                    .filter(|rule| guide_rows::rule_matches(rule, &channel.id, programme))
                     .min_by_key(|rule| rule.priority)
                 else {
                     continue;
                 };
-                let row = crate::http::dvr::recording_from_programme(
-                    &crate::http::dvr::ResolvedChannel {
+                let row = guide_rows::recording_from_programme(
+                    &guide_rows::ResolvedChannel {
                         id: channel.id.clone(),
                         guide_number: channel.guide_number.clone(),
                         name: name.clone(),
@@ -2432,7 +2432,7 @@ impl LiveTvManager {
                 })?;
                 rules
                     .iter()
-                    .filter(|rule| crate::http::dvr::rule_matches(rule, &row.channel_id, programme))
+                    .filter(|rule| guide_rows::rule_matches(rule, &row.channel_id, programme))
                     .min_by_key(|rule| rule.priority)
                     .map(|rule| rule.id.clone())
             });

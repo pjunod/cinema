@@ -1,3 +1,17 @@
+//! Guide-programme rows shared by the DVR engine and the DVR routes.
+//!
+//! The rule editor's preview and the scheduler must agree exactly about which
+//! programmes a rule matches and what a recording copied from a programme
+//! holds, so both call these: a scheduler that copied a programme differently
+//! from the way Record does would be a second, divergent definition of what a
+//! recording is.
+
+use plurx_core::dvr::{
+    is_first_run, normalise_title, DvrMatchMode, DvrOrigin, DvrRecording, DvrRule, DvrState,
+};
+
+use crate::live_tv::LiveTvProgramme;
+
 pub(crate) struct ResolvedChannel {
     // Visible to the engine, which builds rows from guide programmes through
     // the same helper these routes use — a scheduler that copied a programme
@@ -21,7 +35,7 @@ pub(crate) fn recording_from_programme(
     at_ms: i64,
 ) -> DvrRecording {
     DvrRecording {
-        id: new_id(),
+        id: uuid::Uuid::new_v4().to_string(),
         origin,
         rule_id,
         requested_by_user_id,
@@ -67,7 +81,7 @@ pub(crate) fn recording_from_programme(
 /// caller, and it lands with the engine.
 #[allow(dead_code)]
 ///
-/// Lives here rather than in the engine because the rule editor and the
+/// Shared by the routes and the engine because the rule editor and the
 /// scheduler have to agree about it exactly: a preview that disagreed with
 /// what actually gets recorded would be worse than no preview.
 pub(crate) fn rule_matches(rule: &DvrRule, channel_id: &str, programme: &LiveTvProgramme) -> bool {

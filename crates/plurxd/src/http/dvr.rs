@@ -21,7 +21,7 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use plurx_core::dvr::{
-    is_first_run, normalise_title, DvrAttentionRow, DvrAttentionSection, DvrEvent, DvrEventInput,
+    normalise_title, DvrAttentionRow, DvrAttentionSection, DvrEvent, DvrEventInput,
     DvrInsertOutcome, DvrKeepMode, DvrMatchMode, DvrOrigin, DvrRecording, DvrRecordingFilter,
     DvrReminder, DvrReminderState, DvrRule, DvrState, DvrStatePatch, DvrTransition,
     DVR_EVENT_PAGE_DEFAULT, DVR_EVENT_PAGE_MAX, DVR_LEAD_MAX_S, DVR_MATCH_VALUE_MAX,
@@ -34,6 +34,7 @@ use std::collections::HashMap;
 
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
+use crate::live_tv::dvr::guide_rows::{recording_from_programme, rule_matches, ResolvedChannel};
 use crate::live_tv::{DvrConfig, GuideWindow, LiveTvConfig, LiveTvProgramme};
 use crate::state::AppState;
 
