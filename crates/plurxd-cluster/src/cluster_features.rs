@@ -558,9 +558,7 @@ impl AdmissionDimension {
         }
     }
 
-    pub fn from_resource(
-        dimension: plurx_core::adaptive_resources::ResourceDimension,
-    ) -> Self {
+    pub fn from_resource(dimension: plurx_core::adaptive_resources::ResourceDimension) -> Self {
         use plurx_core::adaptive_resources::ResourceDimension as D;
         match dimension {
             D::Cpu => Self::Cpu,
@@ -594,11 +592,7 @@ fn admission_slot(path: AdmissionPath, dimension: AdmissionDimension, unknown: b
 /// Count one local start refused by admission. `unknown` is true when the
 /// node could not measure that dimension's ceiling (the #2186 shape), false
 /// when a known ceiling or the request's own size refused it.
-pub fn record_admission_refusal(
-    path: AdmissionPath,
-    dimension: AdmissionDimension,
-    unknown: bool,
-) {
+pub fn record_admission_refusal(path: AdmissionPath, dimension: AdmissionDimension, unknown: bool) {
     ADMISSION_REFUSALS[admission_slot(path, dimension, unknown)].fetch_add(1, Ordering::Relaxed);
     ADMISSION_WINDOW.record_at(unix_now());
 }
@@ -795,9 +789,7 @@ impl NodeAdmission {
 }
 
 impl NodeAdmission {
-    pub fn from_capacity(
-        capacity: &plurx_core::adaptive_resources::ResourceCapacity,
-    ) -> Self {
+    pub fn from_capacity(capacity: &plurx_core::adaptive_resources::ResourceCapacity) -> Self {
         let unknown_dimensions = capacity
             .unknown_measured()
             .into_iter()
@@ -832,61 +824,40 @@ const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
         scratch_bytes: 1,
     };
 
-/// This module's one background loop, every 15 s. It samples the
-/// `plurx-core` counters into the recorder, and it keeps the ledger's
-/// capacity sample fresh off every request path, so a stale Unknown reading
-/// does not latch the node out of placement and no reader waits on the
-/// observer: request paths read the cached sample. It holds no lease and
-/// waits on nothing but the shutdown token and its own refresh budget.
-pub async fn background_loop(
-    state: crate::state::AppState,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let mut totals = SampledTotals::default();
-    let mut tick = tokio::time::interval(ADMISSION_REFRESH_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = tick.tick() => {}
-        }
-        // The plurx-core counters (replica reads, the clock guard) cannot
-        // call this recorder: sample them, so their window counts carry the
-        // minute they happened in (to 15 s) whether or not anyone reads.
-        totals.sample(
-            &RECORDER,
-            unix_now(),
-            state.catalogue.bounded_read_counts(),
-            &state.cluster.clock().refusals_by_cause(),
-        );
-        if let Some(runtime) = state.resource_runtime.as_ref() {
-            let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
-            let _ = runtime.refresh_admission_capacity(deadline).await;
-        }
+/// Samples the `plurx-core` counters (replica reads, the clock guard) into
+/// the recorder: they cannot call it themselves, so the daemon's background
+/// loop (`cluster_feature_facts::background_loop` in plurxd, every 15 s)
+/// samples them, and their window counts carry the minute they happened in
+/// (to 15 s) whether or not anyone reads. It keeps the totals last seen, so
+/// each sample records only what happened since.
+#[derive(Default)]
+pub struct CounterSampler(SampledTotals);
+
+impl CounterSampler {
+    /// Record what the counters advanced by since the previous sample, at
+    /// `now_unix` (read with [`now_unix`] before the counters, as the loop
+    /// always has).
+    pub fn sample(
+        &mut self,
+        now_unix: i64,
+        replica: Option<(u64, u64)>,
+        clock: &[(&'static str, u64)],
+    ) {
+        self.0.sample(&RECORDER, now_unix, replica, clock);
     }
 }
 
-const ADMISSION_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// This node's admission verdict from its resource ledger's cached sample
-/// (kept fresh by [`background_loop`], never on a request path).
-/// `None` off Linux: the ledger opens there too, but it cannot measure
-/// handles, kernel tasks or scratch by design and remote adaptive placement
-/// does not run there, so there is no verdict to judge the node on.
-pub fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
-    let runtime = state.resource_runtime.as_ref()?;
-    admission_verdict(
-        cfg!(target_os = "linux"),
-        runtime
-            .accounting()
-            .as_ref()
-            .map(|snapshot| &snapshot.capacity)
-            .map_err(|_| ()),
-    )
+/// The recorder's clock: whole seconds since the epoch.
+pub fn now_unix() -> i64 {
+    unix_now()
 }
 
-fn admission_verdict(
+/// This node's admission verdict from its resource ledger's capacity, or
+/// `None` off Linux: the ledger opens there too, but it cannot measure
+/// handles, kernel tasks or scratch by design and remote adaptive placement
+/// does not run there, so there is no verdict to judge the node on. An
+/// unreadable ledger (`Err`) admits nothing.
+pub fn admission_verdict(
     linux: bool,
     capacity: Result<&plurx_core::adaptive_resources::ResourceCapacity, ()>,
 ) -> Option<NodeAdmission> {
@@ -1071,82 +1042,56 @@ enum Observed {
     CannotAdmit,
 }
 
-/// The operator toggles this build has for registry features, read once per
-/// answer. A feature with no toggle is `always` (or `enforced`).
-struct FeatureToggles {
-    remote_placement: bool,
-    session_takeover: bool,
-    shared_subtitles: bool,
-    replica_reads: bool,
-    clock_enforced: bool,
+/// What the daemon read about this node for its own answer: the operator
+/// toggles this build has for registry features (a feature with no toggle is
+/// `always` or `enforced`), and where each feature applies. plurxd gathers
+/// these from its state once per answer
+/// (`cluster_feature_facts::local_features`).
+#[derive(Clone, Debug, Default)]
+pub struct LocalFeatureInputs {
+    pub remote_placement: bool,
+    pub session_takeover: bool,
+    pub shared_subtitles: bool,
+    pub replica_reads: bool,
+    pub clock_enforced: bool,
     /// Live TV: enabled, owned by this node, device proved. `None` when the
     /// settings could not be read.
-    live_tv: Option<(bool, bool, bool)>,
+    pub live_tv: Option<(bool, bool, bool)>,
+    /// This node runs the adaptive resource ledger.
+    pub resource_ledger: bool,
+    /// This node reads through a bounded local replica.
+    pub replica_reader: bool,
 }
 
-async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
-    let on = |key: &'static str| async move {
-        state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
-    };
-    let live_tv = state.live_tv.config().await.ok().map(|config| {
-        (
-            config.enabled,
-            config.owner_node_id == state.node_id,
-            state.live_tv.device_ready(),
-        )
-    });
-    FeatureToggles {
-        remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
-        session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
-        shared_subtitles: crate::subtitle_source::enabled(state.store.as_ref()).await,
-        replica_reads: plurx_core::store::stored_switch(
-            state
-                .applied
-                .setting(plurx_core::store::keys::BOUNDED_REPLICA_READS)
-                .await
-                .ok()
-                .flatten()
-                .as_deref(),
-            state.catalogue.bounded_reads_default(),
-        ),
-        clock_enforced: state.cluster.clock().is_enforced(),
-        live_tv,
-    }
-}
-
-fn feature_facts(
-    state: &crate::state::AppState,
-    toggles: &FeatureToggles,
-    feature: Feature,
-) -> FeatureFacts {
+fn feature_facts(inputs: &LocalFeatureInputs, feature: Feature) -> FeatureFacts {
     let setting = match feature {
-        Feature::RemotePlacement => FeatureSetting::toggle(toggles.remote_placement),
+        Feature::RemotePlacement => FeatureSetting::toggle(inputs.remote_placement),
         // Takeover moves a session onto a remote worker, so it needs both.
         Feature::SessionTakeover => {
-            FeatureSetting::toggle(toggles.session_takeover && toggles.remote_placement)
+            FeatureSetting::toggle(inputs.session_takeover && inputs.remote_placement)
         }
-        Feature::SharedSubtitles => FeatureSetting::toggle(toggles.shared_subtitles),
-        Feature::ReplicaReads => FeatureSetting::toggle(toggles.replica_reads),
+        Feature::SharedSubtitles => FeatureSetting::toggle(inputs.shared_subtitles),
+        Feature::ReplicaReads => FeatureSetting::toggle(inputs.replica_reads),
         Feature::ClockGuard => FeatureSetting {
-            enabled: toggles.clock_enforced,
+            enabled: inputs.clock_enforced,
             ..FeatureSetting::enforced()
         },
         Feature::LivetvOwnership => {
-            FeatureSetting::toggle(toggles.live_tv.is_some_and(|(enabled, _, _)| enabled))
+            FeatureSetting::toggle(inputs.live_tv.is_some_and(|(enabled, _, _)| enabled))
         }
         _ => FeatureSetting::always(),
     };
     let applicable = match feature {
         // Adaptive placement and its worker grants run only where the
         // resource ledger exists.
-        Feature::RemotePlacement => cfg!(target_os = "linux") && state.resource_runtime.is_some(),
+        Feature::RemotePlacement => cfg!(target_os = "linux") && inputs.resource_ledger,
         // Only a replicated reader has a local replica to read.
-        Feature::ReplicaReads => state.catalogue.bounded_read_counts().is_some(),
+        Feature::ReplicaReads => inputs.replica_reader,
         // One node owns the tuner; on the others there is nothing to show.
-        Feature::LivetvOwnership => toggles.live_tv.is_some_and(|(_, owner, _)| owner),
+        Feature::LivetvOwnership => inputs.live_tv.is_some_and(|(_, owner, _)| owner),
         _ => true,
     };
-    let observed = match (feature, toggles.live_tv) {
+    let observed = match (feature, inputs.live_tv) {
         (Feature::LivetvOwnership, Some((_, _, true))) => Some(Observed::Working),
         // The owner that has not proved its device cannot start a tuner.
         (Feature::LivetvOwnership, Some((_, _, false))) => Some(Observed::CannotAdmit),
@@ -1159,17 +1104,21 @@ fn feature_facts(
     }
 }
 
-/// This node's answer for itself.
-pub async fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
-    let now = unix_now();
-    let toggles = feature_toggles(state).await;
+/// This node's answer for itself at `now_unix`, from the daemon's reads.
+/// The admission verdict gets the node's windowed admission refusals at the
+/// same instant.
+pub fn local_features(
+    now_unix: i64,
+    node_id: String,
+    admission: Option<NodeAdmission>,
+    inputs: &LocalFeatureInputs,
+) -> LocalClusterFeatures {
     local_features_from(
         &RECORDER,
-        now,
-        state.node_id.clone(),
-        local_admission(state)
-            .map(|admission| admission.with_refusals(ADMISSION_WINDOW.summary(now))),
-        |feature| feature_facts(state, &toggles, feature),
+        now_unix,
+        node_id,
+        admission.map(|admission| admission.with_refusals(ADMISSION_WINDOW.summary(now_unix))),
+        |feature| feature_facts(inputs, feature),
     )
 }
 
