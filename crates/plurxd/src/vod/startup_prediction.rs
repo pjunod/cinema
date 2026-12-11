@@ -446,7 +446,7 @@ async fn run_with_source_custody(
     let admission_deadline = Instant::now() + SOURCE_REAP_GRACE;
     let custody = loop {
         match store
-            .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+            .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
             .await
         {
             Ok(BackgroundSourceRegistration::Registered(receipt)) => break receipt,

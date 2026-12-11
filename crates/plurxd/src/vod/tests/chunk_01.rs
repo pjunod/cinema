@@ -1296,7 +1296,7 @@ async fn stored_marker_prewarm_is_subordinate_and_hits_only_its_own_production()
         .expect("file");
     assert_eq!(stored_file_id, file.id);
     let annotations = TimelineAnnotationSet {
-        source_identity: crate::http::stream::annotation_source_identity(file),
+        source_identity: crate::chapter_markers::annotation_source_identity(file),
         generation_id: uuid::Uuid::new_v4().to_string(),
         version: 1,
         annotations: vec![TimelineAnnotation {

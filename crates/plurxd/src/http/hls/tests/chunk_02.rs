@@ -2311,9 +2311,14 @@ async fn attempt_takeover_refuses_an_event_session() {
     let mut route = untakeoverable_owner_loss_route();
     route.owner_node_id = "some-other-node".to_owned();
 
-    let refusal = crate::media_sessions::attempt_takeover_for_test(&fixture.state, route)
-        .await
-        .expect_err("an EVENT session is never taken over");
+    let refusal = crate::media_sessions::attempt_takeover_for_test(
+        &crate::media_session_deps(&fixture.state),
+        &fixture.state.cluster.clock(),
+        crate::media_session_takeover_placement(&fixture.state).as_ref(),
+        route,
+    )
+    .await
+    .expect_err("an EVENT session is never taken over");
     assert!(
         refusal.contains("EVENT playlist"),
         "the EVENT gate must fire before any later refusal: {refusal}"
@@ -2349,10 +2354,18 @@ async fn attempt_takeover_refuses_a_live_session_while_the_fallback_is_off() {
     // With the fallback on, this fixture gets past the switch: whatever it
     // is refused for next, it is not this. Without that half the test
     // would pass against a build that refuses every takeover.
-    let allowed = crate::media_sessions::attempt_takeover_for_test(&fixture.state, route())
-        .await
-        .err()
-        .unwrap_or_default();
+    let deps = crate::media_session_deps(&fixture.state);
+    let clock = fixture.state.cluster.clock();
+    let select_node = crate::media_session_takeover_placement(&fixture.state);
+    let allowed = crate::media_sessions::attempt_takeover_for_test(
+        &deps,
+        &clock,
+        select_node.as_ref(),
+        route(),
+    )
+    .await
+    .err()
+    .unwrap_or_default();
     assert!(
         !allowed.contains("live HLS fallback"),
         "the switch is on, so it cannot be the reason: {allowed}"
@@ -2364,9 +2377,14 @@ async fn attempt_takeover_refuses_a_live_session_while_the_fallback_is_off() {
             .put_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY, stored)
             .await
             .expect("disable the fallback");
-        let refusal = crate::media_sessions::attempt_takeover_for_test(&fixture.state, route())
-            .await
-            .expect_err("a live session is not adopted while the engine is disabled");
+        let refusal = crate::media_sessions::attempt_takeover_for_test(
+            &deps,
+            &clock,
+            select_node.as_ref(),
+            route(),
+        )
+        .await
+        .expect_err("a live session is not adopted while the engine is disabled");
         assert!(
             refusal.contains("live HLS fallback is disabled cluster-wide"),
             "{stored:?} must refuse and name the switch: {refusal}"

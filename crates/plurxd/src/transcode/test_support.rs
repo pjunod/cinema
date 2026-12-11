@@ -517,7 +517,7 @@ impl HlsDeliveryFixture {
         let state = construct(
             "test".into(),
             Arc::clone(&store),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: state_root.join("artwork"),
                 transcode: state_root.join("transcode"),
                 cache: state_root.join("cache"),

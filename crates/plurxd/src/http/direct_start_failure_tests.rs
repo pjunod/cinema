@@ -291,7 +291,7 @@ async fn local_direct_original_worker_and_payload_reference_close_after_response
         .expect("original fixture file");
     let opened = manager
         .open_local_direct(
-            &crate::transcode::TranscodeDeps::from(&**state),
+            Some(runtime),
             plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
                 authenticated_user_id: 1,
                 file_id: snapshot.file.id,

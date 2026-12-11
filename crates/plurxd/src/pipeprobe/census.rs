@@ -284,7 +284,7 @@ impl ToneMapCensus {
             step: Some("waiting for a free hardware slot".to_owned()),
             candidate: None,
             reason: None,
-            since: crate::state::clock_ms(),
+            since: crate::clock::clock_ms(),
         };
         Some((inner.generation, stop))
     }
@@ -323,7 +323,7 @@ impl ToneMapCensus {
             step,
             candidate: candidate.map(str::to_owned),
             reason,
-            since: crate::state::clock_ms(),
+            since: crate::clock::clock_ms(),
         };
         if !state.active() {
             inner.stop = None;
@@ -799,7 +799,7 @@ async fn run<T: Tools, S: CensusSlot>(
 
     Ok(CensusResult {
         key: plan.key.clone(),
-        finished_at: crate::state::clock_ms(),
+        finished_at: crate::clock::clock_ms(),
         selected: plan.selected.name().to_owned(),
         width: WIDTH,
         height: HEIGHT,

@@ -4,8 +4,8 @@
 //! the tick's inventory step against an embedded singleton voter and count
 //! the authority reads it issues.
 
+use super::tests::test_deps;
 use super::*;
-use crate::state::{AppState, Dirs};
 use plurx_core::{
     config::Config,
     domain::{MediaSessionActivation, MediaSessionActivationSettlement},
@@ -48,23 +48,7 @@ async fn an_idle_lease_tick_takes_no_inventory_and_an_owned_row_still_does() {
         crate::sharing_fixture_clock::select_applied_singleton(&singleton_config(root.path()))
             .await
             .expect("embedded singleton voter");
-    let dirs = Dirs {
-        artwork: root.path().join("artwork"),
-        transcode: root.path().join("transcode"),
-        cache: root.path().join("cache"),
-        subs: root.path().join("subs"),
-        runtime_cache: root.path().join("runtime"),
-        renditions: root.path().join("renditions"),
-    };
-    let state = AppState::new_unhooked(
-        "lease-inventory-test".into(),
-        Arc::clone(&selected.store),
-        dirs,
-        "lease-node".into(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::logbuf::LogBuffer::new(16)),
-    );
+    let state = test_deps(Arc::clone(&selected.store), root.path(), "lease-node");
     let now_ms = unix_ms();
 
     let idle_watch = selected.applied_view().watch(&["media_sessions"]);
@@ -308,7 +292,7 @@ async fn an_exhausted_publication_phase_constructs_no_new_store_operations() {
 fn renewal_and_publication_work_share_the_existing_cycle_deadline_and_eligibility() {
     let source = include_str!("../media_sessions.rs");
     let loop_body = source
-        .split_once("pub(crate) async fn lease_loop(state: AppState) {")
+        .split_once("pub(crate) async fn lease_loop(")
         .expect("the actual lease owner")
         .1
         .split_once("const TAKEOVER_SETTINGS_REFRESH:")
@@ -405,7 +389,7 @@ fn an_undispatched_renewal_keeps_renewable_leases_and_fails_the_rest_closed() {
 
     let source = include_str!("../media_sessions.rs");
     let loop_body = source
-        .split_once("pub(crate) async fn lease_loop(state: AppState) {")
+        .split_once("pub(crate) async fn lease_loop(")
         .expect("the actual lease owner")
         .1
         .split_once("const TAKEOVER_SETTINGS_REFRESH:")

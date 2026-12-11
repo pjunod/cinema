@@ -2019,6 +2019,29 @@ async fn reset_password(
     anyhow::bail!(RESET_PASSWORD_REQUIRES_DAEMON_CONTROL)
 }
 
+fn media_session_deps(state: &AppState) -> media_sessions::MediaSessionDeps {
+    media_sessions::MediaSessionDeps {
+        store: Arc::clone(&state.store),
+        media_sessions: Arc::clone(&state.media_sessions),
+        transcode: Arc::clone(&state.transcode),
+        node_id: state.node_id.clone(),
+    }
+}
+
+fn media_session_takeover_placement(state: &AppState) -> Box<media_sessions::TakeoverPlacement> {
+    let state = state.clone();
+    Box::new(move |request| {
+        let state = state.clone();
+        Box::pin(async move {
+            state
+                .media_pool
+                .offers(&state, request)
+                .await
+                .selected_node_id
+        })
+    })
+}
+
 async fn run(config: Config) -> anyhow::Result<()> {
     let logs = init_logging();
     // After the subscriber and before the first task: a panic reported before
@@ -4160,9 +4183,20 @@ fn spawn_background_loops(
         state.runtime_cache_dir.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(crate::media_sessions::lease_loop(state.clone()));
-    tokio::spawn(crate::media_sessions::takeover_loop(state.clone()));
-    tokio::spawn(crate::media_sessions::maintenance_loop(state.clone()));
+    let media_session_deps = media_session_deps(state);
+    tokio::spawn(crate::media_sessions::lease_loop(
+        media_session_deps.clone(),
+        state.cluster.clone(),
+    ));
+    tokio::spawn(crate::media_sessions::takeover_loop(
+        media_session_deps,
+        state.cluster.clone(),
+        state.settings_changes.clone(),
+        media_session_takeover_placement(state),
+    ));
+    tokio::spawn(crate::media_sessions::maintenance_loop(Arc::clone(
+        &state.store,
+    )));
     tokio::spawn(crate::artifact_integrity::run(
         state.clone(),
         background_shutdown.clone(),

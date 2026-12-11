@@ -7,7 +7,7 @@
 
 use plurx_core::domain::MediaSessionRoute;
 
-use crate::http::hls::StartResponse;
+use crate::transcode::start_response::StartResponse;
 
 /// Pure bounded projection from an actual Source route and its retained recipe.
 /// This helper constructs no worker, account, admission or physical evidence.

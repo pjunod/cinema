@@ -85,7 +85,7 @@ mod qualification {
         let mut state = AppState::new_unhooked(
             "Local pinned speech qualification".into(),
             store,
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: session.join("artwork"),
                 transcode: session.join("transcode"),
                 cache: session.join("cache"),
@@ -113,7 +113,7 @@ mod qualification {
         let spec = profile::model_spec_for(selected).expect("registered qualification profile");
         let request = json!({
             "version":2, "request_id":uuid::Uuid::new_v4().to_string(),
-            "intent_expires_at_ms":crate::state::clock_ms()+300000,
+            "intent_expires_at_ms":crate::clock::clock_ms()+300000,
             "purpose":"translation", "profile_id":profile_id,
             "node_ids":[state.node_id],
         });
@@ -377,7 +377,7 @@ mod qualification {
             .expect("counter")
             + 1;
         let request=serde_json::from_value(json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),
-            "intent_expires_at_ms":crate::state::clock_ms()+300000,"expected_operation_epoch":viewer["operation_epoch"],
+            "intent_expires_at_ms":crate::clock::clock_ms()+300000,"expected_operation_epoch":viewer["operation_epoch"],
             "demand_generation":generation.to_string(),"playback_id":viewer["playback_id"],"continuity_id":viewer["continuity_id"],
             "position_ms":position,"playback_rate":1.0,"paused":false})).expect("typed heartbeat");
         let response = super::super::api::demand(
@@ -538,18 +538,18 @@ mod qualification {
             .expect("AI subtitles on");
         let mut operations = Vec::new();
         for selected in selected_profiles {
-            let settings = config::read(state.store.as_ref(), crate::state::clock_ms())
+            let settings = config::read(state.store.as_ref(), crate::clock::clock_ms())
                 .await
                 .expect("normal configuration read");
             reply(api::update_settings(AdminUser(admin.clone()),State(state.clone()),Json(serde_json::from_value(json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),
-                "intent_expires_at_ms":crate::state::clock_ms()+300000,"expected_revision":settings.revision,"enabled":true,
+                "intent_expires_at_ms":crate::clock::clock_ms()+300000,"expected_revision":settings.revision,"enabled":true,
                 "model_id":selected.model_id,"profile_id":selected.id().expect("profile ID"),"preferred_spoken_language":"de"})).expect("typed CAS request"))).await.expect("normal settings CAS")).await;
             let started = std::time::Instant::now();
             let playback = uuid::Uuid::new_v4().to_string();
             let continuity = moving.then(|| uuid::Uuid::new_v4().to_string());
-            let playback_started_at_ms = crate::state::clock_ms();
+            let playback_started_at_ms = crate::clock::clock_ms();
             let mut viewer=reply(api::create(AuthUser(admin.clone()),State(state.clone()),Path(file_id),Json(serde_json::from_value(json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),
-                "intent_expires_at_ms":crate::state::clock_ms()+300000,"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),"audio_index":2,"spoken_language":"de",
+                "intent_expires_at_ms":crate::clock::clock_ms()+300000,"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),"audio_index":2,"spoken_language":"de",
                 "output_language":selected.task.output_language("de"),"task":selected.task,"model_id":selected.model_id,"profile_id":selected.id().expect("profile ID"),
                 "playback_id":playback,"continuity_id":continuity,"position_ms":0,"playback_rate":1.0,"paused":false})).expect("typed create"))).await.expect("real producer request")).await;
             assert_eq!(viewer["continuity_id"], json!(continuity));
@@ -760,7 +760,7 @@ mod qualification {
                 .checked_add(1)
                 .expect("next release generation");
             reply(api::release(AuthUser(admin.clone()),State(state.clone()),Path((operation_id.clone(),viewer["demand_id"].as_str().expect("demand").into())),Json(serde_json::from_value(json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),
-                "intent_expires_at_ms":crate::state::clock_ms()+300000,"expected_operation_epoch":viewer["operation_epoch"],"demand_generation":release_generation.to_string(),"playback_id":viewer["playback_id"]})).expect("typed release"))).await.expect("release owned viewer")).await;
+                "intent_expires_at_ms":crate::clock::clock_ms()+300000,"expected_operation_epoch":viewer["operation_epoch"],"demand_generation":release_generation.to_string(),"playback_id":viewer["playback_id"]})).expect("typed release"))).await.expect("release owned viewer")).await;
             operations.push(json!({"operation_id":operation_id,"task":selected.task,"profile_id":selected.id().expect("profile"),"moving_playback":{"rate":1.0,"duration_ms":duration_ms,"max_heartbeat_position_ms":viewer["max_heartbeat_position_ms"],"continuity_id":viewer["continuity_id"]},"first_committed_ms":first_ms,"complete_ms":complete_ms,"processing_wall_per_source_second":complete_ms as f64/duration_ms as f64,"first_useful_ms":viewer["first_useful_ms"],"useful_coverage_observations":viewer["observations"],"segments":segments}));
         }
         let jobs = state

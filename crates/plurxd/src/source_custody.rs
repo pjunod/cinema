@@ -24,7 +24,7 @@ mod diagnostics;
 /// roots. Unit AppStates do not mutate this registry or inherit test roots.
 pub(crate) async fn configure_access_roots(
     config: &plurx_core::config::Config,
-    dirs: &crate::state::Dirs,
+    dirs: &crate::dirs::Dirs,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let validated = match crate::dv_tools::ToolSet::capture().await {
@@ -49,7 +49,7 @@ pub(crate) async fn configure_access_roots(
 /// used for execution. This pure constructor does not alter verifier state.
 pub(crate) fn access_root_paths(
     config: &plurx_core::config::Config,
-    dirs: &crate::state::Dirs,
+    dirs: &crate::dirs::Dirs,
     validated_tool_directories: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let owned = vec![

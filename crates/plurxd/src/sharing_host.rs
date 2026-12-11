@@ -1,6 +1,7 @@
 //! Node-local host reconciliation. Host facts are observations, never authority
 //! to disable Sharing or admit a peer. Docker receives no privileged socket.
-use crate::state::{clock_ms, AppState};
+use crate::clock::clock_ms;
+use crate::state::AppState;
 use plurx_core::{
     config::SharingListenerProfile,
     sharing::{is_tailnet_address, validate_endpoints, Endpoint, MutationOutcome},

@@ -13,7 +13,7 @@ pub(crate) struct SourceOpenedControl {
     subtitle: Option<(crate::playback_control::SubtitleTrackCache, Option<String>)>,
     projection: Box<(
         MediaSessionRoute,
-        crate::http::hls::StartResponse,
+        crate::transcode::start_response::StartResponse,
         crate::transcode::SessionRequest,
     )>,
 }

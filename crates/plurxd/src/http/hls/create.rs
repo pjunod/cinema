@@ -9337,8 +9337,7 @@ mod processed_delivery_projection_tests;
 mod quorum_candidate_tests;
 
 pub(crate) use crate::transcode::source_playback::{
-    CopyHeadRefusal, CopyHeadRefusalClass, PreparedSourcePlayback, ResolvedPlan,
-    SourceCopyPresentation, SourcePlaybackTarget,
+    PreparedSourcePlayback, ResolvedPlan, SourceCopyPresentation, SourcePlaybackTarget,
 };
 
 #[cfg(test)]
@@ -10279,6 +10278,7 @@ mod source_start_playlist_tests {
 #[cfg(test)]
 mod source_copy_head_tests {
     use super::*;
+    use crate::transcode::source_playback::{CopyHeadRefusal, CopyHeadRefusalClass};
     fn file() -> MediaFile {
         MediaFile {
             id: 1,

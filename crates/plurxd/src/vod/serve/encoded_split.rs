@@ -216,7 +216,7 @@ impl EncodedVodProjection {
                 fmp4::avc_rfc6381_codec(video_init).map_err(|error| invalid(error.to_string()))?
             }
             VideoCodec::Hevc => {
-                crate::http::hls::hevc_codec_from_init(&video_init.bytes, sample_entry)
+                plurx_core::fmp4::hevc_codec_from_init(&video_init.bytes, sample_entry)
             }
         }
         .ok_or_else(|| invalid("encoded video init cannot prove its codec"))?;

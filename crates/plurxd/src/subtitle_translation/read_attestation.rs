@@ -308,7 +308,7 @@ impl ReadAttestations {
                 source_mtime: key.mtime,
             };
             let custody = match store
-                .register_background_source_custody(source_owner.clone(), crate::state::clock_ms())
+                .register_background_source_custody(source_owner.clone(), crate::clock::clock_ms())
                 .await
             {
                 Ok(BackgroundSourceRegistration::Registered(receipt)) => receipt,
@@ -321,7 +321,7 @@ impl ReadAttestations {
             };
             if cancel.is_cancelled()
                 || shutdown.is_cancelled()
-                || crate::state::clock_ms() >= lease.expires_at_unix_ms
+                || crate::clock::clock_ms() >= lease.expires_at_unix_ms
             {
                 // Activation succeeded, but no hash worker or source read was
                 // started. The exact armed custody is physically settled here.
@@ -748,7 +748,7 @@ mod tests {
             source_mtime: 1,
         };
         let receipt = match store
-            .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+            .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
             .await
             .expect("custody registration")
         {

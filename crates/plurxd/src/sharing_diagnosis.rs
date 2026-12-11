@@ -360,7 +360,7 @@ async fn diagnose_with(
         outcome: outcome.code(),
         summary,
         next_step,
-        checked_at_ms: crate::state::clock_ms(),
+        checked_at_ms: crate::clock::clock_ms(),
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         source: Some(source),
         this_server: identity,
