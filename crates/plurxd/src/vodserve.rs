@@ -1125,7 +1125,7 @@ pub(crate) fn initial_hardware_start() -> Option<InitialHardwareStart> {
 struct VodCreateFences<'a> {
     release_fence: Option<VodReleaseFence<'a>>,
     serving_admission: Option<VodServingAdmission>,
-    viewer: Option<crate::state::PlaybackViewerDemand>,
+    viewer: Option<crate::playback_viewer_demand::PlaybackViewerDemand>,
     // Installed only by the private adaptive-attempt entrypoint after its
     // exact Store Adopt. Resolution may select this Arc, never build another.
     expected_attempt: Option<(&'a Arc<Rendition>, &'a Arc<AdoptedReaderTerminal>)>,
