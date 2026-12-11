@@ -1139,6 +1139,79 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd t::old"]})
             self.assertEqual(result["new"], {"plurxd": ["plurxd t::new"]})
 
+    @staticmethod
+    def base_listing(directory, binaries):
+        path = Path(directory, "merge-base-listing.json")
+        path.write_text(json.dumps({"rust-suites": {b: {"testcases": {}} for b in binaries}}))
+        return path
+
+    def test_merge_base_filter_leaves_out_binaries_the_merge_base_does_not_build(self):
+        # A crate new at head (S1b's plurxd-base) has no merge-base binary;
+        # one such filter makes nextest reject the whole invocation (exit 94).
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd a::b"], "plurx-core": ["plurx-core c::d"],
+                "plurxd-base": ["plurxd-base e::f"]}}))
+            listing = self.base_listing(directory, ["plurx-core", "plurxd::bin/plurxd", "plurxd::sharing"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                "binary_id(=plurx-core) & (test(=c::d)) | binary_id(=plurxd::bin/plurxd) & (test(=a::b))"])
+            # After the rename the merge-base has the new id itself.
+            listing = self.base_listing(directory, ["plurxd"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                ru.main(["baseline-filter", "--failures", str(failures), "--base-listing", str(listing)])
+            self.assertEqual(out.getvalue().splitlines(), ["binary_id(=plurxd) & (test(=a::b))"])
+            # Nothing the merge-base builds: no filter, so the step runs nothing.
+            listing = self.base_listing(directory, ["unrelated"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_classification_names_a_binary_new_at_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd-base": ["plurxd-base e::f"], "plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n")
+            listing = self.base_listing(directory, ["plurxd::bin/plurxd"])
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch.object(ru, "summarize") as summary:
+                    status = ru.main(["classify", "--failures", str(failures), "--log", str(output),
+                                      "--base-listing", str(listing)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertEqual(status, 1)
+            self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd a::b"]})
+            self.assertEqual(result["new"], {"plurxd-base": ["plurxd-base e::f"]})
+            self.assertIn("- NEW failure (`plurxd-base`, new at head: its test binary is absent at the merge-base):"
+                          " `plurxd-base e::f`", summary.call_args.args[0])
+
+    def test_classification_refuses_a_test_logged_under_both_binary_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n"
+                              "        PASS [   0.010s] plurxd a::b\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(output)]), 1)
+                self.assertIn("under both its old and new binary id", err.getvalue())
+                self.assertFalse(Path("target/rust-units/classification.json").exists())
+            finally:
+                os.chdir(previous)
+
     def test_log_status_lines_parse_with_timestamps_and_counters(self):
         log = ("2026-11-12T10:00:00.1234567Z         PASS [   0.012s] plurxd::bin/plurxd a::b\n"
                "2026-11-12T10:00:00.1234567Z         FAIL [   1.500s] (3/9) plurx-core c::d\n"
