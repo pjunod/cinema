@@ -10439,7 +10439,72 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    func testPlayerQualityPillsBreakOntoLinesInsteadOfOutgrowingTheirWidth() {
+        let pill = { (width: CGFloat) in CGSize(width: width, height: 18) }
+        let sizes = [pill(60), pill(140), pill(50), pill(70), pill(170)]
+
+        let unbounded = PlayerChromeFlow.lines(sizes: sizes, width: nil, spacing: 5)
+        XCTAssertEqual(unbounded.map(\.indices), [[0, 1, 2, 3, 4]])
+        XCTAssertEqual(unbounded.first?.width, 510)
+
+        let portrait = PlayerChromeFlow.lines(sizes: sizes, width: 353, spacing: 5)
+        XCTAssertEqual(portrait.map(\.indices), [[0, 1, 2, 3], [4]])
+        XCTAssertEqual(portrait.map(\.width), [335, 170])
+        XCTAssertTrue(portrait.allSatisfy { $0.width <= 353 })
+
+        // A pill wider than the row still gets a line of its own rather than
+        // being dropped or looping.
+        let narrow = PlayerChromeFlow.lines(sizes: sizes, width: 100, spacing: 5)
+        XCTAssertEqual(narrow.map(\.indices), [[0], [1], [2], [3], [4]])
+        XCTAssertTrue(PlayerChromeFlow.lines(sizes: [], width: 100, spacing: 5).isEmpty)
+    }
+
     #if os(iOS)
+    /// The pills are rigid; on a portrait phone their sum exceeds the screen.
+    /// The row must wrap inside the chrome instead of widening it, which is
+    /// what pushed the close button and title off the display.
+    @MainActor
+    func testPortraitPhonePlaybackPillRowStaysInsideTheViewport() {
+        let viewport = CGSize(width: 393, height: 852)
+        let horizontalPadding: CGFloat = 20
+        let pillWidths: [CGFloat] = [60, 140, 50, 70, 170]
+        var chromeFrame: CGRect = .null
+        let controller = UIHostingController(rootView:
+            ZStack {
+                Color.black
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Title")
+                    PlayerChromeFlow {
+                        ForEach(pillWidths.indices, id: \.self) { index in
+                            Color.clear
+                                .frame(width: pillWidths[index], height: 18)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .reportLayoutFrame()
+                .padding(horizontalPadding)
+            }
+            .onPreferenceChange(LayoutFramePreferenceKey.self) {
+                chromeFrame = $0
+            }
+        )
+
+        controller.view.frame = CGRect(origin: .zero, size: viewport)
+        let window = UIWindow(frame: controller.view.frame)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        XCTAssertFalse(chromeFrame.isNull)
+        XCTAssertGreaterThanOrEqual(chromeFrame.minX, horizontalPadding - 0.5)
+        XCTAssertLessThanOrEqual(chromeFrame.maxX, viewport.width - horizontalPadding + 0.5)
+        window.isHidden = true
+    }
+
     @MainActor
     func testIPadPlaybackWideRowExpandsTheTimelineAcrossThePlayer() {
         let viewportWidth: CGFloat = 1_366

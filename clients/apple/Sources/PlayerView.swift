@@ -142,6 +142,7 @@ enum PlayerMetadataBadgeMetrics {
     // Read from the couch: the pills keep their information, order and tone
     // colours, at a ten-foot size in the default type design.
     static let rowSpacing: CGFloat = 10
+    static let lineSpacing: CGFloat = 10
     static let contentSpacing: CGFloat = 8
     static let horizontalPadding: CGFloat = 16
     static let verticalPadding: CGFloat = 9
@@ -151,6 +152,7 @@ enum PlayerMetadataBadgeMetrics {
     static let fontDesign: Font.Design = .default
     #else
     static let rowSpacing: CGFloat = 5
+    static let lineSpacing: CGFloat = 5
     static let contentSpacing: CGFloat = 4
     static let horizontalPadding: CGFloat = 6
     static let verticalPadding: CGFloat = 2
@@ -331,6 +333,84 @@ private struct PlayerMetadataBadgeView: View {
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(badge.accessibilityLabel)
+    }
+}
+
+/// Lays fixed-size player chrome (the quality pills, the portrait option
+/// buttons) out in a row and wraps it onto further lines when the row runs
+/// out of width.
+///
+/// Every pill and control button has a fixed width, so a plain `HStack` of
+/// them has a rigid width: their sum. On a portrait phone a transcoded Dolby
+/// Vision title with a pending enhancement chip sums to more than the screen,
+/// and that rigid width travelled up through the chrome's stacks to the
+/// player's root `ZStack`, which grew wider than the display and pushed the
+/// close button, the title and the trailing pills off both edges for as long
+/// as the controls were up. This layout never reports more width than it is
+/// offered, so a row of chrome cannot be what sizes the player.
+struct PlayerChromeFlow: Layout {
+    var spacing: CGFloat = PlayerMetadataBadgeMetrics.rowSpacing
+    var lineSpacing: CGFloat = PlayerMetadataBadgeMetrics.lineSpacing
+
+    struct Line: Equatable {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    /// Greedy line breaking over the pills' own sizes. `width == nil` is the
+    /// ideal-size question and keeps everything on one line.
+    static func lines(sizes: [CGSize], width: CGFloat?, spacing: CGFloat) -> [Line] {
+        var lines: [Line] = []
+        var current = Line()
+        for (index, size) in sizes.enumerated() {
+            let extended = current.indices.isEmpty ? size.width : current.width + spacing + size.width
+            if let width, !current.indices.isEmpty, extended > width {
+                lines.append(current)
+                current = Line(indices: [index], width: size.width, height: size.height)
+            } else {
+                current.indices.append(index)
+                current.width = extended
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.indices.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let lines = Self.lines(
+            sizes: subviews.map { $0.sizeThatFits(.unspecified) },
+            width: proposal.width,
+            spacing: spacing
+        )
+        let widest = lines.map(\.width).max() ?? 0
+        let height = lines.map(\.height).reduce(0, +)
+            + lineSpacing * CGFloat(max(lines.count - 1, 0))
+        // A single pill wider than the offer still may not widen the chrome.
+        return CGSize(width: min(widest, proposal.width ?? widest), height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        var y = bounds.minY
+        for line in Self.lines(sizes: sizes, width: bounds.width, spacing: spacing) {
+            var x = bounds.minX
+            for index in line.indices {
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + line.height / 2),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(sizes[index])
+                )
+                x += sizes[index].width + spacing
+            }
+            y += line.height + lineSpacing
+        }
     }
 }
 
@@ -2135,7 +2215,7 @@ struct PlayerView: View {
             activeGeneration: controller.effectiveProcessingGeneration
         )
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: PlayerMetadataBadgeMetrics.rowSpacing) {
+            PlayerChromeFlow {
                 ForEach(badges) { badge in
                     PlayerMetadataBadgeView(badge: badge)
                 }
@@ -2715,25 +2795,29 @@ struct PlayerView: View {
     }
 
     private var playbackOptionGroup: some View {
-        HStack(spacing: 8) {
-            if controller.audioTracks.count > 1 { audioMenu }
-            subtitleMenu
-            if !controller.qualityRungs.isEmpty { qualityMenu }
-            settingsMenu
-            if let returnToChannel { Button("Return to channel", action: returnToChannel) }
-            statsButton
-            #if os(iOS)
-            DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player")
-            #endif
-            if pictureInPicture.isSupported { pictureInPictureButton }
-        }
+        HStack(spacing: 8) { playbackOptionItems }
+    }
+
+    @ViewBuilder
+    private var playbackOptionItems: some View {
+        if controller.audioTracks.count > 1 { audioMenu }
+        subtitleMenu
+        if !controller.qualityRungs.isEmpty { qualityMenu }
+        settingsMenu
+        if let returnToChannel { Button("Return to channel", action: returnToChannel) }
+        statsButton
+        #if os(iOS)
+        DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player")
+        #endif
+        if pictureInPicture.isSupported { pictureInPictureButton }
     }
 
     #if os(iOS)
     private var compactControlRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             transportControlGroup
-            playbackOptionGroup
+            // Up to eight fixed-width buttons: more than a narrow phone holds.
+            PlayerChromeFlow(spacing: 8, lineSpacing: 8) { playbackOptionItems }
         }
         .frame(maxWidth: .infinity)
     }
