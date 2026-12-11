@@ -25,6 +25,13 @@
 
 use super::*;
 
+use crate::media_sessions::processed_upgrade_wire::generation_proof;
+
+pub(crate) use crate::media_sessions::processed_upgrade_wire::{
+    ascii_header_json, linux_picture_splice_admitted, EnhancementBlocking, EnhancementStatus,
+    ProcessingSkip, RemoteUpgrade, RemoteUpgradeStart, ENHANCEMENT_STATUS_HEADER,
+};
+
 #[path = "processed_upgrade_qualification.rs"]
 mod qualification;
 #[cfg(test)]
@@ -41,22 +48,6 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
 
-pub(crate) fn linux_picture_splice_admitted(
-    presentation: crate::transcode::Presentation,
-    transport: Option<&str>,
-    caps: Option<&plurx_core::playback::DeviceCaps>,
-) -> bool {
-    presentation == crate::transcode::Presentation::Vod
-        && transport == Some("mpv")
-        && caps.is_some_and(|caps| {
-            caps.plays_split_av()
-                && caps
-                    .hls_hevc_sample_entries
-                    .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
-        })
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn hdr10_picture_splice_route_admitted(
     android_vod: bool,
@@ -67,77 +58,7 @@ fn hdr10_picture_splice_route_admitted(
     android_vod || linux_vod || (capable_web && confirmed_fel)
 }
 
-/// The signed START body for a worker that advertises owner-side upgrades.
-/// The extra context is dispatch-only and never becomes a durable route recipe.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RemoteUpgradeStart<T = RemoteStartRequest> {
-    pub(crate) start: T,
-    pub(crate) upgrade: RemoteUpgrade,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RemoteUpgrade {
-    accepted_query: Option<crate::media_pool::QualityCatalogRequest>,
-    hdr10_intent: bool,
-    auto_policy: bool,
-    network: Option<RemoteUpgradeNetwork>,
-    link_starvation: Option<(i64, i64)>,
-    incumbent_receipt: Option<String>,
-}
-
-/// Private, inbound-only lookup context. The owner derives the actual
-/// credential generation from its user row; the signed proof prevents
-/// silently moving the lookup to a replacement credential.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RemoteUpgradeNetwork {
-    client_class: String,
-    network_fingerprint: String,
-    generation_proof: [u8; 32],
-}
-
-fn generation_proof(generation: &plurx_core::domain::CredentialGeneration) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(generation.as_str().as_bytes()).into()
-}
-
 impl RemoteUpgrade {
-    pub(super) fn from_ingress(
-        request: &crate::transcode::SessionRequest,
-        hdr10_intent: bool,
-        auto_policy: bool,
-        network: Option<&crate::telemetry::NetworkIdentity>,
-        prior: Option<&plurx_core::domain::NetworkPrior>,
-        incumbent_receipt: Option<&str>,
-    ) -> Option<Self> {
-        let accepted_query = request
-            .accepted_processed_ask
-            .as_ref()
-            .and_then(|ask| ask.catalog_query.clone());
-        if request.candidate_context.is_none() && accepted_query.is_none() {
-            return None;
-        }
-        let network = match network {
-            Some(network) => Some(RemoteUpgradeNetwork {
-                client_class: network.client_class.clone(),
-                network_fingerprint: network.network_fingerprint.clone(),
-                generation_proof: generation_proof(network.credential_generation.as_ref()?),
-            }),
-            None => None,
-        };
-        Some(Self {
-            accepted_query,
-            hdr10_intent,
-            auto_policy,
-            network,
-            link_starvation: prior
-                .and_then(|prior| prior.link_worst_rung_height.zip(prior.link_starved_at_ms)),
-            incumbent_receipt: incumbent_receipt.map(str::to_owned),
-        })
-    }
-
     pub(in crate::http) fn for_owner(
         self,
         start: &RemoteStartRequest,
@@ -301,32 +222,6 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// An explanation from the owner of this exact session generation. It is
-/// informational: a refused optional upgrade never changes its ordinary delivery.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProcessingSkip {
-    pub(in crate::http) generation: String,
-    pub(in crate::http) reason: String,
-}
-
-impl ProcessingSkip {
-    pub(crate) fn owner_header(&self) -> Option<String> {
-        ascii_header_json(self)
-    }
-
-    pub(crate) fn from_owner_wire(bytes: &[u8], generation: &str) -> Option<Self> {
-        if bytes.len() > 4096 {
-            return None;
-        }
-        let report: Self = serde_json::from_slice(bytes).ok()?;
-        (report.generation == generation
-            && !report.reason.trim().is_empty()
-            && report.reason.chars().count() <= 512
-            && !report.reason.chars().any(char::is_control))
-        .then_some(report)
-    }
-}
-
 pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
     match lock().get(session) {
         Some(
@@ -343,96 +238,12 @@ pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Optio
     }
 }
 
-/// What a session's processed upgrade is doing, for the player's stage
-/// timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md). Additive beside
-/// [`ProcessingSkip`], whose text stays the reason; an older ingress drops
-/// the header it does not know and the client sees what it saw before.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EnhancementStatus {
-    pub(in crate::http) generation: String,
-    /// `first_frame` · `qualifying` · `preparing` · `declined`. Staged is the
-    /// control response's `prepare` action and active is its
-    /// `effective_processing`, so neither is repeated here.
-    pub(in crate::http) stage: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) reason_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) blocking: Option<EnhancementBlocking>,
-}
-
-/// What the upgrade waits on. Most waits are not jobs: the processed trial
-/// runs in a node's slot after the first frame.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum EnhancementBlocking {
-    Job {
-        kind: String,
-        file_id: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        job_id: Option<String>,
-        /// The source generation (size, mtime) the wait measures, which only
-        /// the owner uses to name the current job; never on the wire.
-        #[serde(skip)]
-        source: Option<(i64, i64)>,
-    },
-    SlotTrial,
-    AwaitingFirstFrame,
-}
-
-const ENHANCEMENT_STAGES: [&str; 4] = ["first_frame", "qualifying", "preparing", "declined"];
-
-/// The owner-to-ingress relay of [`EnhancementStatus`], beside
-/// `x-plurx-processing-skip`.
-pub(crate) const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
-
-fn bounded_reason(reason: &str) -> bool {
-    !reason.trim().is_empty()
-        && reason.chars().count() <= 512
-        && !reason.chars().any(char::is_control)
-}
-
 /// A skip reason that is a refusal naming a Dolby Vision fallback, as its
 /// code and the sentence a viewer reads.
 fn declined_refusal(reason: &str) -> Option<(&str, &str)> {
     crate::transcode::vod_refusal(reason).filter(|(code, _)| {
         plurx_core::transcode::dv_processing::DvFallbackReason::from_refusal_code(code).is_some()
     })
-}
-
-fn wire_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-}
-
-impl EnhancementStatus {
-    pub(crate) fn owner_header(&self) -> Option<String> {
-        ascii_header_json(self)
-    }
-
-    pub(crate) fn from_owner_wire(bytes: &[u8], generation: &str) -> Option<Self> {
-        if bytes.len() > 4096 {
-            return None;
-        }
-        let status: Self = serde_json::from_slice(bytes).ok()?;
-        let blocking_ok = match &status.blocking {
-            Some(EnhancementBlocking::Job { kind, job_id, .. }) => {
-                wire_identifier(kind) && job_id.as_deref().is_none_or(wire_identifier)
-            }
-            _ => true,
-        };
-        (status.generation == generation
-            && ENHANCEMENT_STAGES.contains(&status.stage.as_str())
-            && status.reason.as_deref().is_none_or(bounded_reason)
-            && status.reason_code.as_deref().is_none_or(wire_identifier)
-            && blocking_ok)
-            .then_some(status)
-    }
 }
 
 /// The session's upgrade stage for `generation`; `None` once nothing is
@@ -2396,21 +2207,3 @@ fn trial_proved_production(
 #[cfg(test)]
 #[path = "processed_upgrade_tests.rs"]
 pub(in crate::http) mod tests;
-
-/// JSON for a bounded private owner header: header values are visible ASCII,
-/// so every other character travels as a JSON `\u` escape, which the
-/// receiving `serde_json` parse restores. `None` past 4096 bytes.
-pub(crate) fn ascii_header_json(value: &impl serde::Serialize) -> Option<String> {
-    let json = serde_json::to_string(value).ok()?;
-    let mut ascii = String::with_capacity(json.len());
-    for ch in json.chars() {
-        if ch.is_ascii() {
-            ascii.push(ch);
-        } else {
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                ascii.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
-    }
-    (ascii.len() <= 4096).then_some(ascii)
-}

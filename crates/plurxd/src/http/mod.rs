@@ -106,7 +106,7 @@ pub(crate) mod sharing_playback_wire;
 #[allow(dead_code)]
 mod sharing_start_decode;
 pub(crate) use sharing_start_decode::{
-    decode_source_start_response, validate_source_start_request, DecodedSourceHlsStart,
+    decode_source_start_response, validate_source_start_request,
 };
 pub(crate) mod stream;
 pub(crate) mod subtitle_downloads;

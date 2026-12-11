@@ -7,6 +7,7 @@
 #![cfg_attr(plurx_dv_segment_probe, allow(dead_code))]
 
 mod admission;
+mod api_error;
 mod availability;
 use plurx_core::process::bounded as bounded_process;
 #[cfg(test)]

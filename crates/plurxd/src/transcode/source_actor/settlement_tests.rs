@@ -93,7 +93,7 @@ pub(super) async fn exercise(
     assert_eq!(manager.source_workers.probe_hooks.spawned_pid(), 0);
     assert_eq!(manager.source_workers.native_hooks.spawned_pid(), 0);
     let actor = Box::pin(manager.start_source_worker(
-        Arc::clone(&state),
+        crate::transcode::TranscodeDeps::shared(&state),
         assignment.clone(),
         activation,
         permission,
