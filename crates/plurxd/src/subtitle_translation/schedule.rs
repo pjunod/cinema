@@ -1,6 +1,7 @@
 use super::{profile, selected_file_capability, AppState};
 use crate::ai_subtitles::{selection, settings::Settings};
-use crate::http::{error::ApiError, subtitle_downloads};
+use crate::http::error::ApiError;
+use crate::subtitle_downloads;
 use plurx_core::{
     domain::{AudioStream, MediaFile},
     error::StoreError,

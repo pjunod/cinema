@@ -127,6 +127,7 @@ mod source_probe;
 mod state;
 pub(crate) use plurxd_base::store_result;
 mod storeprobe;
+mod subtitle_downloads;
 mod subtitle_models;
 mod subtitle_ranges;
 mod subtitle_ride_along;
@@ -4123,7 +4124,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(http::subtitle_downloads::automatic_loop(
+    tokio::spawn(subtitle_downloads::automatic_loop(
         state.clone(),
         background_shutdown.clone(),
     ));

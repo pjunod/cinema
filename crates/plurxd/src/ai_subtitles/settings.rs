@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 const TEXT_KEY: &str = crate::subtitle_text_translation::config::KEY;
 const TEXT_GENERATION: &str = crate::subtitle_text_translation::config::GENERATION;
 /// The automatic subtitle download switch (`"true"` when on).
-const DOWNLOAD_KEY: &str = crate::http::subtitle_downloads::AUTOMATIC_KEY;
+const DOWNLOAD_KEY: &str = crate::subtitle_downloads::AUTOMATIC_KEY;
 
 /// Both AI routes on, limited to admins: what admin-only fixtures expect.
 #[cfg(test)]

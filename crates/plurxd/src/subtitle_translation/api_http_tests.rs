@@ -1787,7 +1787,7 @@ async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receip
         let lease = f
             .state
             .jobs
-            .acquire_job(crate::http::subtitle_downloads::AUTOMATIC_LEASE.into())
+            .acquire_job(crate::subtitle_downloads::AUTOMATIC_LEASE.into())
             .await
             .expect("lease request")
             .expect("scheduler lease");
@@ -1826,7 +1826,7 @@ async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receip
             if !rate_limited {
                 f.state
                     .store
-                    .put_setting(crate::http::subtitle_downloads::NEXT_RUN, "0")
+                    .put_setting(crate::subtitle_downloads::NEXT_RUN, "0")
                     .await
                     .expect("force a fresh page to exercise the negative cache");
             }
@@ -1836,7 +1836,7 @@ async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receip
             let after = f
                 .state
                 .store
-                .get_setting(crate::http::subtitle_downloads::NEXT_RUN)
+                .get_setting(crate::subtitle_downloads::NEXT_RUN)
                 .await
                 .expect("provider state")
                 .expect("backoff")
