@@ -244,6 +244,25 @@ class ReplayTests(unittest.TestCase):
                            [(v['variant']['target']['name'], v['removed_features']) for v in row['variants']])
                           for row in shrinks], [('dep', ['b'], [('host', ['b'])])])
 
+    def test_feature_bridge_refuses_any_change_under_a_multi_set_key(self):
+        # Regression (Fable, 9dab383ad): host and target builds of one
+        # dependency can share a Cargo target/profile key, so a key holding
+        # {a,b} and {a} cannot say which set a narrowed {a,b} belongs to.
+        shared = {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]}
+        for label, narrowed in {
+                'one set left': {'dep': [('dep', False, ['a', 'b'])]},
+                'the other set left': {'dep': [('dep', False, ['a'])]},
+                'shrunk': {'dep': [('dep', False, ['a']), ('dep', False, [])]}}.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, 'ambiguous multi-set'):
+                    self.variant_bridge(shared, narrowed)
+        with self.subTest('narrow side holds two sets'):
+            with self.assertRaisesRegex(ValueError, 'ambiguous multi-set'):
+                self.variant_bridge({'dep': [('dep', False, ['a', 'b'])]},
+                                    {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]})
+        # Identical sets under the shared key are no change and pass unrecorded.
+        self.assertEqual(self.variant_bridge(shared, shared), [])
+
     def test_feature_bridge_records_a_third_party_variant_absent_from_the_workspace_build(self):
         shrinks = self.variant_bridge({'dep': [('dep', False, ['a', 'b'])]},
                                       {'dep': [('dep', False, ['a', 'b']), ('proc', False, ['a'])]})

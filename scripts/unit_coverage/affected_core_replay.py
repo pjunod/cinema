@@ -169,6 +169,14 @@ def audit_feature_bridge(workspace_messages, narrow_messages, workspace_metadata
             # A target/profile the workspace build lacks is compared with every
             # workspace set of the package, and recorded.
             existing = first['variants'].get(variant, first['sets'])
+            # Cargo's target/profile key has no host/target field, so one key
+            # can hold two feature sets whose pairing is unknown. Such a key
+            # may not shrink: its sets must be exactly the workspace's.
+            if variant in first['variants'] and (len(existing) > 1 or len(narrowed) > 1):
+                if narrowed != existing:
+                    raise ValueError('narrowed default build changed an ambiguous multi-set '
+                                     'target/profile: ' + package + ': ' + variant)
+                continue
             for features in narrowed:
                 if not any(features <= candidate for candidate in existing):
                     raise ValueError('narrowed default build gained third-party features: '
