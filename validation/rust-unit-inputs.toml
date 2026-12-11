@@ -180,9 +180,9 @@ reason = "Runs tests/playback/interlace-fixtures.sh (not exempt, so already an i
 crate = "plurxd-base"
 file = "crates/plurxd-base/src/store_result.rs"
 function = "production_store_results_never_use_bare_let_underscore"
-reads = ["crates/plurx-core/src/store/**"]
+reads = ["crates/*/src/**"]
 tests = ["store_result::tests::production_store_results_never_use_bare_let_underscore"]
-reason = "Derives Store method names from the plurx-core Store traits."
+reason = "Derives Store method names from the plurx-core Store traits and scans every workspace crate's src tree for discarded Store results."
 
 [[dynamic]]
 crate = "plurxd"

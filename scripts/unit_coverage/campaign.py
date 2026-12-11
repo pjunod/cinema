@@ -585,18 +585,26 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'lib')
-        available = self.names('daemon-preflight', binary, directories['plurxd'])
-        required = {
-            'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial',
-            'store_result::tests::production_store_results_never_use_bare_let_underscore',
-            'store_result::tests::every_classified_failure_has_a_bounded_metric_row',
-        }
-        if not required <= available:
-            raise ValueError('required sharing/store preflight tests are missing')
-        selected = required | {name for name in available if name.startswith('store_result::tests::')}
-        self.run('daemon-preflight', [binary, *sorted(selected), '--exact', '--test-threads=1'],
-                 cwd=directories['plurxd'], bound=300)
+        # store_result moved to plurxd-base in split S1b; its tests run from
+        # that crate's lib harness, the sharing test from plurxd's.
+        harnesses = (
+            ('daemon-preflight', 'plurxd', 'plurxd',
+             {'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial'}, None),
+            ('base-preflight', 'plurxd-base', 'plurxd_base',
+             {'store_result::tests::production_store_results_never_use_bare_let_underscore',
+              'store_result::tests::every_classified_failure_has_a_bounded_metric_row'},
+             'store_result::tests::'),
+        )
+        runs = []
+        for tag, package, target, required, prefix in harnesses:
+            binary = self.artifact(receipt, package, target, 'lib')
+            available = self.names(tag, binary, directories[package])
+            if not required <= available:
+                raise ValueError('required sharing/store preflight tests are missing')
+            selected = required | {name for name in available if prefix and name.startswith(prefix)}
+            runs.append((tag, binary, selected, directories[package]))
+        for tag, binary, selected, cwd in runs:
+            self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
