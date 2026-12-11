@@ -38,7 +38,7 @@ def main(argv=None) -> int:
 
     k = sub.add_parser(
         "cargo-test-check",
-        help="warn (exit 1) when a single-process cargo test would run native Source tests",
+        help="warn (exit 1) when a single-process cargo test would run native-root tests",
     )
     k.add_argument("--repo", default=str(REPO))
     k.add_argument("--command", dest="command_string", help="the shell command, as one string")

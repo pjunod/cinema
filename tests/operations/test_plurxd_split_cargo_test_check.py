@@ -1,4 +1,4 @@
-"""scripts/plurxd-split cargo-test-check: native Source tests stay out of single-process cargo test."""
+"""scripts/plurxd-split cargo-test-check: native-root tests stay out of single-process cargo test."""
 
 from __future__ import annotations
 
