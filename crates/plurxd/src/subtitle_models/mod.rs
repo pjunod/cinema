@@ -1,6 +1,5 @@
 //! Managed local subtitle artifacts over the common durable job ownership.
 pub(crate) mod admitted_work;
-pub(crate) mod api;
 pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod self_install;
