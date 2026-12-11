@@ -2030,20 +2030,20 @@ impl TranscodeManager {
     /// no-spawn/registered retirement; HTTP futures only retain waiters.
     pub(crate) async fn start_source_worker(
         self: &Arc<Self>,
-        state: Arc<crate::state::AppState>,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
         prepared: crate::http::hls::PreparedSourcePlayback,
         deadline: Instant,
     ) -> Result<SourceViewerActor, SourceWorkerNoAdmission> {
-        if !Arc::ptr_eq(&self.store, &state.store)
+        if !Arc::ptr_eq(&self.store, &deps.store)
             || !prepared.matches_assignment(&assignment)
             || !activation.assignment().same_identity(&assignment)
             || !ingress.assignment().same_identity(&assignment)
-            || ingress.registry_boot_id() != state.sharing.accepted_drivers.boot_id()
+            || ingress.registry_boot_id() != deps.sharing.accepted_drivers.boot_id()
         {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_factory.identity", same_store = Arc::ptr_eq(&self.store, &state.store), prepared_matches = prepared.matches_assignment(&assignment), activation_matches = activation.assignment().same_identity(&assignment), ingress_matches = ingress.assignment().same_identity(&assignment), registry_boot_matches = ingress.registry_boot_id() == state.sharing.accepted_drivers.boot_id(), "Source factory admission refused");
+            tracing::warn!(target: "plurxd::transcode", stage = "source_factory.identity", same_store = Arc::ptr_eq(&self.store, &deps.store), prepared_matches = prepared.matches_assignment(&assignment), activation_matches = activation.assignment().same_identity(&assignment), ingress_matches = ingress.assignment().same_identity(&assignment), registry_boot_matches = ingress.registry_boot_id() == deps.sharing.accepted_drivers.boot_id(), "Source factory admission refused");
             return Err(SourceWorkerNoAdmission::refused(
                 &assignment,
                 SourceWorkerError::Conflict,
@@ -2063,10 +2063,10 @@ impl TranscodeManager {
         if let Some(actor) = self.lookup_source_worker(&assignment) {
             return Ok(actor);
         }
-        let restart_admission = state.cluster.try_restart_admission().await.ok_or_else(|| {
+        let restart_admission = deps.cluster.try_restart_admission().await.ok_or_else(|| {
             SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
         })?;
-        let registry_boot_id = state.sharing.accepted_drivers.boot_id();
+        let registry_boot_id = deps.sharing.accepted_drivers.boot_id();
         let mut registry = self.source_workers.entries.lock().expect("Source workers");
         if let Some(owner) = registry
             .iter()
@@ -2093,8 +2093,8 @@ impl TranscodeManager {
             manager: Arc::downgrade(self),
             gate: Arc::new(SourceProducerAuthority::new(
                 Arc::clone(&self.store),
-                state.cluster.source_members(),
-                Arc::clone(&state.sharing.key),
+                deps.cluster.source_members(),
+                Arc::clone(&deps.sharing.key),
                 registry_boot_id,
                 ingress,
                 activation.preparation_scope(),
@@ -2130,7 +2130,7 @@ impl TranscodeManager {
         let manager = Arc::clone(self);
         tokio::spawn(Box::pin(async move {
             manager
-                .run_source_owner(owner, state, prepared, deadline)
+                .run_source_owner(owner, deps, prepared, deadline)
                 .await;
         }));
         Ok(actor)
@@ -2810,7 +2810,7 @@ impl TranscodeManager {
     async fn run_source_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        state: Arc<crate::state::AppState>,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         prepared: crate::http::hls::PreparedSourcePlayback,
         deadline: Instant,
     ) {
@@ -2819,7 +2819,7 @@ impl TranscodeManager {
             == Some(crate::http::hls::SourceCopyPresentation::BoundedRange)
             && !source_recipe_is_encoded(prepared.request())
         {
-            self.run_source_growing_owner(owner, state, prepared, deadline)
+            self.run_source_growing_owner(owner, deps, prepared, deadline)
                 .await;
             return;
         }
@@ -2927,7 +2927,7 @@ impl TranscodeManager {
                         prepared.file(),
                         &owner.assignment,
                         prepared.native_subtitles().1,
-                        state.subs_dir.clone(),
+                        deps.subs_dir.clone(),
                     )
                     .map_err(|_| SourceWorkerError::Unsupported)?;
                     owner.state.lock().expect("Source native actor").native =
@@ -2953,7 +2953,7 @@ impl TranscodeManager {
                     Box::pin(self.prepare_source_cold_index(
                         &owner,
                         &prepared,
-                        &state.node_id,
+                        &deps.node_id,
                         deadline,
                         &mut index_work,
                     ))
@@ -3010,10 +3010,14 @@ impl TranscodeManager {
                     .map_err(|_| SourceWorkerError::Unavailable)?;
                 let incarnation = owner.assignment.binding().incarnation_id().to_string();
                 startup_stage = "response_projection";
-                let response =
-                    Box::pin(prepared.start_response(&state, facts.start_info(), &incarnation, 1))
-                        .await
-                        .map_err(|_| SourceWorkerError::Unavailable)?;
+                let response = Box::pin(deps.app.source_start_response(
+                    &prepared,
+                    facts.start_info(),
+                    &incarnation,
+                    1,
+                ))
+                .await
+                .map_err(|_| SourceWorkerError::Unavailable)?;
                 // Capacity waiting invalidates the caller's earlier snapshot. Mint
                 // actual current authority after admission and response construction.
                 startup_stage = "activation_members";
@@ -3172,7 +3176,7 @@ impl TranscodeManager {
         owner.changed.notify_waiters();
         // A graceful drain ends this owner the way retirement does: stop
         // renewing, settle the physical producer, release the row.
-        let shutdown = state.shutdown.clone();
+        let shutdown = deps.shutdown.clone();
         if let (Ok(_), Some(reservation)) = (&start, reserved.as_ref()) {
             // The tick is the lease heartbeat. A rendition failure is
             // published on the rendition itself and retires this owner at
@@ -3243,7 +3247,7 @@ impl TranscodeManager {
         drop(preparation_custody);
         self.finish_source_owner(
             &owner,
-            &state,
+            &deps,
             shutdown,
             unowned_existing,
             reserved,
@@ -3257,7 +3261,7 @@ impl TranscodeManager {
     async fn finish_source_owner(
         &self,
         owner: &Arc<SourceViewerInner>,
-        app_state: &crate::state::AppState,
+        deps: &crate::transcode::TranscodeDeps,
         shutdown: tokio_util::sync::CancellationToken,
         unowned_existing: bool,
         mut reserved: Option<crate::vodserve::ReservedSourceVodRendition>,
@@ -3279,14 +3283,11 @@ impl TranscodeManager {
                     .lock()
                     .expect("Source retirement cause")
                     .retirement_mode;
-                if crate::http::shared_source_playback::settle_ingress_custody(
-                    app_state,
-                    &owner.assignment,
-                    deadline,
-                    mode,
-                )
-                .await
-                .is_err()
+                if deps
+                    .app
+                    .settle_ingress_custody(&owner.assignment, deadline, mode)
+                    .await
+                    .is_err()
                 {
                     Err(SourceSettlementFault::Transient)
                 } else {

@@ -374,7 +374,9 @@ pub struct CandidateExecutionContext {
 #[derive(Clone)]
 pub(crate) struct PreparedVodOwner {
     pub(crate) node_id: String,
-    pub(crate) source_authority: Option<std::sync::Arc<crate::AppState>>,
+    /// The node services whose eligible-source catalog chooses this owner.
+    pub(crate) source_authority:
+        Option<std::sync::Arc<dyn crate::media_pool::QualityCatalogServices>>,
 }
 
 /// Versioned worker media role for one continuous family generation.
