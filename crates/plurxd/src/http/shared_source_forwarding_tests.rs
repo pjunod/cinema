@@ -71,6 +71,9 @@ enum ForwardingScenario {
     OwnerRestart,
     OwnerRestartNaturalAck,
     OwnerRestartSameDriverEnd,
+    /// The owner's activation commits but its answer is lost, as a leader
+    /// stall past the per-attempt Store bound delivers it.
+    ActivationAnswerLost,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -151,6 +154,43 @@ async fn sharing_source_nonowner_direct_end_on_registered_driver_retries_without
     ))
     .await
     .expect("finite real-member same-driver restart fixture");
+}
+
+/// A leader stall loses the answer of the owner's committed activation (the
+/// lane failures of 2026-12-10: "replicated store operation timed out" at
+/// activation_write, then 503 sharing_start_unresolved). The outcome is
+/// unknown, not refused: the owner resolves it exactly and the Start answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::ActivationAnswerLost,
+            SourceFixtureMode::Copy,
+        ),
+    ))
+    .await
+    .expect("finite real-member lost-answer fixture");
+}
+
+/// The same through the growing range copy's own activation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::ActivationAnswerLost,
+            SourceFixtureMode::RangeCopy,
+        ),
+    ))
+    .await
+    .expect("finite real-member range lost-answer fixture");
 }
 
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
@@ -485,6 +525,17 @@ async fn actual_nonowner_forwarding(
         );
         drop(hold);
     }
+    let lost_answer = (scenario == ForwardingScenario::ActivationAnswerLost).then(|| {
+        let recipe: Value = serde_json::from_slice(&worker.request).expect("canonical recipe");
+        let request_id = recipe["session"]["request_id"]
+            .as_str()
+            .expect("request ID")
+            .to_owned();
+        plurx_core::store::HiqliteAuthStore::validation_lose_source_activation_answer(
+            &request_id,
+        );
+        request_id
+    });
     let request = axum::http::Request::builder()
         .method("POST")
         .uri(&path)
@@ -506,6 +557,14 @@ async fn actual_nonowner_forwarding(
         "actual forwarded Source Start response: {}",
         String::from_utf8_lossy(&bytes)
     );
+    if let Some(request_id) = &lost_answer {
+        assert!(
+            !plurx_core::store::HiqliteAuthStore::validation_source_activation_answer_loss_pending(
+                request_id
+            ),
+            "the owner's committed activation answer was lost and resolved"
+        );
+    }
     let direct = matches!(mode, SourceFixtureMode::Direct);
     let (hls, incarnation, session_id, epoch) = if direct {
         let start = crate::http::sharing_direct_wire::DecodedSourceDirectStart::parse(
