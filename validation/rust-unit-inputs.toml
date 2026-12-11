@@ -177,7 +177,7 @@ tests = ["transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix"]
 reason = "Runs tests/playback/interlace-fixtures.sh (not exempt, so already an input)."
 
 [[dynamic]]
-crate = "plurxd"
+crate = "plurxd-base"
 file = "crates/plurxd-base/src/store_result.rs"
 function = "production_store_results_never_use_bare_let_underscore"
 reads = ["crates/plurx-core/src/store/**"]

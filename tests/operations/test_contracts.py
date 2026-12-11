@@ -1473,7 +1473,8 @@ assert.equal(context.ACT_TIMER, null);
             "SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}", release
         )
 
-        build_rs = read("crates/plurxd/build.rs")
+        # The source date is stamped by the build stamp crate split out of plurxd.
+        build_rs = read("crates/plurxd-version/build.rs")
         self.assertIn("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH", build_rs)
         self.assertIn('std::env::var("SOURCE_DATE_EPOCH")', build_rs)
 
