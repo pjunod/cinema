@@ -201,6 +201,13 @@ use subtitle_names::*;
 
 // split: begin hls-playlist-text
 use crate::transcode::playlist_text::*;
+// Old-path shim (PLAN.md): the source-native text moved to transcode/; no
+// caller uses this path any more, so the re-export is allowed to be unused.
+#[allow(unused_imports)]
+pub(crate) use crate::transcode::playlist_text::{
+    source_native_master, source_native_playlist, source_native_segment_window,
+    source_native_slice, source_split_master,
+};
 // split: end hls-playlist-text
 
 // split: begin hls-segment

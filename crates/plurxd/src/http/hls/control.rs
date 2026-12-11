@@ -1,6 +1,10 @@
 use super::*;
 
 use crate::transcode::control_response::control_response_with_selection;
+// Old-path shim (PLAN.md): moved to transcode/control_response.rs; no caller
+// uses this path any more, so the re-export is allowed to be unused.
+#[allow(unused_imports)]
+pub(crate) use crate::transcode::control_response::source_control_response;
 
 #[path = "control/terminal_memory.rs"]
 #[cfg(target_os = "linux")]
