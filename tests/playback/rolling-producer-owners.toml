@@ -1759,7 +1759,10 @@ pattern = "ServingAuthority"
 "crates/plurxd/src/live_tv/dvr/lifecycle_tests.rs" = 1
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 3
 "crates/plurxd/src/live_tv/tests.rs" = 2
-"crates/plurxd/src/media_pool.rs" = 3
+# The AppState implementation of quality_serving moved to deps.rs.
+# MediaPoolDeps projects the same cluster authority through its own impl.
+"crates/plurxd/src/media_pool.rs" = 2
+"crates/plurxd/src/media_pool/deps.rs" = 2
 "crates/plurxd/src/serving_fence.rs" = 8
 "crates/plurxd/src/transcode.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
