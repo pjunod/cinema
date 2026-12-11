@@ -234,7 +234,7 @@ pub(crate) async fn candidate_in(
         row.reason = "rebuild_target";
         return Ok(row);
     }
-    let generation = crate::state::analysis_request_generation(
+    let generation = crate::background_work::analysis_request_generation(
         &file,
         &old.component,
         engine,

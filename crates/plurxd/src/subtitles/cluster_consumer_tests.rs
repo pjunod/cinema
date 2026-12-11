@@ -215,7 +215,7 @@ async fn stamp(file: &MediaFile) -> SubtitleSourceStamp {
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
-        pipeline_version: crate::state::subtitle_source_pipeline_version().await,
+        pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
     }
 }
 

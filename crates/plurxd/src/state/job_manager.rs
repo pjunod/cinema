@@ -16,6 +16,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+// Old paths (PLAN.md shims): these moved to crate::background_work; job_manager
+// and its tests still name them here.
+#[cfg(test)]
+use crate::background_work::ANALYSIS_ATTESTATION_GENERATION;
+pub(crate) use crate::background_work::{analysis_request_generation, box_background_work};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -4180,7 +4185,7 @@ impl JobManager {
                 file_id,
                 source_size: file.size,
                 source_mtime: file.mtime,
-                pipeline_version: subtitle_source_pipeline_version().await,
+                pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
             };
             let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
             let request = self
@@ -8271,7 +8276,7 @@ impl JobManager {
             .store
             .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, BACKFILL_PER_TICK)
             .await;
-        let pipeline_version = subtitle_source_pipeline_version().await;
+        let pipeline_version = crate::subtitle_source::subtitle_source_pipeline_version().await;
         let mut enqueued = 0_i64;
         let mut considered = 0_i64;
         match candidates {
@@ -9038,7 +9043,8 @@ impl JobManager {
     ) -> Result<(), AnalysisResolutionError> {
         if !request.video_identity.is_empty()
             || !request.target_node_id.is_empty()
-            || request.pipeline_version != subtitle_source_pipeline_version().await
+            || request.pipeline_version
+                != crate::subtitle_source::subtitle_source_pipeline_version().await
         {
             return Err(AnalysisResolutionError::Terminal(
                 "pipeline_version_unavailable",

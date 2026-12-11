@@ -27,6 +27,7 @@ mod test_runtime;
 mod ai_subtitles;
 mod artifact_integrity;
 mod background_jobs;
+mod background_work;
 mod backup;
 mod cachekeep;
 mod channel_subjects;

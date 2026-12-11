@@ -2465,7 +2465,7 @@ async fn remove_original_complete_publisher_and_request_third_ordinal_recovers_t
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
-        pipeline_version: subtitle_source_pipeline_version().await,
+        pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
     };
     let before = store
         .list_subtitle_source_publications(file.id, file.size, file.mtime)

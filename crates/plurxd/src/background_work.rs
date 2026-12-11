@@ -1,3 +1,11 @@
+//! Free helpers for background work that need nothing from the job
+//! manager: future boxing outside the caller's frame, and the analysis
+//! request generation fingerprint with its attestation token.
+
+use plurx_core::domain::MediaFile;
+use std::future::Future;
+use std::pin::Pin;
+
 // Construct each future outside its caller's poll frame. In debug builds,
 // constructing worker futures by value can use stack space even on paths
 // that return before reaching the construction.
@@ -19,7 +27,7 @@ pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Bo
 /// alongside `ATTESTATION_REGIME` and `SAMPLE_DOMAIN` in
 /// `fragment_index_cluster`: this token reopens the request, and that one
 /// invalidates the memo the reopened request would otherwise short-circuit to.
-const ANALYSIS_ATTESTATION_GENERATION: &str = "source-attestation/sampled-v1";
+pub(crate) const ANALYSIS_ATTESTATION_GENERATION: &str = "source-attestation/sampled-v1";
 
 pub(crate) fn analysis_request_generation(
     file: &MediaFile,

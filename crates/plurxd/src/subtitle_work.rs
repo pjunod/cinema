@@ -308,7 +308,9 @@ impl JobManager {
     ) -> Option<(BackgroundJob, ActiveBackgroundJob)> {
         use sha2::Digest;
         let pipeline = hex::encode(sha2::Sha256::digest(
-            subtitle_source_pipeline_version().await.as_bytes(),
+            crate::subtitle_source::subtitle_source_pipeline_version()
+                .await
+                .as_bytes(),
         ));
         match crate::background_jobs::claim_subtitle(
             Arc::clone(&self.store),

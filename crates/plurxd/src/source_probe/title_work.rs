@@ -12,8 +12,9 @@ mod tests;
 use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
     background_jobs::ActiveBackgroundJob,
+    background_work::box_background_work,
     dv_tools::ToolSet,
-    state::{box_background_work, dv_title_stage, AppState},
+    state::{dv_title_stage, AppState},
 };
 use plurx_core::{
     error::StoreError,
