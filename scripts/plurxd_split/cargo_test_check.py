@@ -6,14 +6,25 @@ them always fail, on base and head alike. Focused runs use nextest, one
 process per test (`ci-fleet compile submit --units <crate> --units-filter
 <filterset>`, or `cargo nextest run`), or leave them to the gate.
 
-The check reads a shell command, finds each `cargo test` in it and works out,
-from the static test names of the lib targets it builds, whether its libtest
-filters select a native Source test. It is static: a filter is a substring
-of the test's path (`--exact`: the whole path), `--skip` removes a match.
+The check reads a shell command (lines, `&&`/`;`/`|` lists, `$(…)`, backticks
+and `sh -c '…'` strings are all read), finds each `cargo test` in it and works
+out, from the static test names of the lib targets it builds, whether its
+libtest filters select a `source_actor` test. It is static: a filter is a
+substring of the test's path (`--exact`: the whole path), `--skip` removes a
+match. A command it cannot read, or a package it does not know, is a
+"cannot judge" warning, never an ok.
+
+It is not proof of safety. The native slot is contended wherever a test
+configures a native root: plurxd's resource_runtime::open_before_cleanup
+users (test_runtime.rs, vod/tests/finite_software*, http tests) and
+plurx-core's planning_tasks/tests/joined.rs, finite_vod/tests/cleanup.rs and
+plan/tests.rs as well. PLAN's rule (plurxd transcode tests in units mode)
+governs whatever this check says.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import shlex
 import tomllib
@@ -24,14 +35,16 @@ from .test_count import _targets, count_target
 
 # A module path segment, so it still matches once the split makes transcode a crate root.
 NATIVE_SOURCE = "source_actor"
-_SEPARATORS = {"&&", "||", ";", "|", "&"}
+_PUNCT = "();<>|&\n"
 # cargo options that take a value (the value is not a test filter).
 _CARGO_VALUE = {
     "-p", "--package", "--exclude", "--manifest-path", "--features", "-F", "--target",
     "--target-dir", "-j", "--jobs", "--profile", "--config", "-Z", "--color",
     "--message-format", "--test", "--bench", "--bin", "--example", "--lockfile-path",
 }
-_CARGO_TARGET_ONLY = {"--test", "--tests", "--bench", "--benches", "--bin", "--bins", "--example", "--examples", "--doc"}
+# Target selections that leave the lib's unit tests out (`--tests`,
+# `--benches` and `--all-targets` keep them: the lib is a test and bench target).
+_CARGO_TARGET_ONLY = {"--test", "--bench", "--bin", "--bins", "--example", "--examples", "--doc"}
 # libtest options that take a value.
 _LIBTEST_VALUE = {"--skip", "--test-threads", "--format", "--logfile", "-Z", "--color", "--report-time"}
 
@@ -47,19 +60,32 @@ class Invocation:
     text: str = ""
 
 
-def _split_commands(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+class Unjudged(Exception):
+    """The check cannot read the command, or does not know a package it names."""
+
+
+def _split_commands(command: str, depth: int = 0) -> list[list[str]]:
+    """Simple commands, one per line or list element; the insides of `$(…)`,
+    backticks and quoted `sh -c` strings are read as commands of their own."""
+    lexer = shlex.shlex(command.replace("`", "\n"), posix=True, punctuation_chars=_PUNCT)
+    lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError as e:
+        raise Unjudged(f"cannot read the command: {e}") from None
     out, cur = [], []
-    for tok in lexer:
-        if tok in _SEPARATORS:
+    for tok in tokens + ["\n"]:
+        if tok and set(tok) <= set(_PUNCT):
             if cur:
                 out.append(cur)
             cur = []
         else:
             cur.append(tok)
-    if cur:
-        out.append(cur)
+    for words in list(out):
+        for w in words:
+            if depth < 4 and "cargo" in w and any(c.isspace() for c in w):
+                out += _split_commands(w, depth + 1)
     return out
 
 
@@ -67,65 +93,69 @@ def parse(command: str) -> list[Invocation]:
     """Each single-process `cargo test` in the command (nextest is not one)."""
     found = []
     for words in _split_commands(command):
-        try:
-            i = next(n for n, w in enumerate(words) if Path(w).name == "cargo")
-        except StopIteration:
-            continue
-        rest = words[i + 1 :]
-        while rest and (rest[0].startswith("+") or (rest[0].startswith("-") and rest[0] != "--")):
-            rest = rest[2:] if rest[0] in ("-Z", "--config", "--color") else rest[1:]
-        if not rest or rest[0] not in ("test", "t"):
-            continue
-        inv = Invocation(text=shlex.join(words[i:]))
-        args, libtest = rest[1:], []
-        if "--" in args:
-            k = args.index("--")
-            args, libtest = args[:k], args[k + 1 :]
-        targeted, wants_lib = False, False
-        n = 0
-        while n < len(args):
-            a = args[n]
-            key, _, inline = a.partition("=")
-            if a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
-                inv.packages.append(a[2:])
-            elif key in ("-p", "--package"):
-                inv.packages.append(inline or (args[n + 1] if n + 1 < len(args) else ""))
-                n += 0 if inline else 1
-            elif a in ("--workspace", "--all"):
-                inv.workspace = True
-            elif a == "--lib":
-                wants_lib = True
-            elif key in _CARGO_TARGET_ONLY:
-                targeted = True
-                n += 1 if (key in _CARGO_VALUE and not inline) else 0
-            elif key in _CARGO_VALUE:
-                n += 0 if inline else 1
-            elif a.startswith("-"):
-                pass
-            else:
-                inv.filters.append(a)
-            n += 1
-        inv.lib = wants_lib or not targeted
-        n = 0
-        while n < len(libtest):
-            a = libtest[n]
-            key, _, inline = a.partition("=")
-            if a == "--exact":
-                inv.exact = True
-            elif key == "--skip":
-                inv.skips.append(inline or (libtest[n + 1] if n + 1 < len(libtest) else ""))
-                n += 0 if inline else 1
-            elif key in _LIBTEST_VALUE:
-                n += 0 if inline else 1
-            elif not a.startswith("-"):
-                inv.filters.append(a)
-            n += 1
-        found.append(inv)
+        for i, w in enumerate(words):
+            if "=" not in w and Path(w).name == "cargo":
+                inv = _invocation(words, i)
+                if inv is not None:
+                    found.append(inv)
     return found
 
 
+def _invocation(words: list[str], i: int) -> Invocation | None:
+    rest = words[i + 1 :]
+    while rest and (rest[0].startswith("+") or (rest[0].startswith("-") and rest[0] != "--")):
+        rest = rest[2:] if rest[0] in ("-Z", "--config", "--color") else rest[1:]
+    if not rest or rest[0] not in ("test", "t"):
+        return None
+    inv = Invocation(text=shlex.join(words[i:]))
+    args, libtest = rest[1:], []
+    if "--" in args:
+        k = args.index("--")
+        args, libtest = args[:k], args[k + 1 :]
+    targeted, wants_lib = False, False
+    n = 0
+    while n < len(args):
+        a = args[n]
+        key, _, inline = a.partition("=")
+        if a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
+            inv.packages.append(a[2:])
+        elif key in ("-p", "--package"):
+            inv.packages.append(inline or (args[n + 1] if n + 1 < len(args) else ""))
+            n += 0 if inline else 1
+        elif a in ("--workspace", "--all"):
+            inv.workspace = True
+        elif a == "--lib":
+            wants_lib = True
+        elif key in _CARGO_TARGET_ONLY:
+            targeted = True
+            n += 1 if (key in _CARGO_VALUE and not inline) else 0
+        elif key in _CARGO_VALUE:
+            n += 0 if inline else 1
+        elif a.startswith("-"):
+            pass
+        else:
+            inv.filters.append(a)
+        n += 1
+    inv.lib = wants_lib or not targeted
+    n = 0
+    while n < len(libtest):
+        a = libtest[n]
+        key, _, inline = a.partition("=")
+        if a == "--exact":
+            inv.exact = True
+        elif key == "--skip":
+            inv.skips.append(inline or (libtest[n + 1] if n + 1 < len(libtest) else ""))
+            n += 0 if inline else 1
+        elif key in _LIBTEST_VALUE:
+            n += 0 if inline else 1
+        elif not a.startswith("-"):
+            inv.filters.append(a)
+        n += 1
+    return inv
+
+
 def lib_test_names(repo: Path) -> dict[str, list[str]]:
-    """Static test names of each workspace package's lib target."""
+    """Static test names of each workspace package's lib target (none: [])."""
     ws = tomllib.loads((repo / "Cargo.toml").read_text())["workspace"]
     excluded = {str((repo / e).resolve()) for e in ws.get("exclude", [])}
     out = {}
@@ -136,6 +166,7 @@ def lib_test_names(repo: Path) -> dict[str, list[str]]:
                 continue
             manifest = tomllib.loads((crate / "Cargo.toml").read_text())
             name = manifest.get("package", {}).get("name", crate.name)
+            out[name] = []
             for kind, _, root, _ in _targets(crate, manifest):
                 if kind == "lib":
                     out[name] = count_target(root.resolve(), crate)[3]
@@ -150,13 +181,26 @@ def selected(inv: Invocation, names: list[str]) -> list[str]:
     return [n for n in picked if not any(hit(n, s) for s in inv.skips)]
 
 
+def _packages(inv: Invocation, libs: dict[str, list[str]]) -> list[str]:
+    if inv.workspace or not inv.packages:
+        return list(libs)
+    out = []
+    for spec in inv.packages:
+        name = spec.split("@", 1)[0]
+        matched = fnmatch.filter(libs, name) if any(c in name for c in "*?[") else [name] if name in libs else []
+        if not matched:
+            raise Unjudged(f"`{inv.text}` names package {spec!r}, which is not a workspace member")
+        out += matched
+    return out
+
+
 def native_source_hits(command: str, libs: dict[str, list[str]]) -> list[tuple[Invocation, str, list[str]]]:
+    """Raises Unjudged when it cannot read the command or a package."""
     hits = []
     for inv in parse(command):
         if not inv.lib:
             continue
-        packages = list(libs) if (inv.workspace or not inv.packages) else inv.packages
-        for pkg in packages:
+        for pkg in _packages(inv, libs):
             native = [n for n in libs.get(pkg, ()) if NATIVE_SOURCE in n.split("::")[:-1]]
             chosen = selected(inv, native)
             if chosen:
@@ -169,9 +213,18 @@ def run(args) -> int:
     if not command.strip():
         print("cargo-test-check: give a command (after --) or --command")
         return 2
-    hits = native_source_hits(command, lib_test_names(Path(args.repo)))
+    try:
+        hits = native_source_hits(command, lib_test_names(Path(args.repo)))
+    except Unjudged as e:
+        print(f"warning: cargo-test-check cannot judge this command: {e}")
+        print("Treat it as running native Source tests in one process: use nextest (units mode) or the gate.")
+        return 1
     if not hits:
-        print("cargo-test-check: ok (no single-process cargo test selects a native Source test)")
+        print(
+            "cargo-test-check: no single-process cargo test selects a source_actor test.\n"
+            "Not proof of safety: other tests that configure a native root contend for the same slot\n"
+            "(see the module docstring and PLAN.md); plurxd transcode tests stay in units mode."
+        )
         return 0
     for inv, pkg, chosen in hits:
         print(f"warning: `{inv.text}` runs {len(chosen)} native Source test(s) of {pkg} in one process:")
