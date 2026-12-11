@@ -326,7 +326,7 @@ pub(super) async fn stored_marker_destinations(
     plan: &SegmentPlan,
     seconds_per_segment: f64,
 ) -> Vec<MarkerDestination> {
-    let source = crate::http::stream::annotation_source_identity(file);
+    let source = crate::chapter_markers::annotation_source_identity(file);
     let set = match store.timeline_annotation_set(file.id, &source).await {
         Ok(Some(set)) => set,
         Ok(None) => return Vec::new(),

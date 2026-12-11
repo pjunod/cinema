@@ -986,7 +986,7 @@ impl Shared {
         let Some(outcome) = outcome else {
             return ("vod_index_pending", untried);
         };
-        let found = crate::http::index_refusal_summary(std::slice::from_ref(&outcome), now)
+        let found = super::index_refusal::index_refusal_summary(std::slice::from_ref(&outcome), now)
             .map_or_else(|| outcome.reason.clone(), |(_, detail)| detail);
         // The indexer's own words (`found`) can carry source paths and
         // ffmpeg's stderr. A pending refusal's message reaches the client, so

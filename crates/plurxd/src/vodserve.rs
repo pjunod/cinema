@@ -1793,6 +1793,12 @@ pub(crate) use background_artifact::{
 // split: end vod-generation
 
 // split: begin vod-plan
+#[path = "vod/index_refusal.rs"]
+pub(crate) mod index_refusal;
+#[cfg(test)]
+#[path = "vod/tests/source_store.rs"]
+pub(crate) mod source_store;
+
 #[path = "vod/plan.rs"]
 mod plan;
 
