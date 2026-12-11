@@ -223,7 +223,7 @@ impl OriginalDisposableSourceRead {
         }))
     }
 
-    pub(crate) fn cancellation(&self) -> CancellationToken {
+    pub(crate) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
         self.pressure.cancel.clone()
     }
 
@@ -236,9 +236,9 @@ impl OriginalDisposableSourceRead {
     /// An abandoned scope retains its exact admissions as unknown.
     pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
         let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
-        let mut close = OriginalSourceReadClose(Some(Arc::clone(&keeper)));
+        let close = OriginalSourceReadClose::new(Arc::clone(&keeper));
         let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
-        close.0 = None;
+        close.settled();
         result
     }
 }
@@ -262,7 +262,20 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSour
     }
 }
 
-struct OriginalSourceReadClose(Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>);
+/// Preserve the exact original keeper until its caller positively settles.
+pub(crate) struct OriginalSourceReadClose(
+    Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+);
+
+impl OriginalSourceReadClose {
+    pub(crate) fn new(keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>) -> Self {
+        Self(Some(keeper))
+    }
+
+    pub(crate) fn settled(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for OriginalSourceReadClose {
     fn drop(&mut self) {

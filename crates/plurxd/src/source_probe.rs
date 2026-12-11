@@ -599,9 +599,9 @@ async fn pass(
 
     #[cfg(target_os = "linux")]
     {
-        let Some(original) =
-            crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
-        else {
+        let Some(original) = crate::fragment_admission::OriginalDisposableSourceRead::register(
+            Arc::clone(&admission),
+        ) else {
             return Ok(false);
         };
         let cancel = original.cancellation();
@@ -1693,8 +1693,9 @@ mod tests {
                     .await
                     .expect("idle leaf probe"),
             );
-            let original = crate::state::OriginalDisposableSourceRead::register(admission)
-                .expect("original leaf");
+            let original =
+                crate::fragment_admission::OriginalDisposableSourceRead::register(admission)
+                    .expect("original leaf");
             let (pool, heavy) = state.transcode.original_legacy_drain_counts();
             assert_eq!(pool.software_used, 1);
             assert!(heavy);

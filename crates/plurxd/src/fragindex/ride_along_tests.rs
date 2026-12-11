@@ -35,7 +35,8 @@ async fn until_foreground<T>(
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     build: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let original = crate::state::OriginalDisposableSourceRead::register(Arc::clone(admission))?;
+    let original =
+        crate::fragment_admission::OriginalDisposableSourceRead::register(Arc::clone(admission))?;
     let cancel = original.cancellation();
     let build = original.run(build);
     #[cfg(target_os = "linux")]

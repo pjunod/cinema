@@ -1642,9 +1642,10 @@ async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder
         let manager = Arc::clone(&manager);
         let reaped = Arc::clone(&reaped);
         async move {
-            let original =
-                crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
-                    .expect("disposable registration");
+            let original = crate::fragment_admission::OriginalDisposableSourceRead::register(
+                Arc::clone(&admission),
+            )
+            .expect("disposable registration");
             let cancel = original.cancellation();
             let build = original.run(async move {
                 let cancel =
