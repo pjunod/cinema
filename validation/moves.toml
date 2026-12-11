@@ -87,3 +87,11 @@ to = "crates/plurxd-base/src/trakt.rs"
 [[moves]]
 from = "crates/plurxd/src/version.rs"
 to = "crates/plurxd-version/src/version.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/hls/playlist_text.rs"
+to = "crates/plurxd/src/transcode/playlist_text.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/hls/subtitle_names.rs"
+to = "crates/plurxd/src/transcode/subtitle_names.rs"

@@ -545,7 +545,7 @@ fn layout(
     let entry = std::str::from_utf8(&facts.sample_entry).map_err(|error| error.to_string())?;
     let codec = match facts.codec {
         VideoCodec::H264 => fmp4::avc_rfc6381_codec(video).map_err(|error| error.to_string())?,
-        VideoCodec::Hevc => crate::http::hls::hevc_codec_from_init(&video.bytes, entry),
+        VideoCodec::Hevc => plurx_core::fmp4::hevc_codec_from_init(&video.bytes, entry),
     }
     .ok_or("live split codec is unavailable")?;
     let range = facts

@@ -1577,6 +1577,7 @@ paths = [
   "crates/plurxd/src/live_tv/dvr/capture_owner.rs",
   "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs",
   "crates/plurxd/src/live_tv/dvr/lifecycle_tests.rs",
+  "crates/plurxd/src/live_tv/dvr/guide_rows.rs",
   "crates/plurx-core/src/dvr.rs",
   "crates/plurx-core/src/store/hiqlite_dvr.rs",
   "crates/plurx-core/src/store/sqlite/dvr.rs",

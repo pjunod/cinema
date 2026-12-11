@@ -366,7 +366,7 @@ impl SourceViewerActor {
             }
             SharingHlsResourceKind::Master if split.is_some() => {
                 let layout = split.as_ref().ok_or(unsupported)?;
-                let bytes = crate::http::hls::source_split_master(
+                let bytes = crate::transcode::playlist_text::source_split_master(
                     layout.presentation.clone(),
                     &backing.file,
                     native.as_ref().and_then(|tracks| tracks.selected()),
@@ -448,20 +448,22 @@ impl SourceViewerActor {
                             supplemental_codecs,
                             frame_rate: frozen_video_frame_rate(probe.as_deref()),
                         };
-                        SourceResourcePayload::Playlist(crate::http::hls::source_native_master(
-                            &backing.file,
-                            tracks.and_then(|tracks| tracks.selected()),
-                            &context,
-                            &tracks.map(|tracks| tracks.indexes()).unwrap_or_default(),
-                        ))
+                        SourceResourcePayload::Playlist(
+                            crate::transcode::playlist_text::source_native_master(
+                                &backing.file,
+                                tracks.and_then(|tracks| tracks.selected()),
+                                &context,
+                                &tracks.map(|tracks| tracks.indexes()).unwrap_or_default(),
+                            ),
+                        )
                     }
                     (SharingHlsResourceKind::SubtitlePlaylist { index }, Some(tracks)) => {
                         if !tracks.has_track(index) {
                             return Err(unsupported);
                         }
-                        SourceResourcePayload::Playlist(crate::http::hls::source_native_playlist(
-                            &video,
-                        ))
+                        SourceResourcePayload::Playlist(
+                            crate::transcode::playlist_text::source_native_playlist(&video),
+                        )
                     }
                     (SharingHlsResourceKind::SubtitleSegment { index }, Some(tracks)) => {
                         if !tracks.has_track(index) {
