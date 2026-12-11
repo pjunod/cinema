@@ -1092,7 +1092,8 @@ pattern = "RollingDecisionTransport"
 id = "m4-first-media-publication-handoff"
 pattern = "RollingFirstMediaPublicationHandoff"
 [module_symbols.occurrences]
-"crates/plurxd-playback/src/playback_control.rs" = 11
+# The test-support Default impl forwards to the existing new constructor.
+"crates/plurxd-playback/src/playback_control.rs" = 12
 "crates/plurxd-playback/src/playback_control/tests.rs" = 5
 "crates/plurxd/src/transcode/response.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_06.rs" = 1

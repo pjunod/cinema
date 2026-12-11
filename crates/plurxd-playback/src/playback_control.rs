@@ -7482,6 +7482,13 @@ pub struct RollingFirstMediaPublicationWaiter {
     state: Arc<RollingFirstMediaPublicationHandoffState>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Default for RollingFirstMediaPublicationHandoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RollingFirstMediaPublicationHandoff {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new() -> Self {
@@ -15847,6 +15854,12 @@ const RELAY_INVALID_RESPONSE: usize = 2;
 pub struct RelayMetricGuard {
     started: Instant,
     outcome: usize,
+}
+
+impl Default for RelayMetricGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RelayMetricGuard {
