@@ -25,7 +25,7 @@
 //! The `membership`, `replication` and `serving` handles, the Raft metrics
 //! types, `hiqlite::` and `PeerTransport::new` belong to this module, the
 //! serving fence and the peer transport. Every other production file is
-//! counted by `cluster::census`: its reach-arounds are pinned per file and
+//! counted by `cluster_census`: its reach-arounds are pinned per file and
 //! per class, a new one fails the census, and the total (`CEILING`) may only
 //! shrink (`tests/operations/test_cluster_facade_ratchet.py`). A file whose
 //! count falls must lower its pin in the same change.
@@ -57,8 +57,6 @@ use plurx_core::cluster::membership::{
 
 use crate::serving_fence::{ServingAuthority, ServingFence};
 
-#[cfg(test)]
-mod census;
 mod operations {
     //! Typed administrative capabilities of the cluster facade.
     //!
@@ -78,7 +76,7 @@ mod operations {
     /// A control capability over the same mechanisms as the parent facade.
     /// Only the facade constructs it; callers receive explicit typed operations.
     #[derive(Clone)]
-    pub(crate) struct Operations {
+    pub struct Operations {
         cluster: super::Cluster,
     }
 
@@ -87,95 +85,91 @@ mod operations {
             Self { cluster }
         }
 
-        pub(crate) fn clock(&self) -> ClockOperations {
+        pub fn clock(&self) -> ClockOperations {
             ClockOperations::new(self.cluster.membership.clone())
         }
 
-        pub(crate) fn revocation(&self) -> RevocationOperations {
+        pub fn revocation(&self) -> RevocationOperations {
             RevocationOperations {
                 protocol: self.cluster.access.revocation_exclusion(),
             }
         }
 
-        pub(crate) async fn issue_voter_token(
+        pub async fn issue_voter_token(
             &self,
             ttl: Duration,
         ) -> Result<IssuedJoinToken, MembershipError> {
             self.cluster.membership.issue_token(ttl).await
         }
-        pub(crate) async fn issue_learner_join(
+        pub async fn issue_learner_join(
             &self,
             ttl: Duration,
         ) -> Result<IssuedJoinToken, MembershipError> {
             self.cluster.membership.issue_learner_token(ttl).await
         }
         /// Issued, unused join tokens for the Settings access-token list.
-        pub(crate) async fn list_issued_join_tokens(
+        pub async fn list_issued_join_tokens(
             &self,
         ) -> Result<Vec<plurx_core::cluster::membership::OutstandingJoinToken>, MembershipError>
         {
             self.cluster.membership.outstanding_join_tokens().await
         }
         /// Withdraw one issued, unused join token by fingerprint.
-        pub(crate) async fn withdraw_issued_join_token(
+        pub async fn withdraw_issued_join_token(
             &self,
             fingerprint: &str,
         ) -> Result<bool, MembershipError> {
             self.cluster.membership.revoke_join_token(fingerprint).await
         }
-        pub(crate) async fn enable_learner_protocol(
-            &self,
-        ) -> Result<ProtocolChange, MembershipError> {
+        pub async fn enable_learner_protocol(&self) -> Result<ProtocolChange, MembershipError> {
             self.cluster.membership.activate_learner_protocol().await
         }
-        pub(crate) async fn disable_learner_protocol(
-            &self,
-        ) -> Result<ProtocolChange, MembershipError> {
+        pub async fn disable_learner_protocol(&self) -> Result<ProtocolChange, MembershipError> {
             self.cluster.membership.deactivate_learner_protocol().await
         }
-        pub(crate) async fn remove_member(
+        pub async fn remove_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership.remove_node(node_id).await
         }
-        pub(crate) async fn promote_member(
+        pub async fn promote_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership.promote_learner(node_id).await
         }
-        pub(crate) async fn resume_member(
+        pub async fn resume_member(
             &self,
             node_id: &str,
         ) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership.exit_maintenance(node_id).await
         }
-        pub(crate) async fn elect_member(&self) -> Result<MembershipStatus, MembershipError> {
+        pub async fn elect_member(&self) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership.force_election().await
         }
-        pub(crate) async fn leave_member(&self) -> Result<(), MembershipError> {
+        pub async fn leave_member(&self) -> Result<(), MembershipError> {
             self.cluster.membership.leave_node().await
         }
-        pub(crate) async fn redeem_voter(
+        pub async fn redeem_voter(
             &self,
             request: &RedeemJoinRequest,
         ) -> Result<(), MembershipError> {
             self.cluster.membership.redeem(request).await
         }
-        pub(crate) async fn redeem_learner_join(
+        pub async fn redeem_learner_join(
             &self,
             request: &RedeemJoinRequest,
         ) -> Result<(), MembershipError> {
             self.cluster.membership.redeem_learner(request).await
         }
-        pub(crate) async fn finalize_voter(
+        pub async fn finalize_voter(
             &self,
             request: &FinalizeJoinRequest,
         ) -> Result<(), MembershipError> {
             self.cluster.membership.finalize(request).await
         }
-        pub(crate) async fn finalize_learner_join(
+        pub async fn finalize_learner_join(
             &self,
             request: &FinalizeJoinRequest,
         ) -> Result<(), MembershipError> {
@@ -185,7 +179,7 @@ mod operations {
         /// Signed-in client failover uses the original artwork endpoint rule,
         /// with its caller's separate output bound. This is a routing hint,
         /// never mutation or peer-authentication authority.
-        pub(crate) async fn ingress_targets(&self) -> Result<Vec<String>, MembershipError> {
+        pub async fn ingress_targets(&self) -> Result<Vec<String>, MembershipError> {
             self.cluster.artwork().targets().await
         }
     }
@@ -193,14 +187,14 @@ mod operations {
     /// Clock authority also exists during startup, before the full application.
     /// A clone retains the original clock guard and membership identity.
     #[derive(Clone)]
-    pub(crate) struct ClockOperations {
+    pub struct ClockOperations {
         manager: plurx_core::cluster::membership::MembershipManager,
         protocol: plurx_core::cluster::membership::ClockProtocol,
     }
 
     impl ClockOperations {
         /// Clock bootstrap uses the same pooled transport before AppState exists.
-        pub(crate) fn calls(&self) -> super::calls::PeerTransport {
+        pub fn calls(&self) -> super::calls::PeerTransport {
             super::calls::PeerTransport::new(self.manager.clone())
         }
         pub(super) fn new(manager: plurx_core::cluster::membership::MembershipManager) -> Self {
@@ -210,30 +204,28 @@ mod operations {
             }
         }
 
-        pub(crate) fn guard(
-            &self,
-        ) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
+        pub fn guard(&self) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
             self.protocol.guard()
         }
 
-        pub(crate) fn same_source(&self, other: &Self) -> bool {
+        pub fn same_source(&self, other: &Self) -> bool {
             std::sync::Arc::ptr_eq(&self.guard(), &other.guard())
         }
 
-        pub(crate) fn leadership(
+        pub fn leadership(
             &self,
         ) -> Option<plurx_core::cluster::membership::ClockLeadershipIdentity> {
             self.protocol.leadership()
         }
 
-        pub(crate) fn clustered(&self) -> bool {
+        pub fn clustered(&self) -> bool {
             matches!(
                 self.protocol.deployment(),
                 plurx_core::cluster::membership::Deployment::Replicated
             )
         }
 
-        pub(crate) fn change_source(&self) -> crate::settings_changes::SettingsChangeSource {
+        pub fn change_source(&self) -> crate::settings_changes::SettingsChangeSource {
             match self.protocol.changes() {
                 Some(changes) => crate::settings_changes::SettingsChangeSource::Applied(
                     super::AppliedChanges::Clock(changes),
@@ -242,26 +234,26 @@ mod operations {
             }
         }
 
-        pub(crate) async fn roster(
+        pub async fn roster(
             &self,
         ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
             self.protocol.prove_roster().await
         }
 
-        pub(crate) async fn roster_hint(
+        pub async fn roster_hint(
             &self,
         ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
             self.protocol.applied_hint().await
         }
 
-        pub(crate) async fn roster_after_auth(
+        pub async fn roster_after_auth(
             &self,
             auth: &plurx_core::cluster::membership::InternalPeerAuth,
         ) -> Result<plurx_core::cluster::membership::ClockPeerRoster, MembershipError> {
             self.protocol.after_authenticated_request(auth).await
         }
 
-        pub(crate) async fn authorize_clock_request(
+        pub async fn authorize_clock_request(
             &self,
             auth: &plurx_core::cluster::membership::InternalPeerAuth,
             method: &str,
@@ -275,14 +267,14 @@ mod operations {
             )
         }
 
-        pub(crate) fn request_still_fresh(
+        pub fn request_still_fresh(
             &self,
             auth: &plurx_core::cluster::membership::InternalPeerAuth,
         ) -> Result<bool, MembershipError> {
             self.protocol.request_still_fresh(auth)
         }
 
-        pub(crate) fn sign_clock_reply(
+        pub fn sign_clock_reply(
             &self,
             target: &str,
             nonce: &str,
@@ -295,19 +287,19 @@ mod operations {
 
     /// Exact claim-bound revocation authority; never a cached directory roster.
     #[derive(Clone)]
-    pub(crate) struct RevocationOperations {
+    pub struct RevocationOperations {
         protocol: plurx_core::cluster::membership::RevocationExclusion,
     }
 
     impl RevocationOperations {
-        pub(crate) fn clustered(&self) -> bool {
+        pub fn clustered(&self) -> bool {
             matches!(
                 self.protocol.deployment(),
                 plurx_core::cluster::membership::Deployment::Replicated
             )
         }
 
-        pub(crate) fn prepare_exclusion(
+        pub fn prepare_exclusion(
             &self,
             node_id: &str,
             duration: Duration,
@@ -316,7 +308,7 @@ mod operations {
             self.protocol.prepare(node_id, duration)
         }
 
-        pub(crate) async fn admit_exclusion(
+        pub async fn admit_exclusion(
             &self,
             lease: &mut plurx_core::cluster::membership::CacheAdminRevocationLease,
             deadline: tokio::time::Instant,
@@ -325,7 +317,7 @@ mod operations {
             self.protocol.admit(lease, deadline).await
         }
 
-        pub(crate) async fn release_exclusion(
+        pub async fn release_exclusion(
             &self,
             lease: &plurx_core::cluster::membership::CacheAdminRevocationLease,
         ) -> Result<
@@ -335,47 +327,47 @@ mod operations {
             self.protocol.release(lease).await
         }
 
-        pub(crate) async fn claim_roster(
+        pub async fn claim_roster(
             &self,
             claim_id: &str,
         ) -> Result<Vec<plurx_core::cluster::membership::ActivityPeer>, MembershipError> {
             self.protocol.claim_roster(claim_id).await
         }
 
-        pub(crate) async fn blockers(&self) -> Result<Vec<String>, MembershipError> {
+        pub async fn blockers(&self) -> Result<Vec<String>, MembershipError> {
             self.protocol.blockers().await
         }
 
-        pub(crate) async fn activation_ready(&self) -> Result<bool, MembershipError> {
+        pub async fn activation_ready(&self) -> Result<bool, MembershipError> {
             self.protocol.activation_ready().await
         }
 
-        pub(crate) async fn activated_locally(&self) -> Result<bool, MembershipError> {
+        pub async fn activated_locally(&self) -> Result<bool, MembershipError> {
             self.protocol.activated_locally().await
         }
 
-        pub(crate) async fn claim_applied(&self, claim_id: &str) -> Result<bool, MembershipError> {
+        pub async fn claim_applied(&self, claim_id: &str) -> Result<bool, MembershipError> {
             self.protocol.claim_applied(claim_id).await
         }
     }
 
     impl Operations {
-        pub(crate) fn claim_outage_operation(
+        pub fn claim_outage_operation(
             &self,
         ) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
             self.cluster.fence.try_planned_outage_operation_guard()
         }
-        pub(crate) async fn claim_outage_cleanup(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        pub async fn claim_outage_cleanup(&self) -> tokio::sync::OwnedMutexGuard<()> {
             self.cluster.fence.planned_outage_cleanup_guard().await
         }
         /// The drain's stop-time leadership handoff: the manager's one
         /// bounded handoff, which writes nothing and never fails.
-        pub(crate) async fn hand_off_leadership_for_stop(
+        pub async fn hand_off_leadership_for_stop(
             &self,
         ) -> plurx_core::cluster::membership::ShutdownHandoff {
             self.cluster.membership.handoff_for_shutdown().await
         }
-        pub(crate) async fn prepare_restart_fence(
+        pub async fn prepare_restart_fence(
             &self,
             expires_at_unix_ms: u64,
         ) -> Option<PlannedOutageFenceToken> {
@@ -385,7 +377,7 @@ mod operations {
                 .await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        pub(crate) async fn prepare_desktop_fence(
+        pub async fn prepare_desktop_fence(
             &self,
             expires_at_unix_ms: u64,
         ) -> Option<PlannedOutageFenceToken> {
@@ -395,7 +387,7 @@ mod operations {
                 .await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        pub(crate) async fn commit_desktop_fence(
+        pub async fn commit_desktop_fence(
             &self,
             token: PlannedOutageFenceToken,
             active_sessions: usize,
@@ -405,7 +397,7 @@ mod operations {
                 .commit_desktop_shutdown(token, active_sessions)
                 .await
         }
-        pub(crate) async fn prepare_maintenance_fence(
+        pub async fn prepare_maintenance_fence(
             &self,
             expires_at_unix_ms: u64,
         ) -> Option<PlannedOutageFenceToken> {
@@ -414,15 +406,15 @@ mod operations {
                 .begin_maintenance_preparation_until(expires_at_unix_ms)
                 .await
         }
-        pub(crate) fn retain_outage_fence(&self, token: PlannedOutageFenceToken) {
+        pub fn retain_outage_fence(&self, token: PlannedOutageFenceToken) {
             self.cluster
                 .fence
                 .retain_planned_outage_preparation_until_cancelled(token)
         }
-        pub(crate) fn resolve_outage_release(&self, token: PlannedOutageFenceToken) {
+        pub fn resolve_outage_release(&self, token: PlannedOutageFenceToken) {
             self.cluster.fence.resolve_planned_outage_release(token)
         }
-        pub(crate) async fn settle_outage_admissions(
+        pub async fn settle_outage_admissions(
             &self,
             token: PlannedOutageFenceToken,
             shutdown: &tokio_util::sync::CancellationToken,
@@ -432,7 +424,7 @@ mod operations {
                 .wait_for_restart_admissions_until(token, shutdown)
                 .await
         }
-        pub(crate) async fn cancel_outage_fence(
+        pub async fn cancel_outage_fence(
             &self,
             token: PlannedOutageFenceToken,
             active_sessions: usize,
@@ -442,7 +434,7 @@ mod operations {
                 .cancel_planned_outage_preparation(token, active_sessions)
                 .await
         }
-        pub(crate) async fn cancel_restart_fence(
+        pub async fn cancel_restart_fence(
             &self,
             cancellation: PlannedOutageFenceToken,
             active_sessions: usize,
@@ -452,10 +444,7 @@ mod operations {
                 .cancel_current_restart_preparation(cancellation, active_sessions)
                 .await
         }
-        pub(crate) async fn cancel_maintenance_fence(
-            &self,
-            active_sessions: usize,
-        ) -> RestartDrainStatus {
+        pub async fn cancel_maintenance_fence(&self, active_sessions: usize) -> RestartDrainStatus {
             self.cluster
                 .fence
                 .cancel_current_maintenance_preparation(active_sessions)
@@ -463,14 +452,14 @@ mod operations {
         }
         /// Fixture view only: production drain answers must include owned
         /// adaptive work through `drain_status_with_owned_work`.
-        #[cfg(all(test, target_os = "linux"))]
-        pub(crate) async fn drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
+        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+        pub async fn drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
             self.cluster
                 .fence
                 .restart_drain_status(active_sessions)
                 .await
         }
-        pub(crate) async fn drain_status_with_owned_work<F, Fut>(
+        pub async fn drain_status_with_owned_work<F, Fut>(
             &self,
             observed_public_sessions: usize,
             snapshot: F,
@@ -484,16 +473,16 @@ mod operations {
                 .restart_drain_status_with_owned_work(observed_public_sessions, snapshot)
                 .await
         }
-        pub(crate) fn retain_restart_cancel(&self) -> PlannedOutageFenceToken {
+        pub fn retain_restart_cancel(&self) -> PlannedOutageFenceToken {
             self.cluster.fence.retain_restart_cancellation()
         }
-        pub(crate) async fn current_outage(&self) -> Option<PlannedOutageFenceToken> {
+        pub async fn current_outage(&self) -> Option<PlannedOutageFenceToken> {
             self.cluster.fence.current_planned_outage().await
         }
-        pub(crate) async fn outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
+        pub async fn outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
             self.cluster.fence.planned_outage_is_current(token).await
         }
-        pub(crate) async fn commit_outage_claim(
+        pub async fn commit_outage_claim(
             &self,
             lease: &ClusterOperationLease,
         ) -> Result<(), MembershipError> {
@@ -502,7 +491,7 @@ mod operations {
                 .commit_cluster_operation_lease(lease)
                 .await
         }
-        pub(crate) async fn release_outage_claim(
+        pub async fn release_outage_claim(
             &self,
             lease: &ClusterOperationLease,
         ) -> Result<ClusterOperationCleanupOutcome, MembershipError> {
@@ -511,7 +500,7 @@ mod operations {
                 .release_cluster_operation_lease(lease)
                 .await
         }
-        pub(crate) async fn release_restart_claim(
+        pub async fn release_restart_claim(
             &self,
             node_id: &str,
         ) -> Result<ClusterOperationCleanupOutcome, MembershipError> {
@@ -520,7 +509,7 @@ mod operations {
                 .release_restart_preparation(node_id)
                 .await
         }
-        pub(crate) async fn commit_maintenance(
+        pub async fn commit_maintenance(
             &self,
             node_id: &str,
             lease: &ClusterOperationLease,
@@ -530,14 +519,14 @@ mod operations {
                 .enter_maintenance(node_id, lease)
                 .await
         }
-        pub(crate) async fn reconcile_maintenance(&self) -> Result<bool, MembershipError> {
+        pub async fn reconcile_maintenance(&self) -> Result<bool, MembershipError> {
             self.cluster
                 .membership
                 .reconcile_local_maintenance_commit()
                 .await
         }
 
-        pub(crate) fn prepare_restart_claim(
+        pub fn prepare_restart_claim(
             &self,
             node_id: &str,
             duration: Duration,
@@ -546,7 +535,7 @@ mod operations {
                 node_id, duration,
             )
         }
-        pub(crate) fn prepare_maintenance_claim(
+        pub fn prepare_maintenance_claim(
             &self,
             node_id: &str,
             duration: Duration,
@@ -555,29 +544,29 @@ mod operations {
             node_id, duration,
         )
         }
-        pub(crate) fn ready(&self) -> bool {
+        pub fn ready(&self) -> bool {
             self.cluster.ready()
         }
-        pub(crate) fn clustered(&self) -> bool {
+        pub fn clustered(&self) -> bool {
             matches!(
                 self.cluster.access.local().deployment(),
                 plurx_core::cluster::membership::Deployment::Replicated
             )
         }
-        pub(crate) async fn topology(&self) -> Result<MembershipStatus, MembershipError> {
+        pub async fn topology(&self) -> Result<MembershipStatus, MembershipError> {
             self.cluster.membership_status().await
         }
         /// Always fresh: mutation preflight must not use the cached directory.
-        pub(crate) async fn fresh_targets(
+        pub async fn fresh_targets(
             &self,
         ) -> Result<Vec<plurx_core::cluster::membership::ActivityPeer>, MembershipError> {
             self.cluster.access.administrative().targets().await
         }
-        pub(crate) async fn revocation_capable(&self) -> Result<bool, MembershipError> {
+        pub async fn revocation_capable(&self) -> Result<bool, MembershipError> {
             self.cluster.revocation_ready().await
         }
-        #[cfg(test)]
-        pub(crate) fn for_local_fence_test(fence: crate::serving_fence::ServingFence) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn for_local_fence_test(fence: crate::serving_fence::ServingFence) -> Self {
             Self::new(super::Cluster::new(
                 fence,
                 plurx_core::cluster::membership::MembershipManager::unavailable(),
@@ -587,49 +576,49 @@ mod operations {
         }
     }
 }
-pub(crate) use operations::{ClockOperations, Operations, RevocationOperations};
+pub use operations::{ClockOperations, Operations, RevocationOperations};
 
 /// Pre-AppState clock authority shares the original manager's guard identity.
-pub(crate) fn startup_clock(membership: MembershipManager) -> ClockOperations {
+pub fn startup_clock(membership: MembershipManager) -> ClockOperations {
     ClockOperations::new(membership)
 }
 
 /// Boot-time sharing coordination through the manager's original
 /// operations; see [`Cluster::sharing_boot`].
-pub(crate) struct SharingBoot {
+pub struct SharingBoot {
     membership: MembershipManager,
 }
 
 impl SharingBoot {
-    pub(crate) fn record_custody_boot(&self, boot: Option<uuid::Uuid>) {
+    pub fn record_custody_boot(&self, boot: Option<uuid::Uuid>) {
         self.membership.set_ingress_custody_boot(boot);
     }
 
-    pub(crate) async fn announce_custody_boot(&self) -> Result<(), MembershipError> {
+    pub async fn announce_custody_boot(&self) -> Result<(), MembershipError> {
         self.membership.publish_ingress_custody_boot().await
     }
 
-    pub(crate) async fn qualify_purpose_master(
+    pub async fn qualify_purpose_master(
         &self,
         master: std::sync::Arc<plurx_core::secrets::CredentialKey>,
     ) -> Result<(), MembershipError> {
         self.membership.prepare_purpose_master(master).await
     }
 
-    pub(crate) async fn coordinate_purposes(&self) -> Result<(), MembershipError> {
+    pub async fn coordinate_purposes(&self) -> Result<(), MembershipError> {
         self.membership.coordinate_purpose_keys().await
     }
 }
 
 /// The selected backend's two cluster handles, carried from store
 /// selection to composition without being named outside the facade.
-pub(crate) struct ClusterParts {
+pub struct ClusterParts {
     replication: plurx_core::cluster::migration::status::ReplicationMonitor,
     membership: MembershipManager,
 }
 
 impl ClusterParts {
-    pub(crate) fn of(selected: &plurx_core::cluster::migration::SelectedStore) -> Self {
+    pub fn of(selected: &plurx_core::cluster::migration::SelectedStore) -> Self {
         Self {
             replication: selected.replication_monitor(),
             membership: selected.membership_manager(),
@@ -637,8 +626,8 @@ impl ClusterParts {
     }
 
     /// Parts a fixture already holds.
-    #[cfg(test)]
-    pub(crate) fn from_handles(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_handles(
         replication: plurx_core::cluster::migration::status::ReplicationMonitor,
         membership: MembershipManager,
     ) -> Self {
@@ -649,8 +638,8 @@ impl ClusterParts {
     }
 
     /// SQLite with no membership: what unclustered tests compose.
-    #[cfg(test)]
-    pub(crate) fn standalone() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn standalone() -> Self {
         Self {
             replication: plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
             membership: MembershipManager::unavailable(),
@@ -661,7 +650,7 @@ impl ClusterParts {
 /// The startup clock observation socket before `AppState` exists:
 /// plurx-core hands its observer the manager, and the facade turns it into
 /// the clock capability at once.
-pub(crate) trait StartupClock: Send + Sync {
+pub trait StartupClock: Send + Sync {
     fn start(
         &self,
         clock: ClockOperations,
@@ -674,7 +663,7 @@ pub(crate) trait StartupClock: Send + Sync {
 }
 
 /// Adapts a [`StartupClock`] to plurx-core's startup observer.
-pub(crate) struct StartupClockAdapter<'a, T: ?Sized>(pub(crate) &'a T);
+pub struct StartupClockAdapter<'a, T: ?Sized>(pub &'a T);
 
 impl<T: StartupClock + ?Sized> plurx_core::cluster::migration::StartupClockObserver
     for StartupClockAdapter<'_, T>
@@ -694,7 +683,7 @@ impl<T: StartupClock + ?Sized> plurx_core::cluster::migration::StartupClockObser
 
 /// The facade. Cheap to clone; clones share one peer directory.
 #[derive(Clone)]
-pub(crate) struct Cluster {
+pub struct Cluster {
     fence: ServingFence,
     membership: MembershipManager,
     directory: Directory,
@@ -707,28 +696,26 @@ pub(crate) struct Cluster {
 impl Cluster {
     /// Test-only access to the raw parts, for fixtures that drive the
     /// fence, manager or monitor directly. Not compiled into production.
-    #[cfg(test)]
-    pub(crate) fn test_fence(&self) -> &ServingFence {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_fence(&self) -> &ServingFence {
         &self.fence
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_membership(&self) -> &MembershipManager {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_membership(&self) -> &MembershipManager {
         &self.membership
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_replication(
-        &self,
-    ) -> &plurx_core::cluster::migration::status::ReplicationMonitor {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_replication(&self) -> &plurx_core::cluster::migration::status::ReplicationMonitor {
         &self.replication
     }
 
     /// This facade with only its replication monitor replaced, for fixtures
     /// that replace it: the fence, manager, directory, jobs and access stay
     /// the ones every subsystem was built with.
-    #[cfg(test)]
-    pub(crate) fn with_replication(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_replication(
         &self,
         replication: plurx_core::cluster::migration::status::ReplicationMonitor,
     ) -> Self {
@@ -740,8 +727,8 @@ impl Cluster {
 
     /// The same fence and replication monitor over another membership
     /// manager, for fixtures that replace it.
-    #[cfg(test)]
-    pub(crate) fn with_membership(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_membership(
         &self,
         membership: MembershipManager,
         mark: Option<hiqlite::AppliedMarkHandle>,
@@ -756,14 +743,14 @@ impl Cluster {
 
     /// Compose the facade from the selected backend's parts: the fence is
     /// built from the replication metrics handle, as `new_configured` did.
-    pub(crate) fn compose(parts: ClusterParts, mark: Option<hiqlite::AppliedMarkHandle>) -> Self {
+    pub fn compose(parts: ClusterParts, mark: Option<hiqlite::AppliedMarkHandle>) -> Self {
         let fence = ServingFence::new(parts.replication.metrics_handle());
         Self::new(fence, parts.membership, parts.replication, mark)
     }
 
     /// The facade over this node's fence and manager; `mark` is the applied
     /// mark the peer directory stamps with (`AppliedView::applied_mark`).
-    pub(crate) fn new(
+    pub fn new(
         fence: ServingFence,
         membership: MembershipManager,
         replication: plurx_core::cluster::migration::status::ReplicationMonitor,
@@ -784,12 +771,12 @@ impl Cluster {
     }
 
     /// May this node serve or commit now: the serving fence's authority.
-    pub(crate) fn authority(&self) -> ServingAuthority {
+    pub fn authority(&self) -> ServingAuthority {
         self.fence.authority()
     }
 
     /// Observe serving transitions through the same fence as admission.
-    pub(crate) fn subscribe_authority(
+    pub fn subscribe_authority(
         &self,
     ) -> tokio::sync::watch::Receiver<crate::serving_fence::ServingState> {
         self.fence.subscribe()
@@ -798,24 +785,20 @@ impl Cluster {
     /// HTTP admission keeps the fence's restart-preparation semantics. The
     /// projected authority has a different admission rule for existing DVR
     /// work, so this must delegate to the fence itself.
-    pub(crate) async fn try_restart_admission(
-        &self,
-    ) -> Option<crate::serving_fence::RestartAdmission> {
+    pub async fn try_restart_admission(&self) -> Option<crate::serving_fence::RestartAdmission> {
         self.fence.try_restart_admission().await
     }
 
     /// Resolves once, with the error, when this node's own database Raft
     /// core has quit on a fatal error; never for an ordinary stop or an
     /// unclustered process. The daemon drains and exits on it.
-    pub(crate) fn core_failure(
-        &self,
-    ) -> impl std::future::Future<Output = String> + Send + 'static {
+    pub fn core_failure(&self) -> impl std::future::Future<Output = String> + Send + 'static {
         self.membership.raft_core_failure()
     }
 
     /// Start the replication sampler and the fence monitor, in that order,
     /// as the daemon's background start always has.
-    pub(crate) fn spawn_fence_and_metrics(&self, shutdown: tokio_util::sync::CancellationToken) {
+    pub fn spawn_fence_and_metrics(&self, shutdown: tokio_util::sync::CancellationToken) {
         tokio::spawn(
             self.replication
                 .clone()
@@ -826,53 +809,50 @@ impl Cluster {
 
     /// Advertise media-relay acquisition, then start the membership
     /// heartbeat that publishes it.
-    pub(crate) fn start_heartbeat_with_relay(&self) {
+    pub fn start_heartbeat_with_relay(&self) {
         self.membership.register_media_relay_acquisition();
         tokio::spawn(self.membership.clone().heartbeat_loop());
     }
 
     /// Answer peers asking whether this node can read a package's source
     /// while a peer is removed.
-    pub(crate) fn spawn_source_probe_answers(&self) {
+    pub fn spawn_source_probe_answers(&self) {
         tokio::spawn(self.membership.clone().offline_source_probe_loop());
     }
 
     /// Boot-time sharing coordination: accepted-driver custody and purpose
     /// keys, each the manager's original operation.
-    pub(crate) fn sharing_boot(&self) -> SharingBoot {
+    pub fn sharing_boot(&self) -> SharingBoot {
         SharingBoot {
             membership: self.membership.clone(),
         }
     }
 
     /// Whether `owner_node_id` advertises media-relay acquisition.
-    pub(crate) async fn relay_supported_by(
-        &self,
-        owner_node_id: &str,
-    ) -> Result<bool, MembershipError> {
+    pub async fn relay_supported_by(&self, owner_node_id: &str) -> Result<bool, MembershipError> {
         self.membership
             .media_relay_acquisition_supported(owner_node_id)
             .await
     }
 
     /// Nodes that have not yet taken the current Live TV protocol.
-    pub(crate) async fn live_tv_pending_nodes(&self) -> Result<Vec<String>, MembershipError> {
+    pub async fn live_tv_pending_nodes(&self) -> Result<Vec<String>, MembershipError> {
         self.membership.live_tv_protocol_pending_nodes().await
     }
 
-    pub(crate) async fn permits_live_tv_split_ingress(&self) -> Result<bool, MembershipError> {
+    pub async fn permits_live_tv_split_ingress(&self) -> Result<bool, MembershipError> {
         self.membership.live_tv_split_ready().await
     }
 
     /// This node's own hostname, when known.
-    pub(crate) fn own_hostname(&self) -> Option<String> {
+    pub fn own_hostname(&self) -> Option<String> {
         self.membership.local_hostname()
     }
 
     /// This node's standing and admission, from in-process state only: the
     /// applied Raft membership (the source `local_node_is_committed_voter`
     /// reads) and the two atomics the heartbeat publishes. No IO, no await.
-    pub(crate) fn role(&self) -> LocalRole {
+    pub fn role(&self) -> LocalRole {
         let facts = self.access.local().facts();
         let standing = match facts.standing {
             AppliedStanding::Standalone => Standing::Standalone,
@@ -895,54 +875,51 @@ impl Cluster {
 
     /// The heartbeat-published role, preserving its standalone value independently
     /// of the combined standing/maintenance projection in `role()`.
-    pub(crate) async fn admission_role(&self) -> Result<LocalServingRole, MembershipError> {
+    pub async fn admission_role(&self) -> Result<LocalServingRole, MembershipError> {
         self.access.local().admission().await
     }
 
-    pub(crate) fn maintenance_active(&self) -> bool {
+    pub fn maintenance_active(&self) -> bool {
         self.access.local().maintenance_fence()
     }
 
-    pub(crate) fn deployment_enabled(&self, configured: bool) -> bool {
+    pub fn deployment_enabled(&self, configured: bool) -> bool {
         self.membership.cluster_enabled(configured)
     }
 
-    pub(crate) fn quorum_managed(&self) -> bool {
+    pub fn quorum_managed(&self) -> bool {
         self.fence.is_quorum_managed()
     }
-    pub(crate) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.fence.is_ready()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn desktop_admission(&self) -> Option<crate::serving_fence::RestartAdmission> {
+    pub async fn desktop_admission(&self) -> Option<crate::serving_fence::RestartAdmission> {
         self.fence.try_desktop_http_admission().await
     }
 
-    pub(crate) fn http_refusal(
-        &self,
-        path: &str,
-    ) -> Option<crate::serving_fence::ServingHttpPolicy> {
+    pub fn http_refusal(&self, path: &str) -> Option<crate::serving_fence::ServingHttpPolicy> {
         self.fence.http_policy(path)
     }
 
-    pub(crate) fn clock(&self) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
+    pub fn clock(&self) -> std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard> {
         self.access.clock_protocol().guard()
     }
 
     /// Fresh confirmations keep the existing metrics and consistent removal
     /// checks. Directory projections never grant this authority.
-    pub(crate) async fn confirm_active_voter(&self) -> Result<bool, MembershipError> {
+    pub async fn confirm_active_voter(&self) -> Result<bool, MembershipError> {
         self.access.active_voter_authority().confirm().await
     }
-    pub(crate) async fn confirm_voter(&self) -> Result<bool, MembershipError> {
+    pub async fn confirm_voter(&self) -> Result<bool, MembershipError> {
         self.access
             .local()
             .committed()
             .await
             .map(|observed| observed.voter)
     }
-    pub(crate) async fn confirm_member(&self) -> Result<bool, MembershipError> {
+    pub async fn confirm_member(&self) -> Result<bool, MembershipError> {
         self.access
             .local()
             .committed()
@@ -950,19 +927,16 @@ impl Cluster {
             .map(|observed| observed.member)
     }
 
-    pub(crate) async fn singleton_jobs_allowed(&self) -> bool {
+    pub async fn singleton_jobs_allowed(&self) -> bool {
         plurx_core::cluster::coordination::ClusterJobAuthority::may_run_cluster_jobs(&self.jobs)
             .await
     }
-    pub(crate) async fn job_allowed(
-        &self,
-        kind: plurx_core::store::background_jobs::JobKind,
-    ) -> bool {
+    pub async fn job_allowed(&self, kind: plurx_core::store::background_jobs::JobKind) -> bool {
         use plurx_core::cluster::coordination::ClusterJobAuthority;
         self.jobs.may_execute_job(kind).await
     }
 
-    pub(crate) async fn membership_status(
+    pub async fn membership_status(
         &self,
     ) -> Result<plurx_core::cluster::membership::MembershipStatus, MembershipError> {
         self.access.administrative().topology().await
@@ -970,7 +944,7 @@ impl Cluster {
     /// The node the roster currently names as Raft leader, for display.
     /// `None` when unclustered, when the roster cannot be read, or during an
     /// election. Never an authority: nothing may be decided from it.
-    pub(crate) async fn leader_node_id(&self) -> Option<String> {
+    pub async fn leader_node_id(&self) -> Option<String> {
         self.membership_status()
             .await
             .ok()?
@@ -979,46 +953,46 @@ impl Cluster {
             .find(|node| node.is_leader)
             .map(|node| node.node_id)
     }
-    pub(crate) async fn replication_status(
+    pub async fn replication_status(
         &self,
     ) -> plurx_core::cluster::migration::status::ReplicationStatus {
         self.replication.status().await
     }
-    pub(crate) async fn node_names(
+    pub async fn node_names(
         &self,
     ) -> Result<std::collections::BTreeMap<String, String>, MembershipError> {
         self.access.names().node_names().await
     }
-    pub(crate) async fn revocation_ready(&self) -> Result<bool, MembershipError> {
+    pub async fn revocation_ready(&self) -> Result<bool, MembershipError> {
         self.membership.cache_admin_revocation_ready().await
     }
-    pub(crate) async fn revocation_activated(&self) -> Result<bool, MembershipError> {
+    pub async fn revocation_activated(&self) -> Result<bool, MembershipError> {
         self.membership
             .cache_admin_revocation_activated_locally()
             .await
     }
-    pub(crate) async fn source_layout_available(&self) -> Result<bool, MembershipError> {
+    pub async fn source_layout_available(&self) -> Result<bool, MembershipError> {
         self.membership.source_layout_ready().await
     }
 
     /// Preserve the existing roster result types at protocol boundaries while
     /// all purposes share the same stamped directory.
-    pub(crate) async fn operation_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+    pub async fn operation_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
         self.directory.targets(Purpose::Operations).await
     }
-    pub(crate) async fn media_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+    pub async fn media_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
         self.directory.targets(Purpose::MediaWorkers).await
     }
-    pub(crate) async fn voter_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+    pub async fn voter_targets(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
         self.directory.targets(Purpose::Voters).await
     }
-    pub(crate) fn artwork(&self) -> Artwork {
+    pub fn artwork(&self) -> Artwork {
         Artwork {
             manager: self.membership.clone(),
             directory: self.directory.clone(),
         }
     }
-    pub(crate) fn observations(&self) -> Observations {
+    pub fn observations(&self) -> Observations {
         Observations {
             fence: self.fence.clone(),
             monitor: self.replication.clone(),
@@ -1029,25 +1003,25 @@ impl Cluster {
 
     /// Arm before observing the tables. This wake is advisory, not authority;
     /// unknown tables and unavailable images retain conservative polling.
-    pub(crate) fn watch(&self, tables: &[&str]) -> plurx_core::store::TableWatch {
+    pub fn watch(&self, tables: &[&str]) -> plurx_core::store::TableWatch {
         plurx_core::store::TableWatch::from_applied_mark(self.mark.as_ref(), tables)
     }
 
     /// Wake on a local membership-capability apply or image replacement.
     /// A remote-only Store has no applied event to subscribe to.
-    pub(crate) fn ingress_boot_watch(&self) -> Option<hiqlite::AppliedWatch> {
+    pub fn ingress_boot_watch(&self) -> Option<hiqlite::AppliedWatch> {
         let mark = self.mark.as_ref()?;
         Some(mark.watch(&[mark.slot("cluster_node_capabilities")?]))
     }
 
-    pub(crate) async fn local_source_ingress_boots(
+    pub async fn local_source_ingress_boots(
         &self,
     ) -> Result<Vec<(String, String)>, MembershipError> {
         self.membership.observed_local_ingress_boots().await
     }
 
     /// Change notification over the same local applied membership as role().
-    pub(crate) fn standing_watch(&self) -> StandingWatch {
+    pub fn standing_watch(&self) -> StandingWatch {
         // Subscribe before sampling so a transition cannot fall between them.
         let changes = self.membership.local_db_raft_metrics();
         let last = self.role().standing;
@@ -1060,46 +1034,46 @@ impl Cluster {
     }
 
     /// Who can help, for `purpose`; see [`Directory::peers`].
-    pub(crate) async fn peers(&self, purpose: Purpose) -> Result<Peers, ClusterError> {
+    pub async fn peers(&self, purpose: Purpose) -> Result<Peers, ClusterError> {
         self.directory.peers(purpose).await
     }
 
-    pub(crate) fn sharing(&self) -> Sharing {
+    pub fn sharing(&self) -> Sharing {
         Sharing {
             manager: self.membership.clone(),
             local: self.access.local(),
             fence: self.fence.clone(),
         }
     }
-    pub(crate) fn source_members(&self) -> SourceMembers {
+    pub fn source_members(&self) -> SourceMembers {
         SourceMembers {
             manager: self.membership.clone(),
         }
     }
-    pub(crate) fn receiver_members(&self) -> ReceiverMembers {
+    pub fn receiver_members(&self) -> ReceiverMembers {
         ReceiverMembers {
             manager: self.membership.clone(),
         }
     }
-    pub(crate) fn authentication(&self) -> calls::PeerAuthentication {
+    pub fn authentication(&self) -> calls::PeerAuthentication {
         calls::PeerAuthentication::new(self.membership.clone())
     }
     /// Retained restart admission uses the fence's expires-at predicate,
     /// which intentionally differs from projected authority admission.
-    pub(crate) fn restart_admissions(&self) -> RestartAdmissions {
+    pub fn restart_admissions(&self) -> RestartAdmissions {
         RestartAdmissions {
             fence: self.fence.clone(),
         }
     }
-    pub(crate) fn starts_mutable_media(method: &str, path: &str) -> bool {
+    pub fn starts_mutable_media(method: &str, path: &str) -> bool {
         ServingFence::starts_mutable_media(method, path)
     }
 
     /// Preserve the fence's exact new-media admission, not a cached verdict.
-    pub(crate) async fn admitting_new_media(&self) -> bool {
+    pub async fn admitting_new_media(&self) -> bool {
         self.fence.accepting_new_media().await
     }
-    pub(crate) async fn media_targets_for_route(
+    pub async fn media_targets_for_route(
         &self,
         allow_learners: bool,
     ) -> Result<Vec<ActivityPeer>, MembershipError> {
@@ -1107,49 +1081,49 @@ impl Cluster {
     }
 
     /// An owned bounded peer-call capability over this manager's shared pool.
-    pub(crate) fn calls(&self) -> calls::PeerTransport {
+    pub fn calls(&self) -> calls::PeerTransport {
         calls::PeerTransport::new(self.membership.clone())
     }
 
     /// Typed control over this facade's existing mechanisms.
-    pub(crate) fn operations(&self) -> Operations {
+    pub fn operations(&self) -> Operations {
         Operations::new(self.clone())
     }
 
     /// Existing fresh job authority and reconciliation evidence.
-    pub(crate) fn jobs(&self) -> &Jobs {
+    pub fn jobs(&self) -> &Jobs {
         &self.jobs
     }
 
     /// The shared directory, for a subsystem that keeps its own handle.
-    pub(crate) fn directory(&self) -> Directory {
+    pub fn directory(&self) -> Directory {
         self.directory.clone()
     }
 }
 
 /// Core-owned fresh job authority and reconciliation service.
-pub(crate) use plurx_core::cluster::membership::JobControl as Jobs;
+pub use plurx_core::cluster::membership::JobControl as Jobs;
 
 /// Applied-index observation retains the original live Raft watch.
 #[derive(Clone)]
-pub(crate) enum AppliedChanges {
+pub enum AppliedChanges {
     Local(hiqlite::LocalDbRaftMetrics),
     Clock(plurx_core::cluster::membership::ClockChanges),
 }
 impl AppliedChanges {
-    pub(crate) fn applied_index(&self) -> Option<u64> {
+    pub fn applied_index(&self) -> Option<u64> {
         match self {
             Self::Local(metrics) => metrics.snapshot().last_applied_index,
             Self::Clock(changes) => changes.applied_index(),
         }
     }
-    pub(crate) fn live(&self) -> bool {
+    pub fn live(&self) -> bool {
         match self {
             Self::Local(metrics) => metrics.membership_snapshot().running,
             Self::Clock(changes) => changes.live(),
         }
     }
-    pub(crate) async fn changed(&mut self) -> bool {
+    pub async fn changed(&mut self) -> bool {
         match self {
             Self::Local(metrics) => metrics.wait_for_change().await,
             Self::Clock(changes) => changes.changed().await,
@@ -1158,34 +1132,34 @@ impl AppliedChanges {
 }
 
 #[derive(Clone)]
-pub(crate) struct BackupSource {
+pub struct BackupSource {
     client: hiqlite::Client,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct BackupProgress {
-    pub(crate) applied: Option<u64>,
-    pub(crate) last_log: Option<u64>,
-    pub(crate) snapshot: Option<u64>,
+pub struct BackupProgress {
+    pub applied: Option<u64>,
+    pub last_log: Option<u64>,
+    pub snapshot: Option<u64>,
 }
 #[derive(Debug)]
-pub(crate) struct BackupObservationError(String);
+pub struct BackupObservationError(String);
 impl std::fmt::Display for BackupObservationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 /// Bootstrap hands only the owned backup protocol to feature code.
-pub(crate) fn backup_source(client: hiqlite::Client) -> BackupSource {
+pub fn backup_source(client: hiqlite::Client) -> BackupSource {
     BackupSource { client }
 }
 impl BackupSource {
-    pub(crate) fn applied_changes(&self) -> Option<AppliedChanges> {
+    pub fn applied_changes(&self) -> Option<AppliedChanges> {
         self.client
             .local_db_raft_metrics()
             .ok()
             .map(AppliedChanges::Local)
     }
-    pub(crate) async fn progress(&self) -> Result<BackupProgress, BackupObservationError> {
+    pub async fn progress(&self) -> Result<BackupProgress, BackupObservationError> {
         let metrics = self
             .client
             .metrics_db()
@@ -1197,7 +1171,7 @@ impl BackupSource {
             snapshot: metrics.snapshot.as_ref().map(|log| log.index),
         })
     }
-    pub(crate) async fn commit_anchor(&self) -> Result<u64, plurx_core::error::StoreError> {
+    pub async fn commit_anchor(&self) -> Result<u64, plurx_core::error::StoreError> {
         use plurx_core::error::StoreError;
         // This no-row write is forwarded to the leader and acknowledges the
         // committed cut. The caller retains its single absolute lease budget.
@@ -1215,7 +1189,7 @@ impl BackupSource {
                 )
             })
     }
-    pub(crate) async fn trigger_snapshot(&self) -> Result<(), plurx_core::error::StoreError> {
+    pub async fn trigger_snapshot(&self) -> Result<(), plurx_core::error::StoreError> {
         self.client
             .trigger_local_db_snapshot()
             .await
@@ -1229,18 +1203,18 @@ impl BackupSource {
 
 /// Owned admission for a subsystem that must retain the exact restart guard.
 #[derive(Clone)]
-pub(crate) struct RestartAdmissions {
+pub struct RestartAdmissions {
     fence: ServingFence,
 }
 impl RestartAdmissions {
-    pub(crate) fn try_admit(
+    pub fn try_admit(
         &self,
     ) -> impl std::future::Future<Output = Option<crate::serving_fence::RestartAdmission>> + Send + '_
     {
         self.fence.try_restart_admission()
     }
-    #[cfg(test)]
-    pub(crate) fn for_fence(fence: ServingFence) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_fence(fence: ServingFence) -> Self {
         Self { fence }
     }
 }
@@ -1248,19 +1222,19 @@ impl RestartAdmissions {
 /// Read-only sharing admission uses the original advisory cache and the
 /// same fence epoch; an unreadable floor remains an unreadable observation.
 #[derive(Clone)]
-pub(crate) struct Sharing {
+pub struct Sharing {
     manager: MembershipManager,
     local: plurx_core::cluster::membership::LocalNode,
     fence: ServingFence,
 }
 impl Sharing {
-    pub(crate) fn is_clustered(&self) -> bool {
+    pub fn is_clustered(&self) -> bool {
         matches!(
             self.local.deployment(),
             plurx_core::cluster::membership::Deployment::Replicated
         )
     }
-    pub(crate) fn member_floor(
+    pub fn member_floor(
         &self,
         required: plurx_core::cluster::membership::SharingMemberFloor,
     ) -> impl std::future::Future<Output = Result<bool, MembershipError>> + Send + '_ {
@@ -1274,11 +1248,11 @@ impl Sharing {
 /// Reacquire the opaque Source write observation at every proof boundary.
 /// This capability retains a source, never a previously observed permission.
 #[derive(Clone)]
-pub(crate) struct SourceMembers {
+pub struct SourceMembers {
     manager: MembershipManager,
 }
 impl SourceMembers {
-    pub(crate) fn observe(
+    pub fn observe(
         &self,
     ) -> impl std::future::Future<
         Output = Result<
@@ -1293,11 +1267,11 @@ impl SourceMembers {
 
 /// Receiver custody has a distinct opaque proof from Source admission.
 #[derive(Clone)]
-pub(crate) struct ReceiverMembers {
+pub struct ReceiverMembers {
     manager: MembershipManager,
 }
 impl ReceiverMembers {
-    pub(crate) fn observe(
+    pub fn observe(
         &self,
     ) -> impl std::future::Future<
         Output = Result<
@@ -1313,12 +1287,12 @@ impl ReceiverMembers {
 /// Existing artwork wire proofs and repair leases. These remain fresh
 /// membership operations; the cached artwork roster is only a recovery hint.
 #[derive(Clone)]
-pub(crate) struct Artwork {
+pub struct Artwork {
     manager: MembershipManager,
     directory: Directory,
 }
 impl Artwork {
-    pub(crate) async fn targets(&self) -> Result<Vec<String>, MembershipError> {
+    pub async fn targets(&self) -> Result<Vec<String>, MembershipError> {
         Ok(self
             .directory
             .targets(Purpose::Artwork)
@@ -1328,27 +1302,27 @@ impl Artwork {
             .collect())
     }
 
-    pub(crate) fn sign(
+    pub fn sign(
         &self,
         name: &str,
     ) -> Result<plurx_core::cluster::membership::ArtworkPeerAuth, MembershipError> {
         self.manager.artwork_peer_auth(name)
     }
-    pub(crate) async fn verify(
+    pub async fn verify(
         &self,
         name: &str,
         proof: &plurx_core::cluster::membership::ArtworkPeerAuth,
     ) -> Result<bool, MembershipError> {
         self.manager.verify_artwork_peer_auth(name, proof).await
     }
-    pub(crate) async fn claim_repair(
+    pub async fn claim_repair(
         &self,
         item: i64,
         lease: std::time::Duration,
     ) -> Result<Option<plurx_core::cluster::membership::ArtworkRepairClaim>, MembershipError> {
         self.manager.claim_artwork_source_repair(item, lease).await
     }
-    pub(crate) async fn retire_repair(
+    pub async fn retire_repair(
         &self,
         fence: &plurx_core::store::ArtworkRepairFence,
     ) -> Result<bool, MembershipError> {
@@ -1358,10 +1332,10 @@ impl Artwork {
 
 /// Plain histogram values, paired with the exact producer bucket bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReadPoolWait {
-    pub(crate) count: u64,
-    pub(crate) sum_nanos: u64,
-    pub(crate) buckets: [(u64, u64); hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
+pub struct ReadPoolWait {
+    pub count: u64,
+    pub sum_nanos: u64,
+    pub buckets: [(u64, u64); hiqlite::DB_READ_POOL_WAIT_BOUNDS_NANOS.len()],
 }
 impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
     fn from(wait: hiqlite::DbReadPoolWait) -> Self {
@@ -1380,10 +1354,10 @@ impl From<hiqlite::DbReadPoolWait> for ReadPoolWait {
 
 /// An already-observed writer reply outcome, with the producer's fixed label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WriterReplyObservation {
-    pub(crate) request: &'static str,
-    pub(crate) ok: u64,
-    pub(crate) error: u64,
+pub struct WriterReplyObservation {
+    pub request: &'static str,
+    pub ok: u64,
+    pub error: u64,
 }
 impl From<hiqlite::DbWriterAbandonedReplies> for WriterReplyObservation {
     fn from(row: hiqlite::DbWriterAbandonedReplies) -> Self {
@@ -1398,43 +1372,41 @@ impl From<hiqlite::DbWriterAbandonedReplies> for WriterReplyObservation {
 /// Canonical passive samples without exposing the raw metrics handles to
 /// HTTP composition or request attribution.
 #[derive(Clone)]
-pub(crate) struct Observations {
+pub struct Observations {
     fence: ServingFence,
     monitor: plurx_core::cluster::migration::status::ReplicationMonitor,
     raft: plurx_core::cluster::migration::status::PassiveRaftMetrics,
     members: plurx_core::cluster::membership::PassiveMembershipMetrics,
 }
 impl Observations {
-    pub(crate) fn append_timing(&self) -> hiqlite::AppendTimingSnapshot {
+    pub fn append_timing(&self) -> hiqlite::AppendTimingSnapshot {
         hiqlite::append_timing_observations()
     }
-    pub(crate) fn monitor_wake(&self) -> crate::serving_fence::MonitorWakeObservation {
+    pub fn monitor_wake(&self) -> crate::serving_fence::MonitorWakeObservation {
         self.fence.monitor_wake_observation()
     }
 
     /// Process-wide atomics copied at scrape time, with no Store query.
-    pub(crate) fn read_pool_wait(&self) -> ReadPoolWait {
+    pub fn read_pool_wait(&self) -> ReadPoolWait {
         hiqlite::db_read_pool_wait().into()
     }
 
     /// Fixed-label writer counters; the underlying fixed array stays on stack.
-    pub(crate) fn writer_replies(&self) -> impl ExactSizeIterator<Item = WriterReplyObservation> {
+    pub fn writer_replies(&self) -> impl ExactSizeIterator<Item = WriterReplyObservation> {
         hiqlite::db_writer_abandoned_replies()
             .map(WriterReplyObservation::from)
             .into_iter()
     }
 
-    pub(crate) fn live_wal(
-        &self,
-    ) -> Option<plurx_core::cluster::migration::status::WalStatusSnapshot> {
+    pub fn live_wal(&self) -> Option<plurx_core::cluster::migration::status::WalStatusSnapshot> {
         self.monitor.wal_status_snapshot()
     }
-    pub(crate) fn local_transport(
+    pub fn local_transport(
         &self,
     ) -> Option<plurx_core::cluster::migration::status::SnapshotTransportStatus> {
         self.monitor.transport_status_snapshot()
     }
-    pub(crate) async fn private_transport(
+    pub async fn private_transport(
         &self,
         raft_id: u64,
     ) -> Result<Option<plurx_core::cluster::migration::status::SnapshotTransportStatus>, String>
@@ -1442,28 +1414,28 @@ impl Observations {
         self.monitor.peer_transport_status(raft_id).await
     }
 
-    pub(crate) fn raft(&self) -> plurx_core::cluster::migration::status::PassiveRaftMetricsView {
+    pub fn raft(&self) -> plurx_core::cluster::migration::status::PassiveRaftMetricsView {
         self.raft.snapshot()
     }
-    pub(crate) fn members(&self) -> plurx_core::cluster::membership::PassiveMembershipMetricsView {
+    pub fn members(&self) -> plurx_core::cluster::membership::PassiveMembershipMetricsView {
         self.members.snapshot()
     }
 }
 
 /// Owned notifications for applied standing; no Store access or relay task.
 #[derive(Clone)]
-pub(crate) struct StandingWatch {
+pub struct StandingWatch {
     cluster: Cluster,
     changes: Option<hiqlite::LocalDbRaftMetrics>,
     last: Standing,
     ended: bool,
 }
 impl StandingWatch {
-    pub(crate) fn current(&self) -> Standing {
+    pub fn current(&self) -> Standing {
         self.cluster.role().standing
     }
 
-    pub(crate) async fn changed(&mut self) -> Option<Standing> {
+    pub async fn changed(&mut self) -> Option<Standing> {
         if self.ended {
             return std::future::pending().await;
         }
@@ -1486,21 +1458,21 @@ impl StandingWatch {
 
 /// This node's place in the cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalRole {
-    pub(crate) standing: Standing,
-    pub(crate) admission: Admission,
+pub struct LocalRole {
+    pub standing: Standing,
+    pub admission: Admission,
 }
 
 impl LocalRole {
     /// Whether this process is part of a replicated cluster at all.
-    pub(crate) fn is_clustered(self) -> bool {
+    pub fn is_clustered(self) -> bool {
         self.standing != Standing::Standalone
     }
 }
 
 /// Where the applied Raft membership puts this node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Standing {
+pub enum Standing {
     /// Unclustered: this process is the whole server.
     Standalone,
     Voter,
@@ -1512,7 +1484,7 @@ pub(crate) enum Standing {
 /// Whether this node admits new work. `Maintenance` is the published drain
 /// (`local_maintenance_active`); `Fenced` the published serving role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
+pub enum Admission {
     Open,
     Maintenance,
     Fenced,
@@ -1520,7 +1492,7 @@ pub(crate) enum Admission {
 
 /// What the caller wants peers for. Each purpose is its old producer's rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Purpose {
+pub enum Purpose {
     /// The other committed voters, not removed or fenced, reachable or not
     /// (`activity_peers`).
     Voters,
@@ -1535,7 +1507,7 @@ pub(crate) enum Purpose {
 /// A failed roster read. Displays exactly as the membership error it wraps,
 /// so callers that report it keep their messages.
 #[derive(Debug)]
-pub(crate) struct ClusterError(MembershipError);
+pub struct ClusterError(MembershipError);
 
 impl std::fmt::Display for ClusterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1547,8 +1519,8 @@ impl std::error::Error for ClusterError {}
 
 impl ClusterError {
     /// A roster read that failed, for tests of how callers report one.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test() -> Self {
         Self(MembershipError::Unavailable)
     }
 }
@@ -1558,20 +1530,20 @@ impl ClusterError {
 /// timer. A hit costs atomic loads and the membership watch; a miss is one
 /// local read.
 #[derive(Clone)]
-pub(crate) struct Directory {
+pub struct Directory {
     inner: RosterDirectory,
 }
 
 impl Directory {
     /// A directory with no applied mark: correct, never cached. For a
     /// subsystem a test wires to its own manager.
-    #[cfg(test)]
-    pub(crate) fn new(membership: MembershipManager) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(membership: MembershipManager) -> Self {
         Self::with_mark(membership, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_mark(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_mark(
         membership: MembershipManager,
         mark: Option<hiqlite::AppliedMarkHandle>,
     ) -> Self {
@@ -1581,16 +1553,13 @@ impl Directory {
     }
 
     /// The peers for `purpose`, evaluated now against the current snapshot.
-    pub(crate) async fn peers(&self, purpose: Purpose) -> Result<Peers, ClusterError> {
+    pub async fn peers(&self, purpose: Purpose) -> Result<Peers, ClusterError> {
         let snapshot = self.inner.snapshot().await.map_err(ClusterError)?;
         Peers::of(&snapshot, purpose, roster_now().map_err(ClusterError)?)
     }
 
     /// Existing protocol consumers keep their original membership error type.
-    pub(crate) async fn targets(
-        &self,
-        purpose: Purpose,
-    ) -> Result<Vec<ActivityPeer>, MembershipError> {
+    pub async fn targets(&self, purpose: Purpose) -> Result<Vec<ActivityPeer>, MembershipError> {
         self.peers(purpose)
             .await
             .map(|peers| peers.list)
@@ -1598,7 +1567,7 @@ impl Directory {
     }
 
     /// The caller's route policy decides whether ready learners are eligible.
-    pub(crate) async fn media_targets_for_route(
+    pub async fn media_targets_for_route(
         &self,
         allow_learners: bool,
     ) -> Result<Vec<ActivityPeer>, MembershipError> {
@@ -1609,23 +1578,32 @@ impl Directory {
     }
 
     /// The other committed voters with the voter facts of the same snapshot.
-    pub(crate) async fn voters(&self) -> Result<Voters, ClusterError> {
+    pub async fn voters(&self) -> Result<Voters, ClusterError> {
         let snapshot = self.inner.snapshot().await.map_err(ClusterError)?;
         Ok(Voters::of(&snapshot, roster_now().map_err(ClusterError)?))
     }
 
-    pub(crate) fn reads(&self) -> DirectoryReadCounts {
+    pub fn reads(&self) -> DirectoryReadCounts {
         self.inner.reads()
     }
 }
 
 /// One purpose's peers.
-pub(crate) struct Peers {
+pub struct Peers {
     list: Vec<ActivityPeer>,
 }
 
 impl Peers {
     /// `purpose`'s rule over `snapshot` at `now`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_snapshot_for_test(
+        snapshot: &RosterSnapshot,
+        purpose: Purpose,
+        now: i64,
+    ) -> Result<Self, ClusterError> {
+        Self::of(snapshot, purpose, now)
+    }
+
     fn of(snapshot: &RosterSnapshot, purpose: Purpose, now: i64) -> Result<Self, ClusterError> {
         let list = match purpose {
             Purpose::Voters => snapshot.voters(now),
@@ -1637,25 +1615,25 @@ impl Peers {
     }
 
     /// Peers over a fixed list.
-    #[cfg(test)]
-    pub(crate) fn for_test(list: Vec<ActivityPeer>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(list: Vec<ActivityPeer>) -> Self {
         Self { list }
     }
 
     /// Every peer the purpose admits, reachable or not, in roster order.
-    pub(crate) fn all(&self) -> &[ActivityPeer] {
+    pub fn all(&self) -> &[ActivityPeer] {
         &self.list
     }
 
     /// Peers that are reachable and have an HTTP base to reach them at.
-    pub(crate) fn reachable(&self) -> impl Iterator<Item = &ActivityPeer> {
+    pub fn reachable(&self) -> impl Iterator<Item = &ActivityPeer> {
         self.list
             .iter()
             .filter(|peer| peer.reachable && peer.http_base.is_some())
     }
 
     /// One reachable peer with an HTTP base, by node id: `(node_id, base)`.
-    pub(crate) fn find(&self, node_id: &str) -> Option<(String, String)> {
+    pub fn find(&self, node_id: &str) -> Option<(String, String)> {
         self.reachable()
             .find(|peer| peer.node_id == node_id)
             .and_then(|peer| {
@@ -1669,7 +1647,7 @@ impl Peers {
 /// The other committed voters ([`Purpose::Voters`]) and the voter facts of
 /// the snapshot they came from. Only a voter list can say whether every
 /// voter is visible, so only this type has [`Voters::complete`].
-pub(crate) struct Voters {
+pub struct Voters {
     peers: Peers,
     voter_count: usize,
     /// `None` for an unclustered process, which has no membership.
@@ -1688,8 +1666,8 @@ impl Voters {
     }
 
     /// Voters over a fixed list and voter facts.
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
         list: Vec<ActivityPeer>,
         voter_count: usize,
         local_is_voter: Option<bool>,
@@ -1702,18 +1680,18 @@ impl Voters {
     }
 
     /// The other voters.
-    pub(crate) fn peers(&self) -> &Peers {
+    pub fn peers(&self) -> &Peers {
         &self.peers
     }
 
     /// Whether this process is clustered at all.
-    pub(crate) fn is_clustered(&self) -> bool {
+    pub fn is_clustered(&self) -> bool {
         self.local_is_voter.is_some()
     }
 
     /// Whether this node is a committed voter, on the same snapshot; an
     /// unclustered process has no membership to be one of.
-    pub(crate) fn local_is_voter(&self) -> Result<bool, ClusterError> {
+    pub fn local_is_voter(&self) -> Result<bool, ClusterError> {
         self.local_is_voter
             .ok_or(ClusterError(MembershipError::Unavailable))
     }
@@ -1721,7 +1699,7 @@ impl Voters {
     /// Whether every committed voter is visible: the other voters plus this
     /// node when it is one (audit F1). The three facts come from one
     /// snapshot, so a membership change cannot fall between them.
-    pub(crate) fn complete(&self) -> Result<bool, ClusterError> {
+    pub fn complete(&self) -> Result<bool, ClusterError> {
         Ok(self
             .peers
             .list
@@ -1731,29 +1709,17 @@ impl Voters {
     }
 
     /// Committed voters including this node (`activity_voter_count`).
-    pub(crate) fn voter_count(&self) -> usize {
+    pub fn voter_count(&self) -> usize {
         self.voter_count
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+#[cfg(any(test, feature = "test-support"))]
+pub mod roster_fixture {
     use plurx_core::cluster::membership::directory::TestRosterRow;
-
-    pub(crate) const NOW: i64 = 1_800_000_000_000;
-
-    fn peer(node: &str, reachable: bool, base: bool) -> ActivityPeer {
-        ActivityPeer {
-            node_id: node.to_owned(),
-            raft_id: 2,
-            http_base: base.then(|| format!("http://{node}.invalid")),
-            reachable,
-        }
-    }
-
+    pub const NOW: i64 = 1_800_000_000_000;
     /// A clustered roster row: `(raft id, role, reachable, has base, ready)`.
-    pub(crate) fn row(
+    pub fn row(
         raft_id: u64,
         role: &str,
         reachable: bool,
@@ -1769,6 +1735,21 @@ pub(crate) mod tests {
             http_base: base.then(|| format!("http://node-{raft_id}.invalid")),
             bounded_read_ready: ready,
             observed_at: Some(NOW - 1_000),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::roster_fixture::{row, NOW};
+    use super::*;
+
+    fn peer(node: &str, reachable: bool, base: bool) -> ActivityPeer {
+        ActivityPeer {
+            node_id: node.to_owned(),
+            raft_id: 2,
+            http_base: base.then(|| format!("http://{node}.invalid")),
+            reachable,
         }
     }
 
@@ -1799,42 +1780,6 @@ pub(crate) mod tests {
             .iter()
             .map(|peer| peer.node_id.clone())
             .collect()
-    }
-
-    #[test]
-    fn existing_hls_relay_reads_reach_the_committed_owner_during_placement_loss() {
-        use crate::media_sessions::RelayResource;
-
-        let snapshot = RosterSnapshot::for_tests(
-            1,
-            &[1, 2, 3],
-            &[1, 2],
-            vec![
-                row(2, "voter", true, true, false),
-                row(3, "learner", false, true, false),
-                row(4, "voter", true, true, true),
-            ],
-        );
-        let read = RelayResource::Segment {
-            segment: "seg00001.m4s".to_owned(),
-        };
-        let peers = Peers::of(&snapshot, read.peer_purpose(), NOW).expect("relay read peers");
-        assert!(
-            peers.find("node-2").is_some(),
-            "the assigned owner is reachable"
-        );
-        assert!(
-            peers.find("node-3").is_none(),
-            "a stale peer is unreachable"
-        );
-        assert!(
-            peers.find("node-4").is_none(),
-            "an uncommitted node is excluded"
-        );
-
-        let peers = Peers::of(&snapshot, RelayResource::Delete.peer_purpose(), NOW)
-            .expect("relay mutation peers");
-        assert!(peers.find("node-2").is_none());
     }
 
     /// Each purpose maps to its own rule on a clustered snapshot, not to
@@ -1952,7 +1897,7 @@ pub(crate) mod tests {
 }
 
 // BEGIN PEER CALL IMPLEMENTATION
-pub(crate) mod calls {
+pub mod calls {
     //! Shared, bounded HTTP transport for voter-to-voter control requests.
     //!
     //! Peer origins come only from committed membership. Redirects are disabled,
@@ -1966,18 +1911,21 @@ pub(crate) mod calls {
         normalize_internal_http_base, InternalPeerAuth, MembershipManager,
     };
 
-    pub(crate) const NODE_HEADER: &str = "x-plurx-cluster-node";
-    pub(crate) const TARGET_HEADER: &str = "x-plurx-cluster-target";
-    pub(crate) const TIMESTAMP_HEADER: &str = "x-plurx-cluster-time-ms";
-    pub(crate) const NONCE_HEADER: &str = "x-plurx-cluster-nonce";
-    pub(crate) const SIGNATURE_HEADER: &str = "x-plurx-cluster-signature";
-    pub(crate) const RESPONSE_SIGNATURE_HEADER: &str = "x-plurx-response-signature";
+    pub const INTERNAL_CLOCK_PATH: &str = "/_internal/v1/clock";
+    pub const REMOTE_START_HDR10PLUS_HEADER: &str = "x-plurx-start-hdr10plus";
+    pub const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
+    pub const NODE_HEADER: &str = "x-plurx-cluster-node";
+    pub const TARGET_HEADER: &str = "x-plurx-cluster-target";
+    pub const TIMESTAMP_HEADER: &str = "x-plurx-cluster-time-ms";
+    pub const NONCE_HEADER: &str = "x-plurx-cluster-nonce";
+    pub const SIGNATURE_HEADER: &str = "x-plurx-cluster-signature";
+    pub const RESPONSE_SIGNATURE_HEADER: &str = "x-plurx-response-signature";
 
     /// Race bounded, lookup-owned holder futures. Dropping the stream cancels
     /// pending requests; callers validate each answer before selecting a winner.
     /// The same absolute deadline bounds all candidate work, including
     /// best-effort cleanup. Callers pass it to each wire request as well.
-    pub(crate) fn race_holders<F: Future>(
+    pub fn race_holders<F: Future>(
         requests: impl IntoIterator<Item = F>,
         deadline: tokio::time::Instant,
     ) -> impl futures_util::Stream<Item = F::Output> {
@@ -1995,7 +1943,7 @@ pub(crate) mod calls {
 
     #[derive(Clone, Copy)]
     #[allow(clippy::enum_variant_names)] // names distinguish the exact request and response authentication scopes
-    pub(crate) enum PeerAuthMode {
+    pub enum PeerAuthMode {
         ExactRequest,
         /// A voter control response must prove its status and exact body too.
         ExactRequestAndResponse,
@@ -2006,21 +1954,20 @@ pub(crate) mod calls {
     }
 
     #[derive(Debug)]
-    pub(crate) struct PeerResponse {
-        pub(crate) dv_processing_header: Option<String>,
-        pub(crate) hdr10plus_header: Option<String>,
-        pub(crate) processing_skip_header: Option<String>,
-        pub(crate) enhancement_status_header: Option<String>,
-        pub(crate) status: reqwest::StatusCode,
-        pub(crate) body: Vec<u8>,
-        pub(crate) clock_timing:
-            Option<(i64, i64, plurx_core::cluster::clock::ClockDecisionTicket)>,
+    pub struct PeerResponse {
+        pub dv_processing_header: Option<String>,
+        pub hdr10plus_header: Option<String>,
+        pub processing_skip_header: Option<String>,
+        pub enhancement_status_header: Option<String>,
+        pub status: reqwest::StatusCode,
+        pub body: Vec<u8>,
+        pub clock_timing: Option<(i64, i64, plurx_core::cluster::clock::ClockDecisionTicket)>,
     }
 
-    pub(crate) const AUTH_REFUSAL_HEADER: &str = "x-plurx-peer-auth-refusal";
+    pub const AUTH_REFUSAL_HEADER: &str = "x-plurx-peer-auth-refusal";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum PeerAuthRefusal {
+    pub enum PeerAuthRefusal {
         InvalidProof,
         RateLimited,
         ReplayCapacity,
@@ -2071,7 +2018,7 @@ pub(crate) mod calls {
         }
     }
 
-    pub(crate) async fn auth_refusal_response(
+    pub async fn auth_refusal_response(
         request: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
@@ -2123,7 +2070,7 @@ pub(crate) mod calls {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum PeerTransportError {
+    pub enum PeerTransportError {
         /// This node could not construct/sign the request; no peer failure
         /// has been observed and no negative health receipt may be published.
         LocalUnavailable,
@@ -2233,14 +2180,14 @@ pub(crate) mod calls {
     /// Exact inbound authorization and response signing share the existing
     /// core algorithm, without requiring an outbound HTTP pool.
     #[derive(Clone)]
-    pub(crate) struct PeerAuthentication {
+    pub struct PeerAuthentication {
         membership: MembershipManager,
     }
     impl PeerAuthentication {
         pub(super) fn new(membership: MembershipManager) -> Self {
             Self { membership }
         }
-        pub(crate) async fn authorize_read_request(
+        pub async fn authorize_read_request(
             &self,
             auth: &InternalPeerAuth,
             method: &str,
@@ -2253,7 +2200,7 @@ pub(crate) mod calls {
                     .await,
             )
         }
-        pub(crate) async fn authorize_voter_request(
+        pub async fn authorize_voter_request(
             &self,
             auth: &InternalPeerAuth,
             method: &str,
@@ -2266,7 +2213,7 @@ pub(crate) mod calls {
                     .await,
             )
         }
-        pub(crate) async fn authorize_exact_request(
+        pub async fn authorize_exact_request(
             &self,
             auth: &InternalPeerAuth,
             method: &str,
@@ -2279,7 +2226,7 @@ pub(crate) mod calls {
                     .await,
             )
         }
-        pub(crate) fn sign_exact_response(
+        pub fn sign_exact_response(
             &self,
             target_node_id: &str,
             nonce: &str,
@@ -2292,7 +2239,7 @@ pub(crate) mod calls {
     }
 
     #[derive(Clone)]
-    pub(crate) struct PeerTransport {
+    pub struct PeerTransport {
         membership: MembershipManager,
         client: Result<reqwest::Client, String>,
         outcomes: std::sync::Arc<PeerOutcomes>,
@@ -2313,12 +2260,12 @@ pub(crate) mod calls {
 
         /// Prefer recent responding peers without excluding any directory
         /// candidate. The caller supplies its existing lookup budget as age.
-        pub(crate) fn preference(&self, node_id: &str, origin: &str, max_age: Duration) -> u8 {
+        pub fn preference(&self, node_id: &str, origin: &str, max_age: Duration) -> u8 {
             self.outcomes.preference(node_id, origin, max_age)
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn request(
+        pub async fn request(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2348,7 +2295,7 @@ pub(crate) mod calls {
         /// Request the same route across mixed versions. The caller must ignore
         /// all supplemental evidence unless the exact member response verified.
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn request_with_optional_member_response(
+        pub async fn request_with_optional_member_response(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2378,7 +2325,7 @@ pub(crate) mod calls {
         /// delay-seconds value, so a relay can hand the owner's hint to the
         /// client instead of inventing one.
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn request_with_retry_after(
+        pub async fn request_with_retry_after(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2406,7 +2353,7 @@ pub(crate) mod calls {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn request_with_static_header(
+        pub async fn request_with_static_header(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2434,7 +2381,7 @@ pub(crate) mod calls {
             .map(|(response, _, _)| response)
         }
 
-        pub(crate) async fn clock_request(
+        pub async fn clock_request(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2444,7 +2391,7 @@ pub(crate) mod calls {
                 expected_node_id,
                 base,
                 reqwest::Method::GET,
-                crate::http::internal_clock::PATH,
+                INTERNAL_CLOCK_PATH,
                 Vec::new(),
                 deadline_after(Duration::from_secs(2)),
                 1024,
@@ -2589,7 +2536,7 @@ pub(crate) mod calls {
                         if proof == ResponseProof::OptionalMember && signature.is_none() {
                             return Ok((response, false));
                         }
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if signature.is_none() {
                             eprintln!("Peer diagnostic stage=missing_response_signature path={path} status={}", response.status);
                         }
@@ -2642,7 +2589,7 @@ pub(crate) mod calls {
                             .map_err(|_| PeerTransportError::LocalUnavailable)?
                         };
                         if !verified {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             eprintln!("Peer diagnostic stage=response_authentication path={path} status={}", response.status);
                             return Err(PeerTransportError::InvalidResponse);
                         }
@@ -2661,7 +2608,7 @@ pub(crate) mod calls {
         /// stream. Media segments can be much larger than control-plane JSON and
         /// must apply TCP backpressure instead of being accumulated at ingress.
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn request_stream(
+        pub async fn request_stream(
             &self,
             expected_node_id: &str,
             base: &str,
@@ -2755,7 +2702,7 @@ pub(crate) mod calls {
 
     /// A peer's `Retry-After` in delay-seconds form, bounded to one minute. An
     /// HTTP-date or anything larger is dropped rather than relayed verbatim.
-    pub(crate) fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u32> {
+    pub fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u32> {
         headers
             .get(reqwest::header::RETRY_AFTER)?
             .to_str()
@@ -2766,7 +2713,7 @@ pub(crate) mod calls {
             .filter(|seconds| *seconds <= 60)
     }
 
-    pub(crate) fn signed_response_payload(status: u16, body: &[u8]) -> Vec<u8> {
+    pub fn signed_response_payload(status: u16, body: &[u8]) -> Vec<u8> {
         let mut payload = Vec::with_capacity(2 + body.len());
         payload.extend_from_slice(&status.to_be_bytes());
         payload.extend_from_slice(body);
@@ -2785,9 +2732,7 @@ pub(crate) mod calls {
             .header(NONCE_HEADER, &auth.nonce)
     }
 
-    pub(crate) fn exact_auth_from_headers(
-        headers: &axum::http::HeaderMap,
-    ) -> Option<InternalPeerAuth> {
+    pub fn exact_auth_from_headers(headers: &axum::http::HeaderMap) -> Option<InternalPeerAuth> {
         let node_id = headers.get(NODE_HEADER)?.to_str().ok()?;
         let target_node_id = headers.get(TARGET_HEADER)?.to_str().ok()?;
         let nonce = headers.get(NONCE_HEADER)?.to_str().ok()?;
@@ -2814,7 +2759,7 @@ pub(crate) mod calls {
         })
     }
 
-    pub(crate) fn peer_url(base: &str, path: &str) -> Option<reqwest::Url> {
+    pub fn peer_url(base: &str, path: &str) -> Option<reqwest::Url> {
         if !path.starts_with('/') || path.contains('?') || path.contains('#') {
             return None;
         }
@@ -2854,7 +2799,7 @@ pub(crate) mod calls {
             if current.clock_generation != ticket.clock_generation
                 || current.state_generation != ticket.state_generation
             {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 eprintln!(
                     "Peer diagnostic stage=clock_ticket_changed status={}",
                     response.status
@@ -2868,7 +2813,7 @@ pub(crate) mod calls {
             .map_err(|_| PeerTransportError::TimedOut)?
     }
 
-    pub(crate) async fn read_bounded(
+    pub async fn read_bounded(
         mut response: reqwest::Response,
         deadline: tokio::time::Instant,
         max_response_bytes: usize,
@@ -2888,7 +2833,7 @@ pub(crate) mod calls {
             .map(str::to_owned);
         let hdr10plus_header = response
             .headers()
-            .get(crate::media_sessions::REMOTE_START_HDR10PLUS_HEADER)
+            .get(REMOTE_START_HDR10PLUS_HEADER)
             .filter(|value| value.as_bytes().len() <= 64)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
@@ -2900,7 +2845,7 @@ pub(crate) mod calls {
             .map(str::to_owned);
         let enhancement_status_header = response
             .headers()
-            .get(crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER)
+            .get(ENHANCEMENT_STATUS_HEADER)
             .filter(|value| value.as_bytes().len() <= 4096)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
@@ -2935,7 +2880,7 @@ pub(crate) mod calls {
         })
     }
 
-    pub(crate) fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    pub fn deadline_after(timeout: Duration) -> tokio::time::Instant {
         tokio::time::Instant::now() + timeout
     }
 
@@ -3677,7 +3622,7 @@ pub(crate) mod calls {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_calls(membership: MembershipManager) -> calls::PeerTransport {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_calls(membership: MembershipManager) -> calls::PeerTransport {
     calls::PeerTransport::new(membership)
 }

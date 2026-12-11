@@ -24,6 +24,10 @@ doctest = false
 test-support = []
 
 [dependencies]
+axum = { workspace = true }
+hiqlite = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
 # The serving fence reads plurx-core's replicated-store metrics, as plurxd does.
 plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
 # wal_cli builds the daemon's CLI exit error.
@@ -45,6 +49,8 @@ tracing = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+bytes = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 # The serving fence's suites run on a paused Tokio clock.
 tokio = { workspace = true, features = ["test-util"] }
 # The offline WAL tests build their fixtures in a temporary directory.

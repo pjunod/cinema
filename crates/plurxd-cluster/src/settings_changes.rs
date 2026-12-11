@@ -18,7 +18,8 @@ use plurx_core::error::StoreError;
 /// marks what its holder has seen, so readers never consume each other's
 /// observations.
 #[derive(Clone)]
-pub(crate) enum SettingsChangeSource {
+#[non_exhaustive]
+pub enum SettingsChangeSource {
     /// Nothing but this process writes the settings (a single-node store), and
     /// its saves reach their readers themselves. No other process writes
     /// settings into a running daemon's SQLite database: `restore` runs only
@@ -32,16 +33,16 @@ pub(crate) enum SettingsChangeSource {
     /// moves the applied index once this replica applies it.
     Applied(crate::cluster::AppliedChanges),
     /// An applied index a test moves by hand.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Test(tokio::sync::watch::Receiver<u64>),
 }
 
 impl SettingsChangeSource {
-    pub(crate) fn applied_index(&self) -> Option<u64> {
+    pub fn applied_index(&self) -> Option<u64> {
         match self {
             Self::LocalOnly | Self::Polled => None,
             Self::Applied(metrics) => metrics.applied_index(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(applied) => Some(*applied.borrow()),
         }
     }
@@ -49,22 +50,22 @@ impl SettingsChangeSource {
     /// Whether a change made elsewhere would be seen at all. A stopped Raft
     /// node or a closed watch reports no later change, so the applied index
     /// it last showed proves nothing.
-    pub(crate) fn live(&self) -> bool {
+    pub fn live(&self) -> bool {
         match self {
             Self::LocalOnly => true,
             Self::Polled => false,
             Self::Applied(metrics) => metrics.live(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(applied) => applied.has_changed().is_ok(),
         }
     }
 
     /// The next observation; `false` once the source can report none.
-    pub(crate) async fn changed(&mut self) -> bool {
+    pub async fn changed(&mut self) -> bool {
         match self {
             Self::LocalOnly | Self::Polled => std::future::pending().await,
             Self::Applied(metrics) => metrics.changed().await,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(applied) => applied.changed().await.is_ok(),
         }
     }
@@ -75,7 +76,7 @@ impl SettingsChangeSource {
     /// membership snapshot); one that leaves the applied index where it was
     /// cannot have changed a setting, so it does not end the wait. With
     /// nothing held there is no index to move past, and this never returns.
-    pub(crate) async fn applied_past<T>(&mut self, held: Option<&Proved<T>>) {
+    pub async fn applied_past<T>(&mut self, held: Option<&Proved<T>>) {
         let Some(held) = held else {
             return std::future::pending().await;
         };
@@ -90,7 +91,7 @@ impl SettingsChangeSource {
     /// is taken before the read because the read covers every entry applied
     /// before it; an entry applied during the read moves the index past the
     /// mark and costs one hint look, never a missed change.
-    pub(crate) fn mark(&self) -> ProofMark {
+    pub fn mark(&self) -> ProofMark {
         ProofMark(self.applied_index())
     }
 
@@ -107,7 +108,7 @@ impl SettingsChangeSource {
     /// while; that costs a re-read, never a stale answer. It cannot agree
     /// with a value it has not applied yet without its index moving again
     /// once it does.
-    pub(crate) async fn confirms<T, F, Fut>(&self, held: &mut Proved<T>, hint: F) -> bool
+    pub async fn confirms<T, F, Fut>(&self, held: &mut Proved<T>, hint: F) -> bool
     where
         T: PartialEq,
         F: FnOnce() -> Fut,
@@ -137,11 +138,11 @@ impl SettingsChangeSource {
 /// The applied index a consistent read started at; see
 /// [`SettingsChangeSource::mark`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ProofMark(Option<u64>);
+pub struct ProofMark(Option<u64>);
 
 impl ProofMark {
     /// The value the read returned, held as of this mark.
-    pub(crate) fn proved<T>(self, value: T) -> Proved<T> {
+    pub fn proved<T>(self, value: T) -> Proved<T> {
         Proved {
             value,
             applied: self.0,
@@ -151,7 +152,7 @@ impl ProofMark {
 
 /// A value one consistent read proved, and the applied index it covered.
 #[derive(Debug)]
-pub(crate) struct Proved<T> {
-    pub(crate) value: T,
+pub struct Proved<T> {
+    pub value: T,
     applied: Option<u64>,
 }

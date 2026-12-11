@@ -157,7 +157,7 @@ const ENHANCEMENT_STAGES: [&str; 4] = ["first_frame", "qualifying", "preparing",
 
 /// The owner-to-ingress relay of [`EnhancementStatus`], beside
 /// `x-plurx-processing-skip`.
-pub(crate) const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
+pub(crate) use plurxd_cluster::cluster::calls::ENHANCEMENT_STATUS_HEADER;
 
 fn bounded_reason(reason: &str) -> bool {
     !reason.trim().is_empty()
