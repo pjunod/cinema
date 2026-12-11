@@ -2255,8 +2255,9 @@ class MoveTableCase(RepositoryFixture):
 
         scoped = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
 
-        self.assertEqual(len(scoped.errors), 2, scoped.errors)
+        self.assertEqual(len(scoped.errors), 3, scoped.errors)
         self.assertIn(f"{OLD_READER} is gone from the tree", scoped.errors[0])
+        self.assertIn(f"corrective commit {fix[:8]} loses point(s) reader that it has on main", scoped.errors[2])
         self.assertIn(fix[:8], scoped.errors[0])
         self.assertEqual(scoped.inherited, ())
 
@@ -2522,6 +2523,127 @@ class MoveTableCase(RepositoryFixture):
         self.assertTrue(table.watches("crates/plurxd/src/main.rs"))
         self.assertTrue(table.watches("crates/plurxd-base/src/lib.rs"))
         self.assertFalse(table.watches("crates/plurx-core/src/lib.rs"))
+
+
+
+class PointLossGuardCase(MoveTableCase):
+    """The merge-target guard: a fix may not lose a point its merge target gives it.
+
+    Fable's review of #2421 listed the ways around the move table, each a way
+    for a moved file's fix to lose its point with no error: a shim kept at the
+    old path while the glob moves on, the table deleted, `since` bumped past
+    the move, `watch` narrowed, or the moved file retired. Each ends in a
+    smaller point set, which is what the guard compares.
+    """
+
+    # Inheriting MoveTableCase's fixture would also re-run its tests here.
+    for _name in [name for name in vars(MoveTableCase) if name.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def losses(self, root, coverage, moves):
+        catalog = load_catalog(root / "points.toml")
+        report = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        return [error for error in report.errors if " loses point(s) " in error]
+
+    def assert_lost(self, root, coverage, moves, fix):
+        losses = self.losses(root, coverage, moves)
+        self.assertEqual(len(losses), 1, losses)
+        self.assertIn(f"corrective commit {fix[:8]} loses point(s) reader that it has on main", losses[0])
+
+    def test_a_shim_left_at_the_old_path_loses_the_point(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        (root / OLD_READER).write_text("pub use plurxd_base::reader::*;\n", encoding="utf-8")
+        self.commit(root, "refactor(plurxd): keep a shim at the reader's old path")
+        catalog = load_catalog(root / "points.toml")
+        report = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        # The table has nothing to say (the old path is in the tree) ...
+        self.assertFalse([error for error in report.errors if "is gone" in error], report.errors)
+        # ... and the guard does.
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_deleting_the_table_loses_the_point(self):
+        from validation.history import record_moves
+
+        root, _, coverage, moves, fix = self.split_repository()
+        record_moves(root, moves)
+        self.commit(root, "chore: record the move")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--ff-only", "split"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "drop-table"], cwd=root, check=True)
+        moves.unlink()
+        self.commit(root, "chore: drop the move table")
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_bumping_since_past_the_move_loses_the_point(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, text=True,
+                              stdout=subprocess.PIPE).stdout.strip()
+        moves.write_text(f'version = 1\nsince = "{head}"\nwatch = ["crates/plurxd/**", "crates/plurxd-*/**"]\n',
+                         encoding="utf-8")
+        self.commit(root, "chore: start the table after the move")
+        catalog = load_catalog(root / "points.toml")
+        report = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        self.assertFalse([error for error in report.errors if "is gone" in error], report.errors)
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_narrowing_watch_loses_the_point(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        moves.write_text(moves.read_text(encoding="utf-8").replace(
+            'watch = ["crates/plurxd/**", "crates/plurxd-*/**"]', 'watch = ["crates/other/**"]'), encoding="utf-8")
+        self.commit(root, "chore: watch elsewhere")
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_retiring_a_moved_file_loses_the_point(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nretired = "said to be gone"\n')
+        self.commit(root, "chore: retire the reader")
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_an_acknowledgement_new_in_the_change_admits_the_loss(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nretired = "the old reader is gone"\n'
+                         f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                         'reason = "reviewed: the fix guarded code that no longer exists"\n')
+        self.commit(root, "chore: retire the reader, acknowledging its point")
+        self.assertEqual(self.losses(root, coverage, moves), [])
+
+    def test_an_acknowledgement_already_on_the_target_admits_nothing_new(self):
+        root, _, coverage, moves, fix = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write('\n[[acknowledged_point_loss]]\npoint = "reader"\n'
+                         'reason = "an old loss, already landed"\n')
+        self.commit(root, "chore: an old acknowledgement")
+        subprocess.run(["git", "checkout", "-q", "split"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+        self.assert_lost(root, coverage, moves, fix)
+
+    def test_a_recorded_move_loses_nothing(self):
+        from validation.history import record_moves
+
+        root, _, coverage, moves, _ = self.split_repository()
+        record_moves(root, moves)
+        self.commit(root, "chore: record the move")
+        self.assertEqual(self.losses(root, coverage, moves), [])
+
+    def test_malformed_acknowledgements_are_refused(self):
+        from validation.history import load_moves
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "moves.toml"
+            head = 'version = 1\nwatch = ["crates/**"]\n'
+            for body, message in (
+                ('[[acknowledged_point_loss]]\npoint = "reader"\n', "must contain point, reason"),
+                ('[[acknowledged_point_loss]]\npoint = "reader"\nreason = ""\n', "reason must be"),
+                ('[[acknowledged_point_loss]]\npoint = "reader"\nreason = "x"\ncommits = ["xyz"]\n',
+                 "SHA prefixes"),
+            ):
+                path.write_text(head + body, encoding="utf-8")
+                with self.assertRaisesRegex(HistoryError, message):
+                    load_moves(path)
 
 
 if __name__ == "__main__":

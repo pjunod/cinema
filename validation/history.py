@@ -204,6 +204,9 @@ class HistoryReport:
     # failing the change (`audit_history`'s `merge_target`).
     inherited: tuple[str, ...] = ()
     merge_target: str | None = None
+    # The state's reviewed point losses (validation/moves.toml), for the
+    # merge-target point-loss guard; never written to the report file.
+    acknowledged_point_loss: tuple[PointLossAck, ...] = ()
 
     @property
     def direct_count(self) -> int:
@@ -602,6 +605,15 @@ class Move:
 
 
 @dataclasses.dataclass(frozen=True)
+class PointLossAck:
+    """A reviewed loss: `point` may leave these commits' point sets (all, with no commits)."""
+
+    point: str
+    commits: tuple[str, ...]
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
 class MoveTable:
     """Where the files corrective commits touched went (`validation/moves.toml`).
 
@@ -622,6 +634,7 @@ class MoveTable:
     since: str | None
     watch: tuple[str, ...]
     moves: tuple[Move, ...]
+    acknowledged: tuple[PointLossAck, ...] = ()
 
     def resolve(self, path: str) -> tuple[str | None, Move | None]:
         """The path's current spelling, and the last move that gave it.
@@ -685,7 +698,7 @@ def load_moves(path: Path = DEFAULT_MOVES) -> MoveTable | None:
         raise HistoryError(f"cannot read {path}: {exc}") from exc
     if raw.get("version") != 1:
         raise HistoryError(f"{path.name} version must be 1")
-    stray = set(raw) - {"version", "since", "watch", "moves"}
+    stray = set(raw) - {"version", "since", "watch", "moves", "acknowledged_point_loss"}
     if stray:
         raise HistoryError(f"{path.name} has unknown keys {', '.join(sorted(stray))}")
     since = raw.get("since")
@@ -723,7 +736,25 @@ def load_moves(path: Path = DEFAULT_MOVES) -> MoveTable | None:
             raise HistoryError(f"{where} moves {source} a second time; move its later spelling instead")
         seen.add(source)
         moves.append(Move(source=source, target=target, retired=retired, origin=where))
-    table = MoveTable(since=since, watch=tuple(watch), moves=tuple(moves))
+    acknowledged: list[PointLossAck] = []
+    acks = raw.get("acknowledged_point_loss", [])
+    if not isinstance(acks, list):
+        raise HistoryError(f"{path.name} acknowledged_point_loss must be an array of tables")
+    for index, item in enumerate(acks):
+        where = f"{path.name} acknowledged_point_loss[{index}]"
+        if not isinstance(item, dict) or not {"point", "reason"} <= set(item) <= {"point", "commits", "reason"}:
+            raise HistoryError(f"{where} must contain point, reason and optionally commits")
+        point, reason, commits = item["point"], item["reason"], item.get("commits", [])
+        if not isinstance(point, str) or not point.strip():
+            raise HistoryError(f"{where}.point must be a point id")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason:
+            raise HistoryError(f"{where}.reason must be a nonempty single line")
+        if (not isinstance(commits, list)
+                or any(not isinstance(c, str) or not re.fullmatch(r"[0-9a-f]{7,40}", c) for c in commits)):
+            raise HistoryError(f"{where}.commits must be Git SHA prefixes")
+        acknowledged.append(PointLossAck(point=point, commits=tuple(commits), reason=reason))
+    table = MoveTable(since=since, watch=tuple(watch), moves=tuple(moves),
+                      acknowledged=tuple(acknowledged))
     for move in table.moves:
         current, last = table.resolve(move.source + ("x" if move.source.endswith("/") else ""))
         if current is None and last is not None and last.target is not None:
@@ -1545,16 +1576,19 @@ def audit_history(
             raise
         if target is None:
             return candidate_report
+        target_report: HistoryReport | None
         try:
-            _, target_errors = _audit_tree(
+            target_report, target_errors = _audit_tree(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
                 target, target, memo, moves_path=moves_path,
             )
         except HistoryError:
             # Main cannot be audited at all; the landing check on main says
             # so. Nothing can be subtracted, so every candidate error counts.
-            target_errors = _Errors()
+            target_report, target_errors = None, _Errors()
         own, inherited = _own_errors(candidate_errors, target_errors)
+        if target_report is not None:
+            own = own + _point_losses(candidate_report, target_report, merge_target)
         relative = _inside(root, moves_path)
         if relative is not None:
             target_has = TreeFiles(root, target, memo.cat).is_file(relative)
@@ -1572,6 +1606,46 @@ def audit_history(
         )
     finally:
         memo.close()
+
+
+def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target: str) -> tuple[str, ...]:
+    """The merge-target guard: no corrective commit may lose a point this change does not acknowledge.
+
+    A commit's points come from the paths it touched, the catalog and the
+    move table. Every way to make a commit's evidence quietly stop applying
+    after a move ends in the same place, a point leaving its set: a shim kept
+    at the old path while the glob moves on, a deleted or narrowed table, a
+    bumped `since`, a retirement of a file that moved, or a glob simply
+    dropped. So the guard compares sets, not mechanisms: each commit the
+    target audits must keep every point it had there, unless a
+    `[[acknowledged_point_loss]]` row in validation/moves.toml, new in this
+    change, names the point (and the commit, or every commit). A row already
+    on the target acknowledged a loss that has landed; it acknowledges no new
+    one. Gaining points is never an error here.
+    """
+
+    before = {issue.sha: issue.point_ids for issue in target.issues}
+    known = {(ack.point, ack.commits, ack.reason) for ack in target.acknowledged_point_loss}
+    acks = [ack for ack in candidate.acknowledged_point_loss
+            if (ack.point, ack.commits, ack.reason) not in known]
+    errors: list[str] = []
+    for issue in candidate.issues:
+        if issue.sha not in before:
+            continue
+        lost = [
+            point for point in before[issue.sha]
+            if point not in issue.point_ids and not any(
+                ack.point == point and (not ack.commits or any(issue.sha.startswith(c) for c in ack.commits))
+                for ack in acks
+            )
+        ]
+        if lost:
+            errors.append(
+                f"corrective commit {issue.sha[:8]} loses point(s) {', '.join(lost)} that it has on "
+                f"{merge_target}: record the move in validation/moves.toml, keep the glob, or add an "
+                f"[[acknowledged_point_loss]] row with a reason: {issue.subject}"
+            )
+    return tuple(errors)
 
 
 def _audit_tree(
@@ -1975,6 +2049,7 @@ def _audit(
         merges=landing.rows,
         pending=tuple(sorted(pending)),
         covered_by_trailer=tuple(sorted(trailer_covered)),
+        acknowledged_point_loss=moves.acknowledged if moves is not None else (),
     ), errors
 
 

@@ -962,6 +962,28 @@ landed without its rows is found too. Review the rows like any other diff: the
 audit judges the table, not the detection, and a file rewritten as it moved
 (which rename detection misses) still fails until its row is written by hand.
 
+### A pull request may not take a point away from a fix
+
+The move table is checked by mechanism; the merge-target guard checks the
+result. In pull request mode (`--merge-target`, `scripts/paperwork`, the
+landing check) every corrective commit the merge target audits must keep every
+point it has there. That closes, in one comparison, each way a move could
+still drop a fix's evidence: a shim left at the old path while the glob moves
+on, a deleted move table, a bumped `since`, a narrowed `watch`, a moved file
+retired, or a glob simply dropped. A loss that is meant (the guarded code is
+gone) is acknowledged by a reviewed row in `validation/moves.toml`:
+
+```toml
+[[acknowledged_point_loss]]
+point = "playback.pipeline"
+commits = ["45e2da44"]   # omit to acknowledge the point's loss for every commit
+reason = "the Windows child supervisor was removed with its tests"
+```
+
+Only a row new in the change counts: one already on the merge target
+acknowledged a loss that has landed, and admits nothing new. Gaining points is
+never an error.
+
 ### One mapping, one file
 
 The mapping ledger is a directory, not a file. Each entry lives in its own
