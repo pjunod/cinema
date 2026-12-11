@@ -187,10 +187,12 @@ split TrueHD rendition, the lossless rank, the E-AC-3 and AC-3 layouts and
 the AAC tail. A stated ceiling also bounds a copy. A versioned claim that
 does not state it keeps `max_channels` for an encode, no ceiling for a copy
 and no decoded split TrueHD rendition, so a client's answers change only
-when it sends the field. Folding is the lower choice: a codec the route
-itself plays at the layout (a receiver taking AC-3 5.1 beside a stereo PCM
-output) is taken before one the client would decode and fold. The Linux
-player sends 8; web, Apple and Android do not send it yet. A client that
+when it sends the field. A qualified split TrueHD decoder takes the
+untouched source even if the receiver supports another codec. When copy is
+unavailable, the fallback ranks prefer a codec the route plays at the
+layout (such as AC-3 5.1 to a receiver beside a stereo PCM output) over one
+the client would decode and fold. The Linux player sends 8; web, Apple and
+Android do not send it yet. A client that
 sends it no longer matches the stereo AAC artifacts the producers plan
 under the canonical claim for multichannel sources, so those sessions
 encode live.

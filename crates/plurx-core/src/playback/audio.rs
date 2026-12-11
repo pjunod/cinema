@@ -123,12 +123,10 @@ impl AudioClaim {
     /// beside split video: its player names the split carrier's sample entry
     /// and either its receiver takes the 48 kHz bitstream at the source's
     /// channel count, or the client states that its own decoder takes that
-    /// count (`decode_max_channels`), whatever its output then reproduces. A
-    /// claim that states no decode ceiling keeps the receiver rule alone. A
-    /// decoder folding to its output does not displace a receiver on the
-    /// same route that reproduces more channels from another codec: that
-    /// client keeps the encode its receiver plays as surround. A sync offset
-    /// always encodes.
+    /// count (`decode_max_channels`), whatever its output then reproduces.
+    /// Other receiver codecs matter when ranking encodes if copy is
+    /// unavailable. A claim without a decode ceiling uses the receiver
+    /// rule alone. A sync offset always encodes.
     pub fn admits_split_truehd(&self, source: &AudioStream, offset_ms: i64) -> bool {
         let Carriage::WithSampleEntryClaim(entry) =
             carriage(Packager::SplitAudioRendition, &source.codec)
@@ -146,8 +144,7 @@ impl AudioClaim {
                         .evidence
                         .filter(|evidence| evidence.decode || evidence.offload)
                         .and_then(|evidence| evidence.decode_max_channels)
-                        .is_some_and(fits)
-                        && !receiver_outreaches(self.sinks.iter(), sink.max_channels);
+                        .is_some_and(fits);
                     sink.codec == "truehd"
                         && sink.sample_rates_hz.contains(&AUDIO_SAMPLE_RATE)
                         && ((sink.passthrough && fits(sink.max_channels)) || decoded)
@@ -1946,12 +1943,19 @@ mod tests {
             !claim.admits_split_truehd(&truehd, 0),
             "a claim that states no decode ceiling keeps the receiver rule"
         );
-        // A receiver on the route that plays another codec as surround is
-        // not displaced by a decoder folding TrueHD to stereo.
-        let mut ac3_receiver = sink(6, true);
-        ac3_receiver.codec = "ac3".into();
-        claim.sinks = vec![decoder(2, Some(8)), ac3_receiver];
-        assert!(!claim.admits_split_truehd(&truehd, 0));
+        // Other codecs' receiver capabilities cannot veto copying TrueHD
+        // to a client whose own decoder takes it.
+        for codec in ["ac3", "dts"] {
+            let mut receiver = sink(6, true);
+            receiver.codec = codec.into();
+            receiver.evidence = Some(AudioSinkEvidence {
+                passthrough: true,
+                ..AudioSinkEvidence::default()
+            });
+            claim.sinks = vec![decoder(2, Some(8)), receiver];
+            assert!(claim.valid_snapshot());
+            assert!(claim.admits_split_truehd(&truehd, 0), "{codec} receiver");
+        }
         claim.sinks = vec![decoder(2, Some(8))];
         claim.hls_truehd_sample_entry = None;
         assert!(!claim.admits_split_truehd(&truehd, 0));
@@ -1974,8 +1978,9 @@ mod tests {
 
     /// The fallback ranks encode to what the client's decoder takes, not to
     /// what its output reproduces: a decoder on a stereo output is sent the
-    /// source's surround layout and folds it itself, identically on the split
-    /// and rolling routes. A claim that states no decode ceiling, and a
+    /// source's surround layout and folds it itself. The muxed, split and
+    /// rolling packagers agree when the source needs the same fallback.
+    /// A claim that states no decode ceiling, and a
     /// receiver that only passes the bitstream through, keep their answers.
     #[test]
     fn a_decoder_is_encoded_for_at_its_decode_ceiling_not_its_output_channels() {
@@ -1984,7 +1989,11 @@ mod tests {
         let mut dts_ma = source("dts", 8);
         dts_ma.profile = Some("DTS-HD MA".into());
         let truehd = source("truehd", 8);
-        let routes = [AudioRoute::SplitAudio, AudioRoute::RollingHls];
+        let routes = [
+            AudioRoute::Progressive,
+            AudioRoute::SplitAudio,
+            AudioRoute::RollingHls,
+        ];
         for input in [&dts_ma, &truehd] {
             let split = resolve_audio(Some(input), &laptop, AudioRoute::SplitAudio, 0);
             for route in routes {
@@ -2012,7 +2021,7 @@ mod tests {
             assert_eq!(lossless.codec(), Some("flac"));
             assert_eq!(lossless.presentation_identity(), Some(("flac", 8)));
         }
-        // What the client decodes is copied on both routes.
+        // Codecs carried by all three packagers stay at their source layout.
         for input in [source("eac3", 6), source("ac3", 6), source("aac", 6)] {
             for route in routes {
                 assert_eq!(
