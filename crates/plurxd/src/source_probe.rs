@@ -781,11 +781,14 @@ async fn execute(
     };
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let progress = job.token.as_ref().map(|token| {
+    let progress_guard = job.token.as_ref().map(|token| {
         state
             .jobs
             .start_probe_progress(token, file.id, file.size.max(0) as u64)
     });
+    let progress = progress_guard
+        .as_ref()
+        .map(|guard| guard as &dyn AnalysisProgressSink);
     let source_version = if shutdown.is_cancelled() {
         None
     } else {
@@ -802,9 +805,7 @@ async fn execute(
         &admission,
         &cancel,
         shutdown,
-        progress
-            .as_ref()
-            .map(|guard| guard as &dyn AnalysisProgressSink),
+        progress,
         &fence,
         || async {
             source_version.is_some()
@@ -925,7 +926,7 @@ async fn execute(
                         error_code: "probe_result_too_large".into(),
                     })
                 } else {
-                    if let Some(progress) = &progress {
+                    if let Some(progress) = progress {
                         progress.stage("publishing");
                     }
                     match fence.publish_probe(output).await {
