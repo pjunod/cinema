@@ -69,9 +69,19 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("sharing.rs", "loop_enabled", 1, true),
     // The background work lanes' switches and tunables between passes; the
     // claim, the output drain and every build or publication read the Store.
-    ("state.rs", "lane_analysis_retry_policy", 1, true),
-    ("state.rs", "lane_subtitle_source_queue_enabled", 1, true),
-    ("state.rs", "read_preparation_lanes", 1, true),
+    (
+        "state/job_manager.rs",
+        "lane_analysis_retry_policy",
+        1,
+        true,
+    ),
+    (
+        "state/job_manager.rs",
+        "lane_subtitle_source_queue_enabled",
+        1,
+        true,
+    ),
+    ("state/job_manager.rs", "read_preparation_lanes", 1, true),
     // Live TV loops: whether this node has recording, reminder, library or
     // guide work. Each pays the Store's read and acts on it when it does.
     ("http/live_tv.rs", "guide_viewed_on", 1, true),
@@ -213,28 +223,28 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "read_max_gb",
     ),
     (
-        "state.rs",
+        "state/job_manager.rs",
         "lane_analysis_retry_policy",
-        "state.rs",
+        "state/job_manager.rs",
         "background_work_loop_with_ready",
     ),
     (
-        "state.rs",
+        "state/job_manager.rs",
         "lane_subtitle_source_queue_enabled",
         "subtitle_work.rs",
         "work_subtitle_queue",
     ),
     (
-        "state.rs",
+        "state/job_manager.rs",
         "read_preparation_lanes",
-        "state.rs",
+        "state/job_manager.rs",
         "background_work_loop_with_ready",
     ),
     // The scheduler's produce-cache wake opens the same lanes.
     (
-        "state.rs",
+        "state/job_manager.rs",
         "read_preparation_lanes",
-        "state.rs",
+        "state/job_manager.rs",
         "run_due_jobs",
     ),
     ("live_tv.rs", "viewed_configs", "live_tv/dvr.rs", "dvr_loop"),
@@ -313,9 +323,9 @@ const STAYS_CHAINS: &[(&str, &str, &str, &str)] = &[(
 /// write or a fence in them, stays a Store read. `(file, function)`.
 const IDLE_LOOP_READS: &[(&str, &str)] = &[
     ("playback_cache.rs", "ceiling_setting"),
-    ("state.rs", "lane_analysis_retry_policy"),
-    ("state.rs", "lane_subtitle_source_queue_enabled"),
-    ("state.rs", "read_preparation_lanes"),
+    ("state/job_manager.rs", "lane_analysis_retry_policy"),
+    ("state/job_manager.rs", "lane_subtitle_source_queue_enabled"),
+    ("state/job_manager.rs", "read_preparation_lanes"),
 ];
 
 /// How a helper is called: bare in its own file and `module::name(`
@@ -346,6 +356,7 @@ const STAYS: &[&str] = &[
     "serving_fence.rs",
     "source_probe/",
     "state.rs",
+    "state/job_manager.rs",
     "telemetry.rs",
     "transcode.rs",
     "transcode/",

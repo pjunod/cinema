@@ -15,8 +15,8 @@ pub(crate) use job_manager::{
     analysis_completed_prometheus, analysis_request_generation, box_background_work,
     dv_title_stage, enqueue_copy_preparation_for_object_with_viewer,
     fragment_index_validation_prometheus, fragment_index_video_identity_options,
-    lane_subtitle_source_queue_enabled, subtitle_source_pipeline_version, wake_fragment_analysis,
-    AnalysisProgressGuard, AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
+    subtitle_source_pipeline_version, wake_fragment_analysis, AnalysisProgressGuard,
+    AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
 };
 pub use job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,
