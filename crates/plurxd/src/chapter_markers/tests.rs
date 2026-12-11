@@ -140,7 +140,7 @@ fn stored_chapter_bound_ignores_unrelated_probe_metadata() {
     );
 }
 
-fn chapter(title: &str, start: &str, end: &str) -> serde_json::Value {
+pub(crate) fn chapter(title: &str, start: &str, end: &str) -> serde_json::Value {
     serde_json::json!({ "start_time": start, "end_time": end, "tags": { "title": title } })
 }
 

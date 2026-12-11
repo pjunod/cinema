@@ -1,9 +1,8 @@
 //! Chapter markers: the skip regions (intro, credits, next-episode preview)
-//! a file's own chapters imply, the timeline annotation identity they are
-//! persisted under, and the bounded ffprobe chapter read. Nothing here needs
+//! a file's own chapters imply, the timeline annotation sets they are
+//! persisted as, and the bounded ffprobe chapter read. Nothing here needs
 //! AppState: the HTTP routes (`http::stream`) and the state layer both call it.
 
-use plurx_core::domain::MediaFile;
 use serde::Serialize;
 use std::path::Path;
 #[cfg(test)]
@@ -12,6 +11,8 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 
 use crate::ffmpeg::ffprobe_bin;
+// S3b moves this to vod::annotation_identity (coordinator #8053).
+use crate::http::stream::CHAPTER_ANNOTATION_VERSION;
 
 /// A skippable region of the timeline (opening titles, end credits). Derived
 /// from a chapter title that names it when the file has one, otherwise inferred
@@ -810,4 +811,4 @@ pub(crate) async fn probe_chapters_until(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

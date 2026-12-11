@@ -1,4 +1,5 @@
 use super::*;
+use crate::chapter_markers::tests::chapter;
 
 /// Activity's Stop on a progressive remux: the owner kills ffmpeg and ends
 /// the response body at once, without waiting for any serving grace.
