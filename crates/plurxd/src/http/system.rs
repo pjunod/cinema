@@ -5290,11 +5290,18 @@ pub(super) async fn node_hostnames(state: &AppState, permitted: bool) -> BTreeMa
     }
 }
 
+/// Whether this server is a replicated cluster member: it advertises itself
+/// and its role is clustered. The Activity page's `clustered` fact and every
+/// control that needs another node (intake) read this one answer.
+pub(crate) fn replicated_cluster(state: &AppState) -> bool {
+    state.cluster_advertisement && state.cluster.role().is_clustered()
+}
+
 async fn peer_activity(state: &AppState) -> PeerActivityRead {
     // `advertise_host` is the explicit first step toward peer membership.
     // Keeping this guard outside `snapshots()` means the overwhelmingly common
     // SQLite and never-joined paths do not even read the peer directory.
-    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
+    if !replicated_cluster(state) {
         return PeerActivityRead::LocalOnly;
     }
     match state.peer_activity.snapshots().await {
@@ -5777,7 +5784,7 @@ pub async fn activity(
     _user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Activity>>, ApiError> {
-    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
+    if !replicated_cluster(&state) {
         let mut activities = local_activity(&state).await?;
         activities.extend(background_jobs_activity(&state).await);
         return Ok(Json(activities));
@@ -6154,7 +6161,7 @@ pub struct Delivery {
 /// answer onto the other. Here, in an async handler, both can simply be read.
 async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
-    let sharing_sources = state.transcode.source_session_ids();
+    let sharing_sources = state.transcode.source_session_ingress();
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
@@ -6173,7 +6180,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             delivered_bytes: Some(s.delivered_bytes),
             delivered_bps: s.delivered_bps,
             viewer: Default::default(),
-            route: if sharing_sources.contains(&s.id) {
+            route: if sharing_sources.contains_key(&s.id) {
                 super::internal_activity::vod_route(
                     &s.id,
                     &s.placement,
@@ -6303,7 +6310,7 @@ pub async fn activity_detail(
     } else {
         BTreeMap::new()
     };
-    let replicated = state.cluster_advertisement && state.cluster.role().is_clustered();
+    let replicated = replicated_cluster(&state);
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
             let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(
