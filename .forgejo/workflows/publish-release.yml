@@ -257,6 +257,14 @@ jobs:
           pinned_runtime=$(PYTHONPATH="$GITHUB_WORKSPACE/trusted-packaging" \
             python3 -m validation.release_dockerfile --print-runtime-image --media-registry "$MEDIA_REGISTRY" release-source/Dockerfile)
           echo "pinned_runtime=$pinned_runtime" >> "$GITHUB_OUTPUT"
+          recipe=release-source/Dockerfile.media-runtime
+          if test -z "$pinned_runtime"; then recipe=release-source/Dockerfile; fi
+          version=$(sed -n 's/^ARG JELLYFIN_FFMPEG_VERSION=//p' "$recipe")
+          case "$version" in
+            8.1.3-1-bookworm|8.1.3-2-bookworm) ;;
+            *) echo "::error::Missing or unsupported Jellyfin package pin"; exit 1 ;;
+          esac
+          echo "jellyfin_version=$version" >> "$GITHUB_OUTPUT"
           required=false
           # Historical tags keep their original inline runtime build contract.
           if test -z "$pinned_runtime" && test "$ARCH" = amd64 && grep -qx 'FROM scratch AS linux-dolby-package-export' release-source/Dockerfile; then
@@ -305,6 +313,7 @@ jobs:
           echo "digest=${runtime_ref##*@}" >> "$GITHUB_OUTPUT"
       - name: Check the selected runtime and record its packages
         env:
+          JELLYFIN_VERSION: ${{ steps.media-contract.outputs.jellyfin_version }}
           ARCH: ${{ matrix.arch }}
           RUNTIME_REF: ${{ steps.runtime.outputs.ref }}
         run: |
@@ -314,11 +323,12 @@ jobs:
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$runtime_ref")" = "linux/$ARCH"
           docker run --rm --platform "linux/$ARCH" --entrypoint cat "$runtime_ref" \
             /usr/share/doc/plurx/media-runtime-packages.txt > runtime-packages.txt
-          grep -q '^jellyfin-ffmpeg8=8.1.3-1-bookworm$' runtime-packages.txt
+          grep -Fxq "jellyfin-ffmpeg8=$JELLYFIN_VERSION" runtime-packages.txt
           grep -q '^mkvtoolnix=74.0.0-1$' runtime-packages.txt
       - name: Require audited amd64 provenance for the pinned release runtime
         if: matrix.arch == 'amd64' && steps.media-contract.outputs.pinned_runtime != ''
         env:
+          JELLYFIN_VERSION: ${{ steps.media-contract.outputs.jellyfin_version }}
           RUNTIME_REF: ${{ steps.runtime.outputs.ref }}
         run: |
           set -euo pipefail
@@ -345,6 +355,10 @@ jobs:
           for name in linux-dolby-package.json system-elf-sha256.txt shipping-system-elf-sha256.txt; do
             docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name" "$audit_dir/provenance/$name"
           done
+          if python3 -c 'import json, sys; sys.exit("ffmpeg_planning_elf_sha256" not in json.load(sys.stdin))' \
+            < "$audit_dir/provenance/linux-dolby-package.json"; then
+            docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/ffmpeg-planning-elf.json" "$audit_dir/provenance/"
+          fi
           while read -r key filename; do
             if python3 -c 'import json, sys; sys.exit(sys.argv[1] not in json.load(sys.stdin)["source"])' "$key" \
               < "$audit_dir/provenance/linux-dolby-package.json"; then
@@ -360,7 +374,7 @@ jobs:
           dovi_split_patch_sha256 0006-use-upstream-HEVC-configuration-packet-side-data.patch
           PATCHES
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
-            --root "$audit_dir" --output "$audit_dir"
+            --root "$audit_dir" --output "$audit_dir" --shipping-version "$JELLYFIN_VERSION"
       - name: Preflight tagged package workspace space
         run: trusted-packaging/scripts/release-package-candidate --check-space release-source
       - name: Compile and export the exact tagged binaries

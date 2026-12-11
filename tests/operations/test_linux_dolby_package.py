@@ -691,6 +691,26 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             with self.assertRaisesRegex(ValueError, "shipping executable changed"):
                 module.verify_shipping_runtime(package)
 
+    def test_release_tag_selects_a_single_exact_jellyfin_source_pair(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            capsule = package / "provenance/linux-dolby-package.json"
+            old = "8.1.3-1-bookworm"
+            with self.assertRaisesRegex(ValueError, "source union"):
+                module.verify_shipping_runtime(package, version=old)
+            facts["source"]["commit"] = "253db2a7b0a8045c54ce68ce33d7f601229b1822"
+            capsule.write_text(json.dumps(facts))
+            for version in (old, "8.1.3-2-bookworm"):
+                with self.assertRaisesRegex(ValueError, "source union"):
+                    module.verify_shipping_runtime(package, version=version)
+            facts["source"]["archive_sha256"] = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
+            capsule.write_text(json.dumps(facts))
+            self.assertEqual(module.verify_shipping_runtime(package, version=old), facts)
+            with self.assertRaisesRegex(ValueError, "source union"):
+                module.verify_shipping_runtime(package)
+
     def test_shipping_runtime_binds_truehd_mat_source_offer(self):
         module = recipe()
         with tempfile.TemporaryDirectory() as directory:

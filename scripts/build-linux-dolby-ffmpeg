@@ -507,7 +507,11 @@ def verify_closure(package, seconds):
         raise
 
 
-def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False):
+CURRENT_PACKAGE = "8.1.3-2-bookworm"
+PREVIOUS_PACKAGE = "8.1.3-1-bookworm"
+
+
+def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False, version=CURRENT_PACKAGE):
     package = package.resolve(strict=True)
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
@@ -532,6 +536,13 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
     expected = {"archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
                 "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"}
+    # A historical release tag can still name the earlier immutable Docker image.
+    # New builds and installs always use the current source pair.
+    if version == PREVIOUS_PACKAGE:
+        expected.update(archive_sha256="87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
+                        commit="253db2a7b0a8045c54ce68ce33d7f601229b1822")
+    elif version != CURRENT_PACKAGE:
+        raise ValueError("unknown Jellyfin shipping version")
     if require_mat or "mat_eof_patch_sha256" in facts["source"]:
         mat = package / "provenance/source-offer/0002-preserve-pending-truehd-mat.patch"
         expected["mat_eof_patch_sha256"] = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
@@ -600,14 +611,14 @@ def shipping_system_objects(package):
     return objects
 
 
-def verify_shipping_runtime(package):
+def verify_shipping_runtime(package, *, version=CURRENT_PACKAGE):
     """Recheck installed audited bytes and complete system-provider manifests.
 
     The caller separately runs the shipping manifest's checksum verification
     inside the immutable runtime. This check binds both manifests to the exact
     audited path inventory while allowing the recorded shipping-base revisions.
     """
-    facts = validate_shipping_package(package)
+    facts = validate_shipping_package(package, version=version)
     expected = shipping_system_objects(package)
     manifests = {}
     for name in ["system-elf-sha256.txt", "shipping-system-elf-sha256.txt"]:
@@ -879,6 +890,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--step", required=True, choices=["prepare", "configure", "compile", "install", "assemble", "verify-closure", "docker-build", "install-shipping", "verify-shipping", "pipeline"])
     parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--shipping-version", choices=[CURRENT_PACKAGE, PREVIOUS_PACKAGE], default=CURRENT_PACKAGE)
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--source-archive", type=Path)
     parser.add_argument("--sealed-parser", type=Path)
@@ -913,7 +925,7 @@ def main():
     elif args.step == "verify-shipping":
         if args.output is None:
             parser.error("verify-shipping requires --output pointing to installed runtime bytes")
-        facts = verify_shipping_runtime(args.output)
+        facts = verify_shipping_runtime(args.output, version=args.shipping_version)
     elif args.step == "prepare":
         if args.sdk is None or args.source_archive is None:
             parser.error("prepare requires --sdk and --source-archive")

@@ -1031,6 +1031,9 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn("linux-dolby-package.json", guard)
         self.assertIn("libmfx1", guard)
         self.assertIn("--step verify-shipping", guard)
+        self.assertIn('--shipping-version "$JELLYFIN_VERSION"', guard)
+        self.assertIn('ffmpeg-planning-elf.json', guard)
+        self.assertIn('grep -Fxq "jellyfin-ffmpeg8=$JELLYFIN_VERSION"', publication)
         self.assertIn('trusted-packaging/scripts/build-linux-dolby-ffmpeg', guard)
         extract = guard.split('if python3 -c', 1)[1].split('--step verify-shipping', 1)[0]
         self.assertIn('sys.argv[1] not in json.load(sys.stdin)["source"]', extract)
