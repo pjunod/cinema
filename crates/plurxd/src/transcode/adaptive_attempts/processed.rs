@@ -232,7 +232,7 @@ impl PreparedProcessedFel {
                 },
                 session_id,
                 crate::vodserve::VodServingAdmission::new(authority, serving_generation, deadline),
-                crate::state::PlaybackViewerDemand {
+                crate::playback_viewer_demand::PlaybackViewerDemand {
                     principal: envelope.principal.clone(),
                     playback_id: envelope.request.playback_id.clone(),
                 },
@@ -598,8 +598,9 @@ impl TranscodeManager {
         let route: crate::media_sessions::RemoteStartRequest =
             serde_json::from_str(&stage.recipe_json)
                 .map_err(|error| format!("decoding staged FEL recipe: {error}"))?;
-        let response: crate::http::hls::StartResponse = serde_json::from_str(&stage.response_json)
-            .map_err(|error| format!("decoding staged FEL response: {error}"))?;
+        let response: crate::transcode::start_response::StartResponse =
+            serde_json::from_str(&stage.response_json)
+                .map_err(|error| format!("decoding staged FEL response: {error}"))?;
         let preview = pending.preview(&stage.session_id, entry.serving_generation())?;
         // The staged response carries the title scans' facts beside the
         // route (stage_prepared_successor_with_delivery_as), so the check

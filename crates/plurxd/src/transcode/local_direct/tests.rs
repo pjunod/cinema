@@ -111,7 +111,7 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     let state = crate::state::AppState::new_with_runtime(
         "test".into(),
         store,
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: root.path().join("artwork"),
             transcode: root.path().join("transcode"),
             cache: root.path().join("cache"),
@@ -128,7 +128,7 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     let manager = &state.transcode;
     let opened = match manager
         .open_local_direct(
-            &crate::transcode::TranscodeDeps::from(&state),
+            state.resource_runtime.as_ref(),
             DirectSourceBinding::Local {
                 authenticated_user_id: 7,
                 file_id: file.id,

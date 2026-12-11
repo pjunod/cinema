@@ -354,7 +354,7 @@ pub(crate) enum SourceWorkerError {
     HevcConfigurationUnsupported,
     /// The file's own container declaration is one the copy cannot carry,
     /// named by the copy-head condition that found it
-    /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
+    /// ([`crate::transcode::source_playback::CopyHeadRefusal::condition`]). A rescan reads the
     /// same bytes, so this is never `RescanRequired`.
     SourceDeclarationUnsupported(&'static str),
     Capacity,
@@ -364,11 +364,11 @@ pub(crate) enum SourceWorkerError {
     Unsupported,
 }
 
-impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
+impl From<&crate::transcode::source_playback::CopyHeadRefusal> for SourceWorkerError {
     /// A refusal class is used only when it is true: `RescanRequired` only
     /// for a fact the scan never recorded.
-    fn from(refusal: &crate::http::hls::CopyHeadRefusal) -> Self {
-        use crate::http::hls::CopyHeadRefusalClass as Class;
+    fn from(refusal: &crate::transcode::source_playback::CopyHeadRefusal) -> Self {
+        use crate::transcode::source_playback::CopyHeadRefusalClass as Class;
         match refusal.class() {
             Class::ScanFactMissing => Self::RescanRequired,
             Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
@@ -718,7 +718,7 @@ struct SourceViewerState {
     /// presents it whether or not native subtitle tracks were prepared: an
     /// HDR or Dolby Vision session opens on the master for its range facts.
     presentation_probe: Option<String>,
-    start: Option<Result<crate::http::hls::StartResponse, SourceWorkerError>>,
+    start: Option<Result<crate::transcode::start_response::StartResponse, SourceWorkerError>>,
     retirement_requested: bool,
     retirement_mode: crate::sharing_connection_custody::DriverCloseMode,
     settled: Option<Result<(), SourceWorkerError>>,
@@ -728,8 +728,7 @@ struct SourceViewerState {
     bodies: usize,
     planned_session: Option<String>,
     /// A direct owner's published session, in place of `start`.
-    direct_start:
-        Option<Result<crate::http::sharing_direct_wire::SourceDirectStart, SourceWorkerError>>,
+    direct_start: Option<Result<crate::sharing::direct_wire::SourceDirectStart, SourceWorkerError>>,
     /// The last admitted direct byte open; status never moves it.
     direct_activity: Option<Instant>,
     processed_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -916,7 +915,7 @@ impl SourceViewerActor {
     pub(crate) async fn wait_ready(
         &self,
         deadline: Instant,
-    ) -> Result<crate::http::hls::StartResponse, SourceWorkerError> {
+    ) -> Result<crate::transcode::start_response::StartResponse, SourceWorkerError> {
         // A direct owner has no HLS Start, status, control or resources.
         if self.0.direct {
             return Err(SourceWorkerError::Unsupported);
@@ -993,7 +992,13 @@ impl SourceViewerActor {
     pub(crate) async fn open_start_response(
         &self,
         deadline: Instant,
-    ) -> Result<(crate::http::hls::StartResponse, SourceResponseGuard), LiveRefusal> {
+    ) -> Result<
+        (
+            crate::transcode::start_response::StartResponse,
+            SourceResponseGuard,
+        ),
+        LiveRefusal,
+    > {
         let opened = self.open_start_response_classified(deadline).await;
         self.retire_on_terminal(opened.as_ref().err());
         opened
@@ -1107,7 +1112,13 @@ impl SourceViewerActor {
     async fn open_start_response_classified(
         &self,
         deadline: Instant,
-    ) -> Result<(crate::http::hls::StartResponse, SourceResponseGuard), LiveRefusal> {
+    ) -> Result<
+        (
+            crate::transcode::start_response::StartResponse,
+            SourceResponseGuard,
+        ),
+        LiveRefusal,
+    > {
         // Each refusal names its check and how long it lasts. Hashed as every
         // log line carries it: the id is a capability.
         let incarnation =
@@ -2034,7 +2045,7 @@ impl TranscodeManager {
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
-        prepared: crate::http::hls::PreparedSourcePlayback,
+        prepared: crate::transcode::source_playback::PreparedSourcePlayback,
         deadline: Instant,
     ) -> Result<SourceViewerActor, SourceWorkerNoAdmission> {
         if !Arc::ptr_eq(&self.store, &deps.store)
@@ -2166,7 +2177,7 @@ impl TranscodeManager {
     async fn prepare_source_cold_index(
         &self,
         owner: &Arc<SourceViewerInner>,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         source_node_id: &str,
         deadline: Instant,
         work: &mut Option<crate::fragindex::SourceIndexOperation>,
@@ -2383,7 +2394,7 @@ impl TranscodeManager {
     async fn prepare_source_encoded_recipe(
         self: &Arc<Self>,
         owner: &Arc<SourceViewerInner>,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         deadline: Instant,
         work: &mut Option<super::source_preparation::SourceProbeOperation>,
         processed_work: &mut Option<super::source_preparation::SourceProcessedOperation>,
@@ -2668,7 +2679,7 @@ impl TranscodeManager {
     async fn prepare_source_fixed_encoded_recipe(
         &self,
         owner: &Arc<SourceViewerInner>,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         snapshot: &Arc<plurx_core::store::PlaybackPlanningSnapshot>,
         deadline: Instant,
         work: &mut Option<super::source_preparation::SourceProbeOperation>,
@@ -2811,12 +2822,12 @@ impl TranscodeManager {
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
         deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
-        prepared: crate::http::hls::PreparedSourcePlayback,
+        prepared: crate::transcode::source_playback::PreparedSourcePlayback,
         deadline: Instant,
     ) {
         #[cfg(unix)]
         if prepared.source_presentation()
-            == Some(crate::http::hls::SourceCopyPresentation::BoundedRange)
+            == Some(crate::transcode::source_playback::SourceCopyPresentation::BoundedRange)
             && !source_recipe_is_encoded(prepared.request())
         {
             self.run_source_growing_owner(owner, deps, prepared, deadline)

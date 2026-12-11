@@ -37,7 +37,7 @@ pub(super) async fn before_factory(state: &Arc<crate::state::AppState>) -> Plann
     state
         .cluster
         .operations()
-        .prepare_restart_fence(crate::state::clock_ms() as u64 + 60_000)
+        .prepare_restart_fence(crate::clock::clock_ms() as u64 + 60_000)
         .await
         .expect("actual local planned-outage fence")
 }

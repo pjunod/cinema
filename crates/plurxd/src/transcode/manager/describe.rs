@@ -264,7 +264,7 @@ impl TranscodeManager {
     /// The create answers it from its plan (D3b), which carries both keys.
     pub(crate) async fn cluster_playlist_is_typeless(
         &self,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> bool {
         let on = |value: Option<&str>| value.is_some_and(|value| value.trim() == "1");
         if let Some(plan) = plan {
@@ -317,7 +317,7 @@ impl TranscodeManager {
     /// [`keys::SW_POOL_THREADS`]; `None` reads it, as before.
     pub(crate) async fn software_budget_planned(
         &self,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> usize {
         match plan {
             Some(plan) => Self::num_from(

@@ -2,6 +2,7 @@
 //! session, never before one, and never for a session that has gone.
 
 use super::*;
+use crate::media_sessions::processed_upgrade_wire::linux_picture_splice_admitted;
 
 #[test]
 fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {

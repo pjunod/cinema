@@ -3474,7 +3474,7 @@ impl TranscodeManager {
             };
             let registered = self
                 .store
-                .register_background_source_custody(owner, crate::state::clock_ms())
+                .register_background_source_custody(owner, crate::clock::clock_ms())
                 .await
                 .map_err(|error| error.to_string())?;
             match registered {
@@ -3498,7 +3498,7 @@ impl TranscodeManager {
             if let Some(budget)=budget {
                 let source=match held {Some(handle)=>crate::fragment_index_cluster::SourceFence::clone_current_held(handle)?,None=>crate::fragment_index_cluster::open_source_fence(file,None).await?};
                 input=Some(crate::source_input::SourceInput::open_background_held(source,
-                    crate::http::stream::file_content_type(&file.path),budget).await?);
+                    crate::source_input::file_range::file_content_type(&file.path),budget).await?);
             } else if self.source_identity.is_some() {
                 return Err("original cache producer has no durable source owner".into());
             }

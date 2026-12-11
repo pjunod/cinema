@@ -908,7 +908,7 @@ impl TranscodeManager {
         &self,
         file_id: i64,
         candidate_context: Option<&super::CandidateExecutionContext>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<RollingStartInputs, String> {
         // The same guard the catalog restore path keeps: a processed candidate
         // exists only as the prepared VOD graph it was qualified with, and the
@@ -1686,7 +1686,7 @@ impl TranscodeManager {
         source_telemetry: bool,
         allow_rolling_split: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<StartInfo, String> {
         #[cfg(target_os = "linux")]
         let playback_lane = self
@@ -3067,7 +3067,7 @@ impl TranscodeManager {
         allow_basic_split: bool,
         linux_hdr10_in_band: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
         #[cfg(target_os = "linux")] browser_split: Option<BrowserHdr10SplitStart>,
     ) -> Result<StartInfo, String> {

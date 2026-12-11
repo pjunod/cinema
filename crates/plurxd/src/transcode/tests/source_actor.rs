@@ -402,7 +402,8 @@ async fn source_copy_preadmission_fixture_with_video(
     restart_case: Option<u8>,
 ) {
     let hdr10 = !matches!(video, SourceFixtureVideo::H264);
-    use crate::http::hls::{prepare_source_playback, CreateSession, SourcePlaybackTarget};
+    use crate::http::hls::{prepare_source_playback, CreateSession};
+    use crate::transcode::source_playback::SourcePlaybackTarget;
     use plurx_core::{
         config::Config,
         domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
@@ -479,7 +480,7 @@ async fn source_copy_preadmission_fixture_with_video(
     eprintln!("Source fixture: state constructed without Router");
     let dolby_vision = matches!(video, SourceFixtureVideo::DolbyVisionStrip);
     if dolby_vision {
-        state_mut.system = Arc::new(crate::state::SystemInfo {
+        state_mut.system = Arc::new(crate::system_info::SystemInfo {
             dovi_rpu: true,
             ..(*state_mut.system).clone()
         });
@@ -983,7 +984,10 @@ async fn source_copy_preadmission_fixture_with_video(
     };
     if mode != 49 {
         prepared
-            .bind_source_invocation(&binding, crate::http::hls::SourceCopyPresentation::FullVod)
+            .bind_source_invocation(
+                &binding,
+                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
+            )
             .expect("bind actual fresh fixture invocation before factory admission");
     }
     let assignment = store
@@ -1270,7 +1274,7 @@ async fn source_copy_preadmission_fixture_with_video(
         second_prepared
             .bind_source_invocation(
                 &second_binding,
-                crate::http::hls::SourceCopyPresentation::FullVod,
+                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
             )
             .expect("bind actual second invocation");
         let second_assignment = store
@@ -1390,7 +1394,7 @@ fn source_actual_copy_attachment_boxed<'a>(
     state: &'a crate::state::AppState,
     manager: &'a TranscodeManager,
     admitted: crate::vodserve::AdmittedSourceVodRendition,
-    prepared: &'a crate::http::hls::PreparedSourcePlayback,
+    prepared: &'a crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &'a plurx_core::sharing_source_sessions::SourceDispatchAssignment,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     let future = source_actual_copy_attachment(state, manager, admitted, prepared, assignment);
@@ -1405,7 +1409,7 @@ async fn source_actual_copy_attachment(
     state: &crate::state::AppState,
     manager: &TranscodeManager,
     admitted: crate::vodserve::AdmittedSourceVodRendition,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
 ) {
     let store = &state.store;
@@ -1642,7 +1646,7 @@ async fn source_start_budget_uses_actual_vod_settings_and_admission_policy() {
 fn source_actual_actor_boxed(
     state: Arc<crate::state::AppState>,
     manager: Arc<TranscodeManager>,
-    prepared: crate::http::hls::PreparedSourcePlayback,
+    prepared: crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: SourceDispatchAssignment,
     mode: u8,
     scenario: (SourceFixtureVideo, Option<u8>),
@@ -1655,7 +1659,7 @@ fn source_actual_actor_boxed(
 async fn source_actual_actor(
     state: Arc<crate::state::AppState>,
     manager: Arc<TranscodeManager>,
-    prepared: crate::http::hls::PreparedSourcePlayback,
+    prepared: crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: SourceDispatchAssignment,
     mode: u8,
     (video, restart_case): (SourceFixtureVideo, Option<u8>),
@@ -4685,9 +4689,9 @@ async fn source_processed_deadline_settlement(
 async fn source_two_owner_generation_fixture(
     state: Arc<crate::state::AppState>,
     manager: Arc<TranscodeManager>,
-    prepared_a: crate::http::hls::PreparedSourcePlayback,
+    prepared_a: crate::transcode::source_playback::PreparedSourcePlayback,
     assignment_a: SourceDispatchAssignment,
-    prepared_b: crate::http::hls::PreparedSourcePlayback,
+    prepared_b: crate::transcode::source_playback::PreparedSourcePlayback,
     assignment_b: SourceDispatchAssignment,
 ) {
     let ingress_a = Box::pin(SourceFactoryIngressFixture::new(
@@ -5037,7 +5041,7 @@ async fn source_native_oversized_and_non_utf8_cached_cues_are_unsupported_not_bu
 }
 
 fn source_native_control_request(
-    response: &crate::http::hls::StartResponse,
+    response: &crate::transcode::start_response::StartResponse,
     sequence: u64,
 ) -> crate::playback_control::ControlRequestV1 {
     let bootstrap = response.control.as_ref().expect("Source control bootstrap");
