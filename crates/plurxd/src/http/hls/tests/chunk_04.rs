@@ -2393,7 +2393,7 @@ async fn a_peer_without_prepared_capture_is_primed_without_a_capture_reservation
         !successor_owner_captures_output(&state, "worker", Presentation::Vod, true).await,
         "an owner with no advertisement is an older peer"
     );
-    let mut older = crate::media_pool::local_snapshot(&state).await;
+    let mut older = crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state)).await;
     older.node_id = "worker".to_owned();
     older.retained_output_receipts = true;
     older.prepared_output_capture = false;

@@ -1671,7 +1671,10 @@ async fn stage_remote_fel_after_capacity_refusal(
     })?;
     crate::media_pool::create_remote_grant(deadline)
         .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
-    let workers = state.media_pool.adaptive_fel_workers(state, true).await;
+    let workers = state
+        .media_pool
+        .adaptive_fel_workers(&crate::media_pool::MediaPoolDeps::from(state), true)
+        .await;
     if workers.is_empty() {
         return Err(DeferredFelPeerFailure::NoEligibleOffer);
     }

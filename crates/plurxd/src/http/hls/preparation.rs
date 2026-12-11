@@ -2247,7 +2247,7 @@ async fn prepared_relocation_owner(
     .ok()?;
     state
         .media_pool
-        .offers(state, request)
+        .offers(&crate::media_pool::MediaPoolDeps::from(state), request)
         .await
         .offers
         .into_iter()
