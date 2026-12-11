@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::transcode::control_response::control_response_with_selection;
+
 #[path = "control/terminal_memory.rs"]
 #[cfg(target_os = "linux")]
 mod terminal_memory;

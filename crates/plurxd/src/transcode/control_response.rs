@@ -1,3 +1,14 @@
+//! Control responses projected from a session's route and retained recipe.
+//!
+//! Local and Source owners answer a control exchange with the same response
+//! shape. Building it reads only the plurx-core route, the start response and
+//! playback-control types, so it sits in transcode, where the Source control
+//! actor builds its answers, and the Local control route imports it.
+
+use plurx_core::domain::MediaSessionRoute;
+
+use crate::http::hls::StartResponse;
+
 /// Pure bounded projection from an actual Source route and its retained recipe.
 /// This helper constructs no worker, account, admission or physical evidence.
 ///
@@ -31,7 +42,7 @@ pub(crate) fn source_control_response(
     response
 }
 
-fn control_response_with_selection(
+pub(crate) fn control_response_with_selection(
     route: &MediaSessionRoute,
     effective_selection: crate::playback_control::EffectiveSelection,
     request: &crate::playback_control::ControlRequestV1,

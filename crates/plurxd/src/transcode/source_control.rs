@@ -27,7 +27,7 @@ impl SourceOpenedControl {
     ) {
         let (route, start, recipe) = *self.projection;
         let response = self.result.map(|result| {
-            let mut response = crate::http::hls::source_control_response(
+            let mut response = crate::transcode::control_response::source_control_response(
                 &route,
                 &start,
                 &recipe,
