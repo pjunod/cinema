@@ -222,7 +222,7 @@ class LiveTvScreenWiringTest {
     }
 
     @Test
-    fun `a remote press brings hidden controls back`() {
+    fun aRemotePressBringsHiddenControlsBack() {
         // Hiding the controls disposes the focused button; the picture must
         // take focus, or no press reaches the adapter that reveals them.
         assertTrue(liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = false, inPictureInPicture = false))
