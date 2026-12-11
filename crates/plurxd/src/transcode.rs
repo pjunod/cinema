@@ -493,15 +493,6 @@ mod response;
 pub use response::*;
 // split: end response
 
-/// How long a media-origin probe may take before the session gives up on it.
-///
-/// This runs on the session-creation path, so it is in front of the viewer.
-/// A seek plus four packets is milliseconds on any healthy source; a source
-/// that cannot answer that quickly is a source whose session is about to have
-/// much larger problems, and the fallback (the requested start) is exactly
-/// what this code used unconditionally before.
-pub(crate) const MEDIA_ORIGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
 // split: begin media-origin
 #[path = "transcode/media_origin.rs"]
 mod media_origin;

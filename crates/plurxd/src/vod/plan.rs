@@ -1,16 +1,5 @@
 use super::*;
 
-/// The CutPolicy the plans were derived from and every generation cuts with.
-pub(super) fn shipped_policy(timescale: u32) -> CutPolicy {
-    CutPolicy::new(
-        COPY_SEGMENT_SECONDS,
-        COPY_FIRST_SEGMENT_SECONDS,
-        COPY_SEGMENT_MAX_BYTES,
-        COPY_SEGMENT_MAX_SECS,
-        timescale,
-    )
-}
-
 /// The rendition key: the copy recipe EXCLUDING `start_seconds` (the cache's
 /// key discipline, plan §2.4), hashed into a directory-safe hex name.
 pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> String {
