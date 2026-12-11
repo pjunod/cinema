@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.player-chrome-rows-wrap"
+commits = ["87a5ef769f921569a4ab546746c9f4a6c29b7bdf"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "return CGSize(width: min(widest, proposal.width ?? widest), height: height)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPortraitPhonePlaybackPillRowStaysInsideTheViewport() {"
