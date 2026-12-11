@@ -29,6 +29,8 @@ mod background_jobs;
 mod backup;
 mod cachekeep;
 mod channel_subjects;
+#[path = "state/clock.rs"]
+mod clock;
 mod clock_offset;
 mod cluster;
 mod cluster_features;
@@ -44,6 +46,8 @@ mod delivery;
 mod desktop_control;
 mod diagnostics;
 mod diagnostics_delivery;
+#[path = "state/dirs.rs"]
+mod dirs;
 mod discovery;
 mod dv_disk;
 mod dv_refit_serving;
@@ -63,6 +67,8 @@ mod hevc_census;
 mod http;
 mod https;
 pub(crate) use plurxd_base::job_lease;
+#[path = "state/job_manager.rs"]
+mod job_manager;
 mod library_search;
 mod live_tv;
 pub(crate) use plurxd_base::live_tv_delivery;
@@ -80,6 +86,8 @@ mod pgs_overlay;
 mod pipeprobe;
 mod playback_cache;
 mod playback_control;
+#[path = "state/playback_viewer_demand.rs"]
+mod playback_viewer_demand;
 mod playstart;
 mod process_control;
 pub(crate) use plurxd_base::prodexec;
@@ -125,6 +133,8 @@ mod subtitle_text_translation;
 mod subtitle_transcription;
 mod subtitle_translation;
 mod subtitles;
+#[path = "state/system_info.rs"]
+mod system_info;
 mod telemetry;
 pub(crate) use plurxd_base::titlestore;
 pub(crate) use plurxd_base::trakt;

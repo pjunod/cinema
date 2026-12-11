@@ -1,30 +1,24 @@
 //! Shared application state and its construction.
 
-pub(crate) mod clock;
-pub(crate) mod dirs;
-pub(crate) mod job_manager;
-pub(crate) mod playback_viewer_demand;
-pub(crate) mod system_info;
+pub(crate) use crate::clock::clock_ms;
+pub use crate::dirs::Dirs;
+pub(crate) use crate::playback_viewer_demand::PlaybackViewerDemand;
+pub use crate::system_info::SystemInfo;
 
-pub(crate) use clock::clock_ms;
-pub use dirs::Dirs;
-pub(crate) use playback_viewer_demand::PlaybackViewerDemand;
-pub use system_info::SystemInfo;
-
-pub(crate) use job_manager::{
+pub(crate) use crate::job_manager::{
     analysis_completed_prometheus, analysis_request_generation, box_background_work,
     dv_title_stage, enqueue_copy_preparation_for_object_with_viewer,
     fragment_index_validation_prometheus, fragment_index_video_identity_options,
     subtitle_source_pipeline_version, wake_fragment_analysis, AnalysisProgressGuard,
     AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
 };
-pub use job_manager::{
+pub use crate::job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,
     JobManager, JobRun, MaintenanceJob, MaintenanceRuns, ReprobeError, RunNowError, ScanAdmission,
     ScanRequest, ScanRequestRecord, ScanStatus,
 };
 #[cfg(test)]
-pub use job_manager::{ProducingNow, RunResult};
+pub use crate::job_manager::{ProducingNow, RunResult};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};

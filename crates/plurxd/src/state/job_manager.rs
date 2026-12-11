@@ -52,7 +52,8 @@ use crate::job_lease::{acquire_cluster_job, ActiveJobLease};
 use crate::schedule::{due_jobs, DueJob, GlobalSchedule};
 use crate::transcode::{PretranscodeProduceOutcome, TranscodeManager};
 
-use super::{clock_ms, PlaybackViewerDemand};
+use crate::clock::clock_ms;
+use crate::playback_viewer_demand::PlaybackViewerDemand;
 
 const FRAGMENT_INDEX_VALIDATION_PAGE: u32 = 64;
 const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
