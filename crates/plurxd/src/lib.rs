@@ -30,6 +30,7 @@ mod background_jobs;
 mod backup;
 mod cachekeep;
 mod channel_subjects;
+mod chapter_markers;
 #[path = "state/clock.rs"]
 mod clock;
 mod clock_offset;
