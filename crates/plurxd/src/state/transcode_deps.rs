@@ -23,6 +23,7 @@ pub(crate) fn shared(state: &Arc<AppState>) -> Arc<TranscodeDeps> {
 }
 
 /// Transfer an owned state into the hook when the caller passes a state clone.
+#[cfg(target_os = "linux")]
 pub(crate) fn owned(state: AppState) -> Arc<TranscodeDeps> {
     let state = Arc::new(state);
     Arc::new(with_app(&state, state.clone()))

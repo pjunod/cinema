@@ -50,13 +50,3 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
         owner_epoch: i64,
     ) -> Result<crate::transcode::start_response::StartResponse, crate::api_error::ApiError>;
 }
-
-impl TranscodeDeps {
-    pub(crate) fn shared(state: &Arc<crate::state::AppState>) -> Arc<Self> {
-        crate::state::transcode_deps::shared(state)
-    }
-
-    pub(crate) fn owned(state: crate::state::AppState) -> Arc<Self> {
-        crate::state::transcode_deps::owned(state)
-    }
-}
