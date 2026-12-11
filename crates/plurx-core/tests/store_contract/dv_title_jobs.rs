@@ -2371,6 +2371,10 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
         let joined = open_job(later).await.expect("joined title");
         assert_eq!(joined.fel_head_target.as_deref(), Some("viewer-node"));
         assert_eq!(joined.active_job_id.as_deref(), Some(id.as_str()));
+        assert!(
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: the sweep's node took a job a viewer is waiting on"
+        );
         store
             .maintain_jobs(later + 60_001)
             .await
@@ -2468,8 +2472,82 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
                 .is_some(),
             "{backend}: a sweep reopen held the scanner back"
         );
+        assert_eq!(
+            store
+                .background_job(node_c.active_job_id.as_deref().expect("node-c job"))
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}: the old scanner's reopen survived the change"
+        );
     })
     .await;
+}
+
+/// An older binary's claim gate reads a requalification-only job as
+/// unrestricted and would measure its own recipe in the target's place. The
+/// sweep therefore asks only once every node still in the cluster proves,
+/// in its current heartbeat, that it honours the target.
+#[tokio::test]
+async fn stale_sweep_asks_only_once_every_node_honours_its_target() {
+    let directory = tempfile::tempdir().expect("contract directory");
+    let path = directory.path().join("plurx.db");
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open(&path).expect("store"));
+    let scanner = "a".repeat(64);
+    let file = seed_playback(&store, "title-fel-rollout").await;
+    let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+    let recipe = playback_recipe(&settled);
+    assert!(matches!(
+        store
+            .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+            .await
+            .expect("settle original title scan"),
+        JobPublishOutcome::Published { .. }
+    ));
+    let request = |now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+        file_id: file.id,
+        node: "title-node".into(),
+        scanner_digest: scanner.clone(),
+        request: recipe.clone(),
+        measure_if_missing: true,
+        now_ms,
+        purpose,
+    };
+    let raw = rusqlite::Connection::open(&path).expect("raw handle");
+    raw.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    raw.execute_batch(
+        "CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY,last_seen_at INTEGER,removed_at INTEGER);
+         CREATE TABLE cluster_node_capabilities(node_id TEXT,capability TEXT,last_seen_at INTEGER,
+           PRIMARY KEY(node_id,capability));
+         INSERT INTO cluster_nodes VALUES('title-node',50,NULL),('old-node',60,NULL),('gone-node',10,20);",
+    )
+    .expect("a cluster roster");
+    let prove = |node: &str, seen: i64| {
+        raw.execute(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES(?1,?2,?3)",
+            rusqlite::params![node, FEL_REQUALIFICATION_CAPABILITY, seen],
+        )
+        .expect("heartbeat proof");
+    };
+    prove("title-node", 50);
+    // old-node's proof is from an earlier heartbeat, not its current binary.
+    prove("old-node", 59);
+    assert!(!store
+        .request_dv_fel_head(request(1_002, FelHeadPurpose::Requalification))
+        .await
+        .expect("refused while a node runs an older binary"));
+    // A removed node is not asked. The refusal opened nothing, so the title
+    // is still settled and can be reopened.
+    prove("old-node", 60);
+    assert!(store
+        .request_dv_fel_head(request(1_003, FelHeadPurpose::Requalification))
+        .await
+        .expect("admitted once every node proves it"));
+    drop(directory);
 }
 
 /// Retiring pre-v4 FEL state removes, a bounded page of titles at a time,

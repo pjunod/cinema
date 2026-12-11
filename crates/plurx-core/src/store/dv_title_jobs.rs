@@ -149,6 +149,12 @@ pub enum FelHeadPurpose {
     /// title only for its target. It ends when the measurement settles, when
     /// the target can no longer measure (`retire_fel_requalification`), or
     /// when the target leaves the cluster (upkeep).
+    ///
+    /// A target that is down but not removed keeps its reopen until it
+    /// returns. That holds only the titles whose claim it was refused in the
+    /// turn that asked, and never playback: a viewer joins and goes first,
+    /// and other nodes' sweeps wait their ordinary retry. Removal is the
+    /// authority that releases a node's work.
     Requalification,
 }
 
@@ -157,6 +163,48 @@ pub enum FelHeadPurpose {
 /// viewer gates treat it as maintenance.
 pub const FEL_REQUALIFICATION_KIND: &str = "fel_requalification";
 const FEL_REQUALIFICATION_SCOPE: &str = "dv-fel-requalification";
+
+/// Advertised by each heartbeat of a binary whose claim gate knows
+/// [`FEL_REQUALIFICATION_KIND`]. An older binary would read such a job as
+/// unrestricted and measure its own recipe in place of the target's.
+pub const FEL_REQUALIFICATION_CAPABILITY: &str = "fel_requalification_v1";
+
+/// Whether every node still in the cluster runs a binary that honours a
+/// requalification's target. A standalone server has no roster and always
+/// does.
+async fn fel_requalification_understood<T: QueueSql>(store: &T) -> Result<bool, StoreError> {
+    #[derive(Deserialize)]
+    struct Flag {
+        flag: i64,
+    }
+    let bind = serde_json::json!({ "capability": FEL_REQUALIFICATION_CAPABILITY }).to_string();
+    let read = |sql: &'static str| {
+        let bind = bind.clone();
+        async move {
+            let rows = store.queue_sql(sql.into(), bind, false, true).await?;
+            match rows.first() {
+                Some(row) => Ok::<_, StoreError>(decode::<Flag>(row)?.flag == 1),
+                None => Err(StoreError::Task("requalification roster read".into())),
+            }
+        }
+    };
+    if !read(
+        "SELECT json_object('flag',(SELECT count(*) FROM sqlite_master WHERE type='table' \
+         AND name IN ('cluster_nodes','cluster_node_capabilities'))=2 AND json_valid($1)) \
+         AS result_json",
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    read(
+        "SELECT json_object('flag',json_valid($1) AND NOT EXISTS(SELECT 1 FROM cluster_nodes n \
+         WHERE n.removed_at IS NULL AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c \
+         WHERE c.node_id=n.node_id AND c.capability=json_extract($1,'$.capability') \
+         AND c.last_seen_at=n.last_seen_at))) AS result_json",
+    )
+    .await
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TitleOutput {
@@ -865,9 +913,7 @@ pub(super) async fn request_fel_head<T: QueueSql>(
     store: &T,
     input: FelHeadRequest,
 ) -> Result<bool, StoreError> {
-    use super::background_jobs::{
-        enqueue_body, BackgroundJobStore, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL,
-    };
+    use super::background_jobs::{enqueue_body, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL};
     if input.file_id <= 0
         || input.node.is_empty()
         || input.node.len() > 128
@@ -880,6 +926,16 @@ pub(super) async fn request_fel_head<T: QueueSql>(
     {
         return Err(StoreError::Task("invalid native FEL head demand".into()));
     }
+    // Until every node honours the target, the sweep waits its ordinary
+    // retry rather than hand its node's measurement to whichever node claims.
+    if input.purpose == FelHeadPurpose::Requalification
+        && !fel_requalification_understood(store).await?
+    {
+        return Ok(false);
+    }
+    // A settled title, or one held open only by the stale sweep's queued
+    // requalification, which a viewer may join. ENQUEUE_SQL decides whether
+    // this request is admitted.
     #[derive(Deserialize)]
     struct Revision {
         revision: i64,
@@ -887,9 +943,14 @@ pub(super) async fn request_fel_head<T: QueueSql>(
     let rows = store
         .queue_sql(
             r#"
-SELECT json_object('revision',revision) AS result_json FROM dv_title_jobs_demand
-WHERE file_id=json_extract($1,'$.file_id')
- AND scanner_digest=json_extract($1,'$.scanner_digest') AND terminal=1
+SELECT json_object('revision',d.revision) AS result_json FROM dv_title_jobs_demand AS d
+WHERE d.file_id=json_extract($1,'$.file_id')
+ AND d.scanner_digest=json_extract($1,'$.scanner_digest')
+ AND (d.terminal=1 OR EXISTS(SELECT 1 FROM background_jobs j
+   JOIN background_job_waiters w ON w.job_id=j.id
+  WHERE j.kind='dv_title_scan' AND j.state='queued'
+   AND json_extract(j.payload_json,'$.probe_revision')=d.revision
+   AND w.consumer_kind='fel_requalification' AND w.state='pending'))
 "#
             .into(),
             encode(&input)?,

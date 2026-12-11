@@ -922,7 +922,8 @@ const REQUESTED_BY_SQL: &str = r#"(SELECT CASE
       OR json_extract(intent.input_json, '$.trigger') = 'manual' THEN 'manual'
     WHEN json_extract(intent.input_json, '$.trigger') IN ('scheduled','startup') THEN 'schedule'
     WHEN waiter.consumer_kind IN ('library_work','probe','pretranscode','hot_copy','semantic','artwork',
-      'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','dv_refit','metadata','scan')
+      'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','dv_refit','fel_requalification',
+      'metadata','scan')
       THEN 'discovery'
     ELSE waiter.consumer_kind END
   FROM background_job_waiters waiter

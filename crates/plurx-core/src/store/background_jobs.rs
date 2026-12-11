@@ -954,8 +954,12 @@ macro_rules! claim_kind_demand {
         AND w.state IN ('pending','awaiting_hydration')
         AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms'))
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
-          OR (w.consumer_kind IN ('native_fel_head','fel_requalification')
-            AND w.target_node_id=json_extract($1,'$.node_id')))
+          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id'))
+          -- A joined viewer is served first: the sweep's node waits for it.
+          OR (w.consumer_kind='fel_requalification' AND w.target_node_id=json_extract($1,'$.node_id')
+            AND NOT EXISTS (SELECT 1 FROM background_job_waiters v WHERE v.job_id=background_jobs.id
+              AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
+              AND v.deadline_ms>json_extract($1,'$.now_ms'))))
     ))
   AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
