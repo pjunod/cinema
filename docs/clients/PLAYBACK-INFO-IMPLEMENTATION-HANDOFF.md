@@ -230,7 +230,7 @@ Re-verify these symbols on the build base:
 | transcode `SessionInfo`, `HlsSessionInfo`, `hls_session_status_publication` | Rolling and cached status publication |
 | [vodserve.rs](../../crates/plurxd/src/vodserve.rs), `VodSessionInfo` | Cached output's status facts |
 | [http/stream.rs](../../crates/plurxd/src/http/stream.rs), `DecisionResponse`, `DeliveryPlan` | Direct/progressive decision metadata and execution plan |
-| [live_tv_delivery.rs](../../crates/plurxd/src/live_tv_delivery.rs), `LiveDeliveryPlan.output` | Existing Live TV codec/dimensions/action; reuse its planned output |
+| [live_tv_delivery.rs](../../crates/plurxd-base/src/live_tv_delivery.rs), `LiveDeliveryPlan.output` | Existing Live TV codec/dimensions/action; reuse its planned output |
 
 Do not reimplement a codec calculator in the HTTP layer or each client.
 The session codec string may contain both video and audio entries. Extract

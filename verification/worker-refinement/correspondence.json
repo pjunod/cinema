@@ -89,7 +89,7 @@
       "action": "RenewalLostAck",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -242,7 +242,7 @@
       "action": "ReleaseSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -618,7 +618,7 @@
       "action": "DomainIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -636,7 +636,7 @@
       "action": "DomainGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -654,7 +654,7 @@
       "action": "ReverseTokenGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -672,7 +672,7 @@
       "action": "DomainDispatch",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -690,7 +690,7 @@
       "action": "DomainApply",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -708,7 +708,7 @@
       "action": "DomainReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -726,7 +726,7 @@
       "action": "DomainStop",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -744,7 +744,7 @@
       "action": "RenewalDeadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -888,7 +888,7 @@
       "action": "ReleaseJoin",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -907,7 +907,7 @@
       "action": "ReleaseFailure",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -925,7 +925,7 @@
       "action": "ReleaseRetry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -943,7 +943,7 @@
       "action": "DomainExpiry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1264,7 +1264,7 @@
       "action": "lock.release.domain_fence",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1301,7 +1301,7 @@
       "action": "heartbeat.domain.deadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1342,7 +1342,7 @@
       "action": "heartbeat.domain.stop_join",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1360,7 +1360,7 @@
       "action": "release.attempt",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1379,7 +1379,7 @@
       "action": "release.retry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1397,7 +1397,7 @@
       "action": "release.ambiguous_fallback",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
         "anchor": "pub(crate) async fn release(",
         "scope": "item",
@@ -1653,7 +1653,7 @@
       "item_sha256": "30851c63eff0115b255df05f03e15491c2411a842883e3698578b3597ea2a9e9"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
       "used_by": "release",
       "scope": "item",
@@ -1661,7 +1661,7 @@
       "item_sha256": "19c234f23a889165393f015976d40ff16a781b90790ced473fb9eb967eb786df"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_ATTEMPTS:",
       "used_by": "release",
       "scope": "item",
@@ -1669,7 +1669,7 @@
       "item_sha256": "eff1bca28264a1f4a4b929b62407c57e47fd4605b56ddcd6b296e5bcbefa0e61"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_RETRY_DELAY:",
       "used_by": "release",
       "scope": "item",
@@ -1677,7 +1677,7 @@
       "item_sha256": "8d61b37871c826eefbe643261bd345a75ae6ed882d722fe26ed97a9735826713"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "pub(crate) fn revoke(&self) {",
       "used_by": "release",
       "scope": "item",

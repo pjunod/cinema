@@ -687,8 +687,8 @@
       },
       {
         "anchor": "    pub(crate) fn publisher<'a>(&self, store: &'a dyn Store) -> PublicationStore<'a> {",
-        "source": "crates/plurxd/src/job_lease.rs",
-        "table": "review \u00a73 citation crates/plurxd/src/job_lease.rs:145",
+        "source": "crates/plurxd-base/src/job_lease.rs",
+        "table": "review \u00a73 citation crates/plurxd-base/src/job_lease.rs:145",
         "scope": "item",
         "item": "impl ActiveJobLease > fn publisher",
         "item_sha256": "09dc2bebe3e746a7be7a2a8747be99a33905ebc6245cac9f32b2bbad8abdd898"

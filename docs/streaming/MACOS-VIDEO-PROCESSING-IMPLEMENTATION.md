@@ -173,7 +173,7 @@ unjustified alternative. The status ledger records that outcome explicitly.
 | [system.rs](../../crates/plurxd/src/http/system.rs), [developer.rs](../../crates/plurxd/src/http/developer.rs) | Saved preference round trip and advisory readiness |
 | [Developer UI](../../crates/plurxd/src/web/pages/settings-developer.js) | Switch, actual state and graduation line |
 | [media_pool.rs](../../crates/plurxd/src/media_pool.rs) | Worker-specific compatible offers and mixed-version behavior |
-| [live_tv.rs](../../crates/plurxd/src/live_tv.rs), [live_tv_delivery.rs](../../crates/plurxd/src/live_tv_delivery.rs) | Separate live graph, cadence/bitrate and caption contracts |
+| [live_tv.rs](../../crates/plurxd/src/live_tv.rs), [live_tv_delivery.rs](../../crates/plurxd-base/src/live_tv_delivery.rs) | Separate live graph, cadence/bitrate and caption contracts |
 
 Read the [web file map](../clients/WEB-SHELL-LAYOUT.md) before UI work. Use
 existing scripts where possible; a new web file also needs its asset table,

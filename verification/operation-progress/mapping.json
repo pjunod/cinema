@@ -103,7 +103,7 @@
       },
       {
         "table": "12 domain lease ttl heartbeat",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "pub(crate) const JOB_LEASE_TTL:",
         "scope": "item",
         "item": "const JOB_LEASE_TTL",
@@ -111,7 +111,7 @@
       },
       {
         "table": "13 expiry still drains renewal",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "_ = &mut expiry => {\n                        // Revocation and loss notification are synchronous,",
         "scope": "item",
         "item": "impl ActiveJobLease > fn start_with_policy",
@@ -119,7 +119,7 @@
       },
       {
         "table": "14 domain release join and retries",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "pub(crate) async fn release(mut self) -> Result<(), StoreError> {",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
@@ -127,7 +127,7 @@
       },
       {
         "table": "15 domain drop abort",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "impl Drop for ActiveJobLease {",
         "scope": "item",
         "item": "impl Drop for ActiveJobLease",
@@ -679,7 +679,7 @@
       },
       {
         "table": "same-file dependency of release, start_with_policy: job_lease.rs fn new",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
         "scope": "item",
         "item": "impl AdmittedRoleJobAuthority > fn new",
@@ -687,7 +687,7 @@
       },
       {
         "table": "same-file dependency of ActiveJobLease, release, start_with_policy: job_lease.rs fn revoke",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "pub(crate) fn revoke(&self) {",
         "scope": "item",
         "item": "impl ActiveJobLease > fn revoke",
@@ -695,7 +695,7 @@
       },
       {
         "table": "same-file dependency of start_with_policy: job_lease.rs fn lease_time_remaining",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "fn lease_time_remaining(expires_at_unix_ms: i64) -> Duration {",
         "scope": "item",
         "item": "fn lease_time_remaining",
@@ -703,7 +703,7 @@
       },
       {
         "table": "same-file dependency of release: job_lease.rs const RELEASE_ATTEMPTS",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "const RELEASE_ATTEMPTS:",
         "scope": "item",
         "item": "const RELEASE_ATTEMPTS",
@@ -711,7 +711,7 @@
       },
       {
         "table": "same-file dependency of release: job_lease.rs const RELEASE_RETRY_DELAY",
-        "source": "crates/plurxd/src/job_lease.rs",
+        "source": "crates/plurxd-base/src/job_lease.rs",
         "anchor": "const RELEASE_RETRY_DELAY:",
         "scope": "item",
         "item": "const RELEASE_RETRY_DELAY",

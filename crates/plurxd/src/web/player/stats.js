@@ -661,7 +661,7 @@ setInterval(()=>{ pollSessionHealth().catch(()=>{}); }, 2000);
 // How long a paused player may stay silent before it beats anyway, even with
 // nothing to report. Chosen from the shortest deadline any reader of this route
 // holds: Trakt removes a session whose last beat is older than `IDLE_PAUSE`
-// (150 s, `crates/plurxd/src/trakt.rs`) and its sweep runs once a minute, so a
+// (150 s, `crates/plurxd-base/src/trakt.rs`) and its sweep runs once a minute, so a
 // floor of 60 s cannot let a session fall out of that map.
 const PAUSED_BEAT_FLOOR_MS=60000;
 async function reportProgress(fileId, ended, attachedOwner){
@@ -707,17 +707,17 @@ async function reportProgress(fileId, ended, attachedOwner){
   // the REPEAT, not the beat, because three readers of this route care about
   // when a beat arrives and not only about the number in it:
   //
-  //   `crates/plurxd/src/delivery.rs` — a direct play has no session of its own
+  //   `crates/plurxd-base/src/delivery.rs` — a direct play has no session of its own
   //     anywhere on the server, and `DirectPlays` prunes at `IDLE_TIMEOUT`
   //     (30 s). A viewer who paused with the film already buffered issues no
   //     further range requests, so this beat is the only thing keeping them on
   //     the Activity page. Direct play is exempt and keeps every beat.
-  //   `crates/plurxd/src/trakt.rs` — `sweep_loop` REMOVES a session whose last
+  //   `crates/plurxd-base/src/trakt.rs` — `sweep_loop` REMOVES a session whose last
   //     beat is older than `IDLE_PAUSE` (150 s) and scrobbles a pause; a
   //     removed session never scrobbles its stop, so the watched flip would be
   //     lost for anyone who paused for three minutes. `PAUSED_BEAT_FLOOR_MS`
   //     keeps one beat a minute going out so that never happens.
-  //   `crates/plurxd/src/progress.rs` — the ten-second commit coalescer. It
+  //   `crates/plurxd-base/src/progress.rs` — the ten-second commit coalescer. It
   //     bounds the STORE write, not the request, and is indifferent to cadence.
   //
   // The plan (§3.6 item 3) asked for an unconditional skip on an unchanged

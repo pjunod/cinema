@@ -235,7 +235,7 @@ Read these sources at incident commit `189286828…`; Opus also checked them at
 | Upstream validation | [`validate_device_caps`](../../crates/plurxd/src/http/stream.rs): audio/presentation checks, no video-entry bound |
 | Catalog gate and fan-out | [`QualityCatalogRequest::is_valid`, `MediaPool::quality_catalog`](../../crates/plurxd/src/media_pool.rs): 16-entry gate returns empty before the two-second deadline starts |
 | Control snapshot | [`DecoderCapsSnapshot`](../../crates/plurxd/src/playback_control.rs): 16-entry validation; `from_device_caps` converts errors to `None` |
-| Live TV snapshot | [`live_tv_delivery.rs`](../../crates/plurxd/src/live_tv_delivery.rs): 32-entry bound |
+| Live TV snapshot | [`live_tv_delivery.rs`](../../crates/plurxd-base/src/live_tv_delivery.rs): 32-entry bound |
 | Worker route | [`quality_candidates`](../../crates/plurxd/src/http/internal_media.rs): four permits; immediate 429 when busy, not queued; worker timeout is 504 |
 | Enumeration | [`quality_candidates_with_copy_contract`](../../crates/plurxd/src/transcode/manager/candidates.rs): sequential heights × HDR ask × normalization mode |
 | Planning reads | [`encoder_and_grade_for`, `resolve_restricted_movie_plan`](../../crates/plurxd/src/transcode/manager/plan.rs): repeatedly read preferences and probe |

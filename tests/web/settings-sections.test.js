@@ -2304,7 +2304,7 @@ test("Default plus a typed value sends {null, null}", async () => {
 
 test("the version stamp dates a release by its source date, not a compile time", () => {
   // built_at is SOURCE_DATE_EPOCH, else the commit time, else the compile
-  // clock (crates/plurxd/build_support/source_date.rs). For an exact-tag
+  // clock (crates/plurxd-version/build_support/source_date.rs). For an exact-tag
   // release it is the tagged commit's date, so the label must not say "built".
   const make = (server) => new Function("SERVER",
     `${shippedSource("sourceDateLabel")}\n${shippedSource("buildLabel")}\nreturn buildLabel;`)(server);
