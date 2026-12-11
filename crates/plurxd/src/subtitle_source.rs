@@ -470,19 +470,21 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, MissReason> {
 /// What the stored-source consumers need from the background job queue:
 /// the foreground request a playback lookup files, the operator's queue
 /// switch, and playback's bounded self-claim of a queued extraction.
-/// Implemented by the job manager (`JobManager`); the consumers hold it
-/// as a port so this module does not name the job manager.
+/// Implemented by the job manager; the consumers hold it
+/// as a port so this module does not name the job manager. The method
+/// names differ from the job manager's inherent ones, so importing this
+/// trait never redirects a call made on the concrete type.
 #[async_trait::async_trait]
 pub(crate) trait JobsPort: Send + Sync {
-    fn foreground_source_request(
+    fn request_foreground_source(
         &self,
         file: &MediaFile,
         lifetime: &str,
     ) -> Option<crate::source_custody::SourceRequest>;
 
-    async fn subtitle_source_queue_enabled(&self) -> bool;
+    async fn source_queue_enabled(&self) -> bool;
 
-    async fn self_claim_subtitle_source(
+    async fn claim_queued_source(
         self: std::sync::Arc<Self>,
         request_id: &str,
         runtime_cache: &Path,
@@ -598,7 +600,7 @@ impl StoreAccess {
     ) -> Option<crate::source_custody::SourceRequest> {
         self.jobs
             .as_ref()
-            .and_then(|jobs| jobs.foreground_source_request(file, lifetime))
+            .and_then(|jobs| jobs.request_foreground_source(file, lifetime))
     }
 
     pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<dyn JobsPort>> {
