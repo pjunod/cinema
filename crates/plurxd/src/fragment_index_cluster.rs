@@ -439,10 +439,7 @@ impl SourceFence {
 /// The awaitable source checks for a fence that may not be held, so
 /// Close the worker's final parent descriptor before publishing a settlement.
 /// Child and pipe joins have already completed; returned evidence is data only.
-pub(crate) fn close_source_before_settlement(
-    source: crate::fragment_index_cluster::SourceFence,
-    record: impl FnOnce(bool),
-) {
+pub(crate) fn close_source_before_settlement(source: SourceFence, record: impl FnOnce(bool)) {
     #[cfg(all(test, unix))]
     let fd = {
         use std::os::fd::AsRawFd;

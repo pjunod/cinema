@@ -2859,7 +2859,7 @@ pub(crate) fn start_source_index(
         };
         result.source_unchanged = source.unchanged_in_place();
         *owned.result.lock().expect("Source index result") = Some(result);
-        crate::transcode::source_preparation::close_source_before_settlement(source, |closed| {
+        crate::fragment_index_cluster::close_source_before_settlement(source, |closed| {
             hooks.record_parent_closed(closed);
         });
         // Publish settlement only after dropping the parent descriptor and actual permit.

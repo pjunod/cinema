@@ -1055,7 +1055,9 @@ pub(crate) fn start_source_probe(
         )
         .await;
         *owned.result.lock().expect("Source probe result") = Some(result);
-        close_source_before_settlement(source, |closed| hooks.record_parent_closed(closed));
+        crate::fragment_index_cluster::close_source_before_settlement(source, |closed| {
+            hooks.record_parent_closed(closed);
+        });
         // Only confirmed child/job and pipe settlement lets this permit drop.
         drop(owned.permit.lock().expect("Source probe permit").take());
         owned.settled.store(true, Ordering::Release);

@@ -457,7 +457,7 @@ impl SourceNativeTracks {
             Ok(bytes)
         }
         .await;
-        super::source_preparation::close_source_before_settlement(source, |closed| {
+        crate::fragment_index_cluster::close_source_before_settlement(source, |closed| {
             hooks.record_parent_closed(closed)
         });
         result
