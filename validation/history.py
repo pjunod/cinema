@@ -1608,10 +1608,10 @@ def audit_history(
                 )
             else:
                 head = candidate or _history_heads(root)[0]
-                base = _git(root, "merge-base", head, target).strip() or None
+                bases = tuple(_git(root, "merge-base", "--all", head, target).split())
                 own = own + _point_losses(
                     candidate_report, target_report, merge_target, contained,
-                    _acknowledged_at(root, base, target, target_report, moves_path, memo),
+                    _acknowledged_at(root, bases, target, target_report, moves_path, memo),
                 )
         else:
             own = own + (
@@ -1654,34 +1654,38 @@ def _points_for(paths: tuple[str, ...], catalog: Catalog, moves: MoveTable | Non
     )
 
 
-def _acknowledged_at(root: Path, base: str | None, target: str, target_report: HistoryReport,
-                     moves_path: Path | None, memo: _Memo) -> tuple[PointLossAck, ...]:
-    """The acknowledgement rows the candidate's own history carries: its fork point's.
+def _acknowledged_at(root: Path, bases: tuple[str, ...], target: str, target_report: HistoryReport,
+                     moves_path: Path | None, memo: _Memo) -> tuple[tuple[PointLossAck, ...], ...]:
+    """The acknowledgement rows the candidate's own history carries: each fork point's.
 
     A candidate that contains its target forks at it, so that is the
     target's rows. One behind or diverged never had the rows its target
-    gained since, and is not deleting them (Fable, B5, the B3 class).
+    gained since, and is not deleting them (Fable, B5, the B3 class). A
+    criss-cross history has several fork points; every one's rows are the
+    candidate's, not only the one `git merge-base` would pick (NB on #2429).
     """
 
     landed = target_report.moves.acknowledged if target_report.moves else ()
     relative = _inside(root, moves_path) if moves_path is not None else None
-    if base is None:
-        return ()
-    if base == target or relative is None:
-        return landed
-    text = TreeFiles(root, base, memo.cat).read(relative)
-    if text is None:
-        return ()
-    with tempfile.TemporaryDirectory(prefix="plurx-history-") as scratch:
-        path = Path(scratch) / Path(relative).name
-        path.write_text(text, encoding="utf-8")
-        table = load_moves(path)
-    return table.acknowledged if table else ()
+    if target in bases or relative is None:
+        return (landed,)
+    tables: list[tuple[PointLossAck, ...]] = []
+    for base in bases:
+        text = TreeFiles(root, base, memo.cat).read(relative)
+        if text is None:
+            continue
+        with tempfile.TemporaryDirectory(prefix="plurx-history-") as scratch:
+            path = Path(scratch) / Path(relative).name
+            path.write_text(text, encoding="utf-8")
+            table = load_moves(path)
+        if table is not None:
+            tables.append(table.acknowledged)
+    return tuple(tables)
 
 
 def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target: str,
                   contained: frozenset[str] = frozenset(),
-                  kept_from: tuple[PointLossAck, ...] | None = None) -> tuple[str, ...]:
+                  kept_from: tuple[tuple[PointLossAck, ...], ...] | None = None) -> tuple[str, ...]:
     """The merge-target guard: no corrective commit may lose a point this change does not acknowledge.
 
     A commit's points come from the paths it touched, the catalog and the
@@ -1712,8 +1716,8 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
 
     The rows are a record. A row is its point, its reason (whitespace aside)
     and the commits it names, read as full commits where a prefix resolves
-    (N9). Every row the candidate's history had (`kept_from`, its fork
-    point's rows; the target's when it contains the target) must still be in
+    (N9). Every row the candidate's history had (`kept_from`, the rows of
+    each of its fork points, unioned; the target's when it contains the target) must still be in
     the candidate, as it landed: deleting or rewording one is an error
     (N13). Rows the target gained after the fork are not the candidate's to
     keep (B5). A row the target
@@ -1742,7 +1746,11 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
         return ack.point, " ".join(ack.reason.split()), tuple(sorted(commits))
 
     landed_rows = Counter(row(ack) for ack in (target.moves.acknowledged if target.moves else ()))
-    required = landed_rows if kept_from is None else Counter(row(ack) for ack in kept_from)
+    required = landed_rows
+    if kept_from is not None:
+        required = Counter()
+        for acks in kept_from:
+            required |= Counter(row(ack) for ack in acks)
     kept = Counter(row(ack) for ack in (candidate.moves.acknowledged if candidate.moves else ()))
     errors: list[str] = []
     # Pairs a landed row named before this change deleted or reworded it: a
