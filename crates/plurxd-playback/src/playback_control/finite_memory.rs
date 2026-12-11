@@ -1234,7 +1234,9 @@ impl RollingControlActor {
             },
             &request.snapshot,
         );
-        transient.validate_actual(plan.requested_heap_bytes().ok_or(())?)?;
+        transient
+            .validate_actual(plan.requested_heap_bytes().ok_or(())?)
+            .map_err(|_| ())?;
         // The probe is advisory: a staged/rollover race can change this same
         // actor's plan. Refuse before adoption, sequence, or lease mutation.
         if plan.directive.is_some() && !preparation {
