@@ -1,45 +1,59 @@
-"""Warn when a single-process `cargo test` would run native Source tests.
+"""Warn when a single-process `cargo test` would run native-root tests.
 
-The transcode::source_actor tests share plurx-core's process-global native
-state (NATIVE_FACTORY's single-ledger slot): in one `cargo test` process 8 of
-them always fail, on base and head alike. Focused runs use nextest, one
-process per test (`ci-fleet compile submit --units <crate> --units-filter
-<filterset>`, or `cargo nextest run`), or leave them to the gate.
+plurx-core's finite native factory is process-global (NATIVE_FACTORY's
+single-ledger slot): every test that configures a native root contends for
+it, and in one `cargo test` process they fail together (8 transcode
+source_actor tests always do, on base and head alike). Focused runs use
+nextest, one process per test (`ci-fleet compile submit --units <crate>
+--units-filter <filterset>`, or `cargo nextest run`), or leave them to the
+gate.
 
-The check reads a shell command (lines, `&&`/`;`/`|` lists, `$(…)`, backticks
-and `sh -c '…'` strings are all read), finds each `cargo test` in it and works
-out, from the static test names of the lib targets it builds, whether its
-libtest filters select a `source_actor` test. It is static: a filter is a
-substring of the test's path (`--exact`: the whole path), `--skip` removes a
-match. A command it cannot read, nested deeper than it reads, or naming a
-package it does not know, is a "cannot judge" warning, never an ok.
+A test is native-root when its body names a native-root entry point
+(`configure_finite_native_root`, `open_before_cleanup`), or a test helper that
+does, however deep: helpers are the package's test-only functions (in
+`#[cfg(test)]` code), followed by name when the name is defined once in the
+package and always as `Type::method` inside an `impl`. Tests under a
+`source_actor` module count too. Production functions are not followed: a
+test reaches the slot only by configuring a native root itself.
+
+The check reads a shell command (lines, backslash-continued lines, `&&`/`;`/`|`
+lists, `VAR=… cargo`, `$CARGO`, `$(…)`, backticks and quoted `sh -c` strings,
+up to 4 levels), finds each `cargo test` in it and works out, from the static
+test names of the lib targets it builds, whether its libtest filters select a
+native-root test. A filter is a substring of the test's path (`--exact`: the
+whole path), `--skip` removes a match. A command it cannot read, nested
+deeper than it reads, or naming a package it does not know, is a "cannot
+judge" warning, never an ok.
 
 Limits: it knows `cargo test` (as `cargo`, a path to it, or `$CARGO`), not
 cargo subcommands that run tests themselves (`cargo llvm-cov`, `miri`,
-`hack`, `watch -x`) nor a command held in another variable (`$x`).
-
-It is not proof of safety. The native slot is contended wherever a test
-configures a native root: plurxd's resource_runtime::open_before_cleanup
-users (test_runtime.rs, vod/tests/finite_software*, http tests) and
-plurx-core's planning_tasks/tests/joined.rs, finite_vod/tests/cleanup.rs and
-plan/tests.rs as well. PLAN's rule (plurxd transcode tests in units mode)
-governs whatever this check says.
+`hack`, `watch -x`) nor a command held in another variable (`$x`). A helper
+reached through a trait object, a closure stored elsewhere or a macro, or
+named by a name defined more than once and called unqualified, is not
+followed. An ok is not proof of safety; PLAN's units-mode rule governs.
 """
 
 from __future__ import annotations
 
+import collections
 import fnmatch
 import glob
 import re
 import shlex
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .test_count import _targets, count_target
+from .rust import ModuleTree, _match_close
+from .test_count import _targets
 
 # A module path segment, so it still matches once the split makes transcode a crate root.
 NATIVE_SOURCE = "source_actor"
+# The calls that configure the process-global native root.
+NATIVE_ROOT_SEEDS = ("configure_finite_native_root", "open_before_cleanup")
+_FN = re.compile(r"\bfn\s+(?:r#)?(\w+)")
+_IMPL = re.compile(r"\bimpl\b[^{;]*?\b(\w+)\s*(?:<[^{;]*>)?\s*(?:where[^{]*)?\{")
 _PUNCT = "();<>|&\n"
 _MAX_DEPTH = 4
 _CARGO_VAR = re.compile(r"\$\{?CARGO(?::-[^}]*)?\}?")
@@ -167,23 +181,86 @@ def _invocation(words: list[str], i: int) -> Invocation | None:
     return inv
 
 
-def lib_test_names(repo: Path) -> dict[str, list[str]]:
-    """Static test names of each workspace package's lib target (none: [])."""
-    ws = tomllib.loads((repo / "Cargo.toml").read_text())["workspace"]
-    excluded = {str((repo / e).resolve()) for e in ws.get("exclude", [])}
-    out = {}
-    for pat in ws.get("members", []):
-        for m in sorted(glob.glob(str(repo / pat))):
-            crate = Path(m).resolve()
-            if str(crate) in excluded or not (crate / "Cargo.toml").exists():
+def _functions(crate: Path, root: Path):
+    """Every function with a body in the lib target: (name, impl type, body, test-only scope, test name or None)."""
+    tree = ModuleTree(root.parent, root, bins=False, manifest_dir=crate)
+    out = []
+    for mf in tree.files:
+        syn, s = mf.syntax, mf.syntax.masked
+        impls = [(m.end() - 1, _match_close(s, m.end() - 1), m.group(1)) for m in _IMPL.finditer(s)]
+        test_fns = set()
+        for it in syn.items:
+            if it.test_fn:
+                m = _FN.search(s, it.start)
+                if m:
+                    test_fns.add(m.start())
+        for m in _FN.finditer(s):
+            k = m.end()
+            while k < len(s) and s[k] not in "{;":
+                k += 1
+            if k >= len(s) or s[k] == ";":
                 continue
-            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
-            name = manifest.get("package", {}).get("name", crate.name)
-            out[name] = []
-            for kind, _, root, _ in _targets(crate, manifest):
-                if kind == "lib":
-                    out[name] = count_target(root.resolve(), crate)[3]
+            pos = m.start()
+            owner = None
+            for a, b, ty in impls:
+                if a < pos < b:
+                    owner = ty
+            test_name = "::".join(mf.module_at(pos) + (m.group(1),)) if pos in test_fns else None
+            scope = mf.test or syn.is_test(pos) or mf.scope_test(pos)
+            out.append((m.group(1), owner, s[k : _match_close(s, k)], scope, test_name))
     return out
+
+
+def native_tests(crate: Path, root: Path) -> list[str]:
+    """The lib's tests that configure a native root, directly or through test helpers, or sit under source_actor."""
+    fns = _functions(crate, root)
+    defined = collections.Counter(name for name, *_ in fns)
+    markers = set(NATIVE_ROOT_SEEDS)
+    grew = True
+    while grew:
+        grew = False
+        rx = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(markers, key=len, reverse=True))) + r")\b")
+        for name, owner, body, scope, test_name in fns:
+            if test_name or not scope:
+                continue
+            keys = ([name] if defined[name] == 1 else []) + ([f"{owner}::{name}"] if owner else [])
+            keys = [k for k in keys if k not in markers]
+            if keys and rx.search(body):
+                markers.update(keys)
+                grew = True
+    rx = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(markers, key=len, reverse=True))) + r")\b")
+    return sorted(
+        t for _, _, body, _, t in fns if t and (NATIVE_SOURCE in t.split("::")[:-1] or rx.search(body))
+    )
+
+
+class NativeLibTests(Mapping):
+    """Workspace packages; each one's native-root lib tests, worked out when first asked for."""
+
+    def __init__(self, repo: Path):
+        ws = tomllib.loads((repo / "Cargo.toml").read_text())["workspace"]
+        excluded = {str((repo / e).resolve()) for e in ws.get("exclude", [])}
+        self._packages, self._cache = {}, {}
+        for pat in ws.get("members", []):
+            for m in sorted(glob.glob(str(repo / pat))):
+                crate = Path(m).resolve()
+                if str(crate) in excluded or not (crate / "Cargo.toml").exists():
+                    continue
+                manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+                self._packages[manifest.get("package", {}).get("name", crate.name)] = (crate, manifest)
+
+    def __getitem__(self, pkg: str) -> list[str]:
+        if pkg not in self._cache:
+            crate, manifest = self._packages[pkg]
+            libs = [root for kind, _, root, _ in _targets(crate, manifest) if kind == "lib"]
+            self._cache[pkg] = native_tests(crate, libs[0].resolve()) if libs else []
+        return self._cache[pkg]
+
+    def __iter__(self):
+        return iter(self._packages)
+
+    def __len__(self):
+        return len(self._packages)
 
 
 def selected(inv: Invocation, names: list[str]) -> list[str]:
@@ -194,7 +271,7 @@ def selected(inv: Invocation, names: list[str]) -> list[str]:
     return [n for n in picked if not any(hit(n, s) for s in inv.skips)]
 
 
-def _packages(inv: Invocation, libs: dict[str, list[str]]) -> list[str]:
+def _packages(inv: Invocation, libs: Mapping[str, list[str]]) -> list[str]:
     if inv.workspace or not inv.packages:
         return list(libs)
     out = []
@@ -207,15 +284,14 @@ def _packages(inv: Invocation, libs: dict[str, list[str]]) -> list[str]:
     return out
 
 
-def native_source_hits(command: str, libs: dict[str, list[str]]) -> list[tuple[Invocation, str, list[str]]]:
+def native_source_hits(command: str, libs: Mapping[str, list[str]]) -> list[tuple[Invocation, str, list[str]]]:
     """Raises Unjudged when it cannot read the command or a package."""
     hits = []
     for inv in parse(command):
         if not inv.lib:
             continue
         for pkg in _packages(inv, libs):
-            native = [n for n in libs.get(pkg, ()) if NATIVE_SOURCE in n.split("::")[:-1]]
-            chosen = selected(inv, native)
+            chosen = selected(inv, libs[pkg])
             if chosen:
                 hits.append((inv, pkg, chosen))
     return hits
@@ -227,20 +303,20 @@ def run(args) -> int:
         print("cargo-test-check: give a command (after --) or --command")
         return 2
     try:
-        hits = native_source_hits(command, lib_test_names(Path(args.repo)))
+        hits = native_source_hits(command, NativeLibTests(Path(args.repo)))
     except Unjudged as e:
         print(f"warning: cargo-test-check cannot judge this command: {e}")
-        print("Treat it as running native Source tests in one process: use nextest (units mode) or the gate.")
+        print("Treat it as running native-root tests in one process: use nextest (units mode) or the gate.")
         return 1
     if not hits:
         print(
-            "cargo-test-check: no single-process cargo test selects a source_actor test.\n"
-            "Not proof of safety: other tests that configure a native root contend for the same slot\n"
-            "(see the module docstring and PLAN.md); plurxd transcode tests stay in units mode."
+            "cargo-test-check: no single-process cargo test selects a native-root test.\n"
+            "Not proof of safety: a helper the static closure misses (see the module docstring) can\n"
+            "still reach the slot; PLAN.md's units-mode rule governs."
         )
         return 0
     for inv, pkg, chosen in hits:
-        print(f"warning: `{inv.text}` runs {len(chosen)} native Source test(s) of {pkg} in one process:")
+        print(f"warning: `{inv.text}` runs {len(chosen)} native-root test(s) of {pkg} in one process:")
         for name in chosen[:5]:
             print(f"  {name}")
         if len(chosen) > 5:
