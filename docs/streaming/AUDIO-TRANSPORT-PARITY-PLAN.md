@@ -326,6 +326,17 @@ its decision again. Direct play and progressive remux are not renegotiated
 
 ### 3.6 Relation to #2267 [F-11]
 
+For a preserved Dolby Vision copy with no conversion, a generic split
+preference on a multi-track title can coexist with a qualified muxed audio
+claim. The catalogue and session creation use the same selected track and
+carrier checks. A positive claim retires the split preference before recipe
+selection. Unqualified audio keeps its normal fallback.
+
+The native copy writer has a separate hard limit on one published segment.
+Before adding a GOP, account for the merged sample table, track boxes and
+payload. Cut before a GOP that would exceed the slot even below the preferred
+duration. Keep the pending-input budget and publication guard independent.
+
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
 native FEL is ruled out. At `4239cc93f` the planner (`could_use_native_fel`)
 treats an absent or invalid transport as possibly native, while the worker

@@ -7329,6 +7329,70 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
 }
 
 #[test]
+fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
+    use plurx_core::domain::AudioStream;
+    use plurx_core::playback::audio::AudioDelivery;
+
+    let mut source = dolby_vision_p7_file();
+    source.audio_streams = vec![
+        AudioStream {
+            index: 0, codec: "truehd".into(), channels: Some(8), sample_rate: Some(48_000),
+            ..Default::default()
+        },
+        AudioStream {
+            index: 1, codec: "ac3".into(), channels: Some(6), sample_rate: Some(48_000),
+            ..Default::default()
+        },
+    ];
+    let qualified = caps_v2(r#"{"v":2,"audio":["aac","truehd","ac3"],
+        "transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1","hev1"],
+        "hls_audio_sample_entries":["mlpa"]}"#);
+    for (entry, index, offset, preserve, copies) in [
+        (true, 0, 0, true, true),
+        (false, 0, 0, true, false),
+        (true, 0, 30, true, false),
+        (true, 1, 0, true, false),
+        (true, 0, 0, false, false),
+    ] {
+        let mut caps = qualified.clone();
+        if !entry {
+            caps.hls_audio_sample_entries.clear();
+        }
+        let review = PlanReview {
+            preserve_dolby_vision: preserve,
+            dual_layer_as_copied: preserve,
+            ..Default::default()
+        };
+        let body = CreateSession {
+            copy: Some(true), caps: Some(caps.clone()), audio: Some(index),
+            audio_offset_ms: Some(offset), transport: Some("mpv".into()),
+            preserve_dolby_vision: Some(preserve), split_audio: None,
+            ..bare_create()
+        };
+        let scope = body.reviewed_copy_scope(Some(&review));
+        let catalog = body.selection_catalog_request(&source, &caps, scope);
+        assert!(caps.plays_split_av());
+        let preview = muxed_catalog_audio_claim(
+            &source, &caps, Some(index), offset, true, scope, false,
+        ).expect("valid caps");
+        assert_eq!(preview, catalog.audio_claim);
+        let mut request = body.into_request(source.id, 2160);
+        request.audio_claim = catalog.audio_claim;
+        apply_plan_review(&mut request, review);
+        reconcile_request_audio(Some(&source), &mut request);
+        assert_eq!(request.split_audio, !copies);
+        assert_eq!(
+            request.audio_delivery.as_ref().and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            copies.then_some("truehd"),
+        );
+        if copies {
+            assert_eq!(catalog.copy_contract, Some((false, true, false)));
+            assert_eq!(request.kind.copy_contract(), catalog.copy_contract);
+        }
+    }
+}
+
+#[test]
 fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
     let mut source = dolby_vision_p7_file();
     source.audio_streams = vec![plurx_core::domain::AudioStream {

@@ -2587,7 +2587,9 @@ pub(crate) fn muxed_catalog_audio_claim(
     // admission (`crate::transcode::native_fel_eligible`) the worker applies.
     let muxed = match copy_scope {
         Some((_, true)) => !native_fel,
-        Some((_, false)) => !split_requested,
+        // Ordinary split VOD is AVC-only. Preserving Dolby Vision already
+        // requires a muxed copy, including on multi-soundtrack titles.
+        Some((preserve, false)) => preserve || !split_requested,
         None => false,
     };
     if muxed {
@@ -2638,12 +2640,12 @@ pub(crate) fn reconcile_request_audio(
     use crate::transcode::SessionKind;
     use plurx_core::playback::audio::AudioClaim;
 
-    // A qualified muxed claim for conversion already ruled out native FEL.
+    // Preserved Dolby Vision is muxed. Conversion has already ruled out native FEL.
     // Retire the generic split preference before resolving the actual recipe.
     if matches!(
         request.kind,
         SessionKind::Copy {
-            convert_dolby_vision: true,
+            preserve_dolby_vision: true,
             ..
         }
     ) && request
