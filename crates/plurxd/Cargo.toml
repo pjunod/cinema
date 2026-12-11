@@ -38,6 +38,9 @@ cluster-integration-tests = []
 [dependencies]
 # Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
 plurxd-base = { path = "../plurxd-base" }
+# The cluster layer (serving fence, cluster feature visibility, offline WAL
+# tools), split out of this crate (E-C93C62BED1 slice C).
+plurxd-cluster = { path = "../plurxd-cluster" }
 plurxd-version = { path = "../plurxd-version" }
 # Production FEL disk RPU authoring and verified readback.
 dolby_vision = { workspace = true }
@@ -135,6 +138,9 @@ wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The cluster layer's cfg(test) helpers this crate's tests call
+# (ServingFence::validation_set_ready and friends). Dev-only.
+plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }
 # Invitation seam tests compose the released broker Router and trusted local TLS.
 plurx-notification-broker = { path = "../plurx-notification-broker" }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
