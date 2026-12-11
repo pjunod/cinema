@@ -1,5 +1,15 @@
 use super::*;
 
+use crate::transcode::session_description::selected_copy_audio;
+pub(crate) use crate::transcode::session_description::{
+    claimless_copy_converts_audio, deferred_fel_stage_enhancement, session_enhancement_with_title,
+    session_title_scan_in,
+};
+pub(super) use crate::transcode::session_description::{
+    session_delivered_dolby_vision_profile, session_delivered_dynamic_range,
+    session_delivered_processing_shape, session_delivery_shape,
+};
+
 /// Consuming response custody; no Clone, Deref, or raw funded DTO accessor.
 /// Ordinary starts retain the existing Json response representation.
 pub struct FundedStartReply {

@@ -1,4 +1,17 @@
-fn selected_copy_audio(
+//! What a built session delivers, read off the session itself: its dynamic
+//! range, Dolby Vision profile and enhancement indicator, and whether a
+//! claimless Copy converts its audio.
+//!
+//! These read a [`SessionKind`](crate::transcode::SessionKind), the source
+//! row, plurx-core facts and the Store, never the application state, so the
+//! transcode owners that describe their own sessions call them here and the
+//! HLS routes re-export them.
+
+use plurx_core::domain::MediaFile;
+use plurx_core::playback::PlaybackMethod;
+use serde::Deserialize;
+
+pub(crate) fn selected_copy_audio(
     file: &MediaFile,
     audio_index: Option<i64>,
 ) -> Option<&plurx_core::domain::AudioStream> {
@@ -13,7 +26,7 @@ fn selected_copy_audio(
 }
 
 /// Whether a copy for caps that name no audio sinks converts its audio. With
-/// no claim for [`reconcile_request_audio`] to resolve, the client's `aac` ask
+/// no claim for `http::hls::reconcile_request_audio` to resolve, the client's `aac` ask
 /// stood alone; the caps' decoder list still bounds what the copy may pass
 /// through, as the plan derived from the same caps says, and the copy's MP4
 /// output must be able to carry the track at all. Either refusal converts.
@@ -42,7 +55,7 @@ pub(crate) fn claimless_copy_converts_audio(
 ///
 /// `None` only when the source row could not be loaded; there is nothing
 /// honest to say about a file we cannot see.
-pub(super) fn session_delivered_dynamic_range(
+pub(crate) fn session_delivered_dynamic_range(
     source: Option<&MediaFile>,
     kind: &crate::transcode::SessionKind,
     grade: plurx_core::transcode::OutputGrade,
@@ -56,7 +69,7 @@ pub(super) fn session_delivered_dynamic_range(
 
 /// The Dolby Vision profile this session's bytes carry, read off the session
 /// it actually built — same rule, same reason, as the range beside it.
-pub(super) fn session_delivered_dolby_vision_profile(
+pub(crate) fn session_delivered_dolby_vision_profile(
     source: Option<&MediaFile>,
     kind: &crate::transcode::SessionKind,
 ) -> Option<u8> {
@@ -68,7 +81,7 @@ pub(super) fn session_delivered_dolby_vision_profile(
 /// The prepared processing result may author P81 while still physically
 /// re-encoding a PQ base. Only the owner-projected marker overrides the ordinary
 /// route; requests, source tags and saved processing preferences do not.
-pub(super) fn session_delivered_processing_shape(
+pub(crate) fn session_delivered_processing_shape(
     source: Option<&MediaFile>,
     kind: &crate::transcode::SessionKind,
     grade: plurx_core::transcode::OutputGrade,
@@ -101,7 +114,7 @@ pub(crate) fn deferred_fel_stage_enhancement(
         .map(|response| response.enhancement)
 }
 
-/// [`session_title_scan`] for an owner that holds the Store but not the
+/// `http::hls::session_title_scan` for an owner that holds the Store but not the
 /// application state, such as the adaptive staged Adopt that re-derives the
 /// staged response's indicator.
 pub(crate) async fn session_title_scan_in(
@@ -200,7 +213,7 @@ pub(crate) fn session_enhancement_with_title(
 /// about the same delivery — a session badged `dolby_vision` with no profile,
 /// or a profile on a stream whose range says HDR10, is a worse answer than
 /// either field alone.
-pub(super) fn session_delivery_shape(
+pub(crate) fn session_delivery_shape(
     kind: &crate::transcode::SessionKind,
 ) -> (PlaybackMethod, bool, bool) {
     use crate::transcode::SessionKind;

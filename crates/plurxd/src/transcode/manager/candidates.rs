@@ -1164,7 +1164,7 @@ impl TranscodeManager {
             });
         let resolved_copy_audio = resolved_copy_delivery.as_ref().map_or_else(
             || {
-                crate::http::hls::claimless_copy_converts_audio(
+                crate::transcode::session_description::claimless_copy_converts_audio(
                     file,
                     &plurx_core::playback::DeviceProfile::from_caps_v2(caps),
                     audio,
