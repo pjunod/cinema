@@ -94,7 +94,11 @@ to = "crates/plurxd/src/transcode/playlist_text.rs"
 
 [[moves]]
 from = "crates/plurxd/src/http/hls/subtitle_names.rs"
-to = "crates/plurxd/src/transcode/subtitle_names.rs"
+to = "crates/plurxd/src/subtitle_names.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/subtitle_names.rs"
+to = "crates/plurxd/src/subtitle_names.rs"
 
 [[moves]]
 from = "crates/plurxd/src/subtitle_models/api.rs"
