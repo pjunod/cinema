@@ -19,10 +19,10 @@ use plurx_core::store::{PublicationFence, PublicationStore, Store};
 /// `plurxd refresh-metadata` on a learner from taking the cluster-wide artwork
 /// lease away from the voters, and is never used to grant anything a live
 /// check would deny.
-pub(crate) struct AdmittedRoleJobAuthority(plurx_core::cluster::membership::ClusterRole);
+pub struct AdmittedRoleJobAuthority(plurx_core::cluster::membership::ClusterRole);
 
 impl AdmittedRoleJobAuthority {
-    pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {
+    pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {
         Self(role)
     }
 }
@@ -34,13 +34,12 @@ impl ClusterJobAuthority for AdmittedRoleJobAuthority {
     }
 }
 
-pub(crate) const JOB_LEASE_TTL: Duration = plurx_core::cluster::timing::jobs::JOB_LEASE_TTL;
-pub(crate) const JOB_LEASE_HEARTBEAT: Duration =
-    plurx_core::cluster::timing::jobs::JOB_LEASE_HEARTBEAT;
+pub const JOB_LEASE_TTL: Duration = plurx_core::cluster::timing::jobs::JOB_LEASE_TTL;
+pub const JOB_LEASE_HEARTBEAT: Duration = plurx_core::cluster::timing::jobs::JOB_LEASE_HEARTBEAT;
 const RELEASE_ATTEMPTS: usize = plurx_core::cluster::timing::jobs::RELEASE_ATTEMPTS;
 const RELEASE_RETRY_DELAY: Duration = plurx_core::cluster::timing::jobs::RELEASE_RETRY_DELAY;
 
-pub(crate) struct ActiveJobLease {
+pub struct ActiveJobLease {
     coordinator: StoreCoordinator,
     fence: PublicationFence,
     cancel: tokio_util::sync::CancellationToken,
@@ -49,7 +48,7 @@ pub(crate) struct ActiveJobLease {
 }
 
 impl ActiveJobLease {
-    pub(crate) fn start_with_policy(
+    pub fn start_with_policy(
         coordinator: StoreCoordinator,
         lease: Lease,
         ttl: Duration,
@@ -143,21 +142,21 @@ impl ActiveJobLease {
         })
     }
 
-    pub(crate) fn publisher<'a>(&self, store: &'a dyn Store) -> PublicationStore<'a> {
+    pub fn publisher<'a>(&self, store: &'a dyn Store) -> PublicationStore<'a> {
         PublicationStore::fenced(store, self.fence.clone())
     }
 
     /// Stop catalogue publication synchronously, then let the caller join its
     /// scan and media children before releasing either durable owner.
-    pub(crate) fn revoke(&self) {
+    pub fn revoke(&self) {
         self.fence.revoke();
     }
 
-    pub(crate) fn loss_token(&self) -> tokio_util::sync::CancellationToken {
+    pub fn loss_token(&self) -> tokio_util::sync::CancellationToken {
         self.lost.clone()
     }
 
-    pub(crate) async fn release(mut self) -> Result<(), StoreError> {
+    pub async fn release(mut self) -> Result<(), StoreError> {
         self.fence.revoke();
         self.cancel.cancel();
         let mut cleanup_errors = Vec::new();
@@ -261,7 +260,7 @@ impl Drop for ActiveJobLease {
 /// Anything that is genuinely cluster-wide belongs here. Adding a second
 /// direct `acquire_lease` for one that is fails the enumeration in
 /// `state::tests`.
-pub(crate) async fn acquire_cluster_job(
+pub async fn acquire_cluster_job(
     coordinator: &StoreCoordinator,
     authority: &dyn ClusterJobAuthority,
     resource: String,
@@ -279,7 +278,7 @@ pub(crate) async fn acquire_cluster_job(
 /// [`acquire_cluster_job`] with an explicit TTL and heartbeat. The same
 /// gate, the same lease; only the timing is the caller's. The watched-outbox
 /// drain passes the production values and its failover test shorter ones.
-pub(crate) async fn acquire_cluster_job_with_policy(
+pub async fn acquire_cluster_job_with_policy(
     coordinator: &StoreCoordinator,
     authority: &dyn ClusterJobAuthority,
     resource: String,
@@ -297,7 +296,7 @@ pub(crate) async fn acquire_cluster_job_with_policy(
 /// Why a cluster-wide singleton job did or did not start here. Callers that
 /// answer a person (an admin button, say) need the reason; a background pass
 /// that simply skips can use [`acquire_cluster_job`].
-pub(crate) enum ClusterJobClaim {
+pub enum ClusterJobClaim {
     Acquired(ActiveJobLease),
     /// This node may not take cluster-wide leases (it is not a committed
     /// voter), whether or not any other node is running the job.
@@ -309,7 +308,7 @@ pub(crate) enum ClusterJobClaim {
 }
 
 /// [`acquire_cluster_job`], reporting why a lease was not taken.
-pub(crate) async fn claim_cluster_job(
+pub async fn claim_cluster_job(
     coordinator: &StoreCoordinator,
     authority: &dyn ClusterJobAuthority,
     resource: String,

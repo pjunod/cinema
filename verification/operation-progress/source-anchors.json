@@ -67,25 +67,25 @@
   },
   {
     "table": "12 domain lease ttl heartbeat",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "pub(crate) const JOB_LEASE_TTL: Duration = Duration::from_secs(90);",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "13 expiry still drains renewal",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "_ = &mut expiry => {\n                        // Revocation and loss notification are synchronous,\n                        // but the already-dispatched renewal must still be\n                        // drained. TimedClient bounds that request; awaiting\n                        // it prevents a late Raft write after release returns.\n                        heartbeat_fence.revoke();\n                        heartbeat_lost.cancel();\n                        renewal.await?;",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "14 domain release join and retries",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "pub(crate) async fn release(mut self) -> Result<(), StoreError> {",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "15 domain drop abort",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "impl Drop for ActiveJobLease {",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },

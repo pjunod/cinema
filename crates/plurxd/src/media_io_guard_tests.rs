@@ -44,7 +44,11 @@ fn media_identity_reads_go_through_media_io() {
         .to_owned();
     let mut direct = Vec::new();
     let mut reached_fs_secure = false;
-    let mut directories = vec![crates.join("plurxd/src"), crates.join("plurx-core/src")];
+    let mut directories = vec![
+        crates.join("plurxd/src"),
+        crates.join("plurxd-base/src"),
+        crates.join("plurx-core/src"),
+    ];
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(&directory).expect("a source directory") {
             let path = entry.expect("a directory entry").path();

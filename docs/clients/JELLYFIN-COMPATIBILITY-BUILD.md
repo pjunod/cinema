@@ -75,7 +75,7 @@ automatically; rerun its smoke flow and affected detailed cases.
 | Token expiry and revocation integration | [Store](../../crates/plurx-core/src/store/mod.rs) and [http/extract.rs](../../crates/plurxd/src/http/extract.rs) | Both Store lookup methods honor expiry; share AuthUser semantics for typed expiry and cache-proof bookkeeping |
 | Bounded catalogue reads | [store/mod.rs](../../crates/plurx-core/src/store/mod.rs), `CatalogueReader`; [http/browse.rs](../../crates/plurxd/src/http/browse.rs) | Preserve bounded reads; batch file, artwork and watch projections |
 | Domain entities | [domain.rs](../../crates/plurx-core/src/domain.rs) | Project existing items/files/users; no second catalog |
-| Watch state and effects | [http/watch.rs](../../crates/plurxd/src/http/watch.rs), [progress.rs](../../crates/plurxd/src/progress.rs) | Share coalescing, watched transitions, activity and telemetry semantics |
+| Watch state and effects | [http/watch.rs](../../crates/plurxd/src/http/watch.rs), [progress.rs](../../crates/plurxd-base/src/progress.rs) | Share coalescing, watched transitions, activity and telemetry semantics |
 | Capability model | [playback/caps.rs](../../crates/plurx-core/src/playback/caps.rs) | Missing capability is not permission; do not flatten conditional profiles into an unsafe union |
 | Decision, direct and progressive paths | [http/stream.rs](../../crates/plurxd/src/http/stream.rs) | Reuse decisions, source validation, existing byte-range semantics and stream resource accounting |
 | HLS create/release/control | [hls/create.rs](../../crates/plurxd/src/http/hls/create.rs), [hls/release.rs](../../crates/plurxd/src/http/hls/release.rs), [hls/control.rs](../../crates/plurxd/src/http/hls/control.rs) | Share application services; do not make loopback HTTP calls |
@@ -95,7 +95,7 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError>
 
-// Existing: crates/plurxd/src/progress.rs. This is coalesced progress, not a
+// Existing: crates/plurxd-base/src/progress.rs. This is coalesced progress, not a
 // durable per-event acknowledgement and not the whole watch-handler service.
 pub async fn put(
     self: &Arc<Self>,
@@ -628,7 +628,7 @@ with measured client behavior; record the amendment and reason.
 ### 7.2 Use passive VOD; exclude rolling recovery before allocation
 
 At reviewed main `f1f1390f1`, library VOD production is driven by segment
-requests through [prodsched.rs](../../crates/plurxd/src/prodsched.rs), with a
+requests through [prodsched.rs](../../crates/plurxd-base/src/prodsched.rs), with a
 180-second ahead horizon. [vodserve.rs](../../crates/plurxd/src/vodserve.rs)
 uses a 300-second idle TTL; successful delivery updates the touch clock in
 [vod/serve/delivery.rs](../../crates/plurxd/src/vod/serve/delivery.rs). Native

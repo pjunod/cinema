@@ -36,6 +36,9 @@ doc = false
 cluster-integration-tests = []
 
 [dependencies]
+# Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
+plurxd-base = { path = "../plurxd-base" }
+plurxd-version = { path = "../plurxd-version" }
 # Production FEL disk RPU authoring and verified readback.
 dolby_vision = { workspace = true }
 async-trait = { workspace = true }

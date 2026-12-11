@@ -89,12 +89,12 @@
       "action": "RenewalLostAck",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -242,12 +242,12 @@
       "action": "ReleaseSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -618,12 +618,12 @@
       "action": "DomainIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -636,12 +636,12 @@
       "action": "DomainGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -654,12 +654,12 @@
       "action": "ReverseTokenGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -672,12 +672,12 @@
       "action": "DomainDispatch",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -690,12 +690,12 @@
       "action": "DomainApply",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -708,12 +708,12 @@
       "action": "DomainReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -726,12 +726,12 @@
       "action": "DomainStop",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -744,12 +744,12 @@
       "action": "RenewalDeadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -888,12 +888,12 @@
       "action": "ReleaseJoin",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -907,12 +907,12 @@
       "action": "ReleaseFailure",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -925,12 +925,12 @@
       "action": "ReleaseRetry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -943,12 +943,12 @@
       "action": "DomainExpiry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1264,12 +1264,12 @@
       "action": "lock.release.domain_fence",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1301,12 +1301,12 @@
       "action": "heartbeat.domain.deadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1342,12 +1342,12 @@
       "action": "heartbeat.domain.stop_join",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1360,12 +1360,12 @@
       "action": "release.attempt",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1379,12 +1379,12 @@
       "action": "release.retry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1397,12 +1397,12 @@
       "action": "release.ambiguous_fallback",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1653,15 +1653,15 @@
       "item_sha256": "30851c63eff0115b255df05f03e15491c2411a842883e3698578b3597ea2a9e9"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
-      "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+      "file": "crates/plurxd-base/src/job_lease.rs",
+      "anchor": "pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
       "used_by": "release",
       "scope": "item",
       "item": "impl AdmittedRoleJobAuthority > fn new",
-      "item_sha256": "19c234f23a889165393f015976d40ff16a781b90790ced473fb9eb967eb786df"
+      "item_sha256": "e7ed09b221614d507a6f4fd41693dd171059d468ff3f37c6c6d9fabfb4a91f86"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_ATTEMPTS:",
       "used_by": "release",
       "scope": "item",
@@ -1669,7 +1669,7 @@
       "item_sha256": "eff1bca28264a1f4a4b929b62407c57e47fd4605b56ddcd6b296e5bcbefa0e61"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_RETRY_DELAY:",
       "used_by": "release",
       "scope": "item",
@@ -1677,12 +1677,12 @@
       "item_sha256": "8d61b37871c826eefbe643261bd345a75ae6ed882d722fe26ed97a9735826713"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
-      "anchor": "pub(crate) fn revoke(&self) {",
+      "file": "crates/plurxd-base/src/job_lease.rs",
+      "anchor": "pub fn revoke(&self) {",
       "used_by": "release",
       "scope": "item",
       "item": "impl ActiveJobLease > fn revoke",
-      "item_sha256": "828d5fae74020bbde1fe91296fec67dab31b77bff84a4b50768bbdea7e9c8121"
+      "item_sha256": "764b12a16959005497c94d67c0b1a02776586e0f7689f1107eb52fed2180557f"
     },
     {
       "file": "crates/plurxd/src/library_work.rs",

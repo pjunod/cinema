@@ -101,6 +101,8 @@ function = "daemon_production_sources"
 reads = [
     "crates/plurx-core/src/**",
     "crates/plurxd/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
     "crates/plurx-compat-plex/src/**",
 ]
@@ -130,7 +132,7 @@ reason = "Reads the workspace clippy.toml (an input of every crate already)."
 crate = "plurxd"
 file = "crates/plurxd/src/media_io_guard_tests.rs"
 function = "media_identity_reads_go_through_media_io"
-reads = ["crates/plurxd/src/**", "crates/plurx-core/src/**"]
+reads = ["crates/plurxd/src/**", "crates/plurxd-base/src/**", "crates/plurx-core/src/**"]
 tests = ["media_io_guard_tests::media_identity_reads_go_through_media_io"]
 reason = "Walks the plurxd and plurx-core sources for direct std_file_identity calls on media descriptors."
 
@@ -175,12 +177,12 @@ tests = ["transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix"]
 reason = "Runs tests/playback/interlace-fixtures.sh (not exempt, so already an input)."
 
 [[dynamic]]
-crate = "plurxd"
-file = "crates/plurxd/src/store_result.rs"
+crate = "plurxd-base"
+file = "crates/plurxd-base/src/store_result.rs"
 function = "production_store_results_never_use_bare_let_underscore"
-reads = ["crates/plurx-core/src/store/**"]
+reads = ["crates/*/src/**"]
 tests = ["store_result::tests::production_store_results_never_use_bare_let_underscore"]
-reason = "Derives Store method names from the plurx-core Store traits."
+reason = "Derives Store method names from the plurx-core Store traits and scans every workspace crate's src tree for discarded Store results."
 
 [[dynamic]]
 crate = "plurxd"

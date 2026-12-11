@@ -2502,7 +2502,11 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for dir in [
+            root.clone(),
+            root.join("../../plurxd/src"),
+            root.join("../../plurxd-base/src"),
+        ] {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2569,7 +2573,11 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for dir in [
+            root.clone(),
+            root.join("../../plurxd/src"),
+            root.join("../../plurxd-base/src"),
+        ] {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2746,8 +2754,13 @@ mod tests {
     fn every_files_writer_is_floored_or_writes_no_replicated_row() {
         let root = crate_src();
         let daemon = root.join("../../plurxd/src");
+        let daemon_base = root.join("../../plurxd-base/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
+        for (crate_name, dir) in [
+            ("plurx-core", &root),
+            ("plurxd", &daemon),
+            ("plurxd-base", &daemon_base),
+        ] {
             for (path, text) in production_sources(dir, "") {
                 if sql_texts(&path, &text).into_iter().any(writes_files) {
                     writers.insert(format!("{crate_name}/{path}"));
@@ -2782,8 +2795,13 @@ mod tests {
     fn every_settings_writer_is_floored_or_writes_no_replicated_row() {
         let root = crate_src();
         let daemon = root.join("../../plurxd/src");
+        let daemon_base = root.join("../../plurxd-base/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
+        for (crate_name, dir) in [
+            ("plurx-core", &root),
+            ("plurxd", &daemon),
+            ("plurxd-base", &daemon_base),
+        ] {
             for (path, text) in production_sources(dir, "") {
                 if sql_texts(&path, &text).into_iter().any(|sql| {
                     // The facade now owns this backup anchor. Its exact SQL

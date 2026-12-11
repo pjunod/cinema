@@ -134,7 +134,7 @@ every 2 s on every node, with the feature off by default on the whole fleet.
 
 ### 2.3 The lease everything else uses
 
-`acquire_cluster_job` ([job_lease.rs:261-290](../../crates/plurxd/src/job_lease.rs)):
+`acquire_cluster_job` ([job_lease.rs:261-290](../../crates/plurxd-base/src/job_lease.rs)):
 authority check first, then `coordinator.acquire(resource, 90 s)`, renewed
 every 30 s by `ActiveJobLease`; loss self-fences. Resources are enumerated
 in `CLUSTER_SINGLETON_RESOURCES`

@@ -459,6 +459,7 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
             self.module_roots,
             (
                 "crates/plurxd/src",
+                "crates/plurxd-base/src",
                 "crates/plurx-core/src/process",
                 "crates/plurx-core/src/scan",
             ),

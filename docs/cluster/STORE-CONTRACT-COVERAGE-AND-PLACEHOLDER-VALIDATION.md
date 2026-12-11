@@ -340,7 +340,7 @@ is a loophole a future production statement can take.
 
 ### 3.3 Discarded results: classify, log, count
 
-A helper in `crates/plurxd/src/store_result.rs`:
+A helper in `crates/plurxd-base/src/store_result.rs`:
 
 ```rust
 /// Every store call whose Result is not propagated goes through here, so the

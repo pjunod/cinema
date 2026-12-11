@@ -240,6 +240,7 @@ RELEASE_BUILD_PATHS = (
     "**/build.rs",
     # build.rs includes these with #[path]; `**/build.rs` alone misses them.
     "crates/plurxd/build_support/**",
+    "crates/plurxd-version/build_support/**",
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",

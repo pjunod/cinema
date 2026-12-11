@@ -21,8 +21,16 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The crates whose code runs inside plurxd. `plurx-cluster-check` is a
-/// separate harness binary and never a daemon child.
-const DAEMON_CRATES: [&str; 4] = ["plurx-core", "plurxd", "plurx-pgs", "plurx-compat-plex"];
+/// separate harness binary and never a daemon child. plurxd-base and
+/// plurxd-version were split out of plurxd and run inside it.
+const DAEMON_CRATES: [&str; 6] = [
+    "plurx-core",
+    "plurxd",
+    "plurxd-base",
+    "plurxd-version",
+    "plurx-pgs",
+    "plurx-compat-plex",
+];
 
 /// Replace comments, string literals and character literals with spaces,
 /// keeping every byte offset and newline, so braces and patterns inside them

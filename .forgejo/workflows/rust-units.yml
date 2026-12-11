@@ -490,6 +490,24 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the plurxd-base receipt
+        if: always() && steps.verdict.outputs.key_plurxd_base != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-base-${{ steps.verdict.outputs.key_plurxd_base }}
+          path: target/rust-units/receipts/plurxd-base/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-version receipt
+        if: always() && steps.verdict.outputs.key_plurxd_version != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-version-${{ steps.verdict.outputs.key_plurxd_version }}
+          path: target/rust-units/receipts/plurxd-version/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Hand the failures to the merge-base check
         if: always() && steps.verdict.outputs.failures == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
