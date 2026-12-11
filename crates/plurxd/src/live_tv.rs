@@ -1394,7 +1394,7 @@ pub(crate) struct LiveTvActivity {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::http::internal_activity::known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub(crate) client: Option<String>,
 }

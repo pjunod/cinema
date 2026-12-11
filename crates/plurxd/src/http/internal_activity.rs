@@ -181,7 +181,7 @@ pub struct StreamPlacement {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub client: Option<String>,
 }
@@ -348,7 +348,10 @@ pub struct LiveClientNote {
     pub stop_id: String,
     /// Dropped, not refused, when outside this node's vocabulary, so a newer
     /// peer's label never costs the rest of its snapshot.
-    #[serde(default, deserialize_with = "known_client_label")]
+    #[serde(
+        default,
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
+    )]
     pub client: Option<String>,
 }
 
@@ -712,7 +715,7 @@ pub struct DeliveryViewer {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub client: Option<String>,
     /// The last progress-beat position, ms into the title, when that beat is
