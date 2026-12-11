@@ -1,0 +1,42 @@
+[package]
+name = "plurxd-base"
+description = "plurxd leaf modules: code with no dependency back into the daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# First slice of the plurxd crate split (effort E-C93C62BED1, slice S1b). Only
+# modules whose whole dependency closure stays inside this crate live here;
+# plurxd re-exports each one at its old path (`pub(crate) use
+# plurxd_base::<module>;` in plurxd/src/lib.rs), so `crate::<module>::…` paths
+# in the daemon are unchanged.
+[lib]
+doctest = false
+
+[dependencies]
+plurx-core = { path = "../plurx-core" }
+axum = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# dvpipe's tests build Dolby Vision fixtures with plurx-core's `fixtures`
+# helper and parse the RPUs they carry.
+plurx-core = { path = "../plurx-core", features = ["fixtures"] }
+dolby_vision = { workspace = true }
+# progress's coalescer tests run on a paused Tokio clock.
+tokio = { workspace = true, features = ["test-util"] }
+# store_result's guard parses the workspace's Rust sources.
+syn = { version = "2", features = ["full", "visit"] }
+
+[lints]
+workspace = true
