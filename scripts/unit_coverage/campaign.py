@@ -24,9 +24,13 @@ from affected_core_replay import listed_names, prepare_selection
 
 RUST = '1.97.1'
 LLVM_COV = '0.9.1'
+# The coverage baseline exercises the clustered daemon even when the product
+# defaults to standalone. Both baseline builds must use the same features.
+BASELINE_FEATURE = 'plurxd/cluster'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
+LIBRARY_KINDS = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}
 BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                'augmented-full-integrations']
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
@@ -520,19 +524,106 @@ class Campaign:
                 self.target / 'debug', sysroot / 'lib', sysroot / 'lib/rustlib' / host / 'lib']))
         write_json(self.output / 'toolchain.json', self.tools)
 
+    @staticmethod
+    def qualification_targets():
+        # The other augmented integration binaries already get built and
+        # executed by their Store and daemon qualification jobs.
+        targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+        for _, target, kind, _ in AUGMENTED:
+            if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
+                targets += ['--test', target]
+        return targets
+
+    @staticmethod
+    def narrow_targets(metadata):
+        """The qualification selection as the coverage baseline can build it.
+
+        A test target whose required-features the default features do not
+        enable cannot be named in a default build (Cargo refuses it), and it
+        does not exist there; it is omitted and recorded, never forced on.
+        A selected package left with no root at all (no library, no surviving
+        test) would vanish from the narrowed build, so the package's first
+        default-buildable test by name stands in for its omitted tests; the
+        feature audit pairs the two explicitly (affected_core_replay)."""
+        packages = {package['name']: package for package in metadata['packages']}
+        selected = ('plurx-core', 'plurxd')
+        enabled = {name: set() for name in selected}
+        pending = [tuple(BASELINE_FEATURE.split('/', 1))]
+        pending.extend((name, 'default') for name in selected)
+        while pending:
+            name, feature = pending.pop()
+            if name not in enabled or feature in enabled[name]:
+                continue
+            features = packages[name]['features']
+            if feature not in features:
+                continue
+            enabled[name].add(feature)
+            for dependency in features[feature]:
+                package, separator, dependency_feature = dependency.partition('/')
+                pending.append((package, dependency_feature) if separator else (name, dependency))
+
+        def buildable(package, target):
+            return all(feature in enabled[package['name']]
+                       for feature in target.get('required-features') or [])
+        targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
+        roots = {name: False for name in selected}
+        for argument in arguments:
+            if argument != '--test':
+                targets.append(argument)
+                if argument == '--lib':
+                    for name in selected:
+                        roots[name] |= any(set(target['kind']) & LIBRARY_KINDS
+                                           for target in packages[name]['targets'])
+                continue
+            name = next(arguments)
+            owners = [(package, target) for package in (packages[n] for n in selected)
+                      for target in package['targets'] if target['name'] == name and 'test' in target['kind']]
+            if len(owners) != 1:
+                raise ValueError(f'qualification test target {name} is not exactly one test target')
+            package, target = owners[0]
+            if buildable(package, target):
+                targets += ['--test', name]
+                roots[package['name']] = True
+            else:
+                omitted.append({'package': package['name'], 'target': name,
+                                'required_features': target.get('required-features') or []})
+        substitutes = []
+        for name in selected:
+            replaced = sorted(item['target'] for item in omitted if item['package'] == name)
+            if roots[name] or not replaced:
+                continue
+            candidates = sorted(target['name'] for target in packages[name]['targets']
+                                if 'test' in target['kind'] and buildable(packages[name], target))
+            if not candidates:
+                raise ValueError(f'{name} has no default-buildable test to stand in for {replaced}')
+            targets += ['--test', candidates[0]]
+            substitutes.append({'package': name, 'target': candidates[0], 'substitute_for': replaced})
+        return targets, omitted, substitutes
+
+    def build_narrow(self, directory):
+        """The default features over the qualification selection, for the
+        feature audit only: its objects are never coverage inputs."""
+        directory.mkdir(parents=True, exist_ok=True)
+        flags = ['--features', BASELINE_FEATURE]
+        self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
+                 '--format-version', '1', *flags], stdout=directory / 'metadata.json')
+        targets, omitted, substitutes = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
+        (directory / 'targets.json').write_text(json.dumps(
+            {'built': targets, 'omitted_for_required_features': omitted, 'substitutes': substitutes},
+            indent=2, sort_keys=True) + '\n')
+        self.run('narrowed-default-build', ['cargo', 'test', '--offline', *flags, '--locked',
+                 *targets, '--no-run', '--message-format=json'],
+                 stdout=directory / 'artifacts.jsonl')
+        return directory
+
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
-        flags = ['--features', FEATURES if augmented else 'plurxd/cluster']
+        flags = ['--features', FEATURES if augmented else BASELINE_FEATURE]
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
-            # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs.
-            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
-            for _, target, kind, _ in AUGMENTED:
-                if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
-                    cargo_targets += ['--test', target]
+            cargo_targets = self.qualification_targets()
             selection = ['--package', 'plurx-core', '--package', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
@@ -617,9 +708,12 @@ class Campaign:
 
     def augmented(self):
         expanded = self.output / 'expanded'
+        # After the default phases, so overwriting target/debug/plurxd cannot
+        # reach a default object; before the augmented build it is compared to.
+        narrow = self.build_narrow(self.output / 'narrow') if self.qualification else None
         metadata, receipt = self.build(expanded, augmented=True)
         replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
-                                   selected_only=self.qualification)
+                                   narrow=narrow)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -695,7 +789,7 @@ class Campaign:
             self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
-                          '--locked', '--exclude', EXCLUDED, '--features', 'plurxd/cluster',
+                          '--locked', '--exclude', EXCLUDED, '--features', BASELINE_FEATURE,
                           '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
