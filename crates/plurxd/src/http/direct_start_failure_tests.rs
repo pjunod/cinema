@@ -27,13 +27,16 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
         serde_json::from_slice(&fixture.request).expect("original complete direct request");
     let session: crate::http::hls::CreateSession =
         serde_json::from_value(value["session"].clone()).expect("actual direct session recipe");
+    let request_id = session
+        .request_id
+        .clone()
+        .expect("actual direct request identity");
     eprintln!("Direct unpublished fixture: before actual Direct preparation");
     let prepared =
         prepare_source_direct(&state, &fixture.headers, fixture.reference.clone(), session)
             .await
             .expect("actual current direct decision/preparation");
     eprintln!("Direct unpublished fixture: actual Direct preparation returned");
-    let request_id = prepared.request_id.clone();
     let mut prepared = PreparedSourceStart::Direct(Box::new(prepared));
     let (credential_hash, grant) =
         super::super::current_reference(&state, &fixture.headers, &fixture.reference)
