@@ -282,11 +282,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "ordinary_after_bounded_refusal",
     ),
     // A peer's catalog answer plans at the sender's binding.
+    // media_pool::local_quality_catalog reaches it through the
+    // MediaPoolAppHooks forward in media_pool/deps.rs.
     (
         "http/hls/start_plan.rs",
         "peer_catalog_plan",
-        "media_pool.rs",
-        "local_quality_catalog",
+        "media_pool/deps.rs",
+        "peer_catalog_plan",
     ),
     // D3d: a peers catalog request plans at the senders binding.
     (
