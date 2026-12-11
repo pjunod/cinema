@@ -497,6 +497,11 @@ fn window_args(input: &str, tracks: &[i64], start: f64) -> Vec<String> {
         format!("{start:.3}"),
         "-t".to_owned(),
         (seconds + 1).to_string(),
+        // AC-3 and E-AC-3 decoders apply the stream's dynamic range
+        // compression by default and TrueHD's does not; gain changes faster
+        // than a block would read as a different mix.
+        "-drc_scale".to_owned(),
+        "0".to_owned(),
         "-i".to_owned(),
         input.to_owned(),
         "-filter_complex".to_owned(),
@@ -545,6 +550,18 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         deinterleave(&output.stdout, tracks.len())
+    }
+
+    #[test]
+    fn the_window_decode_turns_off_dynamic_range_compression_for_every_input() {
+        let args = window_args("in.mkv", &[0, 1], 60.0);
+        let input = args.iter().position(|arg| arg == "-i").expect("input");
+        let drc = args
+            .iter()
+            .position(|arg| arg == "-drc_scale")
+            .expect("drc");
+        assert!(drc < input, "an input (decoder) option");
+        assert_eq!(args[drc + 1], "0");
     }
 
     /// The real decoder and the pass's command line, over a synthetic film:
