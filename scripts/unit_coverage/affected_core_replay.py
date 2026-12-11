@@ -15,10 +15,14 @@ EXPECTED_ADDITIONS = {
     'plurx-core': {'cluster-read-cost-validation', 'cluster-validation',
                    'hiqlite-contract-tests'},
     'plurxd': {'cluster-integration-tests'},
-    # Not hiqlite: since d09179a51 plurx-core's `fixtures` feature enables
-    # hiqlite's `validation-test-helpers`, and plurxd's dev-dependency enables
-    # `fixtures`, so the default workspace test build already carries them.
-    # Its augmented feature sets must therefore equal its default ones.
+}
+# Packages whose features the augmented build must leave exactly as the
+# default build has them, and which both builds must carry. Since d09179a51
+# plurx-core's `fixtures` enables `hiqlite?/validation-test-helpers` and
+# plurxd's dev-dependency enables `fixtures`, so the default workspace test
+# build already has Hiqlite's helpers; augmenting adds nothing to Hiqlite.
+UNCHANGED_FEATURES = {
+    'hiqlite': {'validation-test-helpers'},
 }
 
 
@@ -61,6 +65,7 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
     named = {p['id']: p['name'] for p in workspace_metadata['packages']}
     changes = []
     observed = set()
+    unchanged = set()
     for package in sorted(after):
         first, second = before[package], after[package]
         if first['manifest'] != second['manifest']:
@@ -73,6 +78,21 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
             if name not in (None, 'hiqlite'):
                 raise ValueError('unexpected identity for vendored Hiqlite')
             name = 'hiqlite'
+        if name in UNCHANGED_FEATURES:
+            if name in unchanged:
+                raise ValueError('ambiguous package identity for ' + name)
+            unchanged.add(name)
+            required = UNCHANGED_FEATURES[name]
+            if first['sets'] != second['sets'] or not all(required <= features for features in first['sets']):
+                raise ValueError('feature invariant broken for ' + name + ': ' + repr({
+                    'default': sorted(map(sorted, first['sets'])),
+                    'augmented': sorted(map(sorted, second['sets'])),
+                    'required_in_both': sorted(required),
+                }))
+            changes.append({'package': name, 'package_id': package,
+                            'default_feature_sets': sorted(map(sorted, first['sets'])),
+                            'augmented_feature_sets': sorted(map(sorted, second['sets'])),
+                            'added_features': [], 'unchanged_features': sorted(required)})
         additions = EXPECTED_ADDITIONS.get(name, set())
         expected_sets = {features | additions for features in first['sets']}
         # Compare corresponding target/profile artifacts too; a package-wide
@@ -103,6 +123,8 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
                             'added_features': sorted(additions)})
     if observed != EXPECTED_ADDITIONS.keys():
         raise ValueError('required feature delta missing: ' + repr(EXPECTED_ADDITIONS.keys() - observed))
+    if unchanged != UNCHANGED_FEATURES.keys():
+        raise ValueError('required unchanged package missing: ' + repr(UNCHANGED_FEATURES.keys() - unchanged))
     return changes
 
 

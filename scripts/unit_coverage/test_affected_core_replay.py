@@ -72,7 +72,8 @@ class ReplayTests(unittest.TestCase):
             return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {})
 
     def test_exact_feature_delta(self):
-        self.assertEqual({row['package'] for row in self.audit()}, set(replay.EXPECTED_ADDITIONS))
+        self.assertEqual({row['package'] for row in self.audit()},
+                         set(replay.EXPECTED_ADDITIONS) | set(replay.UNCHANGED_FEATURES))
 
     def test_unexpected_dependency_feature_refuses(self):
         self.after[3]['features'].append('unexpected')
@@ -122,16 +123,32 @@ class ReplayTests(unittest.TestCase):
             self.audit()
 
     def test_hiqlite_helpers_in_the_default_build_are_not_an_augmented_change(self):
-        # Regression: the audit expected hiqlite `validation-test-helpers` only
-        # in the augmented build and raised "default already contains augmented
-        # features: hiqlite" on every real campaign since d09179a51.
-        self.assertNotIn('hiqlite', replay.EXPECTED_ADDITIONS)
-        rows = self.audit()
-        self.assertNotIn('hiqlite', {row['package'] for row in rows})
-        # A hiqlite feature the augmented build really adds is still refused.
+        # Regression: the audit expected Hiqlite's `validation-test-helpers`
+        # only in the augmented build and raised "default already contains
+        # augmented features: hiqlite" on every real campaign since d09179a51.
+        # The default stream here has that real shape.
+        self.assertIn('validation-test-helpers', self.before[2]['features'])
+        rows = {row['package']: row for row in self.audit()}
+        self.assertEqual(rows['hiqlite']['added_features'], [])
+        self.assertEqual(rows['hiqlite']['default_feature_sets'], rows['hiqlite']['augmented_feature_sets'])
+        self.assertEqual(rows['plurx-core']['added_features'], sorted(replay.EXPECTED_ADDITIONS['plurx-core']))
+        self.assertEqual(rows['plurxd']['added_features'], sorted(replay.EXPECTED_ADDITIONS['plurxd']))
+
+    def test_hiqlite_feature_change_or_missing_helpers_refuses(self):
         self.after[2]['features'].append('unreviewed')
         self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
-        with self.assertRaisesRegex(ValueError, 'unreviewed feature change.*hiqlite'):
+        with self.assertRaisesRegex(ValueError, 'feature invariant broken for hiqlite'):
+            self.audit()
+        for records in (self.before, self.after):
+            records[2]['features'] = ['base', 'sqlite']
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'feature invariant broken for hiqlite'):
+            self.audit()
+        del self.before[2], self.after[2]
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'required unchanged package missing'):
             self.audit()
 
     def test_default_already_augmented_refuses(self):
