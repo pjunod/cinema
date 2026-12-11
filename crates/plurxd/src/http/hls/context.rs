@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) use plurx_core::fmp4::hevc_codec_from_init;
+
 /// Replace the scanner's best-effort HEVC tier with the exact declaration
 /// carried by the HLS initialization segment.
 ///
