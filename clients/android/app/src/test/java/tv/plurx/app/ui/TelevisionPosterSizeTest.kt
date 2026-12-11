@@ -3,7 +3,9 @@ package tv.plurx.app.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import androidx.compose.ui.unit.dp
 import tv.plurx.app.data.PosterSize
+import tv.plurx.app.ui.components.posterBadgeMetrics
 
 /** Television posters are sized for the 960x540 dp canvas a TV reports. */
 class TelevisionPosterSizeTest {
@@ -31,5 +33,15 @@ class TelevisionPosterSizeTest {
     fun phoneAndTabletSizesAreUnchanged() {
         assertEquals(1f, FormFactor.Compact.posterScale())
         assertEquals(1.08f, FormFactor.Expanded.posterScale())
+    }
+
+    @Test
+    fun narrowTelevisionPostersUseCompactBadges() {
+        val scale = FormFactor.Television.posterScale()
+        assertTrue(posterBadgeMetrics((PosterSize.Small.widthDp * scale).dp).compact)
+        assertTrue(posterBadgeMetrics((PosterSize.Medium.widthDp * scale).dp).compact)
+        PosterSize.entries.forEach { size ->
+            assertTrue("$size", !posterBadgeMetrics((size.widthDp * FormFactor.Compact.posterScale()).dp).compact)
+        }
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -108,6 +109,7 @@ internal fun PosterCard(
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "poster-scale")
+    val badges = posterBadgeMetrics(width)
     val focusRing = tvFocusGradient()
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
 
@@ -152,13 +154,14 @@ internal fun PosterCard(
                 Text(
                     resolutionLabel(height),
                     color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
                     modifier = Modifier
                         .testTag("poster-resolution-overlay")
                         .align(Alignment.TopEnd)
-                        .padding(5.dp)
+                        .padding(badges.inset)
                         .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                        .padding(horizontal = badges.padding, vertical = if (badges.compact) 2.dp else 3.dp),
                 )
             }
             if (item.hasOffloadedLeaves) {
@@ -166,12 +169,14 @@ internal fun PosterCard(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
                     color = Color.White,
                     style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .testTag("poster-offloaded")
                         .align(Alignment.BottomStart)
-                        .padding(5.dp)
+                        .padding(badges.inset)
                         .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
             if (item.watch?.watched == true) {
@@ -179,11 +184,13 @@ internal fun PosterCard(
                     "✓",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
+                    style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                     modifier = Modifier
+                        .testTag("poster-watched")
                         .align(Alignment.TopStart)
-                        .padding(5.dp)
+                        .padding(badges.inset)
                         .background(Accent, MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
             item.watch?.let { w ->
@@ -433,6 +440,19 @@ private fun subtitleFor(item: Item): String = when {
     item.show_title != null -> item.show_title
     else -> item.kind.replaceFirstChar { it.uppercase() }
 }
+
+/**
+ * Badges drawn on the artwork. A narrow card (a television poster at Small or
+ * Medium is 64-78 dp) uses smaller type and tighter padding so the
+ * resolution badge and the watched check both fit across the top.
+ */
+internal data class PosterBadgeMetrics(val compact: Boolean, val inset: Dp, val padding: Dp)
+
+internal val NarrowPosterWidth = 96.dp
+
+internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics =
+    if (width < NarrowPosterWidth) PosterBadgeMetrics(compact = true, inset = 3.dp, padding = 4.dp)
+    else PosterBadgeMetrics(compact = false, inset = 5.dp, padding = 6.dp)
 
 private fun resolutionLabel(height: Long): String = when {
     height >= 2160 -> "4K"
