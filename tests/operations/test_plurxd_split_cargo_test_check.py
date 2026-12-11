@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import sys
 import tempfile
 import textwrap
@@ -95,6 +96,8 @@ class CargoTestCheckTest(unittest.TestCase):
             "cargo test -p plurxd --benches source_actor",
             "cargo test -p plurxd --all-targets source_actor",
             "cargo test -p plurxd --test smoke --lib source_actor",
+            "cargo test -p plurxd --test smoke --tests source_actor",
+            "cargo test -p plurxd --bin x --all-targets source_actor",
         ):
             with self.subTest(command=command):
                 self.assertEqual(len(self.hits(command)), 1)
@@ -110,6 +113,12 @@ class CargoTestCheckTest(unittest.TestCase):
             "sh -lc 'cd w && cargo test -p plurxd source_actor'",
             "out=$(cargo test -p plurxd source_actor)",
             "echo `cargo test -p plurxd source_actor`",
+            # Fable on #2424 (ee563b2f3): a continuation line ended the command.
+            "cargo test -p plurxd-cli \\\n  -p plurxd source_actor",
+            "cargo \\\n test -p plurxd source_actor",
+            "$CARGO test -p plurxd source_actor",
+            "${CARGO:-cargo} test -p plurxd source_actor",
+            "cargo -C crates test -p plurxd source_actor",
         ):
             with self.subTest(command=command):
                 self.assertEqual([pkg for pkg, _ in self.hits(command)], ["plurxd"])
@@ -123,6 +132,11 @@ class CargoTestCheckTest(unittest.TestCase):
         ):
             with self.subTest(command=command), self.assertRaises(Unjudged):
                 native_source_hits(command, self.libs)
+        nested = "cargo test -p plurxd source_actor"
+        for _ in range(6):
+            nested = "sh -c " + shlex.quote(nested)
+        with self.assertRaises(Unjudged):
+            native_source_hits(nested, self.libs)
         self.assertEqual(len(self.hits("cargo test -p plurxd@0.1.0 source_actor")), 1)
         self.assertEqual({pkg for pkg, _ in self.hits("cargo test -p 'plurxd*' source_actor")}, {"plurxd", "plurxd-transcode"})
 

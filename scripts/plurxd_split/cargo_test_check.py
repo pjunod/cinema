@@ -11,8 +11,12 @@ and `sh -c '…'` strings are all read), finds each `cargo test` in it and works
 out, from the static test names of the lib targets it builds, whether its
 libtest filters select a `source_actor` test. It is static: a filter is a
 substring of the test's path (`--exact`: the whole path), `--skip` removes a
-match. A command it cannot read, or a package it does not know, is a
-"cannot judge" warning, never an ok.
+match. A command it cannot read, nested deeper than it reads, or naming a
+package it does not know, is a "cannot judge" warning, never an ok.
+
+Limits: it knows `cargo test` (as `cargo`, a path to it, or `$CARGO`), not
+cargo subcommands that run tests themselves (`cargo llvm-cov`, `miri`,
+`hack`, `watch -x`) nor a command held in another variable (`$x`).
 
 It is not proof of safety. The native slot is contended wherever a test
 configures a native root: plurxd's resource_runtime::open_before_cleanup
@@ -26,6 +30,7 @@ from __future__ import annotations
 
 import fnmatch
 import glob
+import re
 import shlex
 import tomllib
 from dataclasses import dataclass, field
@@ -36,15 +41,19 @@ from .test_count import _targets, count_target
 # A module path segment, so it still matches once the split makes transcode a crate root.
 NATIVE_SOURCE = "source_actor"
 _PUNCT = "();<>|&\n"
+_MAX_DEPTH = 4
+_CARGO_VAR = re.compile(r"\$\{?CARGO(?::-[^}]*)?\}?")
 # cargo options that take a value (the value is not a test filter).
 _CARGO_VALUE = {
     "-p", "--package", "--exclude", "--manifest-path", "--features", "-F", "--target",
     "--target-dir", "-j", "--jobs", "--profile", "--config", "-Z", "--color",
     "--message-format", "--test", "--bench", "--bin", "--example", "--lockfile-path",
 }
-# Target selections that leave the lib's unit tests out (`--tests`,
-# `--benches` and `--all-targets` keep them: the lib is a test and bench target).
+# Target selections that leave the lib's unit tests out, unless one that keeps
+# them (`--lib`, `--tests`, `--benches`, `--all-targets`: the lib is a test and
+# bench target) is given too.
 _CARGO_TARGET_ONLY = {"--test", "--bench", "--bin", "--bins", "--example", "--examples", "--doc"}
+_CARGO_KEEPS_LIB = {"--lib", "--tests", "--benches", "--all-targets"}
 # libtest options that take a value.
 _LIBTEST_VALUE = {"--skip", "--test-threads", "--format", "--logfile", "-Z", "--color", "--report-time"}
 
@@ -67,7 +76,11 @@ class Unjudged(Exception):
 def _split_commands(command: str, depth: int = 0) -> list[list[str]]:
     """Simple commands, one per line or list element; the insides of `$(…)`,
     backticks and quoted `sh -c` strings are read as commands of their own."""
-    lexer = shlex.shlex(command.replace("`", "\n"), posix=True, punctuation_chars=_PUNCT)
+    if depth > _MAX_DEPTH:
+        raise Unjudged(f"the command nests shell strings deeper than {_MAX_DEPTH} levels")
+    # A backslash-newline continues the line; it must not end the command.
+    text = command.replace("\\\n", " ").replace("`", "\n")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCT)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     try:
@@ -84,7 +97,7 @@ def _split_commands(command: str, depth: int = 0) -> list[list[str]]:
             cur.append(tok)
     for words in list(out):
         for w in words:
-            if depth < 4 and "cargo" in w and any(c.isspace() for c in w):
+            if "cargo" in w.lower() and any(c.isspace() for c in w):
                 out += _split_commands(w, depth + 1)
     return out
 
@@ -94,7 +107,7 @@ def parse(command: str) -> list[Invocation]:
     found = []
     for words in _split_commands(command):
         for i, w in enumerate(words):
-            if "=" not in w and Path(w).name == "cargo":
+            if ("=" not in w and Path(w).name == "cargo") or _CARGO_VAR.fullmatch(w):
                 inv = _invocation(words, i)
                 if inv is not None:
                     found.append(inv)
@@ -104,7 +117,7 @@ def parse(command: str) -> list[Invocation]:
 def _invocation(words: list[str], i: int) -> Invocation | None:
     rest = words[i + 1 :]
     while rest and (rest[0].startswith("+") or (rest[0].startswith("-") and rest[0] != "--")):
-        rest = rest[2:] if rest[0] in ("-Z", "--config", "--color") else rest[1:]
+        rest = rest[2:] if rest[0] in ("-Z", "--config", "--color", "-C") else rest[1:]
     if not rest or rest[0] not in ("test", "t"):
         return None
     inv = Invocation(text=shlex.join(words[i:]))
@@ -124,7 +137,7 @@ def _invocation(words: list[str], i: int) -> Invocation | None:
             n += 0 if inline else 1
         elif a in ("--workspace", "--all"):
             inv.workspace = True
-        elif a == "--lib":
+        elif a in _CARGO_KEEPS_LIB:
             wants_lib = True
         elif key in _CARGO_TARGET_ONLY:
             targeted = True
