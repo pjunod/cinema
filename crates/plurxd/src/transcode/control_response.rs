@@ -27,7 +27,7 @@ pub(crate) fn source_control_response(
 ) -> crate::playback_control::ControlResponseV1 {
     let mut response = control_response_with_selection(
         route,
-        crate::playback_control::EffectiveSelection::from_request(
+        crate::transcode::effective_selection_from_request(
             recipe,
             start.height,
             start.delivered_dynamic_range.clone(),
