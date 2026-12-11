@@ -172,7 +172,7 @@ pub(super) fn stderr_tail(stderr: &[u8]) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    crate::scratch_put::redact(&line)
+    plurx_core::process::redact_loopback_capabilities(&line)
 }
 
 /// Classify the scanner's exit before its aggregate is trusted. A failed

@@ -237,14 +237,14 @@ impl SourceInputRangeReader {
             let read=async {
                 let mut response=self.client.get(&self.url)
                     .header(reqwest::header::RANGE,format!("bytes={offset}-{end}"))
-                    .send().await.map_err(|error|Error::other(crate::scratch_put::redact(&error.to_string())))?;
+                    .send().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))?;
                 if response.status()!=reqwest::StatusCode::PARTIAL_CONTENT
                     || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value|value.to_str().ok())!=Some(expected.as_str())
                     || response.content_length()!=Some(wanted as u64) {
                     return Err(Error::new(ErrorKind::InvalidData,"source capability returned an invalid bounded range"));
                 }
                 let mut bytes=Vec::with_capacity(wanted);
-                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(crate::scratch_put::redact(&error.to_string())))? {
+                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))? {
                     if chunk.len()>wanted.saturating_sub(bytes.len()) {return Err(Error::new(ErrorKind::InvalidData,"source capability exceeded range bound"));}
                     bytes.extend_from_slice(&chunk);
                 }
