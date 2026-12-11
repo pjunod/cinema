@@ -3370,7 +3370,7 @@ assert.equal(context.ACT_TIMER, null);
             matching = [command for command in wal_commands if test_name in command]
             self.assertEqual(len(matching), 1, test_name)
             command = matching[0]
-            self.assertIn("cargo test --locked -p plurxd --bin plurxd", command)
+            self.assertIn("cargo test --locked -p plurxd --lib", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (

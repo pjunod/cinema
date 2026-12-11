@@ -1173,7 +1173,7 @@ async fn a_shared_pass_builds_exactly_what_each_identity_builds_alone() {
 /// The §8.2 real-source run: each identity in a pass of its own against
 /// one shared pass, over a real file, with wall time and the children's
 /// CPU and peak RSS. Ignored; run it on the slowest storage with
-/// `PLURX_SHARED_READ_SOURCE=<file> cargo test -p plurxd --bin plurxd --
+/// `PLURX_SHARED_READ_SOURCE=<file> cargo test -p plurxd --lib --
 /// --ignored real_source_shared_read_differential --nocapture`.
 #[cfg(unix)]
 #[tokio::test]

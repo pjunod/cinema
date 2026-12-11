@@ -240,7 +240,7 @@ For a `plurxd` change, run the package loop that proved the method:
 cargo fmt --all
 cargo check -p plurxd --all-targets
 cargo clippy -p plurxd --all-targets -- -D warnings
-cargo test -p plurxd --bin plurxd
+cargo test -p plurxd --lib
 ```
 
 Add the smallest focused regression for the changed behavior; these commands

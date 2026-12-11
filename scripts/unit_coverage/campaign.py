@@ -528,12 +528,18 @@ class Campaign:
         selection = []
         if augmented and self.qualification:
             # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs.
+            # executed by their Store and daemon qualification jobs. One Cargo
+            # invocation keeps feature unification: plurx-core's `fixtures`
+            # features come from plurxd's dev-dependency. Since split S0
+            # plurxd is a lib too, so `--lib` also builds the daemon's
+            # augmented lib harness; this job never runs it, so the object
+            # selection omits it instead of exporting an object without profiles.
             cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
             for _, target, kind, _ in AUGMENTED:
                 if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
                     cargo_targets += ['--test', target]
-            selection = ['--package', 'plurx-core', '--package', 'plurxd']
+            selection = ['--package', 'plurx-core', '--package', 'plurxd',
+                         '--omit-test-lib', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
         self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
@@ -579,7 +585,7 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'bin')
+        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'lib')
         available = self.names('daemon-preflight', binary, directories['plurxd'])
         required = {
             'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial',
@@ -603,7 +609,7 @@ class Campaign:
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
         failed = False
-        for target, kind, filters in [('plurxd', 'bin', ('sharing_',)),
+        for target, kind, filters in [('plurxd', 'lib', ('sharing_',)),
                                        ('sharing_daemon_restart', 'test', ())]:
             binary = self.artifact(receipt, 'plurxd', target, kind)
             names = self.names('sharing-' + target, binary, directories['plurxd'],
@@ -660,7 +666,7 @@ class Campaign:
         env['PLURX_TEST_NAMESPACE_BOOTSTRAP'] = self.artifact(receipt, 'plurxd', 'plurxd', 'bin', False)
         failed = False
         for index, (package, name, bound) in enumerate(NATIVE):
-            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'bin')
+            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'lib')
             binary = self.artifact(receipt, package, target, kind)
             tag = 'native-' + str(index)
             names = self.names(tag, binary, directories[package], ignored=True,

@@ -88,7 +88,7 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertEqual(runtime[runtime.index(verdict) - 1], "USER plurx")
         self.assertLess(runtime.index("COPY --from=build /plurxd /usr/local/bin/plurxd"), runtime.index(verdict))
         self.assertNotIn("dv-helper-source-sha256", source)
-        main = (ROOT / "crates/plurxd/src/main.rs").read_text(encoding="utf-8")
+        main = (ROOT / "crates/plurxd/src/lib.rs").read_text(encoding="utf-8")
         self.assertIn("crate::dv_tools::installed_helper_identity().await", main)
         capture = DAEMON.read_text(encoding="utf-8")
         capture = capture[capture.index("pub(crate) async fn installed_helper_identity()"):]

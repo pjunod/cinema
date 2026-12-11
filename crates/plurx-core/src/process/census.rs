@@ -806,7 +806,7 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
         (
-            "plurxd/src/main.rs",
+            "plurxd/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
     ] {

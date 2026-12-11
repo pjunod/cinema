@@ -254,6 +254,60 @@ class CollectorGuards(unittest.TestCase):
 
 
 
+class ObjectSelectionGuards(unittest.TestCase):
+    """The augmented qualification build selects plurx-core and plurxd with
+    --lib, which since split S0 also builds plurxd's never-executed lib
+    harness; selection must omit exactly that object."""
+
+    def test_omitted_test_lib_is_not_a_coverage_object(self):
+        import exact_coverage
+        with tempfile.TemporaryDirectory(prefix='unit-coverage-select-') as name:
+            root = Path(name)
+            objects = {}
+            for stem in ('core-lib', 'daemon-lib', 'daemon-it', 'daemon-bin'):
+                path = root / 'target' / (stem + '-0123456789abcdef')
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b'\x7fELF' + stem.encode())
+                path.chmod(0o755)
+                objects[stem] = str(path)
+            packages = [{'id': 'core 1', 'name': 'plurx-core', 'manifest_path': str(root / 'core/Cargo.toml')},
+                        {'id': 'daemon 1', 'name': 'plurxd', 'manifest_path': str(root / 'daemon/Cargo.toml')}]
+            metadata = root / 'metadata.json'
+            metadata.write_text(json.dumps({'workspace_members': ['core 1', 'daemon 1'], 'packages': packages,
+                                            'workspace_root': str(root), 'target_directory': str(root / 'target')}))
+
+            def artifact(package, target, kind, test, stem):
+                return json.dumps({'reason': 'compiler-artifact', 'package_id': package, 'fresh': False,
+                                   'target': {'name': target, 'kind': kind}, 'profile': {'test': test},
+                                   'executable': objects[stem], 'filenames': []})
+            messages = root / 'artifacts.jsonl'
+            messages.write_text('\n'.join([
+                artifact('core 1', 'plurx_core', ['lib'], True, 'core-lib'),
+                artifact('daemon 1', 'plurxd', ['lib'], True, 'daemon-lib'),
+                artifact('daemon 1', 'live_tv_two_node', ['test'], True, 'daemon-it'),
+                artifact('daemon 1', 'plurxd', ['bin'], False, 'daemon-bin'),
+                json.dumps({'reason': 'build-finished', 'success': True})]) + '\n')
+            args = argparse.Namespace(source_sha256=None, metadata=metadata, messages=messages,
+                                      exclude=['plurx-cluster-check'], package=['plurx-core', 'plurxd'],
+                                      omit_test_lib=['plurxd'], hash_objects=True, snapshot_normal_bins=False,
+                                      output=root / 'objects', cargo_home=root / 'cargo',
+                                      rustup_home=root / 'rustup')
+            with patch('sys.stdout', io.StringIO()):
+                exact_coverage.select(args)
+            receipt = json.loads((root / 'objects/objects.json').read_text())
+            selected = {(item['package'], item['target'], tuple(item['kind']), item['test_profile'])
+                        for item in receipt['targets']}
+            self.assertEqual(selected, {('plurx-core', 'plurx_core', ('lib',), True),
+                                        ('plurxd', 'live_tv_two_node', ('test',), True),
+                                        ('plurxd', 'plurxd', ('bin',), False)})
+            self.assertNotIn(objects['daemon-lib'], {item['path'] for item in receipt['objects']})
+
+    def test_qualification_build_keeps_one_feature_unified_invocation(self):
+        source = (Path(__file__).resolve().parent / 'campaign.py').read_text()
+        self.assertIn("cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']", source)
+        self.assertIn("'--omit-test-lib', 'plurxd'", source)
+
+
 class RuntimeEscrowGuards(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='runtime-escrow-guards-')

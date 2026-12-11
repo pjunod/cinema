@@ -99,6 +99,11 @@ def select(args):
         if 'custom-build' in target['kind']:
             continue
         observed.add(record['package_id'])
+        if (record['profile']['test'] and 'lib' in target['kind']
+                and packages[record['package_id']]['name'] in args.omit_test_lib):
+            # Built only because Cargo applies --lib to every selected package;
+            # the campaign never executes this harness.
+            continue
         paths = []
         if record.get('executable'):
             paths.append(record['executable'])
@@ -263,6 +268,8 @@ def main():
     choose.add_argument('--rustup-home', required=True)
     choose.add_argument('--exclude', action='append', default=['plurx-cluster-check'], choices=['plurx-cluster-check'])
     choose.add_argument('--package', action='append', default=[])
+    choose.add_argument('--omit-test-lib', action='append', default=[],
+                        help='package whose lib test harness is built but never executed')
     choose.add_argument('--hash-objects', action='store_true')
     choose.add_argument('--snapshot-normal-bins', action='store_true')
     choose.add_argument('--source-sha256', help='SHA-256 of the exact frozen source archive shared by feature variants')

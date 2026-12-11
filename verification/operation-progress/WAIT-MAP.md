@@ -282,7 +282,7 @@ retain the existing immutable key algorithm and add the consistent read.
 Store into custody journal cleanup without changing the selected token,
 heartbeat, publication or domain-release lock order.
 
-[Startup](../../crates/plurxd/src/main.rs) registers the exact Store/backend
+[Startup](../../crates/plurxd/src/lib.rs) registers the exact Store/backend
 and awaits verified recovery (`crates/plurxd/src/source_custody/recovery.rs`, removed)
 before producers. [The scheduler](../../crates/plurxd/src/state.rs) retries it
 before ordinary settled-source replay. The new path clones its Store context
@@ -364,7 +364,7 @@ body, try-only physical admission, worker-loop signatures and main worker
 spawn anchor remain. The library entry file adds a probe-input module;
 [manager construction](../../crates/plurxd/src/transcode/manager/construct.rs),
 [state](../../crates/plurxd/src/state.rs) and
-[startup](../../crates/plurxd/src/main.rs) wire source identity, custody replay
+[startup](../../crates/plurxd/src/lib.rs) wire source identity, custody replay
 and modules around those retained boundaries. This audit does not establish
 whole-daemon lock ordering or liveness. Only reviewed whole-file fingerprints
 follow the candidate; exact anchors, historical `source-anchors.json`, model,
@@ -374,7 +374,7 @@ Static mapping validation is separate from TLC or runtime qualification.
 ## HTTP-to-HTTPS redirect — scoped source audit on 2026-11-01
 
 Codex landing agent `/root/triage_ready_prs` compared PR #1308's integrated
-[startup source](../../crates/plurxd/src/main.rs) with main
+[startup source](../../crates/plurxd/src/lib.rs) with main
 `eb3229a65bf056e54b9f76ae9b1bcd78acbf72cc`. The delta validates the
 boot-active redirect port and wraps only the public HTTP router after the
 separate HTTPS and Jellyfin listeners retain the original router. The mapped
@@ -418,7 +418,7 @@ premise or historical receipt and supplies no new runtime or TLC evidence.
 
 Codex agent `coverage_review` compared main `66a33d723` with incoming main
 `10f45ae5f2619ab3e807b5576bf6ffb39ade6e86` and the repair worktree.
-[Startup](../../crates/plurxd/src/main.rs) adds a read-only Sharing host
+[Startup](../../crates/plurxd/src/lib.rs) adds a read-only Sharing host
 capability command and separate host-reconciliation and invitation-network
 loops using the existing background shutdown token. The mapped
 `background_work_loop` call, selected library scheduler/worker bodies and
@@ -823,7 +823,7 @@ Useful completion is the durable state change: the request has a non-null result
 | Enrichment/provider work: [`JobManager::enrich`](../../crates/plurxd/src/state.rs#L5346), [`metadata` bounds](../../crates/plurx-core/src/metadata/mod.rs#L43) | Queue claim, domain lease and physical admission; each fenced publication reacquires domain lock. | Provider replies or per-item deadline end individual work. | TMDB connect/read/total are 5/10/30 s, provider budget 60 s, item deadline 120 s. Item count is unbounded, so there is no whole-library completion bound. Model finite provider processing as a named premise. |
 | Complete request / lost reply: [`complete_library_request`](../../crates/plurxd/src/library_work.rs#L630), [`complete`](../../crates/plurx-core/src/store/background_jobs_library.rs#L221), [`COMPLETE_SQL`](../../crates/plurx-core/src/store/background_jobs_library.rs#L241) | Queue-token mutex and domain fence read guard held through conditional update. | One `UPDATE ... RETURNING` records result only if request/waiter are pending and exact queue claim + bound live domain lease still match. The same transaction's `background_library_request_completed` trigger marks the waiter succeeded/failed and settles the parent job when no waiters remain. On false/error, worker reads by request ID; any non-pending waiter prevents rerun. The useful-completion predicate is narrower: result non-null plus waiter succeeded/failed. Pending propagates error for retry. | Mutation timeout 3 s; authoritative read has its own Store read policy. Model the durable terminal state change separately from the worker's observation: direct `Ok(true)` or the follow-up read can reveal the terminal disposition; only non-null result plus waiter succeeded/failed is useful completion. A still-pending/error outcome is not completion. |
 | Release and retirement: [`ActiveJobLease::release`](../../crates/plurxd/src/job_lease.rs#L159), worker cleanup in [`work_library_queue`](../../crates/plurxd/src/library_work.rs#L395), [`ActiveBackgroundJob::finish`](../../crates/plurxd/src/background_jobs.rs#L473), [`retire`](../../crates/plurxd/src/background_jobs.rs#L1495) | Normal order: drop publisher; revoke/cancel and join domain heartbeat; release domain lease (up to 5 attempts, 100 ms delay); settle queue attempt if needed; cancel/join queue heartbeat; retire queue token; drop admission. Retirement holds queue mutex over settle/resolve. | In-flight renewal must finish before release samples token. Queue heartbeat joins before token retirement. These are sequential after work returns; no reverse lock nesting found in this normal path. | Store timeouts bound individual calls, not every await/join. Expiry branch still drains renewal. Model cleanup separately; no overall cleanup deadline is established. |
-| Daemon shutdown: [`schedule_loop`](../../crates/plurxd/src/state.rs#L5987), [`background_work_loop`](../../crates/plurxd/src/state.rs#L6067), spawns in [`main`](../../crates/plurxd/src/main.rs#L3584) | These spawned loops receive no `background_shutdown` token and have no cancellation select. | Inspected daemon code has no explicit graceful cancel-and-join edge for these loops. Normal lease-loss path cancels and awaits work; task drop uses Drop code that revokes/cancels and aborts heartbeat handles, without RPC release or join. | No graceful-shutdown theorem. Runtime abort/process-exit semantics are outside this map; lease expiry is the durable fallback. |
+| Daemon shutdown: [`schedule_loop`](../../crates/plurxd/src/state.rs#L5987), [`background_work_loop`](../../crates/plurxd/src/state.rs#L6067), spawns in [`main`](../../crates/plurxd/src/lib.rs#L3584) | These spawned loops receive no `background_shutdown` token and have no cancellation select. | Inspected daemon code has no explicit graceful cancel-and-join edge for these loops. Normal lease-loss path cancels and awaits work; task drop uses Drop code that revokes/cancels and aborts heartbeat handles, without RPC release or join. | No graceful-shutdown theorem. Runtime abort/process-exit semantics are outside this map; lease expiry is the durable fallback. |
 
 ## Authority and replicated-store boundaries
 

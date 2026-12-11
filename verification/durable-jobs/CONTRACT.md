@@ -509,7 +509,7 @@ claim veto and actual-reservation publication guards remain in force.
 [Daemon cleanup](../../crates/plurxd/src/background_jobs.rs) passes its exact
 Store to journal cleanup. [State](../../crates/plurxd/src/state.rs) retries
 verified recovery before ordinary settled-custody replay;
-[startup](../../crates/plurxd/src/main.rs) configures the exact Store/backend
+[startup](../../crates/plurxd/src/lib.rs) configures the exact Store/backend
 and attempts recovery before producers. Selected worker acquisition, binding,
 publication, heartbeat retirement and drop order retain their prior bodies.
 These new filesystem/Store calls are additional external waits, not modeled

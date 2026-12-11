@@ -138,7 +138,7 @@ fn media_file(path: PathBuf) -> MediaFile {
 /// PLURX_FEL_REAL_SOURCE, PLURX_FEL_REAL_SCRATCH_ROOT,
 /// PLURX_FEL_REAL_HELPER, PLURX_FEL_REAL_SCANNER, PLURX_FEL_REAL_VIDEO_INDEX,
 /// PLURX_FFMPEG, PLURX_FFPROBE, PLURX_DOVI_TOOL, PLURX_MKVMERGE.
-/// `cargo test -p plurxd --bin plurxd dv_disk::tests::real_fel_fit_is_written_and_read_back -- --ignored --exact`
+/// `cargo test -p plurxd --lib dv_disk::tests::real_fel_fit_is_written_and_read_back -- --ignored --exact`
 #[tokio::test]
 #[ignore = "requires the Michael5400 FEL media and pinned media toolchain"]
 async fn real_fel_fit_is_written_and_read_back() {

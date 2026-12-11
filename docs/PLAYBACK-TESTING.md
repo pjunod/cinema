@@ -84,7 +84,7 @@ cargo, which does not honor that pin. At final validation, on a Mac with
 VideoToolbox access:
 
 ```bash
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd \
+rustup run 1.97.1 cargo test -p plurxd --lib \
   live_tv_videotoolbox_atsc1 --locked -- --ignored --nocapture
 ```
 

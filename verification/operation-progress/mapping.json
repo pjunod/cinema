@@ -367,7 +367,7 @@
       },
       {
         "table": "44 main worker spawn no shutdown arg",
-        "source": "crates/plurxd/src/main.rs",
+        "source": "crates/plurxd/src/lib.rs",
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",

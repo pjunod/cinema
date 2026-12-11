@@ -5384,7 +5384,7 @@ fn explicit_bind_advertises_only_that_address() {
 /// starts are fenced, and before either listener stops accepting.
 #[test]
 fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
-    let source = include_str!("main.rs");
+    let source = include_str!("lib.rs");
     assert_eq!(
         source.matches(".hand_off_leadership_for_stop()").count(),
         1,
@@ -5495,7 +5495,7 @@ fn a_dead_raft_core_drains_like_a_signal_and_exits_non_zero() {
         "listener failed"
     ))));
 
-    let source = include_str!("main.rs");
+    let source = include_str!("lib.rs");
     let created = source
         .find("let raft_core_failure = state.cluster.core_failure();")
         .expect("the daemon watches its own Raft core");

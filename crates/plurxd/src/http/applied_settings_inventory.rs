@@ -337,6 +337,7 @@ const STAYS: &[&str] = &[
     "http/remote/",
     "http/shared_receiver_control.rs",
     "http/users.rs",
+    "lib.rs",
     "main.rs",
     "media_sessions.rs",
     "media_sessions/",

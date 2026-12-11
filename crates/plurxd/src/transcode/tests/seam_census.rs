@@ -26,7 +26,7 @@
 //! are test code and are skipped, as are `#[cfg(test)]` items and `#[test]`
 //! functions.
 //!
-//! Run `cargo test -p plurxd --bin plurxd seam_census -- --nocapture` to
+//! Run `cargo test -p plurxd --lib seam_census -- --nocapture` to
 //! print the table the plan records.
 
 use std::collections::{BTreeMap, BTreeSet};

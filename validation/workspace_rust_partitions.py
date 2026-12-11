@@ -15,7 +15,7 @@ from validation import rust_units, store_shard
 from validation import workspace_rust_execute as workspace
 
 
-DAEMON_TARGET = "plurxd@src/main.rs"
+DAEMON_TARGET = "plurxd@src/lib.rs"
 DAEMON_PARTITIONS = ("daemon-0", "daemon-1", "daemon-2")
 PARTITIONS = ("core", "store", *DAEMON_PARTITIONS)
 PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permission-check")

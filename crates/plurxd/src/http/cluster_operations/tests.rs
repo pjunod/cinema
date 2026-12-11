@@ -273,7 +273,7 @@ fn automatic_activation_runs_outside_the_membership_projection() {
         .0;
     assert!(source.contains("revocation_capable()"));
     assert!(!source.contains("activate_if_ready"));
-    assert!(include_str!("../../main.rs")
+    assert!(include_str!("../../lib.rs")
         .contains("internal_auth_revocation::cache_admin_revocation_activation_loop"));
 }
 
