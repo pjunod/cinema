@@ -183,6 +183,29 @@ class CollectorGuards(unittest.TestCase):
         self.assertFalse((collector.output / 'cov.json').exists())
         self.assertFalse((collector.output / 'receipt.json').exists())
 
+    def test_qualification_audits_against_a_narrowed_default_build_before_augmenting(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'narrowed'
+        collector.output.mkdir()
+        collector.args = argparse.Namespace(qualification=True)
+        commands = []
+        def run(name, command, **_kwargs):
+            commands.append((name, command))
+            raise RuntimeError('stop after the build order is known')
+        with patch.object(collector, 'run', side_effect=run), \
+             patch.object(collector, 'build', side_effect=lambda *a, **k: commands.append(('augmented', None)) or ({}, {})), \
+             patch.object(campaign, 'prepare_selection') as prepare:
+            with self.assertRaisesRegex(RuntimeError, 'build order'):
+                collector.augmented()
+            prepare.assert_not_called()
+        name, command = commands[0]
+        self.assertEqual(name, 'narrowed-default-build')
+        self.assertNotIn('--features', command)
+        self.assertEqual(command[command.index('--locked') + 1:command.index('--no-run')],
+                         campaign.Campaign.qualification_targets())
+        # The narrowed build's objects never become coverage inputs.
+        self.assertNotIn('exact_coverage.py', ' '.join(map(str, command)))
+
     def test_runtime_escrow_failure_cannot_export_or_publish(self):
         collector = object.__new__(campaign.Campaign)
         collector.root = self.root

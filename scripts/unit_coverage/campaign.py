@@ -520,6 +520,25 @@ class Campaign:
                 self.target / 'debug', sysroot / 'lib', sysroot / 'lib/rustlib' / host / 'lib']))
         write_json(self.output / 'toolchain.json', self.tools)
 
+    @staticmethod
+    def qualification_targets():
+        # The other augmented integration binaries already get built and
+        # executed by their Store and daemon qualification jobs.
+        targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+        for _, target, kind, _ in AUGMENTED:
+            if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
+                targets += ['--test', target]
+        return targets
+
+    def build_narrow(self, directory):
+        """The default features over the qualification selection, for the
+        feature audit only: its objects are never coverage inputs."""
+        directory.mkdir(parents=True, exist_ok=True)
+        self.run('narrowed-default-build', ['cargo', 'test', '--offline', '--locked',
+                 *self.qualification_targets(), '--no-run', '--message-format=json'],
+                 stdout=directory / 'artifacts.jsonl')
+        return directory
+
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
@@ -527,12 +546,7 @@ class Campaign:
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
-            # The other augmented integration binaries already get built and
-            # executed by their Store and daemon qualification jobs.
-            cargo_targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
-            for _, target, kind, _ in AUGMENTED:
-                if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
-                    cargo_targets += ['--test', target]
+            cargo_targets = self.qualification_targets()
             selection = ['--package', 'plurx-core', '--package', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
@@ -617,9 +631,12 @@ class Campaign:
 
     def augmented(self):
         expanded = self.output / 'expanded'
+        # After the default phases, so overwriting target/debug/plurxd cannot
+        # reach a default object; before the augmented build it is compared to.
+        narrow = self.build_narrow(self.output / 'narrow') if self.qualification else None
         metadata, receipt = self.build(expanded, augmented=True)
         replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
-                                   selected_only=self.qualification)
+                                   narrow=narrow)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:

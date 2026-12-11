@@ -57,10 +57,12 @@ def cargo_features(path):
     return packages
 
 
-def audit_feature_delta(default_messages, augmented_messages, workspace_metadata, *, selected_only=False):
+def audit_feature_delta(default_messages, augmented_messages, workspace_metadata):
+    """The augmented build may differ from a default build of the same
+    selection only by EXPECTED_ADDITIONS, exactly."""
     before = cargo_features(default_messages)
     after = cargo_features(augmented_messages)
-    if after.keys() - before.keys() or (not selected_only and before.keys() != after.keys()):
+    if before.keys() != after.keys():
         raise ValueError('package graph changed outside the reviewed feature-only boundary')
     named = {p['id']: p['name'] for p in workspace_metadata['packages']}
     changes = []
@@ -97,14 +99,14 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
         expected_sets = {features | additions for features in first['sets']}
         # Compare corresponding target/profile artifacts too; a package-wide
         # union must not hide feature redistribution between existing variants.
-        if not selected_only and first['variants'].keys() - second['variants'].keys():
+        if first['variants'].keys() - second['variants'].keys():
             raise ValueError('existing Cargo target/profile disappeared: ' + package)
         for variant in first['variants'].keys() & second['variants'].keys():
             features = {values | additions for values in first['variants'][variant]}
             actual = second['variants'][variant]
-            if actual - features or (not selected_only and actual != features):
+            if actual != features:
                 raise ValueError('unreviewed feature change for Cargo target/profile: ' + package)
-        if second['sets'] - expected_sets or (not selected_only and second['sets'] != expected_sets):
+        if second['sets'] != expected_sets:
             raise ValueError('unreviewed feature change for ' + package + ': ' + repr({
                 'default': sorted(map(sorted, first['sets'])),
                 'augmented': sorted(map(sorted, second['sets'])),
@@ -126,6 +128,47 @@ def audit_feature_delta(default_messages, augmented_messages, workspace_metadata
     if unchanged != UNCHANGED_FEATURES.keys():
         raise ValueError('required unchanged package missing: ' + repr(UNCHANGED_FEATURES.keys() - unchanged))
     return changes
+
+
+def audit_feature_bridge(workspace_messages, narrow_messages, workspace_metadata):
+    """Relate the workspace default build to a default build of the narrower
+    qualification selection, and return the dependencies that shrink.
+
+    Resolver 2 unifies features over the selected packages only, so a narrower
+    selection may drop third-party features other workspace members enable.
+    Nothing else may change: no package outside the workspace build, no
+    workspace-member feature change, and no third-party feature gained.
+    """
+    whole = cargo_features(workspace_messages)
+    narrow = cargo_features(narrow_messages)
+    outside = narrow.keys() - whole.keys()
+    if outside:
+        raise ValueError('narrowed default build has packages outside the workspace build: '
+                         + repr(sorted(outside)))
+    members = {package['id'] for package in workspace_metadata['packages']}
+    shrinks = []
+    for package in sorted(narrow):
+        first, second = whole[package], narrow[package]
+        if first['manifest'] != second['manifest']:
+            raise ValueError('source manifest changed: ' + package)
+        if package in members:
+            if first['sets'] != second['sets']:
+                raise ValueError('workspace member features differ in the narrowed default build: '
+                                 + package + ': ' + repr({
+                                     'workspace': sorted(map(sorted, first['sets'])),
+                                     'narrowed': sorted(map(sorted, second['sets']))}))
+            continue
+        for features in second['sets']:
+            if not any(features <= existing for existing in first['sets']):
+                raise ValueError('narrowed default build gained third-party features: '
+                                 + package + ': ' + repr(sorted(features - set().union(*first['sets']))))
+        if first['sets'] != second['sets']:
+            shrinks.append({'package_id': package,
+                            'workspace_feature_sets': sorted(map(sorted, first['sets'])),
+                            'narrowed_feature_sets': sorted(map(sorted, second['sets'])),
+                            'removed_features': sorted(set().union(*first['sets'])
+                                                       - set().union(*second['sets']))})
+    return shrinks
 
 
 def core_object(receipt):
@@ -175,7 +218,7 @@ def choose_names(default, augmented):
     return selected, added
 
 
-def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *, selected_only=False):
+def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *, narrow=None):
     campaign, expanded = Path(campaign), Path(expanded)
     if (campaign / 'test-exit-status.txt').read_text().strip() != '0':
         raise ValueError('affected replay requires the full default suite to have passed')
@@ -183,9 +226,15 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *,
     augmented_receipt = json.loads((expanded / 'objects/objects.json').read_text())
     if not default_receipt.get('source_sha256') or default_receipt['source_sha256'] != augmented_receipt.get('source_sha256'):
         raise ValueError('default and augmented harnesses must have identical frozen source')
-    feature_delta = audit_feature_delta(campaign / 'artifacts.jsonl',
-                                       expanded / 'artifacts.jsonl', metadata,
-                                       selected_only=selected_only)
+    # Under qualification the augmented build covers only plurx-core and
+    # plurxd, so it is audited strictly against a default build of that same
+    # selection (`narrow`), which the bridge then ties to the workspace build.
+    feature_bridge = None
+    default_messages = campaign / 'artifacts.jsonl'
+    if narrow is not None:
+        feature_bridge = audit_feature_bridge(default_messages, Path(narrow) / 'artifacts.jsonl', metadata)
+        default_messages = Path(narrow) / 'artifacts.jsonl'
+    feature_delta = audit_feature_delta(default_messages, expanded / 'artifacts.jsonl', metadata)
     default_binary, default_hash = core_object(default_receipt)
     augmented_binary, augmented_hash = core_object(augmented_receipt)
     cwd = next(str(Path(p['manifest_path']).parent) for p in metadata['packages'] if p['name'] == 'plurx-core')
@@ -215,6 +264,7 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *,
                   else 'affected augmented core replay after full passing default; not a full augmented core run'),
         'execution': 'full' if full_replay else 'affected',
         'prefixes': [] if full_replay else list(PREFIXES), 'feature_delta': feature_delta,
+        'feature_bridge': feature_bridge,
         'source_scope_audit': source_scope,
         'default_binary': str(default_binary), 'default_binary_sha256': default_hash,
         'augmented_binary': str(augmented_binary), 'augmented_binary_sha256': augmented_hash,

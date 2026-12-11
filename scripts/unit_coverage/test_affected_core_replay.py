@@ -122,6 +122,82 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'target/profile'):
             self.audit()
 
+    def narrowed(self):
+        """A qualification layout: the workspace default build carries an extra
+        dependency feature that the narrowed default and augmented builds lose."""
+        narrow = self.campaign / 'narrow'
+        narrow.mkdir()
+        self.narrow_messages = self.artifacts(False)
+        self.write_messages(narrow / 'artifacts.jsonl', self.narrow_messages)
+        self.before[3]['features'].append('unified-from-another-member')
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        return narrow
+
+    def prepare_narrow(self, narrow):
+        with patch.object(replay, 'list_core', side_effect=self.listed):
+            return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {}, narrow=narrow)
+
+    def test_narrowed_selection_is_audited_strictly_and_its_shrinks_recorded(self):
+        # Regression: the workspace default build unifies dependency features
+        # that the plurx-core/plurxd qualification selection drops (14211:
+        # futures-executor `default`), and the old relaxed audit refused that.
+        narrow = self.narrowed()
+        with self.assertRaisesRegex(ValueError, 'unreviewed feature'):
+            self.audit()
+        result = self.prepare_narrow(narrow)
+        self.assertEqual(result['feature_bridge'], [{
+            'package_id': 'unchanged-dependency',
+            'workspace_feature_sets': [['base', 'unified-from-another-member']],
+            'narrowed_feature_sets': [['base']],
+            'removed_features': ['unified-from-another-member']}])
+        self.assertEqual({row['package'] for row in result['feature_delta']},
+                         set(replay.EXPECTED_ADDITIONS) | set(replay.UNCHANGED_FEATURES))
+        recorded = json.loads((self.expanded / 'core-replay-selection.json').read_text())
+        self.assertEqual(recorded['feature_bridge'], result['feature_bridge'])
+
+    def test_narrowed_audit_refuses_any_change_beyond_the_reviewed_additions(self):
+        narrow = self.narrowed()
+        cases = {
+            # An extra feature on plurx-core in the augmented build.
+            'injected core feature': (self.expanded, 0, 'injected', 'unreviewed feature'),
+            # A third-party feature differing between narrow and augmented.
+            'third-party change': (self.expanded, 3, 'drift', 'unreviewed feature'),
+        }
+        for label, (directory, index, feature, message) in cases.items():
+            with self.subTest(label):
+                records = json.loads(json.dumps(self.after))
+                records[index]['features'].append(feature)
+                self.write_messages(directory / 'artifacts.jsonl', records)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.prepare_narrow(narrow)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+
+    def test_feature_bridge_refuses_anything_but_third_party_shrinkage(self):
+        narrow = self.narrowed()
+        def bridge(records):
+            self.write_messages(narrow / 'artifacts.jsonl', records)
+            return replay.audit_feature_bridge(self.campaign / 'artifacts.jsonl',
+                                               narrow / 'artifacts.jsonl', self.metadata)
+        cases = {
+            'workspace member differs': (0, 'base', 'workspace member features differ'),
+            'third-party gain': (3, 'gained', 'gained third-party features'),
+        }
+        for label, (index, feature, message) in cases.items():
+            with self.subTest(label):
+                records = json.loads(json.dumps(self.narrow_messages))
+                if feature in records[index]['features']:
+                    records[index]['features'].remove(feature)
+                else:
+                    records[index]['features'].append(feature)
+                with self.assertRaisesRegex(ValueError, message):
+                    bridge(records)
+        with self.subTest('package outside the workspace build'):
+            records = json.loads(json.dumps(self.narrow_messages))
+            records.insert(-1, dict(records[3], package_id='narrow-only'))
+            with self.assertRaisesRegex(ValueError, 'outside the workspace build'):
+                bridge(records)
+        self.assertEqual(len(bridge(self.narrow_messages)), 1)
+
     def test_hiqlite_helpers_in_the_default_build_are_not_an_augmented_change(self):
         # Regression: the audit expected Hiqlite's `validation-test-helpers`
         # only in the augmented build and raised "default already contains
