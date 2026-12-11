@@ -32,11 +32,9 @@ use super::levels_work::LevelsTask;
 /// One window decodes 30 s of a few soundtracks; a seek on a cold mount and
 /// a TrueHD decode stay far inside this.
 const WINDOW_WALL_TIME: Duration = Duration::from_secs(5 * 60);
-/// Bytes of interleaved 32-bit samples one window may produce, with room.
+/// Bytes of one window's two interleaved 32-bit channels, with room.
 const MAX_WINDOW_BYTES: usize =
-    2 * 4 * equivalence::SAMPLE_RATE as usize * equivalence::WINDOW_SECONDS as usize * MAX_TRACKS;
-/// Distinct tracks decoded together; more pairs than this share them.
-const MAX_TRACKS: usize = 8;
+    2 * 2 * 4 * equivalence::SAMPLE_RATE as usize * equivalence::WINDOW_SECONDS as usize;
 const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const PAGE: i64 = 1;
@@ -310,11 +308,6 @@ async fn measure(
             pairs.push((a, b));
         }
     }
-    let mut tracks: Vec<i64> = pairs.iter().flat_map(|(a, b)| [a.index, b.index]).collect();
-    tracks.sort_unstable();
-    tracks.dedup();
-    tracks.truncate(MAX_TRACKS);
-    pairs.retain(|(a, b)| tracks.contains(&a.index) && tracks.contains(&b.index));
     let starts = file
         .duration_ms
         .and_then(|ms| equivalence::window_starts(ms as f64 / 1000.0));
@@ -325,31 +318,44 @@ async fn measure(
             .collect();
         return Ok(AudioEquivalenceRecord::measured(ffmpeg, verdicts));
     };
-    let mut windows: Vec<Vec<WindowMeasure>> = vec![Vec::new(); pairs.len()];
-    for start in starts {
-        if cancel.is_cancelled() {
-            return Err(TitleScanError::SourceInterrupted(
-                "the equivalence measurement was preempted".into(),
-            ));
-        }
-        let channels = decode_window(input, &tracks, start, Arc::clone(&budget)).await?;
-        for (at, (a, b)) in pairs.iter().enumerate() {
-            let position = |index: i64| tracks.iter().position(|track| *track == index);
-            if let (Some(x), Some(y)) = (position(a.index), position(b.index)) {
-                windows[at].push(equivalence::measure_window(&channels[x], &channels[y]));
+    // Each pair is decoded on its own, so a track the decoder cannot take
+    // (no centre after all, a damaged stream) costs only its own pairs.
+    let mut verdicts: Vec<PairVerdict> = Vec::with_capacity(pairs.len());
+    let mut refused = Vec::new();
+    for (a, b) in pairs {
+        let mut windows: Vec<WindowMeasure> = Vec::with_capacity(starts.len());
+        for start in &starts {
+            if cancel.is_cancelled() {
+                return Err(TitleScanError::SourceInterrupted(
+                    "the equivalence measurement was preempted".into(),
+                ));
+            }
+            match decode_window(input, &[a.index, b.index], *start, Arc::clone(&budget)).await {
+                Ok(channels) => {
+                    windows.push(equivalence::measure_window(&channels[0], &channels[1]))
+                }
+                Err(TitleScanError::Failed(reason)) => {
+                    refused.push(reason);
+                    windows.clear();
+                    break;
+                }
+                Err(error) => return Err(error),
             }
         }
+        // A pair the decoder refused is recorded with no windows:
+        // inconclusive, never equivalent.
+        verdicts.push(equivalence::judge(a, b, &windows));
+    }
+    if !refused.is_empty() && refused.len() == verdicts.len() {
+        // Every pair refused: retried like any failed read, and recorded as
+        // unreadable once the attempts are spent.
+        return Err(TitleScanError::Failed(refused.swap_remove(0)));
     }
     if !input.source.unchanged().await || input.source.reopen(file).await.is_err() {
         return Err(TitleScanError::SourceInterrupted(
             "source changed during the equivalence measurement".into(),
         ));
     }
-    let verdicts: Vec<PairVerdict> = pairs
-        .into_iter()
-        .zip(windows)
-        .map(|((a, b), windows)| equivalence::judge(a, b, &windows))
-        .collect();
     Ok(AudioEquivalenceRecord::measured(ffmpeg, verdicts))
 }
 

@@ -4201,19 +4201,6 @@ pub trait MediaStore: Send + Sync + 'static {
         mtime: i64,
         record: &crate::scan::dv_levels::DvLevelsRecord,
     ) -> Result<bool, StoreError>;
-    /// Graft the audio equivalence record (`scan::audio_equivalence`) onto a
-    /// file's stored probe JSON, fenced to the measured size and mtime like
-    /// the other probe-document grafts. Writes nothing else and answers
-    /// `false` when the fence or the probe is gone; a probe republish drops
-    /// the record, and the next read of the file proves nothing until the
-    /// source is measured again.
-    async fn merge_file_probe_audio_equivalence(
-        &self,
-        file_id: i64,
-        size: i64,
-        mtime: i64,
-        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
-    ) -> Result<bool, StoreError>;
     /// One page, by id, of sources with two or more soundtracks, one of them
     /// object audio, whose probe document carries no equivalence record from
     /// the current measurement (`scan::audio_equivalence::needs_measure_sql`).

@@ -210,14 +210,20 @@ on, so a probe republish drops the record.
   comes from log-energy envelopes (±2 s, 10 ms hops), then a fine lag from
   waveform correlation with parabolic interpolation.
 - **Verdicts.**
-  - *Equivalent* needs at least 8 voiced windows, every one with NCC ≥ 0.85,
-    a gain-matched residual ≤ −10 dB, and its lag within 1 ms of the median.
-  - Too little dialogue is *inconclusive*, which is terminal for the
-    algorithm revision.
+  - Agreement is judged on 2 s blocks at the window's lag; a window reports
+    its worst block.
+  - A window where either track decoded short, where one side has signal
+    and the other is silent, or with a non-finite value counts against
+    equivalence. Only a window silent on both sides is no evidence.
+  - *Equivalent* needs at least 8 windows with signal, every block with
+    NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
+    1 ms of the median.
+  - Too few windows with signal is *inconclusive*, which is terminal for
+    the algorithm revision.
   - Anything else is *different*.
 - **Candidates.** Same stated language, different codecs, neither
-  commentary nor description, both at least 6 channels, and at least one
-  carrying object audio.
+  commentary nor description (by disposition or by title), a provable front
+  centre, and at least one carrying object audio.
 - **Consumption.**
   - Every file read projects the graft into `MediaFile::audio_equivalence`,
     keeping only *equivalent* pairs whose identities still match the
@@ -236,7 +242,8 @@ on, so a probe republish drops the record.
   - Candidates are paged by one SQL predicate (`needs_measure_sql`), which
     also gates enqueue demand and the publication graft.
   - The graft and the job's completion commit atomically under the claim.
-  - Each window is one admitted, source-fenced FFmpeg run. An accurate input
+  - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
+    the decoder refuses is recorded inconclusive. An accurate input
     seek and `first_pts=0` keep the tracks on the container's timeline.
   - Every source the pass reads gets a record, so none is selected again
     under the same algorithm: a source with no candidate pair is recorded

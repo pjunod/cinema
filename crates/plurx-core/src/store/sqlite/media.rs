@@ -2200,27 +2200,6 @@ impl MediaStore for SqliteStore {
         .await
     }
 
-    async fn merge_file_probe_audio_equivalence(
-        &self,
-        file_id: i64,
-        size: i64,
-        mtime: i64,
-        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
-    ) -> Result<bool, StoreError> {
-        let record = serde_json::to_string(record).map_err(|error| {
-            StoreError::Task(format!("encode audio equivalence record: {error}"))
-        })?;
-        self.with_conn(move |conn| {
-            Ok(conn.execute(
-                "UPDATE files
-                    SET probe_json = json_set(probe_json, '$.plurx_audio_equivalence_v1', json(?1))
-                  WHERE id = ?2 AND size = ?3 AND mtime = ?4 AND probe_json IS NOT NULL",
-                params![record, file_id, size, mtime],
-            )? == 1)
-        })
-        .await
-    }
-
     async fn files_missing_audio_equivalence(
         &self,
         after_id: i64,

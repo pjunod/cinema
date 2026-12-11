@@ -630,7 +630,6 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_hevc_scan",
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
-    "merge_file_probe_audio_equivalence",
     "files_missing_audio_equivalence",
     "files_missing_dv_levels",
     "files_missing_probe",
@@ -23443,19 +23442,13 @@ fn contract_inventory_matches_every_store_method() {
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    // 689 -> 690: `merge_file_probe_audio_equivalence` grafts the measured
-    // audio equivalence record onto the probe revision it was measured on,
-    // and every file read projects it into `MediaFile::audio_equivalence`.
-    // Named in `MEDIA_METHODS` and covered on both backends by
-    // dv_title_probe_provenance::audio_equivalence_graft_reaches_the_file_and_is_dropped_by_a_republish.
-    // No new trait or supertrait of `Store`.
-    // 690 -> 693: the audio equivalence pass pages its sources
+    // 689 -> 692: the audio equivalence pass pages its sources
     // (`files_missing_audio_equivalence`, MEDIA_METHODS) and reads and
     // publishes its job under the claim (`active_audio_equivalence_job`,
     // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
     // both backends by
     // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
-    assert_eq!(declared.len(), 693, "review the Store method count");
+    assert_eq!(declared.len(), 692, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

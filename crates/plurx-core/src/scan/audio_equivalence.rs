@@ -40,7 +40,16 @@ pub const MAX_COPY_LAG_US: i64 = 10_000;
 
 const MIN_VOICED_WINDOWS: usize = 8;
 const MIN_SCORE: f64 = 0.85;
-const MAX_RESIDUAL_DB: f64 = -10.0;
+/// Worst block's residual after gain matching. A same-mix re-encode sits far
+/// below this; a narration, a re-recorded line or a dub over the same
+/// effects does not.
+const MAX_RESIDUAL_DB: f64 = -12.0;
+/// Blocks a window is judged on, so a difference confined to a few seconds
+/// is not averaged away.
+const BLOCK_SECONDS: usize = 2;
+/// A window shorter than this decoded incompletely: a truncated, late or
+/// missing track, which counts against equivalence.
+const MIN_WINDOW_SAMPLES: usize = (WINDOW_SECONDS as usize - 1) * SAMPLE_RATE as usize;
 const MAX_LAG_SPREAD_US: i64 = 1_000;
 /// Coarse search range: ±2 s.
 const COARSE_RANGE_US: i64 = 2_000_000;
@@ -101,7 +110,8 @@ pub enum Verdict {
     Equivalent,
     /// Enough voiced windows, and at least one disagrees.
     Different,
-    /// Too little dialogue to decide. Terminal for this algorithm revision.
+    /// Too few windows with signal to decide (silence, not dialogue as
+    /// such: level is what is gated). Terminal for this algorithm revision.
     Inconclusive,
 }
 
@@ -297,10 +307,57 @@ fn deliverable(
         .collect()
 }
 
+/// Whether the decoder will find a front centre to measure. A named layout
+/// must carry one; with no layout, FFmpeg assumes 5.1 or 7.1 for six or
+/// eight channels, and both do.
 fn has_centre(stream: &AudioStream) -> bool {
-    // Every layout of six or more channels a Cinema source carries (5.1,
-    // 6.1, 7.1) has a front centre.
-    stream.channels.is_some_and(|channels| channels >= 6)
+    const WITH_CENTRE: [&str; 15] = [
+        "5.1",
+        "5.1(side)",
+        "6.1",
+        "6.1(back)",
+        "7.1",
+        "7.1(wide)",
+        "7.1(wide-side)",
+        "7.1(top)",
+        "5.1.2",
+        "5.1.4",
+        "7.1.2",
+        "7.1.4",
+        "hexagonal",
+        "octagonal",
+        "6.0",
+    ];
+    let Some(channels) = stream.channels.filter(|channels| *channels >= 6) else {
+        return false;
+    };
+    match stream.channel_layout.as_deref().map(str::trim) {
+        Some(layout) if !layout.is_empty() => {
+            WITH_CENTRE.contains(&layout) || layout.split('+').any(|channel| channel == "FC")
+        }
+        _ => matches!(channels, 6 | 8),
+    }
+}
+
+/// A title that names another programme over the film. Dispositions are
+/// often missing in remuxes; the title only ever removes a candidate.
+fn titled_as_another_programme(stream: &AudioStream) -> bool {
+    let Some(title) = stream.title.as_deref() else {
+        return false;
+    };
+    let title = title.to_ascii_lowercase();
+    [
+        "comment",
+        "descri",
+        "narrat",
+        "visually impaired",
+        "audio desc",
+    ]
+    .iter()
+    .any(|word| title.contains(word))
+        || title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "ad" || word == "dvs")
 }
 
 fn carries_objects(stream: &AudioStream) -> bool {
@@ -317,6 +374,7 @@ pub fn candidate_pairs(streams: &[AudioStream]) -> Vec<(i64, i64)> {
     let eligible = |stream: &&AudioStream| {
         !stream.commentary
             && !stream.descriptions
+            && !titled_as_another_programme(stream)
             && has_centre(stream)
             && stream
                 .language
@@ -419,21 +477,34 @@ fn ncc(a: &[f64], b: &[f64], lag: i64) -> f64 {
 
 /// Measure one window of two centre channels decoded from the same seek,
 /// both mono at [`SAMPLE_RATE`].
+///
+/// The lag is found over the whole window; agreement is judged on
+/// [`BLOCK_SECONDS`] blocks at that lag, and the window reports its worst
+/// block. A block where either side has signal counts, so a track silent
+/// where the other speaks disagrees. A window that decoded short (a
+/// truncated, late or missing track) or holds a non-finite sample disagrees
+/// too; only a window where both sides are silent throughout is no evidence.
 pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
-    let silent = WindowMeasure {
-        voiced: false,
+    let disagree = WindowMeasure {
+        voiced: true,
         lag_us: 0,
         score: 0.0,
         residual_db: 0.0,
     };
-    let length = a.len().min(b.len());
-    if length < SAMPLE_RATE as usize
-        || mean_square(&a[..length]) < VOICED_POWER
-        || mean_square(&b[..length]) < VOICED_POWER
+    if a.len() < MIN_WINDOW_SAMPLES
+        || b.len() < MIN_WINDOW_SAMPLES
+        || !a.iter().chain(b).all(|sample| sample.is_finite())
     {
-        return silent;
+        return disagree;
     }
+    let length = a.len().min(b.len());
     let (a, b) = (&a[..length], &b[..length]);
+    if mean_square(a) < VOICED_POWER && mean_square(b) < VOICED_POWER {
+        return WindowMeasure {
+            voiced: false,
+            ..disagree
+        };
+    }
     // Coarse: log-energy envelopes, 10 ms hops, ±2 s.
     let (envelope_a, envelope_b) = (log_envelope(a), log_envelope(b));
     let hop_us = 1_000_000 / (SAMPLE_RATE as i64) * ENVELOPE_HOP as i64;
@@ -459,10 +530,10 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         .max_by(|x, y| x.1 .1.total_cmp(&y.1 .1))
         .map(|(at, _)| at)
         .unwrap_or(0);
-    let (lag, score) = scores[best];
+    let (lag, peak) = scores[best];
     let offset = if best > 0 && best + 1 < scores.len() {
         let (left, right) = (scores[best - 1].1, scores[best + 1].1);
-        let curve = left - 2.0 * score + right;
+        let curve = left - 2.0 * peak + right;
         if curve < 0.0 {
             0.5 * (left - right) / curve
         } else {
@@ -472,7 +543,7 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         0.0
     };
     let lag_us = ((lag as f64 + offset) * 1_000_000.0 / f64::from(SAMPLE_RATE)).round() as i64;
-    // Residual after matching gain at the best integer lag.
+    // Agreement, block by block, at the best integer lag.
     let (start_a, start_b) = if lag >= 0 {
         (0, lag as usize)
     } else {
@@ -483,16 +554,35 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         &a64[start_a..start_a + overlap],
         &b64[start_b..start_b + overlap],
     );
-    let cross: f64 = x.iter().zip(y).map(|(x, y)| x * y).sum();
-    let energy_b: f64 = y.iter().map(|y| y * y).sum();
-    let energy_a: f64 = x.iter().map(|x| x * x).sum();
-    let gain = if energy_b > 0.0 {
-        cross / energy_b
-    } else {
-        0.0
-    };
-    let residual: f64 = x.iter().zip(y).map(|(x, y)| (x - gain * y).powi(2)).sum();
-    let residual_db = 10.0 * ((residual + 1e-12) / (energy_a + 1e-12)).log10();
+    let block = BLOCK_SECONDS * SAMPLE_RATE as usize;
+    let (mut score, mut residual_db, mut active) = (f64::INFINITY, f64::NEG_INFINITY, 0);
+    for (x, y) in x.chunks_exact(block).zip(y.chunks_exact(block)) {
+        let level = |v: &[f64]| v.iter().map(|s| s * s).sum::<f64>() / v.len() as f64;
+        if level(x) < VOICED_POWER && level(y) < VOICED_POWER {
+            continue;
+        }
+        active += 1;
+        let cross: f64 = x.iter().zip(y).map(|(x, y)| x * y).sum();
+        let energy_a: f64 = x.iter().map(|x| x * x).sum();
+        let energy_b: f64 = y.iter().map(|y| y * y).sum();
+        let gain = if energy_b > 0.0 {
+            cross / energy_b
+        } else {
+            0.0
+        };
+        let residual: f64 = x.iter().zip(y).map(|(x, y)| (x - gain * y).powi(2)).sum();
+        score = score.min(ncc(x, y, 0));
+        residual_db = residual_db.max(10.0 * ((residual + 1e-12) / (energy_a + 1e-12)).log10());
+    }
+    if active == 0 {
+        return WindowMeasure {
+            voiced: false,
+            ..disagree
+        };
+    }
+    if !score.is_finite() || !residual_db.is_finite() {
+        return disagree;
+    }
     WindowMeasure {
         voiced: true,
         lag_us,
@@ -504,6 +594,11 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
 /// The verdict for one pair from its windows.
 pub fn judge(a: TrackIdentity, b: TrackIdentity, windows: &[WindowMeasure]) -> PairVerdict {
     let voiced: Vec<&WindowMeasure> = windows.iter().filter(|window| window.voiced).collect();
+    // `measure_window` never reports a non-finite voiced window; one that is
+    // fails here rather than being skipped by `min`/`max`.
+    let finite = voiced
+        .iter()
+        .all(|window| window.score.is_finite() && window.residual_db.is_finite());
     let mut lags: Vec<i64> = voiced.iter().map(|window| window.lag_us).collect();
     lags.sort_unstable();
     let median = lags.get(lags.len() / 2).copied().unwrap_or(0);
@@ -522,7 +617,8 @@ pub fn judge(a: TrackIdentity, b: TrackIdentity, windows: &[WindowMeasure]) -> P
         .fold(f64::NEG_INFINITY, f64::max);
     let verdict = if voiced.len() < MIN_VOICED_WINDOWS {
         Verdict::Inconclusive
-    } else if min_score >= MIN_SCORE
+    } else if finite
+        && min_score >= MIN_SCORE
         && max_residual <= MAX_RESIDUAL_DB
         && spread <= MAX_LAG_SPREAD_US
     {
@@ -581,9 +677,11 @@ pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
 macro_rules! needs_measure_sql {
     ($probe:literal, $streams:literal) => {
         concat!(
-            "(json_array_length(",
+            "(CASE WHEN json_valid(",
             $streams,
-            ") >= 2 AND (",
+            ") THEN json_array_length(",
+            $streams,
+            ") ELSE 0 END >= 2 AND (",
             $streams,
             " LIKE '%Atmos%' OR ",
             $streams,
@@ -678,7 +776,8 @@ mod tests {
 
     #[test]
     fn the_same_centre_channel_is_equivalent_at_its_lag_and_a_dub_is_not() {
-        let film = programme(4, 7);
+        let seconds = WINDOW_SECONDS as usize;
+        let film = programme(seconds, 7);
         // The same programme, re-encoded: quieter and a little noisy, 2 ms late.
         let mut copy = delayed(&film, 16, 0.8);
         for (at, sample) in copy.iter_mut().enumerate() {
@@ -696,7 +795,7 @@ mod tests {
         assert!((same.lag_us - 2_000).abs() <= 125);
 
         // Another dialogue track over the same timing: different.
-        let dub = programme(4, 99);
+        let dub = programme(seconds, 99);
         let other = measure_window(&film, &dub);
         assert!(other.voiced && other.score < MIN_SCORE, "{other:?}");
         let mut windows = [window; WINDOWS];
@@ -719,7 +818,72 @@ mod tests {
         // A lag that drifts between windows is a different cut, not a copy.
         let mut drifting = [window; WINDOWS];
         drifting[11].lag_us += 40_000;
-        assert_eq!(judge(a, b, &drifting).verdict, Verdict::Different);
+        assert_eq!(
+            judge(a.clone(), b.clone(), &drifting).verdict,
+            Verdict::Different
+        );
+
+        // A non-finite window never passes, even if a caller built one.
+        let mut broken = [window; WINDOWS];
+        broken[3].score = f64::NAN;
+        assert_eq!(judge(a, b, &broken).verdict, Verdict::Different);
+    }
+
+    /// The review's failure cases: evidence that is missing or confined to a
+    /// few seconds counts against equivalence instead of being skipped.
+    #[test]
+    fn missing_one_sided_or_local_differences_disagree() {
+        let seconds = WINDOW_SECONDS as usize;
+        let rate = SAMPLE_RATE as usize;
+        let film = programme(seconds, 7);
+        let copy = delayed(&film, 16, 0.8);
+        assert!(measure_window(&film, &copy).score >= MIN_SCORE);
+        let fails = |window: WindowMeasure| {
+            window.voiced && (window.score < MIN_SCORE || window.residual_db > MAX_RESIDUAL_DB)
+        };
+        // A sibling that ends, starts late or drops out in this window.
+        assert!(fails(measure_window(&film, &copy[..rate * 10])));
+        assert!(fails(measure_window(&film, &[])));
+        let mut silent_sibling = copy.clone();
+        silent_sibling.fill(0.0);
+        assert!(fails(measure_window(&film, &silent_sibling)));
+        let mut dropout = copy.clone();
+        dropout[rate * 12..rate * 16].fill(0.0);
+        assert!(fails(measure_window(&film, &dropout)), "a four-second hole");
+        // Narration over the film for three seconds of thirty.
+        let narrator = programme(seconds, 31);
+        let mut described = copy.clone();
+        for at in rate * 20..rate * 23 {
+            described[at] += narrator[at];
+        }
+        assert!(
+            fails(measure_window(&film, &described)),
+            "a short narration"
+        );
+        // A non-finite sample.
+        let mut corrupt = copy.clone();
+        corrupt[rate] = f32::NAN;
+        assert!(fails(measure_window(&film, &corrupt)));
+        // Both silent throughout is the only window that is no evidence.
+        let quiet = vec![0.0; film.len()];
+        assert!(!measure_window(&quiet, &quiet).voiced);
+    }
+
+    #[test]
+    fn a_track_needs_a_provable_centre_and_a_title_naming_no_other_programme() {
+        let mut streams = wild_robot();
+        streams[1].channel_layout = Some("6.0(front)".into());
+        assert_eq!(candidate_pairs(&streams), vec![(0, 2)], "no front centre");
+        streams[1].channel_layout = Some("5.1(side)".into());
+        streams[2].title = Some("English AD 5.1".into());
+        assert_eq!(candidate_pairs(&streams), vec![(0, 1)]);
+        streams[2].title = Some("Director's Commentary".into());
+        assert_eq!(candidate_pairs(&streams), vec![(0, 1)]);
+        streams[2].title = Some("Dolby Digital 5.1 (Adapted)".into());
+        assert_eq!(candidate_pairs(&streams), vec![(0, 1), (0, 2), (1, 2)]);
+        let mut odd = stream(3, "ac3", 7, None);
+        odd.channel_layout = None;
+        assert!(!has_centre(&odd), "no layout and no default with a centre");
     }
 
     #[test]

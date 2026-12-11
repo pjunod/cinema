@@ -592,61 +592,6 @@ fn equivalence_record(lag_us: i64) -> plurx_core::scan::audio_equivalence::Audio
 }
 
 #[tokio::test]
-async fn audio_equivalence_graft_reaches_the_file_and_is_dropped_by_a_republish() {
-    use plurx_core::scan::audio_equivalence::AudioEquivalence;
-    for_each_backend(|store, backend| async move {
-        let file = seed(&store, "audio-equivalence-graft").await;
-        probe_with_two_soundtracks(&store, &file).await;
-        let record = equivalence_record(1_500);
-        let read = |store: Arc<dyn Store>| async move {
-            store
-                .get_file(file.id)
-                .await
-                .expect("file")
-                .expect("file")
-                .audio_equivalence
-        };
-        assert!(
-            read(store.clone()).await.is_empty(),
-            "{backend}: no record, no proof"
-        );
-        assert!(!store
-            .merge_file_probe_audio_equivalence(file.id, file.size + 1, file.mtime, &record)
-            .await
-            .expect("fenced graft"));
-        assert!(read(store.clone()).await.is_empty());
-        assert!(store
-            .merge_file_probe_audio_equivalence(file.id, file.size, file.mtime, &record)
-            .await
-            .expect("current graft"));
-        assert_eq!(
-            read(store.clone()).await,
-            vec![AudioEquivalence {
-                a: 1,
-                b: 2,
-                lag_us: 1_500
-            }],
-            "{backend}: the measured pair reaches every file read"
-        );
-        let listed = store
-            .files_for_item(file.item_id)
-            .await
-            .expect("item files");
-        assert_eq!(
-            listed[0].audio_equivalence.len(),
-            1,
-            "{backend}: listings too"
-        );
-        reprobe(&store, &file).await;
-        assert!(
-            read(store.clone()).await.is_empty(),
-            "{backend}: an ordinary probe republish drops the record"
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn dv_levels_selection_pages_only_ungrafted_dolby_vision_hevc_sources() {
     for_each_backend(|store, backend| async move {
         let first = seed(&store, "dv-levels-page-a").await;
@@ -840,6 +785,19 @@ async fn equivalence_job_contract(store: &Arc<dyn Store>, backend: &str) {
             .len(),
         1,
         "{backend}: the published fact reaches the file"
+    );
+    assert_eq!(
+        store
+            .files_for_item(file.item_id)
+            .await
+            .expect("item files")
+            .iter()
+            .find(|listed| listed.id == file.id)
+            .expect("listed")
+            .audio_equivalence
+            .len(),
+        1,
+        "{backend}: listings carry it too"
     );
     assert!(!missing_ids(
         &store
