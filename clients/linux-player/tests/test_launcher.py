@@ -54,7 +54,8 @@ class CallSequence(LauncherCase):
         first = s.requests[redeem]
         self.assertIsNone(bearer(first), "the code is redeemed without a bearer")
         self.assertEqual(first["body"], {"code": CODE, "device": "plurx Player (Linux)"})
-        self.assertEqual(s.requests[decision]["query"], {"force": ["auto"], "audio": ["1"]})
+        self.assertEqual(s.requests[decision]["query"],
+                         {"force": ["auto"], "transport": ["mpv"], "audio": ["1"]})
         for r in s.requests[1:]:
             capability = r["path"].startswith("/api/v1/hls/")
             self.assertEqual(bearer(r), None if capability else f"Bearer {TOKEN}", r["path"])
