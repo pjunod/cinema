@@ -139,6 +139,7 @@ wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "
 sha2 = { workspace = true }
 
 [dev-dependencies]
+plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
 plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
 # The cluster layer's cfg(test) helpers this crate's tests call
 # (ServingFence::validation_set_ready and friends). Dev-only.
