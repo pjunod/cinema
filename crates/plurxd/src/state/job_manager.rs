@@ -959,7 +959,7 @@ impl AnalysisRuntimeMetrics {
             let version = if component_index == 0 {
                 plurx_core::segplan::SEGPLAN_VERSION.to_string()
             } else {
-                crate::http::stream::CHAPTER_ANNOTATION_VERSION.to_owned()
+                crate::chapter_markers::CHAPTER_ANNOTATION_VERSION.to_owned()
             };
             for (operation_index, operation) in ["publication", "replacement"].iter().enumerate() {
                 out.push_str(&format!(
@@ -4322,7 +4322,7 @@ impl JobManager {
         let pipeline_version = if component == "fragment_index" {
             crate::ffmpeg::fragment_index_engine_digest().await
         } else {
-            crate::http::stream::CHAPTER_ANNOTATION_VERSION.to_owned()
+            crate::chapter_markers::CHAPTER_ANNOTATION_VERSION.to_owned()
         };
         let requested_generation = analysis_request_generation(
             file,
@@ -9687,7 +9687,7 @@ impl JobManager {
             return Err(AnalysisResolutionError::ClaimLost); // Common workers own this component.
         }
         if request.component == "skip_markers" {
-            if request.pipeline_version != crate::http::stream::CHAPTER_ANNOTATION_VERSION {
+            if request.pipeline_version != crate::chapter_markers::CHAPTER_ANNOTATION_VERSION {
                 return Err(AnalysisResolutionError::Terminal(
                     "pipeline_version_unavailable",
                 ));
@@ -9702,7 +9702,7 @@ impl JobManager {
                 })?;
             let stored_chapters = match stored.as_deref() {
                 Some(raw) => Some(
-                    crate::http::stream::bounded_chapter_array(raw)
+                    crate::chapter_markers::bounded_chapter_array(raw)
                         .map_err(|_| AnalysisResolutionError::Terminal("stored_probe_invalid"))?,
                 ),
                 None => None,
@@ -9722,7 +9722,7 @@ impl JobManager {
                         crate::fragment_index_cluster::open_source_fence(&file, Some(&revision))
                             .await
                             .map_err(|_| unavailable())?;
-                    let chapters = match crate::http::stream::probe_chapters_until(
+                    let chapters = match crate::chapter_markers::probe_chapters_until(
                         #[cfg(test)]
                         &file.path,
                         &source.handle,
@@ -9732,16 +9732,16 @@ impl JobManager {
                     .await
                     {
                         Ok(chapters) => chapters,
-                        Err(crate::http::stream::ChapterProbeFailure::Cancelled) => {
+                        Err(crate::chapter_markers::ChapterProbeFailure::Cancelled) => {
                             return Err(AnalysisResolutionError::ClaimLost)
                         }
-                        Err(crate::http::stream::ChapterProbeFailure::Timeout) => {
+                        Err(crate::chapter_markers::ChapterProbeFailure::Timeout) => {
                             return Err(AnalysisResolutionError::Retry {
                                 code: "source_probe_timeout",
                                 charge_attempt: true,
                             })
                         }
-                        Err(crate::http::stream::ChapterProbeFailure::Failed) => {
+                        Err(crate::chapter_markers::ChapterProbeFailure::Failed) => {
                             return Err(AnalysisResolutionError::Retry {
                                 code: "source_unavailable",
                                 charge_attempt: true,
@@ -9766,8 +9766,9 @@ impl JobManager {
                 .duration_ms
                 .filter(|duration| *duration > 0)
                 .ok_or(AnalysisResolutionError::Terminal("source_duration_missing"))?;
-            let source = crate::http::stream::annotation_source_identity(&file);
-            let markers = crate::http::stream::markers_from_chapters(&chapters, Some(duration_ms));
+            let source = crate::chapter_markers::annotation_source_identity(&file);
+            let markers =
+                crate::chapter_markers::markers_from_chapters(&chapters, Some(duration_ms));
             self.update_analysis_progress(
                 &request.request_id,
                 &request.target_node_id,
@@ -9776,9 +9777,9 @@ impl JobManager {
                 duration_ms,
                 0,
             );
-            let mut set = crate::http::stream::annotation_set_from_markers(source, &markers);
+            let mut set = crate::chapter_markers::annotation_set_from_markers(source, &markers);
             set.generation_id = request.requested_generation.clone();
-            set.version = crate::http::stream::CHAPTER_EVIDENCE_VERSION;
+            set.version = crate::chapter_markers::CHAPTER_EVIDENCE_VERSION;
             if !self
                 .store
                 .record_analysis_request_phase(request, "publishing", None, clock_ms())
