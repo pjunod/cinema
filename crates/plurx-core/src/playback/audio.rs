@@ -599,10 +599,12 @@ impl AudioDelivery {
         if !matches!(self.action, AudioAction::Copy { .. }) {
             return false;
         }
-        let delivered = match self.delivered_index(selected) {
-            Some(index) => streams.iter().find(|stream| stream.index == index),
-            None => streams.first(),
-        };
+        // The same selection the resolver makes: the named stream, else the
+        // first one.
+        let delivered = self
+            .delivered_index(selected)
+            .and_then(|index| streams.iter().find(|stream| stream.index == index))
+            .or_else(|| streams.first());
         delivered
             .and_then(AudioStream::object_audio)
             .is_some_and(|objects| objects != crate::domain::ObjectAudio::None)
@@ -1618,10 +1620,6 @@ mod tests {
         profile
     }
 
-    /// Ranked fallback, rank 4: an HDMV TrueHD stream's interleaved AC-3,
-    /// proven the same program by its shared container stream id, is copied
-    /// instead of encoding the TrueHD lossily, and the delivery names it.
-    /// Nothing else proves a companion, and legacy clients never get one.
     #[test]
     fn a_prepared_switch_sees_atmos_objects_that_codec_and_channels_hide() {
         let mut joc = source("eac3", 6);
@@ -1678,8 +1676,37 @@ mod tests {
             ..copy.clone()
         };
         assert!(companion.carries_objects(&streams, Some(2)));
+        // The common switch still splices: the same Atmos track copied on
+        // both sides, named or chosen as the first stream.
+        assert_eq!(
+            copy.presentation_identity_in(&streams, Some(1)),
+            copy.presentation_identity_in(&streams, None),
+        );
+        assert!(copy.carries_objects(&streams, None));
+        // TrueHD Atmos is object audio too; a silent delivery has neither an
+        // identity nor objects.
+        let mut truehd = source("truehd", 8);
+        truehd.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        let truehd_copy = AudioDelivery {
+            action: AudioAction::Copy {
+                codec: "truehd".into(),
+                channels: 8,
+            },
+            ..copy.clone()
+        };
+        assert!(truehd_copy.carries_objects(std::slice::from_ref(&truehd), None));
+        let silent = AudioDelivery {
+            action: AudioAction::None,
+            ..copy.clone()
+        };
+        assert!(!silent.carries_objects(&streams, Some(1)));
+        assert_eq!(silent.presentation_identity_in(&streams, Some(1)), None);
     }
 
+    /// Ranked fallback, rank 4: an HDMV TrueHD stream's interleaved AC-3,
+    /// proven the same program by its shared container stream id, is copied
+    /// instead of encoding the TrueHD lossily, and the delivery names it.
+    /// Nothing else proves a companion, and legacy clients never get one.
     #[test]
     fn a_same_program_companion_is_copied_before_a_lossy_encode() {
         let hdmv = |id: Option<&str>| {
