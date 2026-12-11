@@ -1274,9 +1274,11 @@ async fn cluster_vtt_into(
                 self_claimed = true;
                 let runtime_cache = access.root().parent().unwrap_or(access.root());
                 // Keep the durable job future out of the VTT reader until a self-claim is due.
-                let claimed =
-                    Box::pin(jobs.self_claim_subtitle_source(&request.request_id, runtime_cache))
-                        .await;
+                let claimed = Box::pin(
+                    std::sync::Arc::clone(jobs)
+                        .self_claim_subtitle_source(&request.request_id, runtime_cache),
+                )
+                .await;
                 if !claimed
                     && store
                         .analysis_request(&request.request_id)
@@ -2238,7 +2240,7 @@ async fn cluster_wait_burn(
             "queued" if started.elapsed() >= Duration::from_secs(20) && !self_claimed => {
                 self_claimed = true;
                 let runtime_cache = access.root().parent().unwrap_or(access.root());
-                let claimed = jobs
+                let claimed = std::sync::Arc::clone(jobs)
                     .self_claim_subtitle_source(&request.request_id, runtime_cache)
                     .await;
                 if !claimed
