@@ -147,3 +147,11 @@ to = "crates/plurxd-playback/src/playback_control/tests.rs"
 [[moves]]
 from = "crates/plurxd/src/seam_hooks.rs"
 to = "crates/plurxd-base/src/seam_hooks.rs"
+
+[[moves]]
+from = "crates/plurxd/src/cluster.rs"
+to = "crates/plurxd-cluster/src/cluster.rs"
+
+[[moves]]
+from = "crates/plurxd/src/settings_changes.rs"
+to = "crates/plurxd-cluster/src/settings_changes.rs"

@@ -5435,12 +5435,14 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         "take the facade operations before the router takes the state"
     );
     // The facade's two drain delegates reach the original mechanisms.
-    let facade: String = include_str!("cluster.rs").split_whitespace().collect();
+    let facade: String = include_str!("../../plurxd-cluster/src/cluster.rs")
+        .split_whitespace()
+        .collect();
     let handoff = facade
-        .split_once("pub(crate)asyncfnhand_off_leadership_for_stop(")
+        .split_once("pubasyncfnhand_off_leadership_for_stop(")
         .expect("the facade's stop-time handoff")
         .1
-        .split_once("pub(crate)")
+        .split_once("pub")
         .expect("the handoff delegate ends")
         .0;
     assert!(
@@ -5448,10 +5450,10 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         "the drain's handoff is the manager's one bounded handoff"
     );
     let fence = facade
-        .split_once("pub(crate)asyncfnprepare_restart_fence(")
+        .split_once("pubasyncfnprepare_restart_fence(")
         .expect("the facade's restart fence")
         .1
-        .split_once("pub(crate)")
+        .split_once("pub")
         .expect("the restart fence delegate ends")
         .0;
     assert!(
