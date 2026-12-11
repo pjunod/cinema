@@ -3202,7 +3202,7 @@ impl EncodedEngine {
     /// holds, so the last recipe holding it (the Source rendition, released
     /// at settlement) removes it.
     pub(crate) async fn capture_source(
-        execution: &crate::transcode::source_preparation::SourceCommandExecutor<'_>,
+        execution: &dyn CommandOutput,
         text_burn: Option<&std::path::Path>,
     ) -> Result<(Self, String), String> {
         // A Source cancellation/refusal cannot poison Local's cached snapshot.
@@ -3217,7 +3217,7 @@ impl EncodedEngine {
         text_burn: Option<&std::path::Path>,
         source_config: Option<&std::path::Path>,
         media: &FragmentIndexEngine,
-        execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+        execution: Option<&dyn CommandOutput>,
     ) -> Result<Self, String> {
         let mut charges = EngineAttestationCharges::default();
         if !media.usable {
@@ -3727,7 +3727,7 @@ async fn fragment_index_engine_inner() -> FragmentIndexEngine {
     fragment_index_engine_with_source(None).await.0
 }
 async fn fragment_index_engine_with_source(
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn CommandOutput>,
 ) -> (FragmentIndexEngine, String) {
     let probe_started = Instant::now();
     let bin = ffmpeg_bin();
@@ -3882,7 +3882,7 @@ struct FontEnumeration {
 /// A Fontconfig tool run under the font probe budget, answering its stdout.
 pub(crate) async fn font_probe_output(
     command: tokio::process::Command,
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn CommandOutput>,
 ) -> Result<Vec<u8>, String> {
     match execution {
         // A Source capture's Fontconfig child is that Source operation's own
@@ -3899,7 +3899,7 @@ pub(crate) async fn font_probe_output(
 
 async fn font_render_engine_inner(
     source_config: Option<&std::path::Path>,
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn CommandOutput>,
     runtime_cache: &std::path::Path,
 ) -> Result<FontEnumeration, String> {
     let probe_started = Instant::now();
@@ -4072,6 +4072,20 @@ where
         errors: vec![format!("font object stat task failed: {error}")],
     });
     (result, started.elapsed())
+}
+
+/// Runs a probe command as some owner's bounded child and returns its
+/// capped output. A Source operation lends its owned-work executor
+/// (`transcode::source_preparation::SourceCommandExecutor`) through this, so
+/// the engine probes here run under that operation's permit, deadline and
+/// cancellation without ffmpeg naming the transcode type.
+#[async_trait::async_trait]
+pub(crate) trait CommandOutput: Sync {
+    async fn output(
+        &self,
+        command: tokio::process::Command,
+        cap: usize,
+    ) -> Result<BoundedOutput, String>;
 }
 
 pub(crate) struct BoundedOutput {
