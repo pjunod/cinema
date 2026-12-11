@@ -632,10 +632,16 @@ class MoveTable:
         """
 
         current, last = path, None
-        for _ in range(len(self.moves) + 1):
+        # A row used twice is a cycle, including one whose path grows each
+        # time round (b/ -> c/b/ with c/ -> b/), which never revisits a path.
+        used: set[str] = set()
+        while True:
             move = self._move_for(current)
             if move is None:
                 return current, last
+            if move.source in used:
+                return None, last
+            used.add(move.source)
             last = move
             if move.target is None:
                 return None, move
@@ -643,7 +649,6 @@ class MoveTable:
                 move.target + current[len(move.source):]
                 if move.source.endswith("/") else move.target
             )
-        return None, last
 
     def _move_for(self, path: str) -> Move | None:
         for move in self.moves:
@@ -1550,6 +1555,18 @@ def audit_history(
             # so. Nothing can be subtracted, so every candidate error counts.
             target_errors = _Errors()
         own, inherited = _own_errors(candidate_errors, target_errors)
+        relative = _inside(root, moves_path)
+        if relative is not None:
+            target_has = TreeFiles(root, target, memo.cat).is_file(relative)
+            candidate_has = (
+                TreeFiles(root, candidate, memo.cat).is_file(relative)
+                if candidate is not None else (root / relative).is_file()
+            )
+            if target_has and not candidate_has:
+                own = own + (
+                    f"{relative} is in {merge_target} and this change deletes it: without "
+                    f"the table no move is checked",
+                )
         return dataclasses.replace(
             candidate_report, errors=own, inherited=inherited, merge_target=merge_target
         )
@@ -1671,12 +1688,15 @@ def _check_moves(
         for message in found:
             errors.append(message)
         return
-    touched_before: set[str] = {
-        path for issue in issues if issue.sha in before_since for path in issue.paths
+    # Exempt only a path that was gone at `since` and that no corrective
+    # commit after `since` touched: a path deleted before it, recreated, fixed
+    # and moved after it is a move the table must account for (Fable, #2421 B1).
+    touched_after: set[str] = {
+        path for issue in issues if issue.sha not in before_since for path in issue.paths
     }
     for path, issue in first.items():
-        if moves.since is not None and path not in at_since and path in touched_before:
-            continue  # already gone when the table started
+        if moves.since is not None and path not in at_since and path not in touched_after:
+            continue  # already gone when the table started, and no later fix touched it
         current, move = moves.resolve(path)
         if move is not None and move.target is None:
             continue  # retired
@@ -1686,6 +1706,8 @@ def _check_moves(
                 f"touched it: record where it went in validation/moves.toml "
                 f"(`python3 -m validation.history --record-moves`), or retire it"
             ] = None
+        elif current is None:
+            found[f"validation/moves.toml sends {path} round a cycle of moves"] = None
         elif not files.is_file(current):
             found[f"validation/moves.toml sends {path} to {current}, which is not in the tree"] = None
     for message in found:
@@ -1979,7 +2001,8 @@ def record_moves(root: Path = REPO_ROOT, moves_path: Path | None = None,
     if not bases:
         raise HistoryError("recording moves needs the table's since or a merge target")
     listing = _git(
-        root, "-c", "core.quotePath=false", "log", "--no-merges", "--reverse", "-M",
+        root, "-c", "core.quotePath=false", "-c", "diff.renameLimit=0", "-c", "diff.renames=true",
+        "log", "--no-merges", "--reverse", "-M50%",
         "--diff-filter=R", "--name-status", "-z", "--no-ext-diff", "--format=", "HEAD",
         *(f"^{base}" for base in bases), "--",
     )

@@ -2378,6 +2378,82 @@ class MoveTableCase(RepositoryFixture):
         self.assertTrue(any("crates/plurxd/src/early.rs is gone" in error and early_fix[:8] in error
                             for error in report.errors), report.errors)
 
+    def test_a_path_recreated_after_since_and_moved_is_in_the_rule(self):
+        # Fable's B1 probe on #2421: a path gone at `since` is exempt only while
+        # no later fix touched it. Deleted before `since`, recreated, fixed and
+        # moved after it, with the glob rewritten, it must still be recorded.
+        root, _, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        catalog_path = root / "points.toml"
+        catalog_path.write_text(MOVES_CATALOG.format(reader=OLD_READER), encoding="utf-8")
+        (root / "crates/plurxd/src").mkdir(parents=True)
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 0 }\n", encoding="utf-8")
+        self.commit(root, "feat: a first reader")
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 9 }\n", encoding="utf-8")
+        self.commit(root, "fix(reader): an early fix")
+        (root / OLD_READER).unlink()
+        since = self.commit(root, "refactor: drop the first reader")
+        moves = root / "moves.toml"
+        moves.write_text(f'version = 1\nsince = "{since}"\nwatch = ["crates/plurxd/**", "crates/plurxd-*/**"]\n',
+                         encoding="utf-8")
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 1 }\n", encoding="utf-8")
+        self.commit(root, "feat: the reader again")
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 2 }\n", encoding="utf-8")
+        late_fix = self.commit(root, "fix(reader): read the second byte")
+        subprocess.run(["git", "checkout", "-q", "-b", "split"], cwd=root, check=True)
+        (root / "crates/plurxd-base/src").mkdir(parents=True)
+        subprocess.run(["git", "mv", OLD_READER, NEW_READER], cwd=root, check=True)
+        catalog_path.write_text(MOVES_CATALOG.format(reader=NEW_READER), encoding="utf-8")
+        self.commit(root, "refactor(plurxd): move the reader to plurxd-base")
+        catalog = load_catalog(catalog_path)
+
+        for report in (
+            audit_history(root, catalog, coverage, moves_path=moves),
+            audit_history(root, catalog, coverage, moves_path=moves, merge_target="main"),
+        ):
+            self.assertTrue(any(f"{OLD_READER} is gone from the tree" in error for error in report.errors),
+                            report.errors)
+            self.assertTrue(any(late_fix[:8] in error for error in report.errors), report.errors)
+
+    def test_a_pull_request_may_not_delete_the_table(self):
+        root, catalog, coverage, moves, _ = self.split_repository()
+        from validation.history import record_moves
+
+        record_moves(root, moves)
+        self.commit(root, "chore: record the move")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--ff-only", "split"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "drop-table"], cwd=root, check=True)
+        moves.unlink()
+        self.commit(root, "chore: drop the move table")
+
+        scoped = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        self.assertIn("moves.toml is in main and this change deletes it: without the table no move "
+                      "is checked", scoped.errors)
+
+    def test_a_nested_folder_cycle_is_refused_not_crashed(self):
+        from validation.history import load_moves
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "moves.toml"
+            path.write_text(
+                'version = 1\nwatch = ["crates/**"]\n'
+                '[[moves]]\nfrom = "crates/b/"\nto = "crates/c/"\n'
+                '[[moves]]\nfrom = "crates/b/c/"\nto = "crates/b/"\n',
+                encoding="utf-8",
+            )
+            # Fable's nested pair (#2421 N4) is a valid chain, followed to its end.
+            self.assertEqual(load_moves(path).resolve("crates/b/c/x.rs")[0], "crates/c/x.rs")
+            # A cycle whose path grows each time round never revisits a path.
+            path.write_text(
+                'version = 1\nwatch = ["crates/**"]\n'
+                '[[moves]]\nfrom = "crates/b/"\nto = "crates/c/b/"\n'
+                '[[moves]]\nfrom = "crates/c/"\nto = "crates/b/"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(HistoryError, "cycle"):
+                load_moves(path)
+
     def test_malformed_tables_are_refused(self):
         from validation.history import load_moves
 
