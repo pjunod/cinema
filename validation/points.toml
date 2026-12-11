@@ -1425,6 +1425,7 @@ paths = [
   "crates/plurxd-base/src/online_subtitles.rs",
   "crates/plurxd/src/subtitle_transcription.rs",
   "crates/plurxd/src/http/subtitle_downloads.rs",
+  "crates/plurxd/src/subtitle_downloads.rs",
   "crates/plurx-core/src/store/downloaded_subtitles.rs",
   "crates/plurxd-base/src/manifest_cache.rs",
   "crates/plurxd/src/media_sessions.rs",
