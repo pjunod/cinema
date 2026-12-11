@@ -2737,6 +2737,54 @@ class PointLossGuardCase(MoveTableCase):
         self.commit(root, "chore: reword it")
         self.assert_lost(root, coverage, moves, fix)
 
+    def errors(self, root, coverage, moves):
+        catalog = load_catalog(root / "points.toml")
+        return list(audit_history(root, catalog, coverage, moves_path=moves, merge_target="main").errors)
+
+    def landed_acknowledgement(self):
+        # main carries a row for (reader, fix) and still maps fix to reader:
+        # the point was restored after the loss the row acknowledged.
+        root, _, coverage, moves, fix = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                         'reason = "landed"\n')
+        self.commit(root, "chore: an acknowledgement on main")
+        subprocess.run(["git", "checkout", "-q", "split"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+        return root, coverage, moves, fix
+
+    def test_deleting_a_landed_acknowledgement_row_is_refused(self):
+        # Fable's N13 on #2423: the rows are a record; dropping one was silent.
+        root, coverage, moves, fix = self.landed_acknowledgement()
+        text = moves.read_text(encoding="utf-8")
+        moves.write_text(text[: text.index("\n[[acknowledged_point_loss]]")] + "\n", encoding="utf-8")
+        self.commit(root, "chore: drop the landed row")
+        losses = self.errors(root, coverage, moves)
+        self.assertTrue(
+            any(f"deletes or rewords the [[acknowledged_point_loss]] row for reader ({fix[:8]})" in loss
+                for loss in losses), losses)
+
+    def test_rewording_a_landed_acknowledgement_row_is_refused(self):
+        root, coverage, moves, fix = self.landed_acknowledgement()
+        moves.write_text(moves.read_text(encoding="utf-8").replace('"landed"', '"landed, said again"'),
+                         encoding="utf-8")
+        self.commit(root, "chore: reword the landed row")
+        losses = self.errors(root, coverage, moves)
+        self.assertTrue(any("deletes or rewords" in loss for loss in losses), losses)
+        self.assert_lost(root, coverage, moves, fix)  # and the reworded row admits nothing
+
+    def test_a_restored_point_lost_again_takes_a_new_row(self):
+        # Fable's N14 on #2423: a landed pair could never be acknowledged again,
+        # so a second real loss after a restore had no way through.
+        root, coverage, moves, fix = self.landed_acknowledgement()
+        self.assert_lost(root, coverage, moves, fix)  # the landed row admits nothing new
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                         'reason = "lost again after the restore"\n')
+        self.commit(root, "chore: acknowledge the second loss")
+        self.assertEqual([loss for loss in self.losses(root, coverage, moves) if fix[:8] in loss], [])
+
     def test_a_candidate_behind_its_target_loses_nothing(self):
         # Fable's B3: a fix only the target has is not the candidate's to lose.
         root, _, coverage, moves, _ = self.split_repository()

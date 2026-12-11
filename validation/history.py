@@ -1674,13 +1674,20 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
     against the target (Fable, N11).) A loss passes only when an
     `[[acknowledged_point_loss]]` row in validation/moves.toml, new in this
     change, names the point and the commit; a row naming no commits
-    acknowledges a point the candidate catalog no longer has. Rows are read
-    as (point, full commit) pairs, so what the target's rows already admit
-    is admitted nowhere again, however a row is reworded or its prefixes
-    respelled (N9). Each commit a row names must resolve to one audited
-    commit that loses the point, so a row cannot name an unknown commit, or
-    carry one beside a valid one, and sit unread (N8, N10). Gains are never
-    errors.
+    acknowledges a point the candidate catalog no longer has. Each commit a
+    new row names must resolve to one audited commit that loses the point,
+    so a row cannot name an unknown commit, or carry one beside a valid one,
+    and sit unread (N8, N10). Gains are never errors.
+
+    The rows are a record. A row is its point, its reason (whitespace aside)
+    and the commits it names, read as full commits where a prefix resolves
+    (N9). Every row the target has must still be in the candidate, as it
+    landed: deleting or rewording one is an error (N13). A row the target
+    has was judged when it landed and admits nothing again (B4); a row the
+    candidate adds beyond the target's is new, and may name a pair a landed
+    row already names, which is how a point restored to a commit and then
+    lost again is acknowledged a second time (N14). It still admits only a
+    real loss against the target.
     """
 
     after = {issue.sha: issue.point_ids for issue in candidate.issues}
@@ -1692,36 +1699,48 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
                 before[issue.sha] = _points_for(issue.paths, target.catalog, target.moves)
 
     known = _by_prefix(set(before) | set(after))
-    landed: set[tuple[str, str | None]] = set()
-    # A row's spellings as the target carries them: judged when they landed,
-    # never again, even once their commit is no longer audited and the
-    # prefix names nothing (Fable, B4). Such a prefix admits nothing new.
-    landed_spellings: set[tuple[str, str]] = set()
-    for ack in (target.moves.acknowledged if target.moves else ()):
-        if not ack.commits:
-            landed.add((ack.point, None))
+
+    def row(ack: PointLossAck) -> tuple[str, str, tuple[str, ...]]:
+        commits = set()
         for prefix in ack.commits:
-            landed_spellings.add((ack.point, prefix))
-            landed.update((ack.point, sha) for sha in _named(known, prefix))
-    current_points = {point.id for point in candidate.catalog.points} if candidate.catalog else set()
+            named = _named(known, prefix)
+            commits.add(named[0] if len(named) == 1 else prefix)
+        return ack.point, " ".join(ack.reason.split()), tuple(sorted(commits))
+
+    landed_rows = Counter(row(ack) for ack in (target.moves.acknowledged if target.moves else ()))
+    kept = Counter(row(ack) for ack in (candidate.moves.acknowledged if candidate.moves else ()))
     errors: list[str] = []
-    # What this change's rows admit, as pairs, each with the row text that named it.
+    # Pairs a landed row named before this change deleted or reworded it: a
+    # row standing in for it is that row edited, not a new acknowledgement.
+    replaced: set[tuple[str, str | None]] = set()
+    for (point, _, commits), count in sorted(landed_rows.items()):
+        if kept[(point, _, commits)] < count:
+            replaced.update((point, c) for c in commits) if commits else replaced.add((point, None))
+            named = ", ".join(c[:8] for c in commits) or "every commit"
+            errors.append(
+                f"validation/moves.toml deletes or rewords the [[acknowledged_point_loss]] row for "
+                f"{point} ({named}) that {merge_target} has: rows are a record, keep it as it "
+                f"landed and add a new row"
+            )
+    current_points = {point.id for point in candidate.catalog.points} if candidate.catalog else set()
+    # What this change's new rows admit, as pairs, each with the row text that named it.
     pairs: dict[tuple[str, str | None], str] = {}
+    unclaimed = Counter(landed_rows)
     for ack in (candidate.moves.acknowledged if candidate.moves else ()):
+        key = row(ack)
+        if unclaimed[key]:
+            unclaimed[key] -= 1  # landed: judged when it landed, never again (B4)
+            continue
         if not ack.commits:
-            if (ack.point, None) in landed:
-                continue
             if ack.point in current_points:
                 errors.append(
                     f"validation/moves.toml acknowledges losing {ack.point} for every commit, but the "
                     f"catalog still has {ack.point}: name the commits"
                 )
-            else:
+            elif (ack.point, None) not in replaced:
                 pairs[(ack.point, None)] = "every commit"
             continue
         for prefix in ack.commits:
-            if (ack.point, prefix) in landed_spellings:
-                continue
             named = _named(known, prefix)
             if len(named) != 1:
                 errors.append(
@@ -1729,7 +1748,7 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
                     f"{len(named)} audited commits"
                 )
                 continue
-            if (ack.point, named[0]) not in landed:
+            if (ack.point, named[0]) not in replaced:
                 pairs[(ack.point, named[0])] = prefix
     admitted: set[tuple[str, str | None]] = set()
     for sha, points in before.items():
