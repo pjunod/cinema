@@ -151,23 +151,40 @@ def audit_feature_bridge(workspace_messages, narrow_messages, workspace_metadata
         first, second = whole[package], narrow[package]
         if first['manifest'] != second['manifest']:
             raise ValueError('source manifest changed: ' + package)
+        # Compare per Cargo target/profile, as audit_feature_delta does: a
+        # package-wide union would let features move between variants.
         if package in members:
-            if first['sets'] != second['sets']:
-                raise ValueError('workspace member features differ in the narrowed default build: '
-                                 + package + ': ' + repr({
-                                     'workspace': sorted(map(sorted, first['sets'])),
-                                     'narrowed': sorted(map(sorted, second['sets']))}))
+            unknown = second['variants'].keys() - first['variants'].keys()
+            if unknown:
+                raise ValueError('narrowed default build has a workspace member target/profile '
+                                 'the workspace build lacks: ' + package)
+            for variant in second['variants']:
+                if second['variants'][variant] != first['variants'][variant]:
+                    raise ValueError('workspace member features differ in the narrowed default build: '
+                                     + package + ': ' + variant)
             continue
-        for features in second['sets']:
-            if not any(features <= existing for existing in first['sets']):
-                raise ValueError('narrowed default build gained third-party features: '
-                                 + package + ': ' + repr(sorted(features - set().union(*first['sets']))))
-        if first['sets'] != second['sets']:
+        changed = []
+        for variant in sorted(second['variants']):
+            narrowed = second['variants'][variant]
+            # A target/profile the workspace build lacks is compared with every
+            # workspace set of the package, and recorded.
+            existing = first['variants'].get(variant, first['sets'])
+            for features in narrowed:
+                if not any(features <= candidate for candidate in existing):
+                    raise ValueError('narrowed default build gained third-party features: '
+                                     + package + ': ' + variant + ': '
+                                     + repr(sorted(features - set().union(*existing))))
+            if variant not in first['variants'] or narrowed != first['variants'][variant]:
+                changed.append({'variant': json.loads(variant),
+                                'in_workspace_build': variant in first['variants'],
+                                'workspace_feature_sets': sorted(map(sorted, existing)),
+                                'narrowed_feature_sets': sorted(map(sorted, narrowed)),
+                                'removed_features': sorted(set().union(*existing) - set().union(*narrowed))})
+        if changed:
             shrinks.append({'package_id': package,
-                            'workspace_feature_sets': sorted(map(sorted, first['sets'])),
-                            'narrowed_feature_sets': sorted(map(sorted, second['sets'])),
                             'removed_features': sorted(set().union(*first['sets'])
-                                                       - set().union(*second['sets']))})
+                                                       - set().union(*second['sets'])),
+                            'variants': changed})
     return shrinks
 
 
