@@ -134,7 +134,9 @@ BUILD_SPECS = {
     # contract to cluster-wal-check; no native recipe changes.
     # plurx#1988 renames that helper to scripts/shared-image and rewords the
     # docker-up comment; no native recipe changes.
-    'Makefile': '22ce209fccdcabd6fcb657072a4966e0adb405e4babe70546afc525045a395d0',
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    'Makefile': '55676ce87f38a0877798978baad81d3ce06164568324b46d4bb15e55ea57a610',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
