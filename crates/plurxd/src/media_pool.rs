@@ -24,11 +24,8 @@ use tokio::sync::RwLock;
 use crate::cluster::{Admission, Purpose};
 use crate::http::peer_transport::{deadline_after, PeerAuthMode, PeerTransport};
 use crate::state::AppState;
-// Old paths (PLAN.md shims): the media-I/O window moved to crate::media_io.
-pub(crate) use crate::media_io::{
-    media_io_observation, observe_relay_http_handoff, observe_relay_ingress_wait,
-    MediaIoObservation, RelayIngressLeg, RelayIngressObservation,
-};
+// The media-I/O window lives in crate::media_io; media_pool reads it.
+use crate::media_io::{media_io_observation, MediaIoObservation, RelayIngressObservation};
 
 pub(crate) const SNAPSHOT_PATH: &str = "/internal/v1/media/snapshot";
 pub(crate) const QUALITY_CANDIDATES_V2_PATH: &str = "/internal/v2/media/quality-candidates";
