@@ -1,0 +1,8 @@
+# Stereo speakers capped every Dolby Vision title's soundtrack at stereo AAC.
+[[fixes]]
+id = "linux-player.decode-ceiling-apart-from-output-route"
+commits = ["0f5f5ba80a4770e7bd775f3433dad35f05e15214"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = '"decode_max_channels": DECODE_MAX_CHANNELS'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_decode_ceiling_does_not_follow_the_output_route(self):"
