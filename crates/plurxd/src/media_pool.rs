@@ -3621,7 +3621,7 @@ pub(crate) async fn local_quality_catalog(
 /// from a retained artifact. Missing current authority is a conservative cache
 /// miss; the reserved preparation may still produce normally.
 pub(crate) async fn prepared_vod_owner(
-    state: &AppState,
+    state: &impl QualityCatalogServices,
     remote: &crate::media_sessions::RemoteStartRequest,
     deadline: tokio::time::Instant,
 ) -> Option<WorkerQualityCandidate> {
@@ -3675,7 +3675,7 @@ pub(crate) async fn prepared_vod_owner(
     }
     if result.complete && !result.authority_refused {
         return result.candidates.into_iter().find(|entry| {
-            entry.node_id == state.node_id
+            entry.node_id == state.quality_node_id()
                 && entry.candidate.id == id
                 && entry.dispatch_supported
                 && !entry.partial
