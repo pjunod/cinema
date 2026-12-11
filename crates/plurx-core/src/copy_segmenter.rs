@@ -234,6 +234,11 @@ impl From<std::io::Error> for PublishError {
 }
 
 pub trait CopyPublicationSink {
+    /// Physical limit on one serialized media segment, independent of cut policy.
+    fn max_segment_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     fn first_media_sequence(&self) -> u64 {
         0
     }
@@ -748,21 +753,26 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 }
                             };
                         }
-                        let candidate = if let Some((pending, max_bytes)) =
-                            pending_reservation.take()
-                        {
-                            match Segmenter::new_copy_bounded(init, policy, pending, max_bytes) {
-                                Ok(segmenter) => segmenter,
-                                Err(error) => {
-                                    return Outcome::ReaderFailed {
-                                        reason: format!("bounded copy segmenter: {error}"),
-                                        counts: SegmentCounts::default(),
+                        let candidate =
+                            if let Some((pending, max_bytes)) = pending_reservation.take() {
+                                match Segmenter::new_copy_bounded(
+                                    init,
+                                    policy,
+                                    pending,
+                                    max_bytes,
+                                    sink.max_segment_bytes(),
+                                ) {
+                                    Ok(segmenter) => segmenter,
+                                    Err(error) => {
+                                        return Outcome::ReaderFailed {
+                                            reason: format!("bounded copy segmenter: {error}"),
+                                            counts: SegmentCounts::default(),
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            Segmenter::starting_at(init, policy, sink.first_media_sequence())
-                        };
+                            } else {
+                                Segmenter::starting_at(init, policy, sink.first_media_sequence())
+                            };
                         segmenter = Some(candidate.retaining_hevc_parameter_sets(
                             retain_hevc_parameter_sets && !guard_dvh1,
                         ));

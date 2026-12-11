@@ -331,6 +331,10 @@ impl PreparedCopySink {
 }
 
 impl CopyPublicationSink for CopySink {
+    fn max_segment_bytes(&self) -> usize {
+        self.max_payload_bytes
+    }
+
     async fn torn_down(&self) -> bool {
         // An I/O error is never physical close proof. The original graph owner
         // decides lifecycle teardown after joining this task and its pipe.

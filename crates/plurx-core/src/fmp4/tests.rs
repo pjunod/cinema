@@ -2836,9 +2836,14 @@ fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
     // can end a segment before the stream does.
     let policy = CutPolicy::new(600, 600, usize::MAX, 600, timescale);
     let slots = 2;
-    let mut segmenter =
-        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(slots), usize::MAX)
-            .expect("bounded copy segmenter");
+    let mut segmenter = Segmenter::new_copy_bounded(
+        init,
+        policy,
+        Vec::with_capacity(slots),
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("bounded copy segmenter");
     let total = fragments.len();
     let mut published = Vec::new();
     for fragment in fragments {
@@ -2855,6 +2860,68 @@ fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
         assert_ne!(segment.reason, CutReason::EndOfStream);
     }
     assert_eq!(segmenter.counts().fragments as usize, total);
+}
+
+#[test]
+fn bounded_copy_cuts_before_the_merged_gop_exceeds_the_output_slot() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let pair = &fragments[..2];
+    let merged = merge_retaining(pair, &init, 1, true).unwrap();
+    let exact = merged.bytes.len();
+    let make = |limit| {
+        // Even a one-byte soft threshold must wait for the floor. Only
+        // the sink's actual output slot can force a cut here.
+        let policy = CutPolicy::new(600, 600, 1, 600, init.video().unwrap().timescale);
+        Segmenter::new_copy_bounded(
+            init.clone(),
+            policy,
+            Vec::with_capacity(8),
+            2 * exact,
+            limit,
+        )
+        .unwrap()
+        .retaining_hevc_parameter_sets(true)
+    };
+    let mut fits = make(exact);
+    for f in pair {
+        assert!(fits.push(f.clone()).unwrap().is_none());
+    }
+    assert_eq!(fits.finish().unwrap()[0].segment.bytes, merged.bytes);
+
+    let mut cuts = make(exact - 1);
+    assert!(cuts.push(pair[0].clone()).unwrap().is_none());
+    let first = cuts.push(pair[1].clone()).unwrap().expect("early cut");
+    let mut tail = cuts.finish().unwrap();
+    assert_eq!(tail.len(), 1);
+    for (i, segment) in [first, tail.remove(0)].into_iter().enumerate() {
+        assert_eq!(segment.index, i as u64);
+        assert!(segment.segment.bytes.len() < exact);
+        let single = merge_retaining(&pair[i..=i], &init, i as u32 + 1, true).unwrap();
+        assert_eq!(segment.segment.bytes, single.bytes);
+    }
+    let single_size = merge_retaining(&pair[..1], &init, 1, true)
+        .unwrap()
+        .bytes
+        .len();
+    let mut too_small = make(single_size - 1);
+    assert!(matches!(
+        too_small.push(pair[0].clone()),
+        Err(Fmp4Error::Unsupported(_))
+    ));
+    assert_eq!(too_small.counts().fragments, 0);
+}
+
+#[test]
+fn copy_output_budget_includes_expanded_audio_sample_records() {
+    let init = shared_audio_init();
+    let first = shared_audio_fragment(0, 1200, None);
+    let mut next = shared_audio_fragment(1200, 1200, None);
+    let base = STYP.len() + 24 + 8 + SIDX_BYTES + 64;
+    let size = copy_output_bound(&init, std::slice::from_ref(&first), &next).unwrap();
+    assert_eq!(size, base + 2400 * (4 + 12));
+    next.tracks[0].runs[0].samples[0].cto = 1;
+    let expanded = copy_output_bound(&init, &[first], &next).unwrap();
+    assert_eq!(expanded, size + 2400 * 4);
 }
 
 #[test]
