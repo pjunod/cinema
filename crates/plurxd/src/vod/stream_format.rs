@@ -1,8 +1,7 @@
 //! Facts from the immutable attached recipe, not current node preferences.
 use super::*;
 
-use crate::playback_control::SampleAspectRatio;
-pub use crate::playback_control::StreamFormat;
+use crate::playback_control::{SampleAspectRatio, StreamFormat};
 
 pub(super) fn for_rendition(rendition: &Rendition) -> Option<StreamFormat> {
     if let Some(encoding) = rendition.recipe.encoding.as_ref() {
