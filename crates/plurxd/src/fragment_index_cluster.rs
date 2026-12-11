@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
 use plurx_core::segplan::FragmentIndex;
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_pipeline_digest,
     decode_cluster_fragment_index_blob, ClusterFragmentIndexArtifact, ClusterFragmentIndexLocation,
-    FragmentIndexSourceObservation, Store, StoreError, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES,
+    FragmentIndexSourceObservation, Store, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
