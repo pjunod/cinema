@@ -1040,6 +1040,7 @@ paths = [
   "crates/plurxd/src/state.rs",
   "crates/plurxd/src/state/clock.rs",
   "crates/plurxd/src/state/dirs.rs",
+  "crates/plurxd/src/background_work.rs",
   "crates/plurxd/src/state/job_manager.rs",
   "crates/plurxd/src/state/playback_viewer_demand.rs",
   "crates/plurxd/src/state/store_metrics_tests.rs",
