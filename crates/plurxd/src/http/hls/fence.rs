@@ -244,8 +244,9 @@ where
     if !names_cluster_change || !lost_since_admission {
         return Err(refusal);
     }
-    crate::media_pool::begin_create_readmission();
-    if !wait_out_create_outage(authority, transcode).await {
+    if !crate::media_pool::begin_create_readmission()
+        || !wait_out_create_outage(authority, transcode).await
+    {
         return Err(refusal);
     }
     tracing::info!(

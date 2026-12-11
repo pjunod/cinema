@@ -895,3 +895,51 @@ async fn a_viewer_leaving_during_the_outage_wait_cancels_the_readmission() {
         "no second attempt starts for a viewer that has gone"
     );
 }
+
+/// If the viewer leaves while the first claim is still owned, let that
+/// attempt settle, but never admit a new attempt for the departed viewer.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_leaving_before_claim_reset_prevents_readmission() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let claimed = Arc::new(tokio::sync::Notify::new());
+    let refuse = Arc::new(tokio::sync::Notify::new());
+    let (finished, answer) = tokio::sync::oneshot::channel();
+    let task = {
+        let authority = fence.authority();
+        let (attempts, claimed, refuse) = (attempts.clone(), claimed.clone(), refuse.clone());
+        budget.scope(async move {
+            let result =
+                super::fence::readmit_create_once_after_outage(&authority, &manager, || async {
+                    if attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return Ok(());
+                    }
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    claimed.notify_one();
+                    refuse.notified().await;
+                    fence.validation_set_ready(false).await;
+                    settle().await;
+                    fence.validation_set_ready(true).await;
+                    settle().await;
+                    Err(lost_authority_refusal())
+                })
+                .await;
+            let _ = finished.send(result.is_err());
+        })
+    };
+    let create = crate::media_pool::OwnedCreate::spawn(&budget, task);
+    claimed.notified().await;
+    assert!(budget.owner_deadline().is_some());
+    drop(create);
+    refuse.notify_one();
+    let refused = answer.await.expect("the first claim must settle");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(refused);
+}
