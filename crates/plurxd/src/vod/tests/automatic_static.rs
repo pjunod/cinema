@@ -50,7 +50,7 @@ async fn automatic_static_application_fixture(survivor: StaticApplicationSurvivo
     // Only Store bootstrap uses the existing owned debug-frame allowance;
     // the actual producer and native workers stay on this original runtime.
     let mut selected_store =
-        crate::http::shared_source_playback::source_http_fixture_store(config.clone(), None)
+        crate::vodserve::source_store::source_http_fixture_store(config.clone(), None)
             .await
             .expect("actual selected singleton");
     eprintln!("automatic static fixture: original Store selector returned");

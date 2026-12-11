@@ -560,7 +560,7 @@ async fn speech_admission_retains_original_restart_barrier_through_last_owner() 
     assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 1);
     fence
         .begin_restart_preparation_until(
-            u64::try_from(crate::state::clock_ms()).expect("positive current wall clock") + 60_000,
+            u64::try_from(crate::clock::clock_ms()).expect("positive current wall clock") + 60_000,
         )
         .await
         .expect("actual restart fence");
@@ -2664,7 +2664,7 @@ async fn offline_preempts_speculation_and_resumes_its_published_part() {
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,
-        expires_at: crate::state::clock_ms() / 1_000 + 600,
+        expires_at: crate::clock::clock_ms() / 1_000 + 600,
     };
     assert!(matches!(
         store

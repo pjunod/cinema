@@ -323,7 +323,7 @@ async fn write(
             managed: serde_json::to_value(&saved)
                 .map_err(|_| ApiError::Internal("Could not encode subtitle setup".into()))?,
             legacy,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
         })
         .await?;
     if !updated {

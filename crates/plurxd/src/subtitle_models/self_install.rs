@@ -198,7 +198,7 @@ pub(crate) async fn pass(state: &AppState) -> Result<(), StoreError> {
         .map_err(|_| StoreError::Task("ai_subtitles_settings_unavailable".into()))?
         .settings;
     let facts = Facts::local(state).await;
-    pass_with(state, &settings, &facts, crate::state::clock_ms()).await?;
+    pass_with(state, &settings, &facts, crate::clock::clock_ms()).await?;
     Ok(())
 }
 
@@ -263,7 +263,7 @@ pub(crate) async fn ensure_speech(
         status,
         tested,
         &Facts::local(state).await,
-        crate::state::clock_ms(),
+        crate::clock::clock_ms(),
     )
     .await
 }

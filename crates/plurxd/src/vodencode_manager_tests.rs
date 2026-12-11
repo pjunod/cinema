@@ -2584,7 +2584,7 @@ async fn the_profile5_pixel_proof_takes_the_class_of_the_caller_waiting_on_it() 
         subtitle_mode: "none".into(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,
-        expires_at: crate::state::clock_ms() / 1_000 + 600,
+        expires_at: crate::clock::clock_ms() / 1_000 + 600,
     };
     assert!(matches!(
         store

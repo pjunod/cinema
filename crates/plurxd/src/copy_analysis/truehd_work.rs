@@ -96,7 +96,7 @@ pub(crate) async fn soundtrack_ready(
                     .attempt_errors
                     .split(',')
                     .any(|code| code == "split_truehd_prepare_failed")
-                    && crate::state::clock_ms().saturating_sub(job.updated_at_ms) >= 30_000 => {}
+                    && crate::clock::clock_ms().saturating_sub(job.updated_at_ms) >= 30_000 => {}
             _ => return Ok(None),
         }
     }
@@ -120,7 +120,7 @@ pub(crate) async fn soundtrack_ready(
             reserve.commit(requests.child_metadata(&key).await?.identity.size);
         }
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -162,7 +162,7 @@ pub(crate) async fn work_one(
     if !transcode.fragment_worker_may_start() || !authority.may_execute_job(KIND).await {
         return Ok(());
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let candidates = store
         .job_candidates(CandidateQuery {
             node_id: node.into(),
@@ -185,7 +185,7 @@ pub(crate) async fn work_one(
         if !authority.may_execute_job(KIND).await {
             break;
         }
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
             store.as_ref(),
             &candidate,
@@ -226,7 +226,7 @@ pub(crate) async fn work_one(
         .await;
         if let Err(error) = result {
             tracing::debug!(job_id = %job.id, %error, "split TrueHD preparation did not publish");
-            let now = crate::state::clock_ms();
+            let now = crate::clock::clock_ms();
             let settlement = match error.kind() {
                 io::ErrorKind::Interrupted => JobSettlement::Yield {
                     error_code: Some("foreground_preempted".into()),

@@ -1166,7 +1166,7 @@ fn note_started(
             crate::telemetry::emit(
                 Arc::clone(&state.store),
                 StartAttemptRecord {
-                    at_unix_ms: crate::state::clock_ms(),
+                    at_unix_ms: crate::clock::clock_ms(),
                     user_id,
                     file_id,
                     attempt,

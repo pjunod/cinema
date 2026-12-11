@@ -28,8 +28,8 @@ use super::*;
 use crate::media_sessions::processed_upgrade_wire::generation_proof;
 
 pub(crate) use crate::media_sessions::processed_upgrade_wire::{
-    ascii_header_json, linux_picture_splice_admitted, EnhancementBlocking, EnhancementStatus,
-    ProcessingSkip, RemoteUpgrade, RemoteUpgradeStart, ENHANCEMENT_STATUS_HEADER,
+    ascii_header_json, EnhancementBlocking, EnhancementStatus, ProcessingSkip, RemoteUpgrade,
+    RemoteUpgradeStart, ENHANCEMENT_STATUS_HEADER,
 };
 
 #[path = "processed_upgrade_qualification.rs"]
@@ -1163,7 +1163,7 @@ where
     let linux_player = platform == Some(crate::playback_control::ClientPlatform::Linux);
     #[cfg(target_os = "linux")]
     let linux_vod = linux_player
-        && linux_picture_splice_admitted(
+        && crate::media_sessions::processed_upgrade_wire::linux_picture_splice_admitted(
             intent.request.presentation,
             intent.request.transport.as_deref(),
             intent

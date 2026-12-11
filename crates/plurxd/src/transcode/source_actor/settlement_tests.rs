@@ -30,7 +30,7 @@ async fn source_sql_release_refused_after_original_physical_close_disarms_factor
 pub(super) async fn exercise(
     state: Arc<crate::state::AppState>,
     manager: Arc<TranscodeManager>,
-    prepared: crate::http::hls::PreparedSourcePlayback,
+    prepared: crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: SourceDispatchAssignment,
     authority: (
         SourceSessionWriteAuthority,

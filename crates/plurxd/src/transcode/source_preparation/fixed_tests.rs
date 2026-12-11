@@ -8,7 +8,7 @@ use std::future::Future;
 pub(in crate::transcode) async fn source_fixed_planning_fixture(
     runtime: Arc<NodeResourceRuntime>,
     manager: &crate::transcode::TranscodeManager,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -228,7 +228,7 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
 pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixture(
     runtime: Arc<NodeResourceRuntime>,
     manager: &crate::transcode::TranscodeManager,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -355,7 +355,7 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
 async fn original_source_request(
     runtime: &Arc<NodeResourceRuntime>,
     manager: &crate::transcode::TranscodeManager,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
 ) -> (
     Arc<plurx_core::store::PlaybackPlanningSnapshot>,
     plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeRequest,
@@ -396,7 +396,7 @@ async fn original_source_request(
 pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     runtime: Arc<NodeResourceRuntime>,
     manager: &crate::transcode::TranscodeManager,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &SourceDispatchAssignment,
 ) {
     use plurx_core::adaptive_resources::runtime::direct_source::{
@@ -500,7 +500,7 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
 pub(in crate::transcode) async fn source_application_lease_refusal_cleanup_fixture(
     runtime: Arc<NodeResourceRuntime>,
     manager: &crate::transcode::TranscodeManager,
-    prepared: &crate::http::hls::PreparedSourcePlayback,
+    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);

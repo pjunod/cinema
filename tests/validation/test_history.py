@@ -2798,6 +2798,55 @@ class PointLossGuardCase(MoveTableCase):
         errors = self.errors(root, coverage, moves)
         self.assertFalse([error for error in errors if "deletes or rewords" in error], errors)
 
+    def criss_cross(self, dropped):
+        # main and the candidate each merged rows "x" and "y" from two branches
+        # in opposite orders, so they share two fork points, one per row.
+        root, _, coverage, moves, fix = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        both = moves.read_text(encoding="utf-8")
+        for name in ("x", "y"):
+            both += (f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                     f'reason = "row {name}"\n')
+
+        def row_branch(name):
+            subprocess.run(["git", "checkout", "-q", "-b", name, "main"], cwd=root, check=True)
+            with moves.open("a", encoding="utf-8") as handle:
+                handle.write(f'\n[[acknowledged_point_loss]]\npoint = "reader"\n'
+                             f'commits = ["{fix[:8]}"]\nreason = "row {name}"\n')
+            self.commit(root, f"chore: row {name}")
+
+        def merge(into, other):
+            subprocess.run(["git", "checkout", "-q", into], cwd=root, check=True)
+            subprocess.run(["git", "merge", "-q", "--no-commit", other], cwd=root,
+                           capture_output=True)
+            moves.write_text(both, encoding="utf-8")
+            self.commit(root, f"merge {other} into {into}")
+
+        row_branch("x")
+        row_branch("y")
+        subprocess.run(["git", "checkout", "-q", "-B", "main", "x"], cwd=root, check=True)
+        merge("main", "y")
+        subprocess.run(["git", "checkout", "-q", "-b", "candidate", "y"], cwd=root, check=True)
+        merge("candidate", "x")
+        bases = subprocess.run(["git", "merge-base", "--all", "candidate", "main"], cwd=root,
+                               check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(bases), 2, bases)
+        text = moves.read_text(encoding="utf-8")
+        row = (f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+               f'reason = "row {dropped}"\n')
+        self.assertIn(row, text)
+        moves.write_text(text.replace(row, ""), encoding="utf-8")
+        self.commit(root, f"chore: drop row {dropped}")
+        return self.errors(root, coverage, moves)
+
+    def test_a_criss_cross_candidate_keeps_every_fork_points_rows(self):
+        # Fable's NB on #2429: `git merge-base` picks one of the fork points,
+        # so dropping the other one's row passed.
+        for dropped in ("x", "y"):
+            with self.subTest(dropped=dropped):
+                errors = self.criss_cross(dropped)
+                self.assertTrue([error for error in errors if "deletes or rewords" in error], errors)
+
     def test_a_restored_point_lost_again_takes_a_new_row(self):
         # Fable's N14 on #2423: a landed pair could never be acknowledged again,
         # so a second real loss after a restore had no way through.

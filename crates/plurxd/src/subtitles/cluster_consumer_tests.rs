@@ -189,7 +189,7 @@ async fn access(store: Arc<SqliteStore>, base: &Path) -> crate::subtitle_source:
     ] {
         store.put_setting(key, "1").await.expect("enable fixture");
     }
-    let jobs = crate::state::JobManager::test_new(store.clone(), base.join("artwork"));
+    let jobs = crate::job_manager::JobManager::test_new(store.clone(), base.join("artwork"));
     crate::subtitle_source::StoreAccess::from_setting(store, &base.join("runtime"))
         .on_node(Some("test-node"))
         .with_jobs(jobs)

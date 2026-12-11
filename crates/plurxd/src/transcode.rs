@@ -822,7 +822,7 @@ pub struct TranscodeManager {
     subtitle_cache: PathBuf,
     subtitle_calls: Option<crate::cluster::calls::PeerTransport>,
     subtitle_directory: Option<crate::cluster::Directory>,
-    subtitle_jobs: Option<Arc<crate::state::JobManager>>,
+    subtitle_jobs: Option<Arc<crate::job_manager::JobManager>>,
     caps: EncoderCaps,
     /// Portable decoder names inventoried from this exact ffmpeg at boot.
     decoders: Vec<String>,

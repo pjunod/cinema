@@ -763,7 +763,7 @@ impl VodServe {
         file: &MediaFile,
         own: plurx_core::store::analysis_coordination::AnalysisCoordinationSource,
         recipe: crate::copy_analysis::CopyRecipe,
-        viewer: &crate::state::PlaybackViewerDemand,
+        viewer: &crate::playback_viewer_demand::PlaybackViewerDemand,
     ) {
         if let Err(reason) = viewer.require_local_authority() {
             tracing::debug!(target: "plurxd::vodserve", file_id = file.id, reason, "no copy index demand");
@@ -790,7 +790,7 @@ impl VodServe {
         &self,
         file: &MediaFile,
         video: CopyVideoOptions,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
         verify_hevc: bool,
     ) -> Result<Option<(FragmentIndex, String, String)>, String> {
@@ -802,7 +802,7 @@ impl VodServe {
         &self,
         file: &MediaFile,
         video: CopyVideoOptions,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
         expected_key: Option<&str>,
         verify_hevc: bool,

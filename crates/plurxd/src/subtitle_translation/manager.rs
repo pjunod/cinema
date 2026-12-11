@@ -17,7 +17,7 @@ async fn read(state: &AppState, query: TranslationQuery) -> Result<Vec<Value>, S
         Duration::from_secs(2),
         state.store.read_subtitle_translation(TranslationRead {
             user_id: 0,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             query,
         }),
     )
@@ -234,7 +234,7 @@ pub(crate) async fn reconcile_producer(
         let Ok(outcome) = state.peer_activity.owner_snapshot(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(&outcome, target, crate::state::clock_ms()) {
+        if !incumbent_unavailable(&outcome, target, crate::clock::clock_ms()) {
             return Ok(());
         }
     } else if op["preparation_state"] == "queued"
@@ -276,7 +276,7 @@ pub(crate) async fn reconcile_producer(
     {
         return Ok(());
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let action = TranslationAction::Retarget {
         operation_id: operation_id.into(),
         expected_operation_epoch: epoch,
@@ -315,7 +315,7 @@ async fn queue_range(
     priority: u8,
 ) -> Result<(), StoreError> {
     recipe.validate()?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let id = uuid::Uuid::new_v4().to_string();
     let digest = plurx_core::store::subtitle_translation::digest(
         &serde_json::to_value(&recipe)
@@ -515,7 +515,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
                 state.store.next_translation_finish_core(
                     &operation_id,
                     epoch,
-                    crate::state::clock_ms(),
+                    crate::clock::clock_ms(),
                 ),
             )
             .await
@@ -738,7 +738,7 @@ pub(crate) async fn worker_pass(
     state: &AppState,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let previous = state
         .subtitle_models
         .translation
@@ -772,7 +772,7 @@ pub(crate) async fn worker_pass(
                 JobKind::SubtitleTranslationRange,
             ],
             after,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         })
@@ -811,7 +811,7 @@ pub(crate) async fn worker_pass(
                     .store
                     .cancel_job(plurx_core::store::background_jobs::CancelJob {
                         job_id: candidate.id.clone(),
-                        now_ms: crate::state::clock_ms(),
+                        now_ms: crate::clock::clock_ms(),
                     })
                     .await?;
                 continue;
@@ -830,7 +830,7 @@ pub(crate) async fn worker_pass(
                 .store
                 .cancel_job(plurx_core::store::background_jobs::CancelJob {
                     job_id: candidate.id.clone(),
-                    now_ms: crate::state::clock_ms(),
+                    now_ms: crate::clock::clock_ms(),
                 })
                 .await?;
             continue;
@@ -863,7 +863,7 @@ pub(crate) async fn worker_pass(
             continue;
         };
         let admission = std::sync::Arc::new(admission);
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let kind = source.kind();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
             state.store.as_ref(),
@@ -953,7 +953,7 @@ pub(crate) async fn worker_pass(
                                 .into(),
                             ),
                             checkpoint: None,
-                            not_before_ms: crate::state::clock_ms() + 1000,
+                            not_before_ms: crate::clock::clock_ms() + 1000,
                         })
                         .await;
                 } else {

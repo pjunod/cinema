@@ -606,7 +606,7 @@ impl TranscodeManager {
         &self,
         owner: &Arc<SourceViewerInner>,
         deps: &crate::transcode::TranscodeDeps,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         session_id: String,
         deadline: Instant,
         stage: &mut &'static str,
@@ -1045,7 +1045,7 @@ impl TranscodeManager {
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
         deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
-        prepared: crate::http::hls::PreparedSourcePlayback,
+        prepared: crate::transcode::source_playback::PreparedSourcePlayback,
         deadline: Instant,
     ) {
         let actor = SourceViewerActor(Arc::clone(&owner));

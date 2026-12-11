@@ -41,7 +41,7 @@ fn invalid() -> ApiError {
     config::failure(
         StatusCode::BAD_REQUEST,
         "invalid_request",
-        crate::state::clock_ms(),
+        crate::clock::clock_ms(),
     )
 }
 fn observation_error() -> ApiError {
@@ -89,7 +89,7 @@ fn response(value: impl Serialize) -> Result<Response, ApiError> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    private_headers(&mut answer, crate::state::clock_ms(), None)?;
+    private_headers(&mut answer, crate::clock::clock_ms(), None)?;
     Ok(answer)
 }
 fn private_headers(response: &mut Response, now: i64, expiry: Option<i64>) -> Result<(), ApiError> {
@@ -166,7 +166,7 @@ pub async fn settings(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    response(config::read(state.store.as_ref(), crate::state::clock_ms()).await?)
+    response(config::read(state.store.as_ref(), crate::clock::clock_ms()).await?)
 }
 #[cfg(test)]
 pub async fn update_settings(
@@ -180,7 +180,7 @@ pub async fn update_settings(
             user.id,
             request,
             &languages(),
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         )
         .await?,
     )
@@ -191,7 +191,7 @@ pub async fn models(
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
     let preferred = configured_default_profile(
-        &config::read(state.store.as_ref(), crate::state::clock_ms()).await?,
+        &config::read(state.store.as_ref(), crate::clock::clock_ms()).await?,
     );
     let default_profile_id = preferred.as_ref().map(TranslationProfile::id).transpose()?;
     let preferred_model = preferred.as_ref().map(|profile| profile.model_id.as_str());
@@ -199,7 +199,7 @@ pub async fn models(
     response(
         json!({"version":1,"catalog_revision":"plurx-managed-subtitle-models-v2",
         "models":models,"default_profile_id":default_profile_id,
-        "profiles":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(super::workers_public(&state).await?)?,"server_now_ms":crate::state::clock_ms()}),
+        "profiles":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(super::workers_public(&state).await?)?,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 #[cfg(test)]
@@ -253,7 +253,7 @@ async fn read_rows(
         .store
         .read_subtitle_translation(TranslationRead {
             user_id,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             query,
         })
         .await?)
@@ -282,7 +282,7 @@ async fn operation_row(
         return Err(config::failure(
             StatusCode::CONFLICT,
             "source_changed",
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         ));
     }
     Ok(row)
@@ -355,7 +355,7 @@ pub async fn options(
     ApiPath(file_id): ApiPath<i64>,
 ) -> Result<Response, ApiError> {
     let preferred = configured_default_profile(
-        &config::read(state.store.as_ref(), crate::state::clock_ms()).await?,
+        &config::read(state.store.as_ref(), crate::clock::clock_ms()).await?,
     );
     let default_profile_id = preferred.as_ref().map(TranslationProfile::id).transpose()?;
     let preferred_model = preferred.as_ref().map(|profile| profile.model_id.as_str());
@@ -383,7 +383,7 @@ pub async fn options(
         "default_profile_id":default_profile_id,"audio_tracks":audio,"subtitle_streams":file.subtitle_streams,"models":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,
         "capability":{"supported":any_supported,"reason":if any_supported{None}else{Some(capability_reason)}},
         "permissions":{"read":true,"demand":may,"stop":may,"resume":may},
-        "assets":assets,"assets_next_cursor":next,"server_now_ms":crate::state::clock_ms()}),
+        "assets":assets,"assets_next_cursor":next,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 #[cfg(test)]
@@ -503,7 +503,7 @@ pub async fn assets(
     }
     let (entries, next_cursor) = asset_page(&state, user.id, file_id, Some(c.after)).await?;
     response(
-        json!({"version":1,"file_id":file_id.to_string(),"entries":entries,"next_cursor":next_cursor,"server_now_ms":crate::state::clock_ms()}),
+        json!({"version":1,"file_id":file_id.to_string(),"entries":entries,"next_cursor":next_cursor,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 
@@ -655,7 +655,7 @@ async fn mutate(
     if continuity.is_some_and(|id| id.len() != 36 || uuid::Uuid::parse_str(id).is_err()) {
         return Err(invalid());
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     if let Some(receipt) = config::replay(
         state.store.as_ref(),
         user_id,
@@ -809,7 +809,7 @@ pub async fn create(
         &format!("/files/{file_id}/subtitle-translation"),
         &input,
     )?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     if let Some(receipt) = config::replay(
         state.store.as_ref(),
         user.id,
@@ -834,12 +834,12 @@ pub async fn create(
         return Err(config::failure(
             StatusCode::CONFLICT,
             "source_changed",
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         ));
     }
     let duration = super::selected_file_capability(&state, &file, input.audio_index)
         .await
-        .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::state::clock_ms()))?;
+        .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::clock::clock_ms()))?;
     let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
         &SourceRevision {
             file_id: file.id,
@@ -1175,7 +1175,7 @@ fn job_projection(
     let checkpoint = job.checkpoint.as_ref().filter(|row| {
         matches!(job.state, JobState::Running | JobState::Cancelling)
             && job.token.as_ref().is_some_and(|token| {
-                token.fence == job.fence && token.lease_expires_ms > crate::state::clock_ms()
+                token.fence == job.fence && token.lease_expires_ms > crate::clock::clock_ms()
             })
             && row["fence"].as_i64() == Some(job.fence)
     });
@@ -1277,7 +1277,7 @@ async fn operation_projection(state: &AppState, row: &Value) -> Result<Value, Ap
         "spoken_language":spoken,"output_language":profile.task.output_language(spoken),"task":profile.task.name(),"model_id":profile.model_id,
         "model_sha256":profile.model_sha256,"profile_id":profile.id()?,"timeline_contract":profile.timeline_contract,
         "source_check":{"state":source_state,"bytes_read":read,"total_bytes":counter(row,"source_size",true)?},
-        "active_job":active,"failed_ranges":[],"failed_ranges_next_cursor":null,"server_now_ms":crate::state::clock_ms()}),
+        "active_job":active,"failed_ranges":[],"failed_ranges_next_cursor":null,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 pub async fn operation(
@@ -1317,7 +1317,7 @@ fn expired() -> ApiError {
     config::failure(
         StatusCode::GONE,
         "translation_snapshot_expired",
-        crate::state::clock_ms(),
+        crate::clock::clock_ms(),
     )
 }
 fn lease_value(value: Value, asset_id: &str) -> Result<Lease, ApiError> {
@@ -1326,7 +1326,7 @@ fn lease_value(value: Value, asset_id: &str) -> Result<Lease, ApiError> {
     let revision = counter(&value, "manifest_revision", false)?;
     let expires = value["expires_at_ms"]
         .as_i64()
-        .filter(|n| *n > crate::state::clock_ms())
+        .filter(|n| *n > crate::clock::clock_ms())
         .ok_or_else(expired)?;
     Ok(Lease {
         asset_id: asset_id.into(),
@@ -1344,14 +1344,14 @@ async fn acquire_lease(state: &AppState, user_id: i64, asset_id: &str) -> Result
         .acquire_translation_lease(AcquireTranslationLease {
             user_id,
             asset_id: asset_id.into(),
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
         })
         .await?
         .ok_or_else(|| {
             config::failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 "quota_exceeded",
-                crate::state::clock_ms(),
+                crate::clock::clock_ms(),
             )
         })?;
     lease_value(value, asset_id)
@@ -1485,7 +1485,7 @@ pub(crate) async fn ai_cue_window(
         }
         after = through;
     }
-    if lease.expires <= crate::state::clock_ms() {
+    if lease.expires <= crate::clock::clock_ms() {
         return Err(expired());
     }
     Ok((cues, covering))
@@ -1737,7 +1737,7 @@ pub async fn manifest(
             .and_then(|v| v.to_str().ok())
             == Some(&etag)
     {
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         if lease.expires <= now {
             return Err(expired());
         }
@@ -1767,7 +1767,7 @@ pub async fn manifest(
         coverage_page(&state, user.id, &asset, &lease, -1, low, high).await?;
     // A new Stop view must not be hidden by reading pages from an earlier view.
     let operation = operation_row(&state, user.id, &asset.operation_id).await?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     if lease.expires <= now {
         return Err(expired());
     }
@@ -1850,10 +1850,10 @@ pub async fn segments(
     let mut answer = response(
         json!({"version":1,"asset_id":asset_id,"snapshot_revision":lease.revision,"entries":entries,"next_cursor":next_cursor}),
     )?;
-    if lease.expires <= crate::state::clock_ms() {
+    if lease.expires <= crate::clock::clock_ms() {
         return Err(expired());
     }
-    private_headers(&mut answer, crate::state::clock_ms(), Some(lease.expires))?;
+    private_headers(&mut answer, crate::clock::clock_ms(), Some(lease.expires))?;
     Ok(answer)
 }
 pub async fn coverage(
@@ -1883,10 +1883,10 @@ pub async fn coverage(
     let mut answer = response(
         json!({"version":1,"asset_id":asset_id,"snapshot_revision":lease.revision,"entries":entries,"next_cursor":next_cursor}),
     )?;
-    if lease.expires <= crate::state::clock_ms() {
+    if lease.expires <= crate::clock::clock_ms() {
         return Err(expired());
     }
-    private_headers(&mut answer, crate::state::clock_ms(), Some(lease.expires))?;
+    private_headers(&mut answer, crate::clock::clock_ms(), Some(lease.expires))?;
     Ok(answer)
 }
 pub async fn failed_ranges(
@@ -1924,14 +1924,14 @@ pub async fn failed_ranges(
     let row = operation_row(&state, user.id, &operation_id).await?;
     if row["operation_epoch"].as_str() != Some(&epoch.to_string())
         || row["view_revision"].as_str() != Some(&view.to_string())
-        || lease.expires <= crate::state::clock_ms()
+        || lease.expires <= crate::clock::clock_ms()
     {
         return Err(expired());
     }
     let mut answer = response(
         json!({"version":1,"operation_id":operation_id,"operation_epoch":epoch.to_string(),"view_revision":view.to_string(),"entries":entries,"next_cursor":next_cursor}),
     )?;
-    private_headers(&mut answer, crate::state::clock_ms(), Some(lease.expires))?;
+    private_headers(&mut answer, crate::clock::clock_ms(), Some(lease.expires))?;
     Ok(answer)
 }
 pub async fn segment(
@@ -1959,7 +1959,7 @@ pub async fn segment(
         config::failure(
             StatusCode::NOT_FOUND,
             "segment_unavailable",
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         )
     })?;
     let body = field(&row, "body")?;
@@ -1971,10 +1971,10 @@ pub async fn segment(
         return Err(config::failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "segment_unavailable",
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         ));
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     if lease.expires <= now {
         return Err(expired());
     }

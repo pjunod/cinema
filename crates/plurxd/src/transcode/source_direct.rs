@@ -2,7 +2,7 @@
 //! ledger, retirement and settlement as a Source VOD owner, with no producer:
 //! the held file is the fence. HTTP callers only wait.
 use super::*;
-use crate::http::sharing_direct_wire::SourceDirectStart;
+use crate::sharing::direct_wire::SourceDirectStart;
 #[cfg(target_os = "linux")]
 use futures_util::FutureExt;
 #[cfg(target_os = "linux")]
@@ -654,7 +654,7 @@ impl TranscodeManager {
             .requested_heap_bytes()?
             .checked_add(ingress.requested_heap_bytes()?)?;
         let direct_heap = prepared.persistent_direct_heap_bytes()?;
-        let maximum_mime = crate::http::sharing_direct_wire::DIRECT_MIMES
+        let maximum_mime = crate::sharing::direct_wire::DIRECT_MIMES
             .iter()
             .map(|mime| mime.len())
             .max()

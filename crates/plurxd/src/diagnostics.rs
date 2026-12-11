@@ -108,7 +108,7 @@ fn generation(user: &User) -> String {
     hex::encode(Sha256::digest(user.password_hash.as_bytes()))
 }
 fn unix_ms() -> i64 {
-    crate::state::clock_ms()
+    crate::clock::clock_ms()
 }
 fn date(at: i64) -> String {
     chrono::DateTime::from_timestamp_millis(at)

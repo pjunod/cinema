@@ -128,7 +128,7 @@ async fn read_engines(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, Stri
         let peers = peers.snapshots().await.map_err(|_| {
             ApiError::Conflict("Worker inventory is unavailable; try again.".into())
         })?;
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         for (id, outcome) in peers.iter() {
             if let PeerActivityOutcome::Answered(snapshot) = outcome {
                 if let Some(worker) = &snapshot.workers {
@@ -439,7 +439,7 @@ pub(crate) async fn reconcile_retired_against(
             if let Some(replacement) = candidate.replacement {
                 if ctx
                     .store
-                    .reconcile_analysis_request(old, &replacement, crate::state::clock_ms())
+                    .reconcile_analysis_request(old, &replacement, crate::clock::clock_ms())
                     .await?
                 {
                     report.replaced += 1;

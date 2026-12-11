@@ -485,7 +485,7 @@ impl Drop for FallbackAnalysisInterestOwner {
             let store = Arc::clone(&self.store);
             tokio::spawn(async move {
                 if let Err(error) = store
-                    .restore_playback_analysis_interest(receipt, crate::state::clock_ms())
+                    .restore_playback_analysis_interest(receipt, crate::clock::clock_ms())
                     .await
                 {
                     tracing::warn!(target: "plurxd::transcode", %error,"exact fallback preparation interest cleanup remains durable");
@@ -506,7 +506,7 @@ impl Session {
             .take();
         if let Some(receipt) = receipt {
             if let Err(error) = store
-                .restore_playback_analysis_interest(receipt.clone(), crate::state::clock_ms())
+                .restore_playback_analysis_interest(receipt.clone(), crate::clock::clock_ms())
                 .await
             {
                 *self
@@ -630,7 +630,7 @@ impl TranscodeManager {
         user_name: &str,
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         self.create_cluster_session_with_priority(
             req,
@@ -658,7 +658,7 @@ impl TranscodeManager {
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
         placed_by: Option<&str>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let capture = if request.1 == Some(1) {
             request
@@ -721,7 +721,7 @@ impl TranscodeManager {
         admitted_serving_generation: u64,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
         placed_by: Option<&str>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let serving_admission = ClusterServingAdmission {
             generation: admitted_serving_generation,
@@ -1079,7 +1079,7 @@ impl TranscodeManager {
         &self,
         request: &SessionRequest,
         deadline: Option<tokio::time::Instant>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<Option<plurx_core::store::PlaybackPlanningSnapshot>, String> {
         let Some(binding) = request
             .candidate_context
@@ -1144,7 +1144,7 @@ impl TranscodeManager {
         takeover: Option<SessionTakeoverStart>,
         serving_admission: Option<ClusterServingAdmission>,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<SessionCreation, String> {
         req.dv_processing_route()
             .map_err(|error| vod_refusal_error("vod_processed_contract_invalid", error))?;
@@ -1533,7 +1533,7 @@ impl TranscodeManager {
                                         .store
                                         .suspend_playback_analysis_interest(
                                             receipt,
-                                            crate::state::clock_ms(),
+                                            crate::clock::clock_ms(),
                                         )
                                         .await
                                     {
@@ -1700,7 +1700,7 @@ impl TranscodeManager {
         replacement_deadline: Option<tokio::time::Instant>,
         takeover: Option<SessionTakeoverStart>,
         priority: Priority,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
         initial_native_fel: bool,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<
             super::manager_start::PreparedNativeFelStart,
@@ -1792,7 +1792,7 @@ impl TranscodeManager {
             } => {
                 let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
                 let linux_hdr10_in_band = cfg!(target_os = "linux")
-                    && crate::http::hls::processed_upgrade::linux_picture_splice_admitted(
+                    && crate::media_sessions::processed_upgrade_wire::linux_picture_splice_admitted(
                         req.presentation,
                         req.transport.as_deref(),
                         req.processed_upgrade_ask()
@@ -1915,7 +1915,7 @@ impl TranscodeManager {
         &self,
         req: &SessionRequest,
         file: &plurx_core::domain::MediaFile,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<Arc<plurx_core::store::PlaybackPlanningSnapshot>, String> {
         let context = req.candidate_context.as_ref();
         if context.is_some_and(|context| context.planning_binding.is_none()) {
@@ -3865,7 +3865,7 @@ impl TranscodeManager {
         req: &SessionRequest,
         file: &plurx_core::domain::MediaFile,
         hwaccel: Option<&str>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
         let encoding = Box::pin(
             self.prepare_vod_encoding_with_source(req, file, None, hwaccel, None, plan, None),
@@ -3883,7 +3883,7 @@ impl TranscodeManager {
     async fn refuse_unadmittable_encoding(
         &self,
         encoding: &crate::vodencode::Encoding,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<(), String> {
         let software_budget = self.software_budget_planned(plan).await;
         match encoding.unadmittable_software_floor(software_budget) {
@@ -3900,7 +3900,7 @@ impl TranscodeManager {
 
     pub(in crate::transcode) async fn prepare_source_vod_encoding(
         &self,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         evidence: &crate::transcode::source_preparation::SourceHeldProbeEvidence,
         proof: &plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
     ) -> Result<Arc<crate::vodencode::Encoding>, String> {
@@ -3943,7 +3943,7 @@ impl TranscodeManager {
         )>,
         hwaccel: Option<&str>,
         prepared_admission: Option<PreparedEncodingAdmission<'_>>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
         processed_work: Option<&SourceProcessedWork>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
         let request = crate::source_custody::current_request().or_else(|| {
@@ -3984,7 +3984,7 @@ impl TranscodeManager {
         )>,
         hwaccel: Option<&str>,
         mut prepared_admission: Option<PreparedEncodingAdmission<'_>>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
         processed_work: Option<&SourceProcessedWork>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
         // The create's plan answers the HWACCEL preference when the caller
@@ -5800,7 +5800,7 @@ impl TranscodeManager {
         // from it: it was taken for this request, and a second read would
         // answer the same.
         revalidated: Option<&plurx_core::store::PlaybackPlanningSnapshot>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<StartInfo, String> {
         if let Some(admission) = serving_admission {
             self.require_cluster_serving_authority(admission)?;
@@ -6045,7 +6045,7 @@ impl TranscodeManager {
             item_title: &item_title,
             supersession_user,
         };
-        let local_viewer = crate::state::PlaybackViewerDemand {
+        let local_viewer = crate::playback_viewer_demand::PlaybackViewerDemand {
             principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
                 user_id: user_id.ok_or_else(|| {
                     "Local VOD start requires its explicit viewer principal".to_owned()
@@ -6212,7 +6212,7 @@ impl TranscodeManager {
     pub(super) async fn vod_settings_planned(
         &self,
         req: &SessionRequest,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<Option<crate::vodserve::VodSettings>, String> {
         if let Some(plan) = plan {
             return Ok(self.vod_settings_from(req, &plan.snapshot.settings));

@@ -95,7 +95,7 @@ pub(crate) async fn start_finish_only(
         .store
         .read_subtitle_translation(TranslationRead {
             user_id: requester,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             query: TranslationQuery::RecipeOperation {
                 recipe_key: recipe_key(
                     &source,
@@ -144,7 +144,7 @@ pub(crate) async fn start_finish_only(
         finish: true,
         continuity_id: None,
     };
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let result = state
         .store
         .mutate_subtitle_translation(TranslationMutation {
@@ -230,7 +230,7 @@ pub(super) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
         .and_then(|cursor| cursor.parse::<i64>().ok())
         .unwrap_or(0);
     let publisher = lease.publisher(state.store.as_ref());
-    let now = crate::state::clock_ms() / 1000;
+    let now = crate::clock::clock_ms() / 1000;
     let provider_enabled = settings.download_match
         && subtitle_downloads::configured(state)
             .await
@@ -292,7 +292,7 @@ pub(super) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
                         .put_setting(
                             subtitle_downloads::NEXT_RUN,
                             &subtitle_downloads::next_provider_attempt(
-                                crate::state::clock_ms() / 1000,
+                                crate::clock::clock_ms() / 1000,
                                 Some(&error),
                             )
                             .to_string(),

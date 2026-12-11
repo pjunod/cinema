@@ -1125,7 +1125,7 @@ pub(crate) fn initial_hardware_start() -> Option<InitialHardwareStart> {
 struct VodCreateFences<'a> {
     release_fence: Option<VodReleaseFence<'a>>,
     serving_admission: Option<VodServingAdmission>,
-    viewer: Option<crate::state::PlaybackViewerDemand>,
+    viewer: Option<crate::playback_viewer_demand::PlaybackViewerDemand>,
     // Installed only by the private adaptive-attempt entrypoint after its
     // exact Store Adopt. Resolution may select this Arc, never build another.
     expected_attempt: Option<(&'a Arc<Rendition>, &'a Arc<AdoptedReaderTerminal>)>,
@@ -1793,6 +1793,12 @@ pub(crate) use background_artifact::{
 // split: end vod-generation
 
 // split: begin vod-plan
+#[path = "vod/index_refusal.rs"]
+pub(crate) mod index_refusal;
+#[cfg(test)]
+#[path = "vod/tests/source_store.rs"]
+pub(crate) mod source_store;
+
 #[path = "vod/plan.rs"]
 mod plan;
 

@@ -1627,7 +1627,7 @@ async fn read_completed_vtt(
     let rows = store
         .read_subtitle_translation(TranslationRead {
             user_id: 0,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             query: TranslationQuery::CompletedVtt {
                 asset_id: asset_id.to_owned(),
                 source: SourceRevision {
