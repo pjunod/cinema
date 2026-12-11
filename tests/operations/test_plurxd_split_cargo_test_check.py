@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from plurxd_split.cargo_test_check import Unjudged, lib_test_names, native_source_hits, parse  # noqa: E402
+from plurxd_split.cargo_test_check import NativeLibTests, Unjudged, native_source_hits, parse  # noqa: E402
 
 
 def write(root: Path, rel: str, text: str):
@@ -28,7 +28,42 @@ class CargoTestCheckTest(unittest.TestCase):
         root = Path(cls.tmp.name)
         write(root, "Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
         write(root, "crates/plurxd/Cargo.toml", '[package]\nname = "plurxd"\n')
-        write(root, "crates/plurxd/src/lib.rs", "mod transcode;\nmod http;\n")
+        write(
+            root,
+            "crates/plurxd/src/lib.rs",
+            "mod transcode;\nmod http;\nmod resource_runtime;\n#[cfg(test)]\nmod test_runtime;\n#[cfg(test)]\nmod fixtures;\n",
+        )
+        write(
+            root,
+            "crates/plurxd/src/resource_runtime.rs",
+            """
+            pub(crate) async fn open_before_cleanup() {}
+            pub(crate) async fn boot() { open_before_cleanup().await }
+            """,
+        )
+        # A test-only file: its helpers carry the native root to the tests that call them.
+        write(
+            root,
+            "crates/plurxd/src/test_runtime.rs",
+            """
+            pub(crate) struct RealRuntime;
+            impl RealRuntime {
+                pub(crate) async fn open() -> Self {
+                    crate::resource_runtime::open_before_cleanup().await;
+                    RealRuntime
+                }
+            }
+            pub(crate) async fn for_finite_serving() -> RealRuntime { RealRuntime::open().await }
+            """,
+        )
+        write(
+            root,
+            "crates/plurxd/src/fixtures.rs",
+            """
+            mod a { pub(crate) fn fixture() { configure_finite_native_root() } }
+            mod b { pub(crate) fn fixture() {} }
+            """,
+        )
         write(root, "crates/plurxd/src/transcode.rs", "mod source_actor;\nmod ladder;\n")
         write(
             root,
@@ -44,14 +79,29 @@ class CargoTestCheckTest(unittest.TestCase):
             """,
         )
         write(root, "crates/plurxd/src/transcode/ladder.rs", "#[test]\nfn rungs() {}\n")
-        write(root, "crates/plurxd/src/http.rs", "#[test]\nfn routes() {}\n")
+        write(
+            root,
+            "crates/plurxd/src/http.rs",
+            """
+            #[test]
+            fn routes() {}
+            #[tokio::test]
+            async fn serves_finite() { crate::test_runtime::for_finite_serving().await; }
+            #[tokio::test]
+            async fn opens_directly() { let _rt = crate::test_runtime::RealRuntime::open().await; }
+            #[tokio::test]
+            async fn boots_production() { crate::resource_runtime::boot().await }
+            #[test]
+            fn ambiguous_fixture() { fixture() }
+            """,
+        )
         # After the split: transcode as its own crate, source_actor at its root.
         write(root, "crates/plurxd-transcode/Cargo.toml", '[package]\nname = "plurxd-transcode"\n')
         write(root, "crates/plurxd-transcode/src/lib.rs", "mod source_actor;\n")
         write(root, "crates/plurxd-transcode/src/source_actor.rs", "#[test]\nfn settles() {}\n")
         write(root, "crates/plurxd-cli/Cargo.toml", '[package]\nname = "plurxd-cli"\n')
         write(root, "crates/plurxd-cli/src/main.rs", "fn main() {}\n")
-        cls.libs = lib_test_names(root)
+        cls.libs = NativeLibTests(root)
 
     @classmethod
     def tearDownClass(cls):
@@ -65,15 +115,15 @@ class CargoTestCheckTest(unittest.TestCase):
             self.hits("cargo test -p plurxd --lib transcode::"),
             [("plurxd", ["transcode::source_actor::tests::admin_stop_settles", "transcode::source_actor::tests::factory_drain_refuses"])],
         )
-        self.assertEqual(len(self.hits("cargo test -p plurxd --lib")[0][1]), 2)
+        self.assertEqual(len(self.hits("cargo test -p plurxd --lib")[0][1]), 4)
         self.assertEqual(len(self.hits("cd w && cargo +1.88 test -p plurxd drain -- --test-threads 1 | tail")[0][1]), 1)
 
     def test_nextest_and_filters_that_miss_native_source_pass(self):
         for command in (
             "cargo nextest run -p plurxd source_actor",
-            "cargo test -p plurxd --lib http::",
+            "cargo test -p plurxd --lib http::routes",
             "cargo test -p plurxd --lib transcode::ladder",
-            "cargo test -p plurxd --lib -- --skip source_actor",
+            "cargo test -p plurxd --lib -- --skip source_actor --skip http::",
             "cargo test -p plurxd --test smoke",
             "cargo test -p plurxd --doc",
             "cargo test -p plurxd --bins",
@@ -139,6 +189,22 @@ class CargoTestCheckTest(unittest.TestCase):
             native_source_hits(nested, self.libs)
         self.assertEqual(len(self.hits("cargo test -p plurxd@0.1.0 source_actor")), 1)
         self.assertEqual({pkg for pkg, _ in self.hits("cargo test -p 'plurxd*' source_actor")}, {"plurxd", "plurxd-transcode"})
+
+    def test_tests_that_configure_a_native_root_through_test_helpers_warn(self):
+        # Fable on #2424 (4): the slot is contended wherever a test configures a
+        # native root, not only under source_actor.
+        self.assertEqual(
+            self.hits("cargo test -p plurxd --lib http::"),
+            [("plurxd", ["http::opens_directly", "http::serves_finite"])],
+        )
+
+    def test_production_paths_and_ambiguous_helpers_are_not_followed(self):
+        # A production function configures the root only when its caller's
+        # config says so; a helper name defined twice cannot be resolved.
+        native = set(self.libs["plurxd"])
+        self.assertNotIn("http::boots_production", native)
+        self.assertNotIn("http::ambiguous_fixture", native)
+        self.assertNotIn("http::routes", native)
 
     def test_parse_reads_packages_filters_and_libtest_options(self):
         (inv,) = parse("cargo test --package=plurxd -pplurxd-base --features x transcode -- --exact a --skip=b")
