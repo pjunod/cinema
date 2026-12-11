@@ -16,17 +16,17 @@ use std::sync::{LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 
 /// How far back `outcomes_window` reaches.
-pub(crate) const WINDOW_SECONDS: u64 = 3600;
+pub const WINDOW_SECONDS: u64 = 3600;
 const BUCKET_SECONDS: u64 = 60;
 const BUCKETS: usize = (WINDOW_SECONDS / BUCKET_SECONDS) as usize;
 /// Recent refusals kept per feature.
-pub(crate) const RING_ENTRIES: usize = 32;
+pub const RING_ENTRIES: usize = 32;
 const MAX_DETAIL_BYTES: usize = 160;
 const MAX_PEER_ID_BYTES: usize = 128;
 
 /// The registry. Order is the UI's row order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Feature {
+pub enum Feature {
     RemotePlacement,
     SessionTakeover,
     ControlRelay,
@@ -44,7 +44,7 @@ pub(crate) enum Feature {
 /// Every outcome reason any feature may report. Each feature accepts only
 /// the subset [`Feature::reasons`] lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Reason {
+pub enum Reason {
     Placed,
     AdmissionRefused,
     WorkerFailed,
@@ -67,7 +67,7 @@ pub(crate) enum Reason {
 
 /// What an outcome says about the feature's health.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReasonKind {
+pub enum ReasonKind {
     Success,
     Refusal,
     /// The work was done, by a slower path (a leader read instead of the
@@ -76,7 +76,7 @@ pub(crate) enum ReasonKind {
 }
 
 impl Feature {
-    pub(crate) const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12] = [
         Self::RemotePlacement,
         Self::SessionTakeover,
         Self::ControlRelay,
@@ -91,7 +91,7 @@ impl Feature {
         Self::ActivityAggregation,
     ];
 
-    pub(crate) const fn id(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
             Self::RemotePlacement => "remote_placement",
             Self::SessionTakeover => "session_takeover",
@@ -108,7 +108,7 @@ impl Feature {
         }
     }
 
-    pub(crate) const fn reasons(self) -> &'static [Reason] {
+    pub const fn reasons(self) -> &'static [Reason] {
         use Reason::*;
         match self {
             Self::RemotePlacement => &[
@@ -134,7 +134,7 @@ impl Feature {
 
     /// Whether this feature's work is subject to this node's resource
     /// admission, so an Unknown ceiling makes it not ready.
-    pub(crate) const fn admission_gated(self) -> bool {
+    pub const fn admission_gated(self) -> bool {
         matches!(self, Self::RemotePlacement | Self::SourceForward)
     }
 
@@ -154,7 +154,7 @@ impl Feature {
 }
 
 impl Reason {
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Placed => "placed",
             Self::AdmissionRefused => "admission_refused",
@@ -177,7 +177,7 @@ impl Reason {
         }
     }
 
-    pub(crate) const fn kind(self) -> ReasonKind {
+    pub const fn kind(self) -> ReasonKind {
         match self {
             Self::Placed
             | Self::TakenOver
@@ -228,7 +228,7 @@ impl Default for FeatureRing {
 
 /// The recorder. One process-wide instance backs [`record`]; tests build
 /// their own with an explicit clock.
-pub(crate) struct Recorder {
+pub struct Recorder {
     totals: [[AtomicU64; MAX_REASONS]; Feature::ALL.len()],
     last_success: [AtomicI64; Feature::ALL.len()],
     last_refusal: [AtomicI64; Feature::ALL.len()],
@@ -251,12 +251,12 @@ static RECORDER: LazyLock<Recorder> = LazyLock::new(Recorder::default);
 /// Record one outcome of `feature` on this node. `detail` is a short
 /// code-written sentence (never a title, path, user or session id); it is
 /// kept only for refusals. Cheap: callers may use it on any request path.
-pub(crate) fn record(feature: Feature, reason: Reason, detail: &str) {
+pub fn record(feature: Feature, reason: Reason, detail: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, None);
 }
 
 /// [`record`] for an outcome that names the peer node involved.
-pub(crate) fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_node_id: &str) {
+pub fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_node_id: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, Some(peer_node_id));
 }
 
@@ -321,12 +321,12 @@ impl SampledTotals {
 }
 
 /// Counter since process start; for tests and the developer evidence.
-pub(crate) fn count(feature: Feature, reason: Reason) -> u64 {
+pub fn count(feature: Feature, reason: Reason) -> u64 {
     RECORDER.total(feature, reason)
 }
 
 /// Windowed (last hour) count of one outcome on this node.
-pub(crate) fn count_window(feature: Feature, reason: Reason) -> u64 {
+pub fn count_window(feature: Feature, reason: Reason) -> u64 {
     RECORDER
         .cell(unix_now(), feature)
         .outcomes_window
@@ -355,7 +355,7 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Recorder {
-    pub(crate) fn record_at(
+    pub fn record_at(
         &self,
         now_unix: i64,
         feature: Feature,
@@ -368,7 +368,7 @@ impl Recorder {
 
     /// `count` outcomes at once, for a counter sampled from elsewhere: one
     /// ring entry stands for the batch.
-    pub(crate) fn record_many_at(
+    pub fn record_many_at(
         &self,
         now_unix: i64,
         feature: Feature,
@@ -426,7 +426,7 @@ impl Recorder {
     }
 
     /// This node's counters for one feature, before state derivation.
-    pub(crate) fn cell(&self, now_unix: i64, feature: Feature) -> FeatureCounters {
+    pub fn cell(&self, now_unix: i64, feature: Feature) -> FeatureCounters {
         let index = feature.index();
         let now_minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let oldest = now_minute.saturating_sub(BUCKETS as u64 - 1);
@@ -478,7 +478,7 @@ impl Recorder {
     }
 }
 
-pub(crate) struct FeatureCounters {
+pub struct FeatureCounters {
     pub outcomes: BTreeMap<String, u64>,
     pub outcomes_window: BTreeMap<String, u64>,
     pub last_success_unix: Option<i64>,
@@ -493,7 +493,7 @@ pub(crate) struct FeatureCounters {
 /// are counted apart from the registry; the per-node `admission` verdict is
 /// their UI surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionPath {
+pub enum AdmissionPath {
     LocalDirect,
     CopyVod,
     FiniteVod,
@@ -503,7 +503,7 @@ pub(crate) enum AdmissionPath {
 /// The admission dimension a refusal names. `Ledger` is a refusal that
 /// names no dimension (the ledger itself refused or was unavailable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionDimension {
+pub enum AdmissionDimension {
     Cpu,
     Memory,
     Handles,
@@ -544,7 +544,7 @@ impl AdmissionDimension {
         Self::Tuner,
         Self::Ledger,
     ];
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
             Self::Memory => "memory",
@@ -558,7 +558,7 @@ impl AdmissionDimension {
         }
     }
 
-    pub(crate) fn from_resource(
+    pub fn from_resource(
         dimension: plurx_core::adaptive_resources::ResourceDimension,
     ) -> Self {
         use plurx_core::adaptive_resources::ResourceDimension as D;
@@ -594,7 +594,7 @@ fn admission_slot(path: AdmissionPath, dimension: AdmissionDimension, unknown: b
 /// Count one local start refused by admission. `unknown` is true when the
 /// node could not measure that dimension's ceiling (the #2186 shape), false
 /// when a known ceiling or the request's own size refused it.
-pub(crate) fn record_admission_refusal(
+pub fn record_admission_refusal(
     path: AdmissionPath,
     dimension: AdmissionDimension,
     unknown: bool,
@@ -613,7 +613,7 @@ struct RefusalBucket {
     last_unix: i64,
 }
 
-pub(crate) struct AdmissionWindow {
+pub struct AdmissionWindow {
     buckets: Mutex<[RefusalBucket; BUCKETS]>,
 }
 
@@ -630,14 +630,14 @@ static ADMISSION_WINDOW: LazyLock<AdmissionWindow> = LazyLock::new(AdmissionWind
 /// Local admission refusals in the window: how many, and the first and
 /// last time one happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RefusalWindow {
+pub struct RefusalWindow {
     pub count: u64,
     pub first_unix: Option<i64>,
     pub last_unix: Option<i64>,
 }
 
 impl AdmissionWindow {
-    pub(crate) fn record_at(&self, now_unix: i64) {
+    pub fn record_at(&self, now_unix: i64) {
         let minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let Ok(mut buckets) = self.buckets.lock() else {
             return;
@@ -656,7 +656,7 @@ impl AdmissionWindow {
         bucket.last_unix = bucket.last_unix.max(now_unix);
     }
 
-    pub(crate) fn summary(&self, now_unix: i64) -> RefusalWindow {
+    pub fn summary(&self, now_unix: i64) -> RefusalWindow {
         let now_minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let oldest = now_minute.saturating_sub(BUCKETS as u64 - 1);
         let mut window = RefusalWindow {
@@ -686,7 +686,7 @@ impl AdmissionWindow {
     }
 }
 
-pub(crate) fn admission_refusal_count(
+pub fn admission_refusal_count(
     path: AdmissionPath,
     dimension: AdmissionDimension,
     unknown: bool,
@@ -699,7 +699,7 @@ pub(crate) fn admission_refusal_count(
 /// untyped) on a node with an Unknown ceiling is the first Unknown
 /// dimension; every other typed refusal (unavailable, full, stale, ...) is
 /// the ledger itself.
-pub(crate) fn classify_ledger_refusal(
+pub fn classify_ledger_refusal(
     refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     capacity: Option<&plurx_core::adaptive_resources::ResourceCapacity>,
 ) -> (AdmissionDimension, bool) {
@@ -744,7 +744,7 @@ fn prometheus_admission_refusals() -> String {
 }
 
 /// Both counters of this module in Prometheus text format.
-pub(crate) fn prometheus() -> String {
+pub fn prometheus() -> String {
     RECORDER.prometheus() + &prometheus_admission_refusals()
 }
 
@@ -754,7 +754,7 @@ pub(crate) fn prometheus() -> String {
 /// ceilings it could not read. Absent (`None`) where the resource ledger is
 /// unsupported by design (macOS): there is no admission to report.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct NodeAdmission {
+pub struct NodeAdmission {
     pub can_admit: bool,
     #[serde(default)]
     pub unknown_dimensions: Vec<String>,
@@ -773,7 +773,7 @@ pub(crate) struct NodeAdmission {
 
 /// A short code-written sentence naming why a node cannot admit, for a
 /// refusal's `detail`: `memory capacity unknown`, or the ledger.
-pub(crate) fn admission_detail(admission: &NodeAdmission) -> String {
+pub fn admission_detail(admission: &NodeAdmission) -> String {
     if admission.unknown_dimensions.is_empty() {
         "resource ledger unreadable".to_owned()
     } else {
@@ -786,7 +786,7 @@ pub(crate) fn admission_detail(admission: &NodeAdmission) -> String {
 
 impl NodeAdmission {
     /// This verdict with the node's windowed admission refusals attached.
-    pub(crate) fn with_refusals(mut self, window: RefusalWindow) -> Self {
+    pub fn with_refusals(mut self, window: RefusalWindow) -> Self {
         self.refusals_window = Some(window.count);
         self.first_refusal_unix = window.first_unix;
         self.last_refusal_unix = window.last_unix;
@@ -795,7 +795,7 @@ impl NodeAdmission {
 }
 
 impl NodeAdmission {
-    pub(crate) fn from_capacity(
+    pub fn from_capacity(
         capacity: &plurx_core::adaptive_resources::ResourceCapacity,
     ) -> Self {
         let unknown_dimensions = capacity
@@ -838,7 +838,7 @@ const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
 /// does not latch the node out of placement and no reader waits on the
 /// observer: request paths read the cached sample. It holds no lease and
 /// waits on nothing but the shutdown token and its own refresh budget.
-pub(crate) async fn background_loop(
+pub async fn background_loop(
     state: crate::state::AppState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -874,7 +874,7 @@ const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_
 /// `None` off Linux: the ledger opens there too, but it cannot measure
 /// handles, kernel tasks or scratch by design and remote adaptive placement
 /// does not run there, so there is no verdict to judge the node on.
-pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
+pub fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
     let runtime = state.resource_runtime.as_ref()?;
     admission_verdict(
         cfg!(target_os = "linux"),
@@ -903,7 +903,7 @@ fn admission_verdict(
 // --- Wire shape ---------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RecentRefusal {
+pub struct RecentRefusal {
     pub unix: i64,
     pub reason: String,
     #[serde(default)]
@@ -913,7 +913,7 @@ pub(crate) struct RecentRefusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureSetting {
+pub struct FeatureSetting {
     /// `toggle`, `policy`, `always` or `enforced`.
     pub kind: String,
     pub enabled: bool,
@@ -946,7 +946,7 @@ impl FeatureSetting {
 }
 
 /// `state` values of a feature cell.
-pub(crate) mod cell_state {
+pub mod cell_state {
     pub const CANNOT_ADMIT: &str = "cannot_admit";
     pub const WORKING: &str = "working";
     pub const IDLE: &str = "idle";
@@ -958,7 +958,7 @@ pub(crate) mod cell_state {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureCell {
+pub struct FeatureCell {
     pub node_id: String,
     pub state: String,
     pub ready: bool,
@@ -975,7 +975,7 @@ pub(crate) struct FeatureCell {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureNode {
+pub struct FeatureNode {
     pub node_id: String,
     pub name: String,
     pub reachable: bool,
@@ -984,7 +984,7 @@ pub(crate) struct FeatureNode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureRow {
+pub struct FeatureRow {
     pub id: String,
     pub setting: FeatureSetting,
     pub nodes: Vec<FeatureCell>,
@@ -992,7 +992,7 @@ pub(crate) struct FeatureRow {
 
 /// `GET /api/v1/cluster/features`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ClusterFeatures {
+pub struct ClusterFeatures {
     pub generated_unix: i64,
     pub window_seconds: u64,
     pub nodes: Vec<FeatureNode>,
@@ -1001,7 +1001,7 @@ pub(crate) struct ClusterFeatures {
 
 /// One feature on the answering node, as a peer reports it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct LocalFeature {
+pub struct LocalFeature {
     pub id: String,
     pub setting: FeatureSetting,
     pub cell: FeatureCell,
@@ -1009,14 +1009,14 @@ pub(crate) struct LocalFeature {
 
 /// `GET /internal/v1/cluster/features/local`: this node only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct LocalClusterFeatures {
+pub struct LocalClusterFeatures {
     pub node: FeatureNode,
     #[serde(default)]
     pub features: Vec<LocalFeature>,
 }
 
 /// The state rule of the contract, from one cell's windowed outcomes.
-pub(crate) fn derive_state(
+pub fn derive_state(
     feature: Feature,
     setting: &FeatureSetting,
     applicable: bool,
@@ -1160,7 +1160,7 @@ fn feature_facts(
 }
 
 /// This node's answer for itself.
-pub(crate) async fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
+pub async fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
     let now = unix_now();
     let toggles = feature_toggles(state).await;
     local_features_from(
@@ -1237,7 +1237,7 @@ fn local_features_from(
 
 /// Feature ids this node reports in `cannot_admit`, for the rollout
 /// verdict's `cluster_feature_refusing` warning.
-pub(crate) fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
+pub fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
     local
         .features
         .iter()
@@ -1247,7 +1247,7 @@ pub(crate) fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
 }
 
 /// One node's answer, or that it did not answer.
-pub(crate) enum NodeReport {
+pub enum NodeReport {
     Answered(LocalClusterFeatures),
     Unreachable { node_id: String, name: String },
 }
@@ -1256,7 +1256,7 @@ pub(crate) enum NodeReport {
 /// then any id a newer peer reports that this build does not know; one cell
 /// per reachable node. A reachable node that does not report a feature gets
 /// a `not_reporting` cell; an unreachable node gets none.
-pub(crate) fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatures {
+pub fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatures {
     let mut nodes = Vec::with_capacity(reports.len());
     let mut rows: Vec<FeatureRow> = Feature::ALL
         .iter()

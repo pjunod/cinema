@@ -20,7 +20,7 @@ const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BACKUP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Subcommand)]
-pub(crate) enum WalCommand {
+pub enum WalCommand {
     /// Inspect local lock ownership, metadata, and WAL boundaries without opening a store.
     Status {
         /// Authoritative Plurx data directory; defaults to the loaded config.
@@ -112,7 +112,7 @@ struct OfflinePaths {
     identity: LocalIdentity,
 }
 
-pub(crate) async fn run(command: WalCommand, config: &Config) -> anyhow::Result<()> {
+pub async fn run(command: WalCommand, config: &Config) -> anyhow::Result<()> {
     match command {
         WalCommand::Status { data_dir, json } => {
             let root = data_dir.unwrap_or_else(|| config.storage.data_dir.clone());
