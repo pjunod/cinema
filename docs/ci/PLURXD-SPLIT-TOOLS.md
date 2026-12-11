@@ -3,7 +3,8 @@
 **Status:** built · effort E-E9EA298538 (slice S4 of E-C93C62BED1), 2026-12-10
 
 `scripts/plurxd-split` measures the plurxd crate split (effort E-C93C62BED1)
-without compiling anything: every number comes from the source text. Each
+without compiling anything: every number comes from the source text (the
+build-memory baseline below is the one measured exception). Each
 command is a module in `scripts/plurxd_split/`, whose docstring defines what it
 counts. All of them share `rust.py`, which:
 
@@ -27,14 +28,17 @@ outside the repository).
 |---|---|---|---|---|
 | A | `cargo test --no-run -p plurxd` | 14045 | rustc RSS 18.00 GiB, container 19.22 GiB | 22 min |
 | B | `cargo check -p plurxd --tests` | 14200 | anon 11.63 GiB, memory.current 13.19 GiB | 9 min |
-| C–F | `-Z time-passes`, codegen-units=4, clippy, release | 14479 | does not complete: the VM died silently in C at 25 min | — |
+| C–F | `-Z time-passes`, codegen-units=4, clippy, release | 14479 | did not complete in run 14479: the VM was lost silently 25 min into C; no figures survived | — |
 
-The whole-crate plurxd rustc is at the edge of a local VM. Stage A ran within
-about 0.8 GiB of the limit. In run 14479 the VM died in stage C (which adds
-`-Z time-passes` overhead) before a MemAvailable < 1.5 GiB / rustc RSS > 18.5 GiB
-guard, sampled every 2 s, fired. Measuring C–F needs a larger host. A slice
-compares its build against A and B: the split should lower the largest
-single-rustc peak.
+The whole-crate plurxd rustc is at the edge of a local VM: stage A ran within
+about 0.8 GiB of the limit. In run 14479 the VM was lost in stage C. The
+in-guest guard (MemAvailable < 1.5 GiB / rustc RSS > 18.5 GiB, every 2 s) was
+silent, and no memory samples were logged, so the cause is unknown. A host-side
+kill is likely but unverified, as in S0's run 14468. C–F are unmeasured, and
+will be re-measured on a larger host only if that is approved. Stage C's
+`-Z time-passes` ran with `RUSTC_BOOTSTRAP=1` on the pinned stable toolchain
+(1.97.1). A slice compares its build against A and B: the split should lower
+the largest single-rustc peak.
 
 | Command | Answers | A slice's PR |
 |---|---|---|
