@@ -6,7 +6,7 @@
 //! serves both, so a second caller cannot quietly grow a weaker one.
 
 /// The limit the cluster-operations surface has always applied.
-pub(crate) const OPERATOR_TEXT_LIMIT: usize = 512;
+pub const OPERATOR_TEXT_LIMIT: usize = 512;
 
 /// Replaces `value` wholesale if it looks like it carries a credential or a
 /// filesystem path, and otherwise truncates it to `limit` characters.
@@ -16,7 +16,7 @@ pub(crate) const OPERATOR_TEXT_LIMIT: usize = 512;
 /// Tide (2024)/Night Tide.mkv` in a log line is a content identifier, which is
 /// the thing the review's §4.9 forbids in the metrics and which has no more
 /// business in a log an admin screenshots.
-pub(crate) fn redact_bounded(value: &str, limit: usize) -> String {
+pub fn redact_bounded(value: &str, limit: usize) -> String {
     let lower = value.to_ascii_lowercase();
     let sensitive = [
         "authorization",
@@ -42,7 +42,7 @@ pub(crate) fn redact_bounded(value: &str, limit: usize) -> String {
 
 /// The cluster-operations spelling: the same rule at the limit that surface has
 /// always used.
-pub(crate) fn redact_operator_text(value: &str) -> String {
+pub fn redact_operator_text(value: &str) -> String {
     redact_bounded(value, OPERATOR_TEXT_LIMIT)
 }
 
