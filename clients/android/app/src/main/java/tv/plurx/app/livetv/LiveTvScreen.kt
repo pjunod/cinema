@@ -77,7 +77,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.Composable
@@ -689,6 +691,13 @@ fun LiveTvScreen(
         } else {
         if (state.playing) {
             val tap = remember { MutableInteractionSource() }
+            // Hiding the controls disposes the button that had focus, and a
+            // remote press with nothing focused never reaches the input
+            // adapter above, so the controls could not come back. While they
+            // are hidden on a television the picture itself holds focus.
+            val pictureFocus = remember { FocusRequester() }
+            val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)
+            RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, reinforce = false)
             val picture = if (fullscreen || isInPip) {
                 Modifier.weight(1f).fillMaxWidth().background(Color.Black)
             } else {
@@ -698,7 +707,11 @@ fun LiveTvScreen(
                 // A tap toggles the chrome, which is the touch table's whole
                 // contract for this surface. Never on a television, where the
                 // D-pad owns it and a tap would be a phantom press.
-                if (television) picture else picture.clickable(
+                if (television) {
+                    picture.focusProperties { canFocus = pictureHoldsFocus }
+                        .focusRequester(pictureFocus)
+                        .focusable()
+                } else picture.clickable(
                     interactionSource = tap,
                     indication = null,
                 ) { applyOutcome(LiveTvInputPolicy.route(surface, inputState(), LiveTvContractInput.TapSurface)) },
@@ -2827,3 +2840,16 @@ private fun LiveTvProgrammeDetail(
         TextButton(modifier = closeModifier, onClick = onClose) { Text("Close") }
     }
 }
+
+/**
+ * Whether the full-screen picture is the focus target. On a television the
+ * remote's presses reach Live TV only through a focused node; with the
+ * controls hidden there is no button left, so the picture takes focus and a
+ * press reveals the controls. Touch screens tap the picture instead.
+ */
+internal fun liveTvPictureHoldsFocus(
+    television: Boolean,
+    fullscreen: Boolean,
+    overlayVisible: Boolean,
+    inPictureInPicture: Boolean,
+): Boolean = television && fullscreen && !overlayVisible && !inPictureInPicture
