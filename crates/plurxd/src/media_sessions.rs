@@ -6329,19 +6329,19 @@ pub(crate) fn relay_response_with_limits_counted_bounded(
 }
 
 struct RelayPumpCompletion {
-    sender: Option<tokio::sync::oneshot::Sender<crate::media_pool::RelayIngressObservation>>,
-    observed: crate::media_pool::RelayIngressObservation,
+    sender: Option<tokio::sync::oneshot::Sender<crate::media_io::RelayIngressObservation>>,
+    observed: crate::media_io::RelayIngressObservation,
 }
 
 impl RelayPumpCompletion {
     fn record_wait(
         &mut self,
-        leg: crate::media_pool::RelayIngressLeg,
+        leg: crate::media_io::RelayIngressLeg,
         wait: &RelayPumpWait,
         no_progress: bool,
     ) {
         let waited = wait.pending_since.map(|started| started.elapsed());
-        crate::media_pool::observe_relay_ingress_wait(leg, waited, no_progress);
+        crate::media_io::observe_relay_ingress_wait(leg, waited, no_progress);
         if self.sender.is_some() {
             self.observed.record_wait(leg, waited, no_progress);
         }
@@ -6424,7 +6424,7 @@ fn relay_response_with_limits_observed(
     response: reqwest::Response,
     max_lifetime: Duration,
     no_progress_timeout: Duration,
-    completion: Option<tokio::sync::oneshot::Sender<crate::media_pool::RelayIngressObservation>>,
+    completion: Option<tokio::sync::oneshot::Sender<crate::media_io::RelayIngressObservation>>,
     upstream_pulls: Option<Arc<std::sync::atomic::AtomicUsize>>,
     relayed_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
     max_body_bytes: Option<u64>,
@@ -6478,11 +6478,11 @@ fn relay_response_with_limits_observed(
     // drops if this task is cancelled before its first poll.
     let original = (response, lifetime.clone());
     tokio::spawn(async move {
-        use crate::media_pool::RelayIngressLeg::{DownstreamQueue, UpstreamBody};
+        use crate::media_io::RelayIngressLeg::{DownstreamQueue, UpstreamBody};
 
         let mut completion = RelayPumpCompletion {
             sender: completion,
-            observed: crate::media_pool::RelayIngressObservation::default(),
+            observed: crate::media_io::RelayIngressObservation::default(),
         };
         let (response, _lifetime) = original;
         // The local upstream reader is destroyed before this token. The peer
@@ -6573,7 +6573,7 @@ fn relay_response_with_limits_observed(
                 }
                 None => return,
             };
-            crate::media_pool::observe_media_io(0, bytes.len() as u64, None);
+            crate::media_io::observe_media_io(0, bytes.len() as u64, None);
             body_bytes = body_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if max_body_bytes.is_some_and(|limit| body_bytes > limit) {
                 fail(
@@ -6645,7 +6645,7 @@ fn relay_response_with_limits_observed(
                 return Some((Err(error), (receiver, terminal, body_deadline, true)));
             }
             if let Ok(bytes) = &item {
-                crate::media_pool::observe_relay_http_handoff(
+                crate::media_io::observe_relay_http_handoff(
                     u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 );
             }
