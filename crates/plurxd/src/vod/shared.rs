@@ -655,7 +655,7 @@ impl PreparedAttemptRendition {
             },
             session_id,
             VodServingAdmission::new(authority, serving_generation, deadline),
-            crate::state::PlaybackViewerDemand {
+            crate::playback_viewer_demand::PlaybackViewerDemand {
                 principal: envelope.principal.clone(),
                 playback_id: envelope.request.playback_id.clone(),
             },
@@ -975,7 +975,7 @@ impl Shared {
         untried: String,
     ) -> (&'static str, String) {
         use plurx_core::segplan::IndexOutcomeState;
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let outcome = match self.store.fragment_index_outcome(file_id, identity).await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -986,8 +986,9 @@ impl Shared {
         let Some(outcome) = outcome else {
             return ("vod_index_pending", untried);
         };
-        let found = crate::http::index_refusal_summary(std::slice::from_ref(&outcome), now)
-            .map_or_else(|| outcome.reason.clone(), |(_, detail)| detail);
+        let found =
+            super::index_refusal::index_refusal_summary(std::slice::from_ref(&outcome), now)
+                .map_or_else(|| outcome.reason.clone(), |(_, detail)| detail);
         // The indexer's own words (`found`) can carry source paths and
         // ffmpeg's stderr. A pending refusal's message reaches the client, so
         // it names the failure code; the terminal one is replaced with a

@@ -8,6 +8,27 @@ use futures_util::{stream, StreamExt};
 
 use crate::transcode::ReopenReason;
 
+pub(super) fn test_deps(
+    store: Arc<dyn Store>,
+    root: &std::path::Path,
+    node_id: &str,
+) -> MediaSessionDeps {
+    let media_sessions =
+        MediaSessionCoordinator::new(MembershipManager::unavailable(), Arc::clone(&store));
+    let transcode = Arc::new(TranscodeManager::new(
+        Arc::clone(&store),
+        root.join("transcode"),
+        Default::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    ));
+    MediaSessionDeps {
+        store,
+        media_sessions,
+        transcode,
+        node_id: node_id.to_owned(),
+    }
+}
+
 fn clock_fixture(offset: Option<(i64, i64)>) -> Arc<ClusterClockGuard> {
     let guard = Arc::new(ClusterClockGuard::new(true));
     // These fixtures exercise the operator-enabled guard; the default
@@ -467,7 +488,9 @@ fn whole_planner_prepare_has_explicit_wire_purpose_and_separate_root_intent() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_window() {
-    let state = crate::http::internal_media_sessions::output_capture_test_state();
+    let root = crate::test_tempdir().expect("adaptive replay fixture");
+    let store = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("SQLite"));
+    let state = test_deps(store, root.path(), "adaptive-replay-node");
     let mut request = adaptive_prepare_fixture(state.node_id.clone());
     let attempt_id = request.claim.key.attempt_id;
     assert!(request.is_valid());
@@ -493,7 +516,6 @@ async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_windo
             "not_registered"
         );
     }
-    state.shutdown.cancel();
 }
 
 #[test]
@@ -794,7 +816,7 @@ fn remote_start_hdr10plus_report_matches_the_exact_session() {
 #[test]
 fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let body = serde_json::to_vec(&valid_start_response()).expect("start response JSON");
-    let created = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
+    let created = decode_remote_start_response(crate::cluster::calls::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -810,7 +832,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
         "201 response carries creation ownership"
     );
 
-    let recovered = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
+    let recovered = decode_remote_start_response(crate::cluster::calls::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -829,7 +851,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
 
     let mut legacy_info = valid_start_response();
     legacy_info.activation_generation = None;
-    let legacy = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
+    let legacy = decode_remote_start_response(crate::cluster::calls::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
         hdr10plus_header: None,
@@ -2057,7 +2079,7 @@ fn a_resume_never_lands_before_the_session_start() {
 /// sessions (remaining-roadmap §4). The VOD refusal is the recipe
 /// validator's; the EVENT refusal lives in `attempt_takeover` and is
 /// driven there by `attempt_takeover_refuses_an_event_session` in the HTTP
-/// tests, which is the only place an `AppState` fixture exists.
+/// tests, which supply the placement service.
 #[test]
 fn the_takeover_recipe_validator_refuses_vod() {
     let route = eligible_route("session-nonexpansion");

@@ -237,7 +237,10 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
     // Production renews the native route's 12-second lease from the
     // owner loop. Without it, a flow slower than one lease (a loaded CI
     // runner) sees its own route expire and every request answer 409.
-    let lease_owner = tokio::spawn(crate::media_sessions::lease_loop(f.state.clone()));
+    let lease_owner = tokio::spawn(crate::media_sessions::lease_loop(
+        crate::media_session_deps(&f.state),
+        f.state.cluster.clone(),
+    ));
     let path = f
         .root
         .path()

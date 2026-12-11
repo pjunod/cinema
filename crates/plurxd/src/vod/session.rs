@@ -1043,7 +1043,7 @@ pub(super) struct ParkedMediaReader {
     pub(super) request: Box<crate::transcode::SessionRequest>,
     pub(super) encoding: Arc<crate::vodencode::Encoding>,
     pub(super) settings: VodSettings,
-    pub(super) viewer: Option<crate::state::PlaybackViewerDemand>,
+    pub(super) viewer: Option<crate::playback_viewer_demand::PlaybackViewerDemand>,
     pub(super) admission_priority: crate::admission::Priority,
 }
 

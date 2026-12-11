@@ -486,7 +486,7 @@ impl VodServe {
         attribution: VodAttribution<'_>,
         session_id: String,
         serving_admission: VodServingAdmission,
-        viewer: crate::state::PlaybackViewerDemand,
+        viewer: crate::playback_viewer_demand::PlaybackViewerDemand,
     ) -> Result<VodStart, String> {
         self.try_create_with_release_fence(
             req.into(),
@@ -511,7 +511,7 @@ impl VodServe {
         settings: &VodSettings,
         attribution: VodAttribution<'_>,
         session_id: String,
-        viewer: crate::state::PlaybackViewerDemand,
+        viewer: crate::playback_viewer_demand::PlaybackViewerDemand,
     ) -> Result<VodStart, String> {
         self.try_create_with_release_fence(
             req.into(),
@@ -542,7 +542,7 @@ impl VodServe {
         attribution: VodAttribution<'_>,
         session_id: String,
         serving_admission: VodServingAdmission,
-        viewer: crate::state::PlaybackViewerDemand,
+        viewer: crate::playback_viewer_demand::PlaybackViewerDemand,
         pending: &'a shared::PreparedAttemptRendition,
     ) -> Result<VodStart, String> {
         self.try_create_with_release_fence(
@@ -653,7 +653,7 @@ impl VodServe {
         prepared: &mut VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
         private_preparation: Option<Arc<super::copy_preparation::PreparationAllowance>>,
         expected_attempt: Option<&Arc<Rendition>>,
         capture_before_build: bool,
@@ -685,7 +685,7 @@ impl VodServe {
         prepared: &mut VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
     ) -> Result<String, String> {
         let PreparedVodRecipe {
             identity,
@@ -723,7 +723,7 @@ impl VodServe {
         prepared: &mut VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
         private_preparation: Option<Arc<super::copy_preparation::PreparationAllowance>>,
         expected_attempt: Option<&Arc<Rendition>>,
         capture_before_build: bool,
@@ -1575,7 +1575,7 @@ impl VodServe {
         mut prepared: VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
         self.prepare_recipe(
             &mut prepared,
@@ -1594,7 +1594,7 @@ impl VodServe {
         prepared: &mut VodRecipeRequest<'_>,
         file: &MediaFile,
         settings: &VodSettings,
-        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        viewer: Option<&crate::playback_viewer_demand::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
         stored_encoded_probe: Option<EncodedCopyVideoProbe<'_>>,
     ) -> Result<PreparedVodRecipe, String> {
@@ -1895,7 +1895,7 @@ impl VodServe {
                 {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
                         preparation =
-                            match crate::state::enqueue_copy_preparation_for_object_with_viewer(
+                            match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
                                 self.shared.store.as_ref(),
                                 node,
                                 file,
@@ -1945,7 +1945,7 @@ impl VodServe {
             let reason = if needs_attestation {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
-                        match crate::state::enqueue_copy_preparation_for_object_with_viewer(
+                        match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
                             self.shared.store.as_ref(),
                             node_id,
                             file,
@@ -3993,7 +3993,7 @@ impl VodServe {
                 release_fence: None,
                 serving_admission: None,
                 expected_attempt: None,
-                viewer: Some(crate::state::PlaybackViewerDemand {
+                viewer: Some(crate::playback_viewer_demand::PlaybackViewerDemand {
                     principal: pending.assignment.binding().principal().clone(),
                     playback_id: pending.request.playback_id.clone(),
                 }),
@@ -4033,7 +4033,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)] // same admitted Source inputs as the VOD preparation API
     pub(crate) async fn prepare_admitted_source_copy(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4050,7 +4050,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_admitted_source_vod(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4070,7 +4070,7 @@ impl VodServe {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_admitted_source_vod_with_processed_root(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         admissions: &crate::admission::Admissions,
@@ -4167,7 +4167,7 @@ impl VodServe {
     #[allow(dead_code)] // Consumed by the finite owned Source actor stage.
     pub(crate) async fn prepare_source_vod_rendition(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         encoding: Option<Arc<crate::vodencode::Encoding>>,
@@ -4181,7 +4181,7 @@ impl VodServe {
 
     async fn prepare_source_vod_rendition_with_processed_root(
         &self,
-        source: &crate::http::hls::PreparedSourcePlayback,
+        source: &crate::transcode::source_playback::PreparedSourcePlayback,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         settings: &VodSettings,
         encoding: Option<Arc<crate::vodencode::Encoding>>,
@@ -4732,7 +4732,7 @@ impl VodServe {
                 if reason.is_none() && cluster_index_applies && source_binding.is_none() {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
                         preparation =
-                            match crate::state::enqueue_copy_preparation_for_object_with_viewer(
+                            match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
                                 self.shared.store.as_ref(),
                                 node,
                                 file,
@@ -4782,7 +4782,7 @@ impl VodServe {
             let reason = if needs_attestation && source_binding.is_none() {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
-                        match crate::state::enqueue_copy_preparation_for_object_with_viewer(
+                        match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
                             self.shared.store.as_ref(),
                             node_id,
                             file,
@@ -5302,7 +5302,7 @@ mod principal_demand_tests {
             output_budget_bytes: 50 << 30,
             source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
         };
-        let viewer = crate::state::PlaybackViewerDemand {
+        let viewer = crate::playback_viewer_demand::PlaybackViewerDemand {
             principal: PlaybackPrincipal::sharing(uuid::Uuid::new_v4(), &"a".repeat(64))
                 .expect("sharing principal"),
             playback_id: request.playback_id.clone(),
