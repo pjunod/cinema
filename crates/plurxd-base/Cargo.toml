@@ -20,7 +20,6 @@ doctest = false
 # replicated store, as plurxd does.
 plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
 axum = { workspace = true }
-hex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,7 +7,6 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
-pub mod delivery;
 pub mod dvpipe;
 pub mod job_lease;
 pub mod live_tv_delivery;

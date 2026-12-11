@@ -39,7 +39,7 @@ mod copyrange;
 mod copyseg;
 mod decode_facts;
 mod decoder_health;
-pub(crate) use plurxd_base::delivery;
+mod delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;
 mod diagnostics;

@@ -152,7 +152,7 @@ test('a paused remux repeats its position at most once a floor',async()=>{
 });
 
 test('a paused DIRECT PLAY keeps every beat',async()=>{
-  // `DirectPlays` in crates/plurxd-base/src/delivery.rs prunes at IDLE_TIMEOUT
+  // `DirectPlays` in crates/plurxd/src/delivery.rs prunes at IDLE_TIMEOUT
   // (30 s) and this beat is its only signal: a viewer paused with the film
   // buffered issues no further range requests.
   const {c,posts,p,clock}=harness(pausedElement(),{method:'direct_play',knownDur:7_200_000});

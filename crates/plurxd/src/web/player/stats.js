@@ -707,7 +707,7 @@ async function reportProgress(fileId, ended, attachedOwner){
   // the REPEAT, not the beat, because three readers of this route care about
   // when a beat arrives and not only about the number in it:
   //
-  //   `crates/plurxd-base/src/delivery.rs` — a direct play has no session of its own
+  //   `crates/plurxd/src/delivery.rs` — a direct play has no session of its own
   //     anywhere on the server, and `DirectPlays` prunes at `IDLE_TIMEOUT`
   //     (30 s). A viewer who paused with the film already buffered issues no
   //     further range requests, so this beat is the only thing keeping them on

@@ -61,7 +61,7 @@ against `88a3957a`; the direction stands, the map needed these):
   `PreparedSharedCacheRead` at `:5844`, inside the attempt-child region,
   not beside `verify_cache_offer_location*` (`:15120`, `:15163`).
 - The appendix proposes a `delivery.rs` inside the transcode tree;
-  `crates/plurxd-base/src/delivery.rs` already exists (activity: who is watching
+  `crates/plurxd/src/delivery.rs` already exists (activity: who is watching
   what). The new module is named `response.rs` here.
 - There is a second inline test module, `pretranscode_renewal_tests`
   (`transcode.rs:11357-11403`), in the middle of the file, and the main
