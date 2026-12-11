@@ -632,6 +632,7 @@ paths = [
   "crates/plurx-core/src/store/dv_title_jobs{,_schema}.rs",
   "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3,_v4}.sql",
   "crates/plurx-core/src/store/dv_levels_jobs.rs",
+  "crates/plurx-core/src/store/audio_equivalence_jobs.rs",
   "crates/plurx-core/src/store/dv_refit_jobs{,_tests}.rs",
   "crates/plurx-core/src/store/dv_refit_jobs.sql",
   "crates/plurx-core/src/store/dv_refit_jobs_v2.sql",
