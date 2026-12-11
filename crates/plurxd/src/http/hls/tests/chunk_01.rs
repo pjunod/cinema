@@ -3097,7 +3097,10 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     assert_eq!(vod.active_sessions().await, 0);
     assert!(vod.delivery_infos().await.is_empty());
     assert_eq!(vod.frontier_ms(&id).await, Some(0));
-    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(
+        crate::media_session_deps(&fixture.state),
+        fixture.state.cluster.clone(),
+    ));
     tokio::time::sleep(Duration::from_millis(3500)).await;
     let route = fixture
         .store

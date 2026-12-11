@@ -31,12 +31,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use uuid::Uuid;
 
-use crate::http::peer_transport::{
+use crate::cluster::calls::{
     deadline_after, PeerAuthMode, PeerResponse, PeerTransport, PeerTransportError,
 };
 use crate::media_pool::MediaOfferRequest;
 use crate::settings_changes::{Proved, SettingsChangeSource};
-use crate::state::AppState;
 use crate::transcode::{
     ClusterReplacementGuard, SessionAdoptionToken, SessionKind, SessionRequest,
     SessionTakeoverStart, StartInfo, TranscodeManager,
@@ -558,7 +557,16 @@ trait TakeoverSettlementIo<A: Send + 'static, W: Send + 'static>: Sync {
     ) -> BoxFuture<'a, bool>;
 }
 
-impl TakeoverSettlementIo<SessionAdoptionToken, TakeoverWorkerGuard> for AppState {
+/// Shared node-local services used by the lease and takeover paths.
+#[derive(Clone)]
+pub(crate) struct MediaSessionDeps {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) media_sessions: Arc<MediaSessionCoordinator>,
+    pub(crate) transcode: Arc<TranscodeManager>,
+    pub(crate) node_id: String,
+}
+
+impl TakeoverSettlementIo<SessionAdoptionToken, TakeoverWorkerGuard> for MediaSessionDeps {
     fn route_generation(&self, session_id: &str) -> u64 {
         self.media_sessions.route_generation(session_id)
     }
@@ -3222,7 +3230,7 @@ fn remote_start_refusal(body: &[u8]) -> RemoteStartFailure {
 }
 
 fn decode_remote_start_response(
-    response: crate::http::peer_transport::PeerResponse,
+    response: PeerResponse,
 ) -> Result<RemoteSessionStart, PeerTransportError> {
     if !matches!(
         response.status,
@@ -4048,9 +4056,8 @@ impl MediaSessionCoordinator {
         )
     }
 
-    /// The coordinator over this node's store and applied view (`AppState`'s
-    /// `applied`, which reads the same store's replica), sharing the
-    /// process's peer directory.
+    /// The coordinator over this node's store and its applied view, sharing
+    /// the process's peer directory.
     pub(crate) fn with_directory(
         transport: PeerTransport,
         directory: crate::cluster::Directory,
@@ -5241,7 +5248,7 @@ impl MediaSessionCoordinator {
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
-    ) -> Result<crate::http::peer_transport::PeerResponse, PeerTransportError> {
+    ) -> Result<PeerResponse, PeerTransportError> {
         if !matches!(
             path,
             "/internal/cluster/sharing/receiver/control"
@@ -5286,7 +5293,7 @@ impl MediaSessionCoordinator {
                 "/internal/cluster/sharing/source/forward",
                 body,
                 deadline,
-                crate::http::peer_transport::PeerAuthMode::ExactRequest,
+                PeerAuthMode::ExactRequest,
             )
             .await
     }
@@ -5298,7 +5305,7 @@ impl MediaSessionCoordinator {
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
-    ) -> Result<crate::http::peer_transport::PeerResponse, PeerTransportError> {
+    ) -> Result<PeerResponse, PeerTransportError> {
         if body.len() > 1024 * 1024
             || !matches!(
                 path,
@@ -5321,7 +5328,7 @@ impl MediaSessionCoordinator {
                 body,
                 deadline,
                 64 * 1024,
-                crate::http::peer_transport::PeerAuthMode::ExactRequestAndMemberResponse,
+                PeerAuthMode::ExactRequestAndMemberResponse,
             )
             .await
     }
@@ -6666,7 +6673,7 @@ fn durable_terminal_or_replaced(route: &MediaSessionRoute) -> crate::vodserve::T
 }
 
 async fn fence_and_reap_sessions(
-    state: &AppState,
+    state: &MediaSessionDeps,
     sessions: Vec<(String, String, i64, bool, &'static str)>,
     deadline: tokio::time::Instant,
 ) {
@@ -6775,7 +6782,7 @@ async fn fence_and_reap_sessions(
 }
 
 async fn persist_terminal_projection(
-    state: &AppState,
+    state: &MediaSessionDeps,
     route: &MediaSessionRoute,
     proof: MediaSessionProjectionCompletion,
 ) -> bool {
@@ -6801,7 +6808,7 @@ async fn persist_terminal_projection(
 }
 
 async fn cleanup_reconciled_release(
-    state: &AppState,
+    state: &MediaSessionDeps,
     route: &MediaSessionRoute,
     projection_deadline: tokio::time::Instant,
     intent: ReleaseIntent,
@@ -6927,7 +6934,7 @@ fn publication_reconciliation_candidates(
 }
 
 async fn reconcile_owned_publication_fences(
-    state: &AppState,
+    state: &MediaSessionDeps,
     candidates: Vec<OwnedMediaSessionLease>,
     deadline: tokio::time::Instant,
 ) {
@@ -7041,7 +7048,7 @@ async fn reconcile_owned_publication_fences(
 /// first tick after it applies, and rows left by an earlier process of this
 /// node are found the same way. Anything else takes today's read.
 async fn lease_tick_inventory(
-    state: &AppState,
+    state: &MediaSessionDeps,
     idle_process: bool,
     now_ms: i64,
     idle_watch: Option<&plurx_core::store::TableWatch>,
@@ -7099,7 +7106,7 @@ async fn lease_tick_inventory(
 /// Renew only locally live workers. Lost ownership self-fences immediately;
 /// a transient store outage is allowed to use the already-committed lease but
 /// never past its exact expiry.
-pub(crate) async fn lease_loop(state: AppState) {
+pub(crate) async fn lease_loop(state: MediaSessionDeps, cluster: crate::cluster::Cluster) {
     let mut interval = tokio::time::interval(LEASE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut known = HashMap::<String, (String, i64, i64, bool)>::new();
@@ -7380,7 +7387,7 @@ pub(crate) async fn lease_loop(state: AppState) {
         );
         // Subscribe before inventory: a row committed during its read must
         // invalidate the empty answer on the next safety tick.
-        let next_idle_watch = state.cluster.watch(&["media_sessions"]);
+        let next_idle_watch = cluster.watch(&["media_sessions"]);
         let routes = lease_tick_inventory(
             &state,
             known.is_empty() && vod_capabilities.is_empty(),
@@ -8033,12 +8040,12 @@ pub(crate) async fn lease_loop(state: AppState) {
 /// three-second owner heartbeat. Session leases self-fence at their exact
 /// expiry, so cleanup can run coarsely without weakening correctness; the
 /// replicated backend also preflights and avoids an idle Raft proposal.
-pub(crate) async fn maintenance_loop(state: AppState) {
+pub(crate) async fn maintenance_loop(store: Arc<dyn Store>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if let Err(error) = state.store.maintain_media_sessions(unix_ms()).await {
+        if let Err(error) = store.maintain_media_sessions(unix_ms()).await {
             tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
         }
     }
@@ -8334,14 +8341,23 @@ where
     }))
 }
 
-pub(crate) async fn takeover_loop(state: AppState) {
+/// Select the node eligible to resume the persisted recipe.
+pub(crate) type TakeoverPlacement =
+    dyn Fn(MediaOfferRequest) -> BoxFuture<'static, Option<String>> + Send + Sync;
+
+pub(crate) async fn takeover_loop(
+    state: MediaSessionDeps,
+    cluster: crate::cluster::Cluster,
+    settings_changes: SettingsChangeSource,
+    select_node: Box<TakeoverPlacement>,
+) {
     let mut interval = tokio::time::interval(TAKEOVER_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Keep the keyset position across ticks. Permanently ineligible legacy or
     // malformed recipes remain authoritative until expiry/maintenance, but
     // cannot pin this bounded scanner to the oldest page in the meantime.
     let mut scan_cursor: Option<MediaSessionTakeoverCursor> = None;
-    let mut gate = TakeoverGate::new(state.settings_changes.clone());
+    let mut gate = TakeoverGate::new(settings_changes);
     loop {
         if !gate
             .wait_for_tick(&mut interval, state.store.as_ref())
@@ -8350,7 +8366,7 @@ pub(crate) async fn takeover_loop(state: AppState) {
             scan_cursor = None;
             continue;
         }
-        let clock = state.cluster.clock();
+        let clock = cluster.clock();
         let page = match clock_guarded_expiry_scan(&clock, |now_ms| {
             state
                 .store
@@ -8393,9 +8409,12 @@ pub(crate) async fn takeover_loop(state: AppState) {
                 .into_iter()
                 .filter(|route| !in_flight.contains(&route.session_id))
                 .map(|route| {
-                    let state = state.clone();
+                    let state = &state;
+                    let select_node = select_node.as_ref();
+                    let clock = &clock;
                     async move {
-                        if let Err(error) = attempt_takeover(&state, route).await {
+                        if let Err(error) = attempt_takeover(state, clock, select_node, route).await
+                        {
                             tracing::debug!(%error, "media-session takeover candidate refused");
                         }
                     }
@@ -8905,7 +8924,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn supervise_takeover_settlement(
-    state: AppState,
+    state: MediaSessionDeps,
     original: MediaSessionRoute,
     request: SessionRequest,
     user_name: String,
@@ -9030,36 +9049,41 @@ pub(crate) fn takeover_eligible_route(session_id: &str, incarnation_id: &str) ->
     route
 }
 
-/// Drive the takeover attempt for the EVENT-refusal test, which needs an
-/// `AppState` fixture and so lives with the HTTP tests.
+/// Drive takeover from the HTTP recovery fixtures.
 #[cfg(test)]
 pub(crate) async fn attempt_takeover_for_test(
-    state: &AppState,
+    state: &MediaSessionDeps,
+    clock: &Arc<ClusterClockGuard>,
+    select_node: &TakeoverPlacement,
     route: MediaSessionRoute,
 ) -> Result<(), String> {
-    attempt_takeover(state, route).await
+    attempt_takeover(state, clock, select_node, route).await
 }
 
 #[cfg(test)]
 pub(crate) async fn abort_inherited_preparation_for_test(
-    state: &AppState,
+    state: &MediaSessionDeps,
     route: &MediaSessionRoute,
 ) -> Result<(), StoreError> {
     state.abort_inherited_preparation(route).await
 }
 
-async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<(), String> {
+async fn attempt_takeover(
+    state: &MediaSessionDeps,
+    clock: &Arc<ClusterClockGuard>,
+    select_node: &TakeoverPlacement,
+    route: MediaSessionRoute,
+) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + TAKEOVER_DEADLINE;
     let mut metric = TakeoverMetricGuard::new();
     if route.owner_node_id == state.node_id {
         metric.outcome = TAKEOVER_SKIPPED;
         return Ok(());
     }
-    let clock =
-        acquire_takeover_clock(&state.cluster.clock(), &route.owner_node_id).map_err(|cause| {
-            metric.outcome = TAKEOVER_SKIPPED;
-            format!("media-session takeover clock refused: {cause:?}")
-        })?;
+    let clock = acquire_takeover_clock(clock, &route.owner_node_id).map_err(|cause| {
+        metric.outcome = TAKEOVER_SKIPPED;
+        format!("media-session takeover clock refused: {cause:?}")
+    })?;
     let Some(takeover_slot) = try_admit_takeover_settlement() else {
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("media-session takeover settlement capacity is full".to_owned());
@@ -9188,10 +9212,10 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         crate::transcode::split_copy_eligible(&envelope.request, &file),
     )
     .map_err(str::to_owned)?;
-    let offers = tokio::time::timeout_at(deadline, state.media_pool.offers(state, offer_request))
+    let selected_node = tokio::time::timeout_at(deadline, select_node(offer_request))
         .await
         .map_err(|_| "media-session takeover timed out".to_owned())?;
-    if offers.selected_node_id.as_deref() != Some(state.node_id.as_str()) {
+    if selected_node.as_deref() != Some(state.node_id.as_str()) {
         metric.outcome = TAKEOVER_SKIPPED;
         return Ok(());
     }
