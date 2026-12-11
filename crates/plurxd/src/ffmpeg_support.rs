@@ -1094,7 +1094,7 @@ mod tests {
             }
             let mut report = SupportReport {
                 rows: rows(
-                    serde_json::from_str(CONTRACT).unwrap(),
+                    serde_json::from_str(CONTRACT).expect("support matrix"),
                     &hardware_profiles("linux", &BTreeSet::new(), &system.encoders),
                     &inventory,
                 ),
@@ -1105,7 +1105,7 @@ mod tests {
                 .rows
                 .into_iter()
                 .find(|r| r.id == "vaapi_processing")
-                .unwrap()
+                .expect("native VA-API processing row")
         };
         let row = native(&system, true);
         assert!(!row.required);
