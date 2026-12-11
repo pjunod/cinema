@@ -1928,7 +1928,7 @@ impl TranscodeManager {
         &self,
         envelope: &mut crate::media_sessions::RemoteStartRequest,
         deadline: tokio::time::Instant,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<(), CandidateRestoreError> {
         let Some(id) = envelope.candidate_id else {
             if envelope
@@ -2103,7 +2103,7 @@ impl TranscodeManager {
         source_mtime: i64,
         decoder: Option<&crate::playback_control::DecoderCapsSnapshot>,
         deadline: tokio::time::Instant,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<CandidateExecutionContext, CandidateRestoreError> {
         if catalog.candidate.processed_dv {
             return Err(CandidateRestoreError::Unavailable(

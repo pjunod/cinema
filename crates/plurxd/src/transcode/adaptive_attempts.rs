@@ -3084,7 +3084,7 @@ impl super::TranscodeManager {
         if preview.session_id != adoption.key.session_id.to_string() || !preview.vod {
             return Err("adaptive activation preview differs from its fixed VOD session".into());
         }
-        let public: crate::http::hls::StartResponse =
+        let public: crate::transcode::start_response::StartResponse =
             serde_json::from_str(&adoption.activation.response_json)
                 .map_err(|error| format!("decoding canonical adaptive start response: {error}"))?;
         if public.session_id != preview.session_id
@@ -4970,7 +4970,7 @@ impl super::TranscodeManager {
                 public["delivered_audio"] =
                     serde_json::to_value(&preview.audio_delivery).expect("actual audio delivery");
                 public["ladder"] = serde_json::json!([]);
-                let public: crate::http::hls::StartResponse =
+                let public: crate::transcode::start_response::StartResponse =
                     serde_json::from_value(public).expect("real public activation response shape");
                 let status = self
                     .store
@@ -5577,7 +5577,7 @@ impl super::TranscodeManager {
         public["delivered_audio"] =
             serde_json::to_value(&preview.audio_delivery).expect("actual audio delivery");
         public["ladder"] = serde_json::json!([]);
-        let public: crate::http::hls::StartResponse =
+        let public: crate::transcode::start_response::StartResponse =
             serde_json::from_value(public).expect("real public activation response shape");
         let now_ms = crate::media_sessions::unix_ms();
         let adoption = plurx_core::store::adaptive_resource_attempts::AdaptiveAdoption {

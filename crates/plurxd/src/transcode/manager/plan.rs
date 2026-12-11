@@ -196,7 +196,7 @@ impl TranscodeManager {
         encoder: Encoder,
         restrictions: &AttemptRestrictions,
         excluded_pipeline: Option<Pipeline>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ResolvedTranscode, String> {
         // The create's plan read this revision's probe with the file (D3b).
         let stored_probe = match plan.and_then(|plan| plan.probe_for(file)) {
@@ -859,7 +859,7 @@ impl TranscodeManager {
         encoder: Encoder,
         held_plan_handle: Arc<std::fs::File>,
         font_digest: Option<&str>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ResolvedTranscode, String> {
         BoundPlanCaller::Vod.finish(
             self.resolve_held_movie_plan_with_fonts(
@@ -917,7 +917,7 @@ impl TranscodeManager {
         deadline: Instant,
         cancelled: Option<&tokio_util::sync::CancellationToken>,
         font_digest: Option<&str>,
-        plan: Option<&crate::http::hls::start_plan::StartPlan>,
+        plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ResolvedTranscode, String> {
         let Some(probe) = self.decode_probe_identity.as_ref() else {
             if options.normalized_geometry {
@@ -1340,7 +1340,7 @@ impl TranscodeManager {
                             (None, Some((package_id, claim_generation, cancel))) => {
                                 use plurx_core::store::background_jobs_resources::{BackgroundSourceOwner,BackgroundSourceRegistration};
                                 let owner=BackgroundSourceOwner::Offline{package_id,node_id,claim_generation};
-                                match store.register_background_source_custody(owner,crate::state::clock_ms()).await {
+                                match store.register_background_source_custody(owner,crate::clock::clock_ms()).await {
                                     Ok(BackgroundSourceRegistration::Registered(token)) => {
                                         let budget=crate::background_jobs::SourceReadBudget::from_existing_custody(Arc::clone(&store),&token,cancel);
                                         custody=Some(token);Some(budget)
