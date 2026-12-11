@@ -128,7 +128,7 @@ impl SettingsChangeSource {
             }
             Ok(_) => false,
             Err(error) => {
-                tracing::debug!(%error, "replicated setting hint could not be read");
+                tracing::debug!(target: "plurxd::settings_changes", %error, "replicated setting hint could not be read");
                 false
             }
         }
