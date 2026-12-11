@@ -1540,9 +1540,11 @@ ORDER BY j.created_at_ms,j.id LIMIT 1
             },
         };
         enqueue.validate()?;
-        // A viewer waits on this scan (its playback waiter is attached just
-        // below), so a draining group never declines it: drain holds back
-        // new background work, never a waiting viewer.
+        // A viewer waits on this scan, so a draining group never declines
+        // it: drain holds back new background work, never a waiting viewer.
+        // Its playback waiter is attached below in a separate statement; if
+        // that writes nothing (the source or request moved on), the scan is
+        // left as ordinary title maintenance.
         let mut body = enqueue_body(store, &enqueue).await?;
         body["viewer_waited"] = 1.into();
         let rows = store

@@ -3921,4 +3921,134 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             cluster.diagnostics()
         );
     }
+
+    // Job control is a replicated-store write: a job queued through node A is
+    // moved to the front, pinned to node C and cancelled through node B, and
+    // node A's own list shows each change. Library work is paused first so
+    // the scan stays queued while it is controlled.
+    let c_base = cluster.bases[2].clone();
+    let c_id = client
+        .get(format!("{c_base}/api/v1/cluster/nodes"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("node C roster")
+        .json::<Value>()
+        .await
+        .expect("node C roster JSON")["local_node_id"]
+        .as_str()
+        .expect("node C id")
+        .to_owned();
+    let paused = client
+        .post(format!("{b_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "library", "paused": true}))
+        .send()
+        .await
+        .expect("pause library work through node B");
+    assert_eq!(paused.status(), StatusCode::OK, "pause through node B");
+    let media = root.path().join("control-media");
+    std::fs::create_dir_all(&media).expect("control media directory");
+    let library = client
+        .post(format!("{a_base}/api/v1/libraries"))
+        .bearer_auth(&token)
+        .json(
+            &json!({"name": "Control proof", "kind": "movies", "paths": [media.to_string_lossy()]}),
+        )
+        .send()
+        .await
+        .expect("create library through node A");
+    assert_eq!(library.status(), StatusCode::OK);
+    let library_id = library.json::<Value>().await.expect("library JSON")["id"]
+        .as_i64()
+        .expect("library id");
+    let scan = client
+        .post(format!("{a_base}/api/v1/libraries/{library_id}/scan"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("scan through node A");
+    assert!(scan.status().is_success(), "scan through node A refused");
+    // What node A lists for library work, read from A itself.
+    let a_jobs = |client: reqwest::Client, base: String, token: String| async move {
+        client
+            .get(format!(
+                "{base}/api/v1/cluster/jobs?group=library&state=all&q=Control%20proof&limit=100"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("node A jobs")
+            .json::<Value>()
+            .await
+            .expect("node A jobs JSON")["jobs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let job_id = {
+        let by = Instant::now() + Duration::from_secs(30);
+        loop {
+            let jobs = a_jobs(client.clone(), a_base.clone(), token.clone()).await;
+            if let Some(id) = jobs
+                .iter()
+                .find(|job| job["state"] == "queued")
+                .and_then(|job| job["id"].as_str())
+            {
+                break id.to_owned();
+            }
+            assert!(
+                Instant::now() < by,
+                "node A never listed the queued scan: {jobs:?}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    for (verb, body, field, expected) in [
+        ("front", json!({}), "front", json!(true)),
+        (
+            "run-on",
+            json!({"node_id": c_id}),
+            "target_node_id",
+            json!(c_id),
+        ),
+        ("cancel", json!({}), "state", json!("cancelled")),
+    ] {
+        let response = client
+            .post(format!("{b_base}/api/v1/cluster/jobs/{job_id}/{verb}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("job control through node B");
+        let status = response.status();
+        let answer: Value = response.json().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{verb} through node B: {answer}");
+        let by = Instant::now() + Duration::from_secs(30);
+        loop {
+            let jobs = a_jobs(client.clone(), a_base.clone(), token.clone()).await;
+            let row = jobs
+                .iter()
+                .find(|job| job["id"] == job_id.as_str())
+                .cloned();
+            if row.as_ref().is_some_and(|row| row[field] == expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < by,
+                "node A never showed {verb} ({field} = {expected}): {row:?}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    let resumed = client
+        .post(format!("{b_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "library", "paused": false}))
+        .send()
+        .await
+        .expect("resume library work");
+    assert_eq!(resumed.status(), StatusCode::OK, "resume through node B");
 }
