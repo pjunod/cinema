@@ -1009,7 +1009,28 @@ def crate_tests(suites, crate, serial):
     return sorted(tests), sorted(serial_found)
 
 
-def filter_expressions(test_ids, suites):
+# Test binaries a target move renamed. The merge-base check runs a head
+# failure where the merge-base builds it: plurxd crate split S0 turned the
+# daemon's unit harness from the binary `plurxd::bin/plurxd` into the lib
+# `plurxd`, so a merge-base before S0 has only the old id and one after it
+# only the new one. nextest rejects a binary_id that matches nothing.
+RENAMED_BINARIES = {"plurxd": "plurxd::bin/plurxd"}
+
+
+def exact_binary(binary_id):
+    return f"binary_id(={binary_id})"
+
+
+def either_binary(binary_id):
+    """At the merge-base: the binary under its current id or its pre-move id."""
+    old = RENAMED_BINARIES.get(binary_id)
+    if old is None:
+        return exact_binary(binary_id)
+    names = "|".join(re.escape(name).replace("/", "\\/") for name in (binary_id, old))
+    return f"binary_id(/^(?:{names})$/)"
+
+
+def filter_expressions(test_ids, suites, binary=exact_binary):
     """nextest filtersets selecting exactly `test_ids`, each argument bounded.
 
     Exactness is load-bearing twice: the verdict's exactly-once check, and
@@ -1025,11 +1046,11 @@ def filter_expressions(test_ids, suites):
         names = sorted(by_binary[binary_id])
         runnable = sorted(n for n, ignored in suites.get(binary_id, {}).items() if not ignored)
         if names == runnable:
-            terms.append(f"binary_id(={binary_id})")
+            terms.append(binary(binary_id))
         else:
             for start in range(0, len(names), 200):
                 chunk = " | ".join(f"test(={n})" for n in names[start:start + 200])
-                terms.append(f"binary_id(={binary_id}) & ({chunk})")
+                terms.append(f"{binary(binary_id)} & ({chunk})")
     expressions, current = [], []
     for term in terms:
         if current and len(" | ".join(current + [term])) > MAX_FILTER_BYTES:
@@ -1628,7 +1649,7 @@ def command_baseline_filter(args):
     failures = read_json(args.failures)["failures"]
     tests = sorted(t for tests in failures.values() for t in tests)
     require(tests, "no failures to check")
-    for expression in filter_expressions(tests, {}):
+    for expression in filter_expressions(tests, {}, binary=either_binary):
         print(expression)
     return 0
 
@@ -1640,6 +1661,11 @@ def command_classify(args):
     base_outcomes = {}
     if Path(args.log).exists():
         base_outcomes = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        # A merge-base before a rename reports the test under its old binary id.
+        renamed = {old: new for new, old in RENAMED_BINARIES.items()}
+        base_outcomes = {(renamed[key.split(" ", 1)[0]] + " " + key.split(" ", 1)[1]
+                          if key.split(" ", 1)[0] in renamed else key): status
+                         for key, status in base_outcomes.items()}
     pre_existing, new = {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
