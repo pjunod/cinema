@@ -193,7 +193,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
         loop {
             // Only the actual positive original worker join can install its
             // real native-closed ticket. No DTO or finished bit creates it.
-            manager.reconcile_source_direct_tasks();
+            state.reconcile_source_direct_for_test();
             let custody = manager.fixture_source_direct_restart_custody();
             if custody.1 == 1 {
                 assert_eq!(custody.0, 0);
@@ -239,7 +239,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
             assert_eq!(custody.0, 0);
             assert_eq!(custody.1, 1);
             if custody.2 == 1 {
-                manager.reconcile_source_direct_tasks();
+                state.reconcile_source_direct_for_test();
                 assert_eq!(manager.fixture_source_direct_restart_custody(), (0, 0, 0));
                 break;
             }

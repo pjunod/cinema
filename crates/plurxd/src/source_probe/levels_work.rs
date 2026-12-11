@@ -523,12 +523,12 @@ mod tests {
             Default::default(),
             Arc::new(crate::logbuf::LogBuffer::new(16)),
         );
-        state.transcode = Arc::new(crate::transcode::TranscodeManager::new(
+        state.replace_transcode_for_test(Arc::new(crate::transcode::TranscodeManager::new(
             Arc::clone(&store),
             dir.path().join("transcode"),
             EncoderCaps::default(),
             Pipeline::Cpu,
-        ));
+        )));
         let library = store
             .create_library(&NewLibrary {
                 name: "levels".into(),

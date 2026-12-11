@@ -600,7 +600,6 @@ pub(super) async fn direct_bytes(
     let viewer = viewer_hash(&headers)?;
     let (hash, grant) = current_reference(&state, &headers, &input.start.reference).await?;
     let entry = state
-        .transcode
         .source_http_starts
         .current_entry(grant, &hash, &viewer, &input.start)
         .map_err(SourceStartFailure::response)?;

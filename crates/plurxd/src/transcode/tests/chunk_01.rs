@@ -2103,7 +2103,10 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         .await
         .contains(&session_id));
 
-    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop());
+    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop(
+        #[cfg(target_os = "linux")]
+        fixture.state.source_start_compactor(),
+    ));
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let map_gone = !fixture
@@ -2593,10 +2596,7 @@ async fn vod_copy_create_reads_settings_once() {
         .expect("enabled");
     let reads = sqlite.take_settings_reads();
     assert_eq!(reads.len(), 1, "one settings statement: {reads:?}");
-    for key in [
-        keys::HEVC_UNVERIFIED_COPY,
-        keys::VOD_LIVE_RECOVERY,
-    ] {
+    for key in [keys::HEVC_UNVERIFIED_COPY, keys::VOD_LIVE_RECOVERY] {
         assert!(
             reads[0].iter().any(|read| read == key),
             "{key} is in the batch: {reads:?}"
@@ -2991,18 +2991,22 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
     .with_decoders(vec!["h264".into()]);
     manager.scratch_bytes_free.store(1_000_000_000, Relaxed);
     manager.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
-    state.transcode = Arc::new(manager);
+    state.replace_transcode_for_test(Arc::new(manager));
     let request =
         crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
             .expect("valid offer request");
 
-    let idle = crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request).await;
+    let idle =
+        crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request)
+            .await;
     assert!(idle.eligible, "fixture must offer: {:?}", idle.refusal_code);
     state
         .transcode
         .active_session_count
         .store(usize::MAX, Relaxed);
-    let occupied = crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request).await;
+    let occupied =
+        crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request)
+            .await;
     assert!(
         occupied.eligible,
         "active sessions refused the offer: {:?}",
@@ -3016,7 +3020,8 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
             .egress_pressure,
         None
     );
-    let snapshot = crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state)).await;
+    let snapshot =
+        crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state)).await;
     assert_eq!(crate::media_pool::placement_refusal(&snapshot), None);
 }
 

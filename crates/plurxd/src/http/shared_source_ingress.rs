@@ -141,13 +141,11 @@ fn retained(
     wire: &ForwardAuthority,
 ) -> Result<(Arc<SourceStartEntry>, SourceDispatchAssignment), ApiError> {
     let entries = state
-        .transcode
         .source_http_starts
         .entries
         .lock()
         .expect("actual Source owners");
     let settled = state
-        .transcode
         .source_http_starts
         .settled
         .lock()
@@ -256,7 +254,6 @@ pub(super) async fn receiver_effective_body(
     // A retained local owner already holds the exact invocation recipe and
     // checks the receiver itself, so it needs no durable route read.
     if let Ok(entry) = state
-        .transcode
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input)
     {
@@ -305,7 +302,6 @@ pub(super) async fn receiver_effective_body(
         || (path.ends_with("/status")
             && (current.is_err() || route.as_ref().is_some_and(|route| route.sealed)));
     let selected = if let Some(recipe) = state
-        .transcode
         .source_http_starts
         .forwarding
         .pinned_recipe(&hash, &viewer, &input)?
@@ -350,7 +346,6 @@ pub(super) async fn resolve_forward_route(
     let hash = source_credential_hash(headers)?;
     let viewer = viewer_hash(headers)?;
     if let Ok(entry) = state
-        .transcode
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input)
     {
@@ -427,11 +422,8 @@ pub(super) async fn resolve_forward_route(
             cleanup_only,
         })));
     }
-    if let Some((principal, node, boot)) = state
-        .transcode
-        .source_http_starts
-        .forwarding
-        .pending_cleanup_route(
+    if let Some((principal, node, boot)) =
+        state.source_http_starts.forwarding.pending_cleanup_route(
             &hash,
             &viewer,
             input.request_id,
@@ -454,17 +446,12 @@ pub(super) async fn resolve_forward_route(
     // NULL/absent assignment never permits another candidate after dispatch.
     let (_, grant) = current_reference(state, headers, target).await?;
     let principal = PlaybackPrincipal::sharing(grant, &viewer).map_err(|_| unavailable())?;
-    if let Some((node, boot)) = state
-        .transcode
-        .source_http_starts
-        .forwarding
-        .pending_candidate(
-            &principal,
-            input.request_id,
-            target,
-            &input.canonical_recipe,
-        )
-    {
+    if let Some((node, boot)) = state.source_http_starts.forwarding.pending_candidate(
+        &principal,
+        input.request_id,
+        target,
+        &input.canonical_recipe,
+    ) {
         if node == state.node_id {
             return Ok(ForwardRoute::Local);
         }
@@ -558,7 +545,6 @@ pub(super) async fn prepare_forward_start(
     }
     let viewer = viewer_hash(&headers)?;
     let (entry, new) = state
-        .transcode
         .source_http_starts
         .register(grant, &viewer, &input, &hash)
         .map_err(SourceStartFailure::response)?;
@@ -760,7 +746,6 @@ pub(super) async fn execute_forward_unassigned_cleanup(
         return Err(unavailable());
     };
     let entry = state
-        .transcode
         .source_http_starts
         .cleanup_entry(&wire.credential_hash, viewer_key.as_str(), &input)
         .map_err(SourceStartFailure::response)?;

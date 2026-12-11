@@ -2356,7 +2356,7 @@ mod tests {
             Default::default(),
             Arc::new(crate::logbuf::LogBuffer::new(16)),
         );
-        state.transcode = Arc::new(
+        state.replace_transcode_for_test(Arc::new(
             crate::transcode::TranscodeManager::new(
                 Arc::clone(&store),
                 dir.join("runtime"),
@@ -2364,7 +2364,7 @@ mod tests {
                 plurx_core::transcode::Pipeline::Cpu,
             )
             .with_hdr10_passthrough_vaapi(true),
-        );
+        ));
         assert_eq!(state.transcode.software_budget().await, threads);
         std::fs::create_dir_all(dir.join("runtime")).expect("runtime");
         for key in [
@@ -2481,7 +2481,7 @@ mod tests {
             .expect("actual preference");
         let vaapi_proved =
             caps.vaapi && crate::ffmpeg::has_hdr10_passthrough_vaapi(caps.vaapi_hdr_policy).await;
-        state.transcode = Arc::new(
+        state.replace_transcode_for_test(Arc::new(
             crate::transcode::TranscodeManager::new(
                 Arc::clone(&state.store),
                 dir.path().join("runtime"),
@@ -2490,7 +2490,7 @@ mod tests {
             )
             .with_hdr10_passthrough_vaapi(vaapi_proved)
             .with_source_identity("qualification-node".into(), uuid::Uuid::new_v4()),
-        );
+        ));
         let encoder = state
             .transcode
             .fel_qualification_encoder()

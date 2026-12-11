@@ -1210,7 +1210,7 @@ async fn first_preparation_seals_actual_choice_and_replay_keeps_owner() {
         let manager = Arc::new(manager);
         let mut remote_state = crate::http::internal_media_sessions::output_capture_test_state();
         remote_state.store = store.clone();
-        remote_state.transcode = Arc::clone(&manager);
+        remote_state.replace_transcode_for_test(Arc::clone(&manager));
         remote_state.node_id = "node".into();
         let deadline = Instant::now() + Duration::from_secs(5);
         // An old peer can return 204 without changing this actual reserved

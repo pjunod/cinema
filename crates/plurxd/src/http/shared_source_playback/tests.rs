@@ -81,7 +81,6 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
     let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let pause = fixture
         .state
-        .transcode
         .source_http_starts
         .preparation_finished_pause
         .arm("Source preparation finished before claim observation");
@@ -135,7 +134,6 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
     .expect("original exact request");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -241,7 +239,6 @@ async fn actual_source_initialization_interleave(assertion_case: InitializationA
             .expect("captured actual assignment");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -490,7 +487,6 @@ async fn actual_source_end_sql_recovery() {
         .expect("actual body finished");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -604,7 +600,6 @@ async fn actual_source_failed_task_stages() {
         );
         let entry = fixture
             .state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -682,7 +677,7 @@ async fn actual_source_failed_task_stages() {
                 .incarnation(),
             Some(incarnation)
         );
-        let registry = &fixture.state.transcode.source_http_starts;
+        let registry = &fixture.state.source_http_starts;
         if assignment_failure {
             assert!(registry.entries.lock().expect("start capacity").is_empty());
             assert!(registry
@@ -778,7 +773,6 @@ async fn sharing_source_http_uninvoked_g0_cleanup_retains_failed_release_and_ret
     .expect_err("failed assignment");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -886,7 +880,6 @@ async fn actual_lost_start_end() {
         loop {
             let entry = fixture
                 .state
-                .transcode
                 .source_http_starts
                 .entries
                 .lock()
@@ -1320,7 +1313,7 @@ async fn sharing_source_http_offers_a_processed_upgrade_only_to_an_affirming_rec
         let request_id = affirmed["session"]["request_id"]
             .as_str()
             .expect("affirmed request ID");
-        let registry = &fixture.state.transcode.source_http_starts;
+        let registry = &fixture.state.source_http_starts;
         let entries = registry.entries.lock().expect("Source Start registry");
         let settled = registry
             .settled
@@ -1395,7 +1388,6 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
     fixture.keep_fixture_membership_stable().await;
     let pause = fixture
         .state
-        .transcode
         .source_http_starts
         .preparation_finished_pause
         .arm("Source preparation finished before a refused claim");
@@ -1457,7 +1449,7 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
         .expect("sharing switched back on");
     assert_eq!(fixture.active_source_sessions().await, 0);
     assert_eq!(
-        fixture.state.transcode.source_http_starts.live_entries(),
+        fixture.state.source_http_starts.live_entries(),
         0,
         "a claim that wrote nothing holds no registry slot"
     );
@@ -1488,7 +1480,7 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
         assert_eq!(receipt["state"], json!("settled"));
         assert!(receipt.get("session_id").is_none());
     }
-    assert_eq!(fixture.state.transcode.source_http_starts.live_entries(), 0);
+    assert_eq!(fixture.state.source_http_starts.live_entries(), 0);
     let _ = stop.send(());
     let _ = server.await;
     fixture.shutdown().await;
@@ -1796,7 +1788,6 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
 
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -2058,7 +2049,6 @@ impl LiveSourceSession {
 async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -2795,7 +2785,6 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
     .expect("Source request id");
     let backing = fixture
         .state
-        .transcode
         .source_http_starts
         .growing_backing(request_id)
         .expect("the range Start is served from a growing copy");
@@ -3291,7 +3280,6 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
     );
     assert!(fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -3837,7 +3825,6 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
     }
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -4409,7 +4396,6 @@ async fn actual_source_read_join() {
     assert!(!read_gate.file_closed.load(Ordering::SeqCst));
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -4618,7 +4604,6 @@ async fn actual_source_media_revocation() {
     assert!(!read_gate.file_closed.load(Ordering::SeqCst));
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -4815,7 +4800,7 @@ async fn actual_source_end_after_owner_restart() {
     let _ = stop.send(());
     let _ = server.await;
     let restarted = Box::pin(fixture.restarted_state()).await;
-    assert_eq!(restarted.transcode.source_http_starts.live_entries(), 0);
+    assert_eq!(restarted.source_http_starts.live_entries(), 0);
     // The forwarded gate: only the exact signed authority for this node's
     // superseded boot passes; any other field keeps it fail-closed.
     let found = super::superseded::lookup(&restarted, None, None, 4)
@@ -5053,7 +5038,6 @@ async fn actual_source_http_end() {
     let operation = format!("{path}/{request_id}");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -5193,7 +5177,6 @@ async fn actual_source_http_end() {
         plurx_core::sharing::secret_hash(plurx_core::sharing::SecretDomain::Grant, &credential);
     let (cached, new) = fixture
         .state
-        .transcode
         .source_http_starts
         .register(
             fixture.grant,
@@ -5206,7 +5189,6 @@ async fn actual_source_http_end() {
     assert!(std::sync::Arc::ptr_eq(&cached, &entry));
     assert!(fixture
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -5215,7 +5197,6 @@ async fn actual_source_http_end() {
     assert_eq!(
         fixture
             .state
-            .transcode
             .source_http_starts
             .settled
             .lock()
@@ -5574,7 +5555,6 @@ async fn actual_queued_source_start() {
         assert!(!connection.closed().is_closed());
         let entry = fixture
             .state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -5675,7 +5655,6 @@ async fn actual_source_http_start() {
     let owned = loop {
         let entry = fixture
             .state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -5711,7 +5690,6 @@ async fn actual_source_http_start() {
     assert_eq!(
         fixture
             .state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -5826,11 +5804,13 @@ async fn actual_source_http_start() {
     // Keep the original real producer alive, but model lost in-process
     // HTTP/worker ownership with a new actual manager over the same Store.
     let mut untracked = (*fixture.state).clone();
-    untracked.transcode = std::sync::Arc::new(crate::transcode::TranscodeManager::new(
-        std::sync::Arc::clone(&untracked.store),
-        fixture._directory.path().join("untracked-workers"),
-        plurx_core::transcode::EncoderCaps::default(),
-        plurx_core::transcode::Pipeline::Cpu,
+    untracked.replace_transcode_for_test(std::sync::Arc::new(
+        crate::transcode::TranscodeManager::new(
+            std::sync::Arc::clone(&untracked.store),
+            fixture._directory.path().join("untracked-workers"),
+            plurx_core::transcode::EncoderCaps::default(),
+            plurx_core::transcode::Pipeline::Cpu,
+        ),
     ));
     let unknown = Box::pin(fixture_start(
         axum::extract::State(untracked.clone()),
@@ -5852,7 +5832,6 @@ async fn actual_source_http_start() {
     assert_eq!(owned.actor.settlement_status(), None);
     assert_eq!(
         untracked
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -6142,7 +6121,6 @@ async fn actual_source_budgeted_start() {
     // NotYet rejoin do we let this real worker enter its unchanged queue.
     let preparation = fixture
         .state
-        .transcode
         .source_http_starts
         .preparation_finished_pause
         .arm("budgeted_start_preparation");
@@ -6207,7 +6185,6 @@ async fn actual_source_budgeted_start() {
     let state = std::sync::Arc::clone(&fixture.state);
     let entry_of = |request_id: Uuid| {
         state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -6240,7 +6217,6 @@ async fn actual_source_budgeted_start() {
     // answer must not wait for discovery or create a Source entry.
     let pause = fixture
         .state
-        .transcode
         .source_http_starts
         .discovery_pause
         .arm("source_route_discovery");
@@ -6262,7 +6238,7 @@ async fn actual_source_budgeted_start() {
         .expect("discovery caller joined");
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(typed(&bytes), "startup_timeout");
-    assert_eq!(fixture.state.transcode.source_http_starts.live_entries(), 0);
+    assert_eq!(fixture.state.source_http_starts.live_entries(), 0);
     held.release();
 
     // Discovery that finishes locally consumes the same answer allowance.
@@ -6270,7 +6246,6 @@ async fn actual_source_budgeted_start() {
     // restarting the header clock in the local handler would answer at 3.5 s.
     let pause = fixture
         .state
-        .transcode
         .source_http_starts
         .discovery_pause
         .arm("source_local_discovery");
