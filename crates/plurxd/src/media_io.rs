@@ -1,3 +1,12 @@
+//! The process-wide 30-second media-I/O observation window: storage-read
+//! latency, delivered and peer byte rates, and relay-ingress waits. A leaf:
+//! writers (telemetry, media_sessions, transcode responses, the relay pump)
+//! record here; media_pool reads it into its worker offers.
+
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::time::Duration;
+
 /// Recent observations, never capacity certificates. No sample is unknown,
 /// and each fixed 30-second window expires without background probing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,7 +128,7 @@ pub(crate) fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<D
             .saturating_add(elapsed.as_micros().min(u64::MAX as u128) as u64);
     }
 }
-fn media_io_observation() -> MediaIoObservation {
+pub(crate) fn media_io_observation() -> MediaIoObservation {
     let window = MEDIA_IO
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

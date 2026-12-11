@@ -6573,7 +6573,7 @@ fn relay_response_with_limits_observed(
                 }
                 None => return,
             };
-            crate::media_pool::observe_media_io(0, bytes.len() as u64, None);
+            crate::media_io::observe_media_io(0, bytes.len() as u64, None);
             body_bytes = body_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if max_body_bytes.is_some_and(|limit| body_bytes > limit) {
                 fail(
