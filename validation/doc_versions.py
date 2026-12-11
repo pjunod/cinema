@@ -199,7 +199,7 @@ def _rust_integer(name: str) -> Callable[[str], int]:
 def _duration_seconds(name: str) -> Callable[[str], int]:
     return lambda contents: _one(
         contents,
-        rf"^\s*(?:pub\(crate\)\s+)?const {re.escape(name)}:[^=\n]+="
+        rf"^\s*(?:pub(?:\(crate\))?\s+)?const {re.escape(name)}:[^=\n]+="
         rf"\s*(?:std::time::)?Duration::from_secs\((\d+)\)\s*;",
         f"{name} definition",
     )

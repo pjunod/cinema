@@ -8773,7 +8773,7 @@ id = "claude.playback-control-linux-platform"
 commits = []
 supplements = "claude.linux-player-control-capabilities"
 source = "crates/plurxd-playback/src/playback_control.rs"
-source_anchor = "pub(crate) const CLIENT_PLATFORMS: usize = 4;"
+source_anchor = "pub const CLIENT_PLATFORMS: usize = 4;"
 test = "crates/plurxd-playback/src/playback_control/tests.rs"
 test_anchor = "fn the_linux_player_first_exchange_is_a_valid_v1_request()"
 
