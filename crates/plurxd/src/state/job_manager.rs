@@ -61,14 +61,6 @@ static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
 
-// Construct each future outside its caller's poll frame. In debug builds,
-// constructing worker futures by value can use stack space even on paths
-// that return before reaching the construction.
-#[inline(never)]
-pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
-    Box::pin(make())
-}
-
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
 /// the VOD serve layer depend on a particular JobManager instance. Durable
@@ -1473,21 +1465,6 @@ impl AnalysisRetryPolicy {
     }
 }
 
-/// The attestation regime a non-forced request belongs to.
-///
-/// `enqueue_analysis_request` refuses a request whose `requested_generation`
-/// already exists in **any** state, terminal included, so a row that failed
-/// under a broken queue blocks every later request for the same file forever.
-/// Moving this token moves every non-forced generation once, which lets
-/// discovery re-request a library whose rows are stranded — without deleting
-/// or editing a single row, so the tombstones stay as history.
-///
-/// Change it only when the attestation itself changes meaning, and change it
-/// alongside `ATTESTATION_REGIME` and `SAMPLE_DOMAIN` in
-/// `fragment_index_cluster`: this token reopens the request, and that one
-/// invalidates the memo the reopened request would otherwise short-circuit to.
-const ANALYSIS_ATTESTATION_GENERATION: &str = "source-attestation/sampled-v1";
-
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
 /// Advance this when a new census regime must reopen historical requests.
@@ -2014,41 +1991,6 @@ impl LeaseHeartbeat {
     }
 }
 
-pub(crate) fn analysis_request_generation(
-    file: &MediaFile,
-    component: &str,
-    pipeline_version: &str,
-    video_identity: &str,
-    force_rebuild: bool,
-) -> String {
-    if force_rebuild {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        plurx_core::segplan::argv_fingerprint(&[
-            "analysis-request".to_owned(),
-            file.id.to_string(),
-            file.size.to_string(),
-            file.mtime.to_string(),
-            component.to_owned(),
-            pipeline_version.to_owned(),
-            // Only fragment-index work attests a source, so only its
-            // generations belong to an attestation regime. Stamping this
-            // on `skip_markers` as well would re-request every semantic
-            // pass and republish its annotations under a new generation
-            // id, for a change that has nothing to do with them.
-            if component == "fragment_index" {
-                ANALYSIS_ATTESTATION_GENERATION.to_owned()
-            } else {
-                String::new()
-            },
-            // The identity is part of the generation, which is what lets
-            // one file hold one request per identity instead of one
-            // request that tombstones the rest.
-            video_identity.to_owned(),
-        ])
-    }
-}
-
 /// Persist the exact copy recipe needed by a playback request before any
 /// source read. The existing analysis worker owns attestation, indexing and
 /// retries; playback keeps its usable rolling fallback while that work waits.
@@ -2166,14 +2108,6 @@ pub(crate) async fn enqueue_copy_preparation_for_object_with_viewer(
 /// Wake the Analysis dispatcher: a viewer joined, or a copy range committed.
 pub(crate) fn wake_fragment_analysis() {
     let _ = fragment_analysis_wake().send(());
-}
-
-pub(crate) async fn subtitle_source_pipeline_version() -> String {
-    format!(
-        "subtitle-source:{}:{}",
-        crate::subtitle_source::MANIFEST_VERSION,
-        crate::ffmpeg::fragment_index_engine_digest().await
-    )
 }
 
 fn subtitle_source_argv(

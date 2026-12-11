@@ -4045,3 +4045,11 @@ mod tests {
         assert!(file_dir(&root, 1).exists(), "the newest survives");
     }
 }
+
+pub(crate) async fn subtitle_source_pipeline_version() -> String {
+    format!(
+        "subtitle-source:{}:{}",
+        crate::subtitle_source::MANIFEST_VERSION,
+        crate::ffmpeg::fragment_index_engine_digest().await
+    )
+}
