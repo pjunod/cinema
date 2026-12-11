@@ -930,6 +930,64 @@ It is not an exemption. Unknown commits, checks, and points fail; duplicate
 claims fail; and a new corrective commit with neither a test nor a mapping
 fails the baseline.
 
+### A moved file keeps its history: `validation/moves.toml`
+
+The audit maps a corrective commit to points by the paths it touched, as the
+commit spelled them, with no rename detection. A move therefore took a fix's
+points away: before the move table, a slice of the plurxd crate split kept
+every moved file's former path in `points.toml` (and in
+`allow_unmatched_globs`) by hand, and a missed one went unseen unless a ledger
+row's points stopped intersecting.
+
+[`validation/moves.toml`](../validation/moves.toml) records where files went.
+The audit matches each path under its own spelling and under the one the table
+resolves it to (following chains and folder moves), and a test the commit
+added is still found in the file where it lives now. So `points.toml` names
+only current paths. The table is fail-closed: a path under its `watch` globs
+that a corrective commit touched and that the tree no longer has must be
+moved to a path the tree has, or retired with a reason; otherwise the audit
+fails, naming the path and the first commit that touched it. Paths already
+gone at the table's `since` commit are outside the rule. In pull request mode
+the gap is the change's own, so the move's pull request is what fails.
+
+After a move, let Git propose the rows instead of writing them:
+
+```bash
+python3 -m validation.history --record-moves
+```
+
+It appends a row for each rename, commit by commit, since `since` (or the
+fork point, in a table without one), collapsing chains; a move that already
+landed without its rows is found too. Review the rows like any other diff: the
+audit judges the table, not the detection, and a file rewritten as it moved
+(which rename detection misses) still fails until its row is written by hand.
+
+### A pull request may not take a point away from a fix
+
+The move table is checked by mechanism; the merge-target guard checks the
+result. In pull request mode (`--merge-target`, `scripts/paperwork`, the
+landing check) every corrective commit the merge target audits must keep every
+point it has there. That closes, in one comparison, each way a move could
+still drop a fix's evidence: a shim left at the old path while the glob moves
+on, a deleted move table, a bumped `since`, a narrowed `watch`, a moved file
+retired, or a glob simply dropped. A loss that is meant (the guarded code is
+gone) is acknowledged by a reviewed row in `validation/moves.toml`:
+
+```toml
+[[acknowledged_point_loss]]
+point = "playback.pipeline"
+commits = ["45e2da44"]   # omit to acknowledge the point's loss for every commit
+reason = "the Windows child supervisor was removed with its tests"
+```
+
+The baseline is each commit as the merge target maps it; a fix new in the
+change is mapped under the target's catalog and table, and a commit that is no
+longer audited at all has lost every point. A row is new when its point and
+commits are not on the merge target (rewording a landed row admits nothing); a
+new row must admit a loss, and a row without `commits` is only for a point the
+catalog no longer has. If the merge target cannot be audited, the guard fails
+rather than passing what it never compared. Gaining points is never an error.
+
 ### One mapping, one file
 
 The mapping ledger is a directory, not a file. Each entry lives in its own

@@ -604,9 +604,12 @@ impl TranscodeManager {
         // The staged response carries the title scans' facts beside the
         // route (stage_prepared_successor_with_delivery_as), so the check
         // re-derives it from the same stored probe.
-        let title_scan =
-            crate::http::hls::session_title_scan_in(self.store.as_ref(), Some(&pending.file)).await;
-        let enhancement = crate::http::hls::session_enhancement_with_title(
+        let title_scan = crate::transcode::session_description::session_title_scan_in(
+            self.store.as_ref(),
+            Some(&pending.file),
+        )
+        .await;
+        let enhancement = crate::transcode::session_description::session_enhancement_with_title(
             Some(&pending.file),
             &preview.kind,
             preview.grade,
@@ -633,7 +636,9 @@ impl TranscodeManager {
                     crate::playback_control::VOD_LEASE_TIMEOUT_MS,
                 )
             || enhancement.is_none()
-            || crate::http::hls::deferred_fel_stage_enhancement(&stage.response_json) != enhancement
+            || crate::transcode::session_description::deferred_fel_stage_enhancement(
+                &stage.response_json,
+            ) != enhancement
             || response.delivered_dynamic_range.as_deref() != Some("dolby_vision")
             || response.delivered_dolby_vision_profile != Some(8)
         {

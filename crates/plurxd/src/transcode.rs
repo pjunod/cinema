@@ -511,14 +511,18 @@ mod hls_codecs;
 use hls_codecs::*;
 // split: end hls-codecs
 
+pub(crate) mod control_response;
 #[cfg(target_os = "linux")]
 #[path = "transcode/local_direct.rs"]
 pub(crate) mod local_direct;
+pub(crate) mod playlist_text;
+pub(crate) mod session_description;
 #[allow(dead_code)] // Finite owned actor API; ordinary Shared ingress remains closed.
 #[path = "transcode/source_actor.rs"]
 pub(crate) mod source_actor;
 pub(crate) mod source_preparation;
 mod source_subtitles;
+pub(crate) mod subtitle_names;
 
 // split: begin cluster-adoption
 #[path = "transcode/cluster_adoption.rs"]

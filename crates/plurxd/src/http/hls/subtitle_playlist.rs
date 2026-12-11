@@ -1006,23 +1006,3 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
     };
     complete_segment(bytes, cache_control).await
 }
-
-pub(super) fn quoted(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '"' => '\'',
-            '\r' | '\n' => ' ',
-            other => other,
-        })
-        .collect()
-}
-
-/// BCP-47 for the `LANGUAGE=` attribute. One line, because the knowledge of
-/// which spellings mean the same language belongs to `plurx_core::tracks` —
-/// this module used to keep a ten-language copy of it, which silently passed
-/// "dut"/"cze"/"gre" through as non-BCP-47 and defeated viewer-language
-/// matching for every language the copy had not learned.
-pub(super) fn language_tag(raw: Option<&str>) -> &str {
-    plurx_core::tracks::bcp47_tag(raw)
-}

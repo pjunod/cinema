@@ -2289,8 +2289,8 @@ async fn a_sidecar_says_what_the_capture_actually_got() {
     let base = root
         .path()
         .join("Kitchen Table - 2026-09-10 0040 - 7.1 - abcdef01");
-    let mut row = crate::http::dvr::recording_from_programme(
-        &crate::http::dvr::ResolvedChannel {
+    let mut row = crate::live_tv::dvr::guide_rows::recording_from_programme(
+        &crate::live_tv::dvr::guide_rows::ResolvedChannel {
             id: "7.1".into(),
             guide_number: "7.1".into(),
             name: "WABC".into(),

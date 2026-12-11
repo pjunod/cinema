@@ -5010,3 +5010,23 @@ fn guarded_reinitialization_has_a_typed_unsupported_kind() {
         None
     );
 }
+
+#[test]
+fn hevc_codec_from_init_reads_the_hvcc_record() {
+    // hvcC version 1, Main 10, Main tier, compatibility 0x20000000 (RFC 6381
+    // reverse-bit value 4), no constraint bytes, level 120.
+    let mut init = vec![0, 0, 0, 21];
+    init.extend_from_slice(b"hvcC");
+    init.extend_from_slice(&[1, 0x02, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120]);
+    assert_eq!(
+        hevc_codec_from_init(&init, "hvc1").as_deref(),
+        Some("hvc1.2.4.L120")
+    );
+
+    // A record that is not version 1, or a box cut short, is not described.
+    let mut unversioned = init.clone();
+    unversioned[8] = 0;
+    assert!(hevc_codec_from_init(&unversioned, "hvc1").is_none());
+    assert!(hevc_codec_from_init(&init[..20], "hvc1").is_none());
+    assert!(hevc_codec_from_init(b"no record here", "hvc1").is_none());
+}

@@ -69,7 +69,7 @@ const HDR10_4K_MAX_LUMA_SAMPLES: i64 = 8_912_896;
 /// Produced by running the production argument list against a real Profile 5
 /// sample on jellyfin-ffmpeg7 7.1.4-3 at 1920x1080 / 8000 kb/s, remuxing the
 /// result to fMP4, and reading the `hvcC` with the same field extraction
-/// `http::hls::hevc_codec_from_init` uses: profile_space 0, tier high,
+/// `plurx_core::fmp4::hevc_codec_from_init` uses: profile_space 0, tier high,
 /// profile_idc 2 (Main 10), compatibility flags 0x4 reversed, level 120
 /// (4.0), one non-zero constraint byte 0x90.
 ///

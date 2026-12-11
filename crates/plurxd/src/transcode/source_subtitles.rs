@@ -349,7 +349,8 @@ impl SourceNativeTracks {
         custody: &SourceResourceReadCustody,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, SourceWorkerError> {
-        let Some((start, end)) = crate::http::hls::source_native_segment_window(video, sequence)
+        let Some((start, end)) =
+            crate::transcode::playlist_text::source_native_segment_window(video, sequence)
         else {
             return Ok(None);
         };
@@ -364,7 +365,7 @@ impl SourceNativeTracks {
                 deadline,
             )
             .await?;
-        let out = crate::http::hls::source_native_slice(&bytes, origin, start, end);
+        let out = crate::transcode::playlist_text::source_native_slice(&bytes, origin, start, end);
         if let Some(bytes) = out.as_ref() {
             validate_text(bytes).map_err(|_| SourceWorkerError::Unsupported)?;
         }

@@ -34,10 +34,7 @@ audit_paths = [
   "vendor/**",
 ]
 audit_exclude = []
-# Former paths of files the plurxd crate split (S1b, #2418) moved to crates/plurxd-base: the
-# history audit maps corrective commits by the paths they touched (no rename following), so
-# their points keep the old spelling beside the new one.
-allow_unmatched_globs = ["docs/features/METADATA*.md", "crates/plurxd/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs"]
+allow_unmatched_globs = ["docs/features/METADATA*.md"]
 
 [[checks]]
 id = "catalog-contract"
@@ -1392,9 +1389,8 @@ paths = [
   "vendor/dolby_vision/**",
   "vendor/gemm-common/**",
   "vendor/bitvec_helpers/**",
-  "crates/plurxd/src/{admission,copyseg,decode_facts,decoder_health,delivery,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,pipeprobe,playback_cache,playback_control,playstart,process_control,prodrun,produce,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_ledger,scratch_put,seam_hooks,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve,waitpool}.rs",
+  "crates/plurxd/src/{admission,bounded_process,copyseg,decode_facts,decoder_health,delivery,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,pipeprobe,playback_cache,playback_control,playstart,process_control,prodrun,produce,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_ledger,scratch_put,seam_hooks,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve,waitpool}.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
-  "crates/plurxd/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd/src/playback_control/**",
   "crates/plurxd/src/fragment_index_cluster/**",
   "crates/plurxd/src/prodrun/**",
@@ -1581,6 +1577,7 @@ paths = [
   "crates/plurxd/src/live_tv/dvr/capture_owner.rs",
   "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs",
   "crates/plurxd/src/live_tv/dvr/lifecycle_tests.rs",
+  "crates/plurxd/src/live_tv/dvr/guide_rows.rs",
   "crates/plurx-core/src/dvr.rs",
   "crates/plurx-core/src/store/hiqlite_dvr.rs",
   "crates/plurx-core/src/store/sqlite/dvr.rs",

@@ -1,4 +1,4 @@
-use super::*;
+use plurx_core::domain::{MediaFile, SubtitleStream};
 
 /// The human half of a rendition's `NAME`. Display names are a presentation
 /// concern, so they live here rather than in core — but the set is kept in
@@ -146,7 +146,7 @@ pub(crate) fn subtitle_characteristics(track: &SubtitleStream) -> Option<&'stati
 /// name — so a duplicate is not a cosmetic wart, it is the client selecting
 /// the wrong track or none at all. Disambiguate by occurrence, leaving the
 /// first one alone so the common single-track case reads naturally.
-pub(super) fn unique_subtitle_names(
+pub(crate) fn unique_subtitle_names(
     file: &MediaFile,
     native: &[(usize, &SubtitleStream)],
 ) -> Vec<String> {
@@ -169,4 +169,24 @@ pub(super) fn unique_subtitle_names(
             }
         })
         .collect()
+}
+
+pub(crate) fn quoted(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// BCP-47 for the `LANGUAGE=` attribute. One line, because the knowledge of
+/// which spellings mean the same language belongs to `plurx_core::tracks` —
+/// this module used to keep a ten-language copy of it, which silently passed
+/// "dut"/"cze"/"gre" through as non-BCP-47 and defeated viewer-language
+/// matching for every language the copy had not learned.
+pub(crate) fn language_tag(raw: Option<&str>) -> &str {
+    plurx_core::tracks::bcp47_tag(raw)
 }

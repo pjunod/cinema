@@ -1,0 +1,97 @@
+# Where the files corrective commits touched went: the history audit's move table
+# (validation/history.py `MoveTable`, docs/VALIDATION.md).
+#
+# The audit maps each corrective commit to points by the paths it touched. A row
+# here lets a moved file keep its history's points: the old path is matched under
+# its own spelling and under its new one, so points.toml names only current paths.
+#
+# Fail-closed: a path under `watch` that a corrective commit touched and that is
+# gone from the tree must be moved here to a path that is in the tree, or retired
+# (`retired = "<why>"`). Paths already gone at `since` are outside the rule.
+#
+# After a move: `python3 -m validation.history --record-moves` (rows since `since`)
+# appends the rows Git's rename detection finds; review them like any other diff.
+# `from`/`to` ending in `/` move a whole folder.
+version = 1
+since = "86335e8ec3f9b118d08566c41401c0c05e96a84a"  # main before the plurxd crate split (S0)
+watch = ["crates/plurxd/**", "crates/plurxd-*/**"]
+
+[[moves]]
+from = "crates/plurxd/build_support/source_date.rs"
+to = "crates/plurxd-version/build_support/source_date.rs"
+
+[[moves]]
+from = "crates/plurxd/build_support/source_identity.rs"
+to = "crates/plurxd-version/build_support/source_identity.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dvpipe.rs"
+to = "crates/plurxd-base/src/dvpipe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/job_lease.rs"
+to = "crates/plurxd-base/src/job_lease.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv_delivery.rs"
+to = "crates/plurxd-base/src/live_tv_delivery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/manifest_cache.rs"
+to = "crates/plurxd-base/src/manifest_cache.rs"
+
+[[moves]]
+from = "crates/plurxd/src/online_subtitles.rs"
+to = "crates/plurxd-base/src/online_subtitles.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodexec.rs"
+to = "crates/plurxd-base/src/prodexec.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodsched.rs"
+to = "crates/plurxd-base/src/prodsched.rs"
+
+[[moves]]
+from = "crates/plurxd/src/progress.rs"
+to = "crates/plurxd-base/src/progress.rs"
+
+[[moves]]
+from = "crates/plurxd/src/reader_formats.rs"
+to = "crates/plurxd-base/src/reader_formats.rs"
+
+[[moves]]
+from = "crates/plurxd/src/redact.rs"
+to = "crates/plurxd-base/src/redact.rs"
+
+[[moves]]
+from = "crates/plurxd/src/rolling_output.rs"
+to = "crates/plurxd-base/src/rolling_output.rs"
+
+[[moves]]
+from = "crates/plurxd/src/schedule.rs"
+to = "crates/plurxd-base/src/schedule.rs"
+
+[[moves]]
+from = "crates/plurxd/src/store_result.rs"
+to = "crates/plurxd-base/src/store_result.rs"
+
+[[moves]]
+from = "crates/plurxd/src/titlestore.rs"
+to = "crates/plurxd-base/src/titlestore.rs"
+
+[[moves]]
+from = "crates/plurxd/src/trakt.rs"
+to = "crates/plurxd-base/src/trakt.rs"
+
+[[moves]]
+from = "crates/plurxd/src/version.rs"
+to = "crates/plurxd-version/src/version.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/hls/playlist_text.rs"
+to = "crates/plurxd/src/transcode/playlist_text.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/hls/subtitle_names.rs"
+to = "crates/plurxd/src/transcode/subtitle_names.rs"

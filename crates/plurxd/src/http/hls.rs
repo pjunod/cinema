@@ -24,10 +24,9 @@ use std::time::{Duration, Instant};
 use plurx_core::domain::{
     MediaFile, MediaSessionActivation, MediaSessionActivationOutcome,
     MediaSessionActivationSettlement, MediaSessionProjectionCompletion, MediaSessionRequestClaim,
-    MediaSessionRoute, MediaSessionTerminalAck, SubtitleStream, MEDIA_SESSION_PUBLICATION_BLOCKED,
+    MediaSessionRoute, MediaSessionTerminalAck, MEDIA_SESSION_PUBLICATION_BLOCKED,
 };
 use plurx_core::error::StoreError;
-use plurx_core::playback::PlaybackMethod;
 use plurx_core::tracks::is_native_text_subtitle;
 
 use super::error::ApiError;
@@ -196,19 +195,11 @@ use context::*;
 // split: end hls-context
 
 // split: begin hls-subtitle-names
-#[path = "hls/subtitle_names.rs"]
-pub(crate) mod subtitle_names;
-use subtitle_names::*;
+pub(crate) use crate::transcode::subtitle_names;
 // split: end hls-subtitle-names
 
 // split: begin hls-playlist-text
-#[path = "hls/playlist_text.rs"]
-mod playlist_text;
-use playlist_text::*;
-pub(crate) use playlist_text::{
-    source_native_master, source_native_playlist, source_native_segment_window,
-    source_native_slice, source_split_master,
-};
+use crate::transcode::playlist_text::*;
 // split: end hls-playlist-text
 
 // split: begin hls-segment
