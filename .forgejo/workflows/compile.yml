@@ -185,6 +185,7 @@ jobs:
           {
             echo "SCCACHE_DIR=$CACHE_DIR"
             echo "SCCACHE_CACHE_SIZE=6G"
+            echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
             echo "RUSTC_WRAPPER=$dir/sccache"
           } >> "$GITHUB_ENV"
           echo "tool=$dir/sccache" >> "$GITHUB_OUTPUT"
