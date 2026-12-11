@@ -27,6 +27,7 @@ pub(crate) use finite_memory::arc_requested_layout;
 use finite_memory::PreparedFiniteControl;
 
 mod quality_bounds;
+pub(crate) mod recovery_unavailable;
 mod status;
 mod terminal;
 mod wall_clock;

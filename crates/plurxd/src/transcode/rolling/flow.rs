@@ -216,15 +216,7 @@ impl RollingScratchSizing {
     }
 }
 
-/// The active bound keeping an ahead-window session held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AheadHoldReason {
-    Demand,
-    Time,
-    Bytes,
-    Global,
-}
+pub use crate::playback_control::AheadHoldReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AheadHold {

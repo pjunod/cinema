@@ -214,12 +214,8 @@ const AUTO_SOFTWARE_HEIGHT: i64 = 720;
 /// output this node's production probe has actually exercised. Known SDR
 /// sources may follow validated hardware encoders to [`MAX_HEIGHT`].
 const AUTO_HARDWARE_PROBED_HEIGHT: i64 = 1080;
-/// Floor for any requested rung. Below this there is no picture worth the
-/// session; the adaptive ladder itself bottoms out here.
-pub const MIN_HEIGHT: i64 = 144;
-/// Ceiling for any requested or resolved rung. Hardware-backed SDR Auto and
-/// explicit quality/source promises may reach it.
-pub const MAX_HEIGHT: i64 = 2160;
+pub use crate::playback_control::{MAX_HEIGHT, MIN_HEIGHT};
+
 /// How long a segment request waits for ffmpeg to produce a not-yet-written
 /// segment before giving up.
 const SEGMENT_WAIT: Duration = Duration::from_secs(20);
@@ -534,6 +530,10 @@ pub(crate) use cluster_adoption::*;
 #[path = "transcode/session_request.rs"]
 mod session_request;
 pub use session_request::*;
+mod control_recipe;
+pub(crate) use control_recipe::{
+    candidate_request, effective_selection_from_request, grade_intent_from_request,
+};
 // split: end session-request
 
 // split: begin requests

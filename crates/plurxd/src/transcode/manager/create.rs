@@ -346,8 +346,8 @@ fn prepared_cached_recovery_recipe_matches(
         && successor.request.automatic
         && predecessor.decoder_caps.is_some()
         && predecessor.decoder_caps == successor.decoder_caps
-        && crate::playback_control::GradeIntent::from_request(&predecessor.request)
-            == crate::playback_control::GradeIntent::from_request(&successor.request)
+        && crate::transcode::grade_intent_from_request(&predecessor.request)
+            == crate::transcode::grade_intent_from_request(&successor.request)
         && catalog.candidate.identity_matches()
         && catalog.candidate.decoder_compatible
         && catalog.candidate.route == plurx_core::playback::candidate::CandidateRoute::Encode

@@ -5546,3 +5546,89 @@ fn a_split_copy_route_is_reopened_not_taken_over_and_its_wire_keeps_the_split() 
     foreign.playlist_url = "/api/v1/hls/somebody-else/master.m3u8".to_owned();
     assert!(!foreign.is_valid());
 }
+
+#[tokio::test]
+async fn durable_authority_fences_generation_owner_expiry_and_end() {
+    use crate::playback_control::{
+        tests::{activate_route, activate_route_with_recipe},
+        ControlStateError,
+    };
+    use plurx_core::store::{MediaSessionStore as _, SqliteStore};
+
+    let store = SqliteStore::open_in_memory().expect("store");
+    let now = unix_ms();
+    let (generation, session) = activate_route(&store, now, now + 60_000).await;
+    assert_eq!(
+        verify_control_authority(&store, &session, &generation, "node-a", 1).await,
+        Ok(())
+    );
+    assert_eq!(
+        verify_control_authority(
+            &store,
+            &session,
+            &uuid::Uuid::new_v4().to_string(),
+            "node-a",
+            1
+        )
+        .await,
+        Err(ControlStateError::StaleGeneration)
+    );
+    assert_eq!(
+        verify_control_authority(&store, &session, &generation, "node-b", 1).await,
+        Err(ControlStateError::OwnerChanged)
+    );
+    assert_eq!(
+        verify_control_authority(&store, &session, &generation, "node-a", 2).await,
+        Err(ControlStateError::OwnerChanged)
+    );
+
+    store
+        .end_media_session(&session, "deleted", now + 1)
+        .await
+        .expect("end route")
+        .expect("route existed");
+    assert_eq!(
+        verify_control_authority(&store, &session, &generation, "node-a", 1).await,
+        Err(ControlStateError::SessionEnded)
+    );
+
+    // An expired lease is an owner transition only while a successor could
+    // still answer. This route's `{}` recipe is one no takeover can act
+    // on, so nothing is coming and the answer says so rather than asking
+    // for a retry the client would repeat forever.
+    let expired_store = SqliteStore::open_in_memory().expect("expired store");
+    let (expired_generation, expired_session) = activate_route(&expired_store, 1, 2).await;
+    assert_eq!(
+        verify_control_authority(
+            &expired_store,
+            &expired_session,
+            &expired_generation,
+            "node-a",
+            1,
+        )
+        .await,
+        Err(ControlStateError::OwnerLost)
+    );
+
+    // The same expiry with a recipe the takeover path accepts stays the
+    // retryable answer it has always been.
+    let eligible_store = SqliteStore::open_in_memory().expect("eligible store");
+    let build = |incarnation: &str| {
+        let route = takeover_eligible_route(&uuid::Uuid::new_v4().to_string(), incarnation);
+        route.recipe_json
+    };
+    let (eligible_generation, eligible_session) =
+        activate_route_with_recipe(&eligible_store, 1, 2, Some(&build)).await;
+    assert_eq!(
+        verify_control_authority(
+            &eligible_store,
+            &eligible_session,
+            &eligible_generation,
+            "node-a",
+            1,
+        )
+        .await,
+        Err(ControlStateError::OwnerTransition),
+        "a rolling session a survivor can still claim keeps its retry"
+    );
+}

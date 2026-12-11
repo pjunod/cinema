@@ -671,7 +671,7 @@ impl TranscodeManager {
         {
             return None;
         }
-        if let Err(error) = crate::playback_control::verify_authority(
+        if let Err(error) = crate::media_sessions::verify_control_authority(
             self.store.as_ref(),
             control.session_id,
             control.generation,
