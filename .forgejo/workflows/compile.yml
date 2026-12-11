@@ -181,9 +181,13 @@ jobs:
           rm -- "$dir/sccache.tar.gz"
           # Keep this within the 24 GiB slot's reserve and let the normal Cargo
           # pruner account for the directory under the compile lane's target.
-          SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE=6G "$dir/sccache" --start-server
+          socket="$RUNNER_TEMP/plurx-sccache.sock"
+          env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
+            SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE=6G SCCACHE_SERVER_UDS="$socket" \
+            "$dir/sccache" --start-server
           {
             echo "SCCACHE_DIR=$CACHE_DIR"
+            echo "SCCACHE_SERVER_UDS=$socket"
             echo "SCCACHE_CACHE_SIZE=6G"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
             echo "RUSTC_WRAPPER=$dir/sccache"
