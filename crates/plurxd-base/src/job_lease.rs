@@ -35,8 +35,7 @@ impl ClusterJobAuthority for AdmittedRoleJobAuthority {
 }
 
 pub const JOB_LEASE_TTL: Duration = plurx_core::cluster::timing::jobs::JOB_LEASE_TTL;
-pub const JOB_LEASE_HEARTBEAT: Duration =
-    plurx_core::cluster::timing::jobs::JOB_LEASE_HEARTBEAT;
+pub const JOB_LEASE_HEARTBEAT: Duration = plurx_core::cluster::timing::jobs::JOB_LEASE_HEARTBEAT;
 const RELEASE_ATTEMPTS: usize = plurx_core::cluster::timing::jobs::RELEASE_ATTEMPTS;
 const RELEASE_RETRY_DELAY: Duration = plurx_core::cluster::timing::jobs::RELEASE_RETRY_DELAY;
 

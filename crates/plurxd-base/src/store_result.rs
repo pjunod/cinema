@@ -193,11 +193,7 @@ static LOG_WINDOWS: LazyLock<Vec<Mutex<LogWindow>>> = LazyLock::new(|| {
 /// Record a deliberately unpropagated store result. Error logs are bounded to
 /// one per operation per 30 seconds; the next emitted row reports how many
 /// were suppressed in the preceding window.
-pub fn observe<T, E: Display>(
-    operation: Operation,
-    severity: Discard,
-    result: Result<T, E>,
-) {
+pub fn observe<T, E: Display>(operation: Operation, severity: Discard, result: Result<T, E>) {
     let error = match result {
         Ok(_) => {
             METRICS.record(operation, severity, false);
