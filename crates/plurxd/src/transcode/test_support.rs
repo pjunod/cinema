@@ -831,9 +831,10 @@ impl HlsDeliveryFixture {
 
 #[cfg(test)]
 impl TranscodeManager {
-    /// A producer-less muxed rolling session with the speaker-sidecar facts a
-    /// real start records: its file, selected soundtrack, achieved origin and
-    /// (when pinned) the create's source version.
+    /// A producer-less rolling session with the speaker-sidecar facts a
+    /// real start records: its file, selected soundtrack, achieved origin,
+    /// create's source pin and any split writer inventory.
+    #[allow(clippy::too_many_arguments)] // the independently varied session facts
     pub(crate) async fn install_speaker_atmos_test_session(
         &self,
         session_id: &str,
@@ -841,6 +842,7 @@ impl TranscodeManager {
         audio_index: Option<i64>,
         origin: crate::transcode::MediaOrigin,
         pin: Option<&str>,
+        native_split: Option<Arc<crate::copyseg::NativeSplitInventory>>,
         dir: PathBuf,
     ) {
         let mut session = test_session_with_optional_child(
@@ -852,6 +854,7 @@ impl TranscodeManager {
         session.source_audio_index = audio_index;
         session.media_origin_seconds = origin.seconds;
         session.media_origin_exact = origin.exact;
+        session.native_split = native_split;
         if let Some(pin) = pin {
             session
                 .speaker_atmos_source

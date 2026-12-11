@@ -93,6 +93,7 @@ async fn speaker_atmos_local(
         facts.file_id,
         track,
         Some(&facts.source_version),
+        version.is_none(),
     )
     .await?;
     let origin_samples = speaker_origin_samples(facts.media_origin_seconds);

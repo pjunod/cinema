@@ -484,6 +484,7 @@ pub(super) async fn speaker_atmos_asset(
     id: i64,
     track: usize,
     expected_source: Option<&str>,
+    for_discovery: bool,
 ) -> Result<(String, std::path::PathBuf), ApiError> {
     let missing = || ApiError::NotFound("speaker Atmos render");
     let file = super::stream::load_file(state, id).await?;
@@ -511,10 +512,10 @@ pub(super) async fn speaker_atmos_asset(
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
-        // Discovery of a missing render queues one for this node; this play
-        // keeps the ordinary soundtrack.
-        #[cfg(unix)]
-        if expected_source.is_none() {
+        // Discovery queues preparation only after any session source pin
+        // matches. Media requests cannot schedule new work.
+        if for_discovery {
+            #[cfg(unix)]
             if let Err(error) = crate::speaker_atmos_prepare::request(
                 state.store.as_ref(),
                 &state.node_id,
@@ -539,7 +540,7 @@ pub async fn scoped_speaker_atmos(
     AxPath((id, track)): AxPath<(i64, usize)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     principal.require_file(id)?;
-    let (version, _) = speaker_atmos_asset(&state, id, track, None).await?;
+    let (version, _) = speaker_atmos_asset(&state, id, track, None, true).await?;
     Ok(Json(serde_json::json!({ "version": version })))
 }
 
@@ -552,7 +553,7 @@ pub async fn scoped_speaker_atmos_media(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     principal.require_file(id)?;
-    let (current, wave) = speaker_atmos_asset(&state, id, track, None).await?;
+    let (current, wave) = speaker_atmos_asset(&state, id, track, None, false).await?;
     if requested != current {
         return Err(ApiError::NotFound("speaker Atmos render"));
     }

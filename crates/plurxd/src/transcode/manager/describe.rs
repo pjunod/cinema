@@ -13,8 +13,14 @@ impl TranscodeManager {
             return Some(facts);
         }
         let session = self.sessions.lock().await.get(session_id).cloned()?;
-        if session.native_split.is_some()
-            || !session.media_origin_exact
+        // An optional split writer can settle on the ordinary mux while
+        // retaining its inventory. Use the committed layout, not its presence.
+        if session.native_split.as_ref().is_some_and(|split| {
+            !matches!(
+                split.sealed_layout(),
+                Some(RollingHlsLayout::FragmentedMuxedV1)
+            )
+        }) || !session.media_origin_exact
             || session.failed.load(std::sync::atomic::Ordering::Acquire)
         {
             return None;

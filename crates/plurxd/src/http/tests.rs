@@ -18050,9 +18050,35 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
         ("unknown-track", None, true, Some(pin.as_str())),
         // A copy whose keyframe probe fell back to the requested start.
         ("guessed-origin", Some(0), false, Some(pin.as_str())),
+        ("muxed-after-decline", Some(0), true, Some(pin.as_str())),
+        ("split-undecided", Some(0), true, Some(pin.as_str())),
+        ("active-split", Some(0), true, Some(pin.as_str())),
     ];
     let mut ids = std::collections::HashMap::new();
     for (name, audio, exact, session_pin) in sessions {
+        let native_split = match name {
+            "muxed-after-decline" | "split-undecided" | "active-split" => {
+                let split = crate::copyseg::NativeSplitInventory::default()
+                    .with_audio_index(audio)
+                    .with_writer_layout();
+                if name == "muxed-after-decline" {
+                    assert!(split.choose(None).is_none());
+                    assert!(matches!(
+                        split.seal_for_activation().expect("seal ordinary layout"),
+                        Some(crate::transcode::RollingHlsLayout::FragmentedMuxedV1)
+                    ));
+                } else if name == "active-split" {
+                    split.seed_for_http_test(1);
+                    assert!(split.choose(Some((0, 0))).is_some());
+                    assert!(matches!(
+                        split.seal_for_activation().expect("seal split layout"),
+                        Some(crate::transcode::RollingHlsLayout::SplitV1 { .. })
+                    ));
+                }
+                Some(std::sync::Arc::new(split))
+            }
+            _ => None,
+        };
         let session = uuid::Uuid::new_v4().to_string();
         state
             .transcode
@@ -18065,6 +18091,7 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
                     exact,
                 },
                 session_pin,
+                native_split,
                 directory.path().join(name),
             )
             .await;
@@ -18087,6 +18114,9 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
     let version = version_at(10);
     assert_eq!(discovered["version"], version);
     assert_ne!(version, version_at(0), "the origin is part of the version");
+    let (status, discovered) = call(&app, get(&discovery("muxed-after-decline", 0), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], version);
     for (name, track) in [
         ("pinned", 1),
         ("unpinned", 0),
@@ -18095,6 +18125,8 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
         ("other-track", 1),
         ("unknown-track", 0),
         ("guessed-origin", 0),
+        ("split-undecided", 0),
+        ("active-split", 0),
     ] {
         assert_eq!(
             status_of(&app, get(&discovery(name, track), None)).await,
