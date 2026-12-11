@@ -1820,18 +1820,6 @@ pub(crate) async fn reconcile_loop(state: AppState, shutdown: tokio_util::sync::
     }
 }
 
-fn catalogue_mutations() -> &'static tokio::sync::Notify {
-    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
-    NOTIFY.get_or_init(tokio::sync::Notify::new)
-}
-
-/// Catalogue writers emit one cheap edge; the reconciler coalesces all edges
-/// for 30 seconds and the durable per-channel timestamp enforces the 15-minute
-/// floor across process restarts.
-pub(crate) fn notify_catalogue_mutation() {
-    catalogue_mutations().notify_one();
-}
-
 async fn reconcile_observed(state: &AppState, trigger: &'static str) {
     static RUN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let run_sequence = RUN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

@@ -61,6 +61,18 @@ use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
 use crate::playback_viewer_demand::PlaybackViewerDemand;
 
+fn catalogue_mutations() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Catalogue writers emit one cheap edge; the reconciler coalesces all edges
+/// for 30 seconds and the durable per-channel timestamp enforces the 15-minute
+/// floor across process restarts.
+pub(crate) fn notify_catalogue_mutation() {
+    catalogue_mutations().notify_one();
+}
+
 const FRAGMENT_INDEX_VALIDATION_PAGE: u32 = 64;
 const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
