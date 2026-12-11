@@ -111,7 +111,7 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     let state = crate::state::AppState::new_with_runtime(
         "test".into(),
         store,
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: root.path().join("artwork"),
             transcode: root.path().join("transcode"),
             cache: root.path().join("cache"),

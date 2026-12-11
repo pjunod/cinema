@@ -795,7 +795,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
     let source_authority = Arc::new(crate::state::AppState::new(
         "fixture".into(),
         Arc::clone(&manager.store),
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: work_root.path().join("artwork"),
             transcode: work_root.path().join("transcode"),
             cache: work_root.path().join("cache"),

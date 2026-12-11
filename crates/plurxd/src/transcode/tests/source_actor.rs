@@ -480,7 +480,7 @@ async fn source_copy_preadmission_fixture_with_video(
     eprintln!("Source fixture: state constructed without Router");
     let dolby_vision = matches!(video, SourceFixtureVideo::DolbyVisionStrip);
     if dolby_vision {
-        state_mut.system = Arc::new(crate::state::SystemInfo {
+        state_mut.system = Arc::new(crate::system_info::SystemInfo {
             dovi_rpu: true,
             ..(*state_mut.system).clone()
         });
