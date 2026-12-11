@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Measurements for the plurxd crate split (effort E-C93C62BED1, slice S4).
+
+    scripts/plurxd-split census [--src DIR] [--depth N] [--out DIR] [--compare OLD.json]
+    scripts/plurxd-split move-proof <commit>|<base>..<head>
+    scripts/plurxd-split test-count [--json]
+    scripts/plurxd-split registries [--check] [--moved OLD=NEW ...]
+    scripts/plurxd-split test-support [--src DIR] [--out DIR]
+
+docs/ci/PLURXD-SPLIT-TOOLS.md says what each one measures and how a slice
+uses it.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from plurxd_split.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
