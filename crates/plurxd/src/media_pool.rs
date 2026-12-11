@@ -3337,7 +3337,7 @@ fn ready_adaptive_worker_quote(state: &AppState) -> Option<AdaptiveWorkerQuote> 
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
-    let admission = crate::cluster_features::local_admission(state);
+    let admission = crate::cluster_feature_facts::local_admission(state);
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = if state.cluster.admitting_new_media().await {
         ready_adaptive_worker_quote(state)

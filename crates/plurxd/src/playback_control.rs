@@ -15893,18 +15893,18 @@ impl Drop for RelayMetricGuard {
         let elapsed = self.started.elapsed();
         CONTROL_RELAY_OUTCOMES[self.outcome].fetch_add(1, Ordering::Relaxed);
         let (reason, detail) = match self.outcome {
-            RELAY_VALID_RESPONSE => (crate::cluster_features::Reason::Relayed, ""),
+            RELAY_VALID_RESPONSE => (plurxd_cluster::cluster_features::Reason::Relayed, ""),
             RELAY_INVALID_RESPONSE => (
-                crate::cluster_features::Reason::Failed,
+                plurxd_cluster::cluster_features::Reason::Failed,
                 "owner's control answer was invalid",
             ),
             _ => (
-                crate::cluster_features::Reason::Failed,
+                plurxd_cluster::cluster_features::Reason::Failed,
                 "owner could not be reached",
             ),
         };
-        crate::cluster_features::record(
-            crate::cluster_features::Feature::ControlRelay,
+        plurxd_cluster::cluster_features::record(
+            plurxd_cluster::cluster_features::Feature::ControlRelay,
             reason,
             detail,
         );

@@ -239,7 +239,7 @@ async fn adaptive_remote_placement(state: &AppState) -> DeveloperEnableItem {
     let policy = state.cluster.clock().check_evidence();
     let mut admissions = vec![(
         state.node_id.clone(),
-        crate::cluster_features::local_admission(state),
+        crate::cluster_feature_facts::local_admission(state),
     )];
     admissions.extend(state.media_pool.peer_admissions().await);
     let (resources_status, resources_evidence) = worker_resources_evidence(&admissions);

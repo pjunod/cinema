@@ -40,7 +40,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_features.rs", "feature_toggles", 2, true),
+    ("cluster_feature_facts.rs", "feature_toggles", 2, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     (
@@ -193,9 +193,9 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "directory",
     ),
     (
-        "cluster_features.rs",
+        "cluster_feature_facts.rs",
         "feature_toggles",
-        "cluster_features.rs",
+        "cluster_feature_facts.rs",
         "local_features",
     ),
     (
@@ -353,7 +353,8 @@ const STAYS: &[&str] = &[
     "media_sessions/",
     "offline.rs",
     "playback_cache.rs",
-    "serving_fence.rs",
+    // serving_fence.rs moved to plurxd-cluster (slice C): that crate holds no
+    // AppState and no applied settings view.
     "source_probe/",
     "state.rs",
     "state/job_manager.rs",
