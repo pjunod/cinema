@@ -11,10 +11,10 @@ name: Compile
 # A request is either a command or a development check of Rust unit tests
 # (`ci-fleet compile submit --units`): `units` names unit crates, and
 # `units_filter` optionally narrows them to a nextest filterset. A check runs
-# exactly those tests with the lane shard's harness and publishes receipts
-# under the lane's names, so the requested lane adopts the passes instead of
-# running them again (docs/ci/RUST-UNIT-FANOUT.md §4a). It never runs a
-# command. This file is a key input of every crate (rust-unit-inputs.toml).
+# exactly those tests with the lane shard's harness. The workspace scope
+# also matches the lane's Cargo features and publishes adoptable passes
+# (docs/ci/RUST-UNIT-FANOUT.md §4a). A units check never runs a command.
+# This file is a key input of every crate (rust-unit-inputs.toml).
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +40,12 @@ on:
         required: false
         default: ""
         type: string
+      units_scope:
+        description: Build just the named packages, or match the whole workspace for merge-gate receipts.
+        required: false
+        type: choice
+        options: [targeted, workspace]
+        default: targeted
       units_filter:
         description: With units, an optional nextest filterset; only the tests it matches run.
         required: false
@@ -60,6 +66,9 @@ env:
   # The lane shard's pinned nextest (rust-units.yml; a test keeps them equal).
   NEXTEST_VERSION: "0.9.151"
   NEXTEST_SHA256: 1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4
+  # The same pinned Linux executable used by validation/fanout/driver.py.
+  SCCACHE_VERSION: "0.20.1"
+  SCCACHE_SHA256: c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
 
 jobs:
   compile:
@@ -86,12 +95,14 @@ jobs:
           COMMAND: ${{ inputs.command }}
           ARTIFACTS: ${{ inputs.artifacts }}
           UNITS: ${{ inputs.units }}
+          UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
           UNITS_FILTER: ${{ inputs.units_filter }}
         run: |
           set -eu
           printf '%s' "$ID" | grep -Eqx '[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}'
           [ "$SOURCE" = "refs/compile/$ID" ]
           printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
+          case "$UNITS_SCOPE" in targeted|workspace) ;; *) exit 1 ;; esac
           # Exactly one of a command and a development check.
           if [ -n "$UNITS" ]; then
             [ -z "$COMMAND" ] && [ -z "$ARTIFACTS" ]
@@ -119,27 +130,6 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: compile
-      - name: Run the command
-        if: ${{ inputs.command != '' }}
-        shell: bash
-        env:
-          COMMAND: ${{ inputs.command }}
-        # The command is the submitting session's: it gets none of the job's tokens
-        # (Forgejo ignores `permissions:`, so they are withheld here instead).
-        run: |
-          set -euo pipefail
-          # Custody tests need the durable checkout volume for temporary journals.
-          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
-          scratch="$(mktemp -d -- "$workspace/.plurx-compile.XXXXXXXX")"
-          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
-          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
-          printf 'Compile scratch filesystem: %s (magic %s)\n' "$filesystem" "$magic"
-          # Match the Linux allowlist in resource_custody/storage.rs.
-          case "$magic" in
-            ef53|58465342|9123683e|2fc12fc1) ;;
-            *) echo "::error::The job volume cannot hold durable compile scratch"; exit 1 ;;
-          esac
-          TMPDIR="$scratch" env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"
       # A development check: the lane shard's harness on the named tests. Every
       # file these steps run from the snapshot is a key input of every crate.
       # Crate sources are downloaded and checked against Cargo.lock afresh, not
@@ -167,6 +157,58 @@ jobs:
           done
           echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           echo "CARGO_BUILD_RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      - name: Reuse cached Rust compiler outputs when the target is on scratch
+        id: compiler-cache
+        if: ${{ steps.cargo-cache.outputs.compiler-cache-dir != '' }}
+        # A download or cache failure should still allow a cold build.
+        continue-on-error: true
+        env:
+          CACHE_DIR: ${{ steps.cargo-cache.outputs.compiler-cache-dir }}
+        run: |
+          set -euo pipefail
+          test ! -L "$CACHE_DIR"
+          mkdir -p -- "$CACHE_DIR"
+          dir="$RUNNER_TEMP/sccache-$SCCACHE_VERSION"
+          mkdir -p -- "$dir"
+          asset="sccache-v$SCCACHE_VERSION-x86_64-unknown-linux-musl"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --connect-timeout 20 --max-time 120 --max-filesize 33554432 \
+            --output "$dir/sccache.tar.gz" \
+            "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$asset.tar.gz"
+          printf '%s  %s\n' "$SCCACHE_SHA256" "$dir/sccache.tar.gz" | sha256sum --check --status
+          tar -xzf "$dir/sccache.tar.gz" -C "$dir" --strip-components=1 -- "$asset/sccache"
+          rm -- "$dir/sccache.tar.gz"
+          # Keep this within the 24 GiB slot's reserve and let the normal Cargo
+          # pruner account for the directory under the compile lane's target.
+          SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE=6G "$dir/sccache" --start-server
+          {
+            echo "SCCACHE_DIR=$CACHE_DIR"
+            echo "SCCACHE_CACHE_SIZE=6G"
+            echo "RUSTC_WRAPPER=$dir/sccache"
+          } >> "$GITHUB_ENV"
+          echo "tool=$dir/sccache" >> "$GITHUB_OUTPUT"
+          echo 'Cargo compiler cache: runner-local sccache (6 GiB)'
+      - name: Run the command
+        if: ${{ inputs.command != '' }}
+        shell: bash
+        env:
+          COMMAND: ${{ inputs.command }}
+        # The command is the submitting session's: it gets none of the job's tokens
+        # (Forgejo ignores `permissions:`, so they are withheld here instead).
+        run: |
+          set -euo pipefail
+          # Custody tests need the durable checkout volume for temporary journals.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-compile.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Compile scratch filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          # Match the Linux allowlist in resource_custody/storage.rs.
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold durable compile scratch"; exit 1 ;;
+          esac
+          TMPDIR="$scratch" env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"
       - name: Provision the private D-Bus session runtime for unit tests
         if: ${{ inputs.units != '' }}
         run: |
@@ -196,18 +238,28 @@ jobs:
           rm -- "$dir/nextest.tar.gz"
           "$dir/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
           echo "$dir" >> "$GITHUB_PATH"
-      # The lane's archive build and listing, for the named crates only.
+      # The package selector limits compilation; the filterset limits the archive.
       - name: Build the named crates' tests into one nextest archive
         if: ${{ inputs.units != '' }}
         env:
           UNITS: ${{ inputs.units }}
+          UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
           UNITS_FILTER: ${{ inputs.units_filter }}
         run: |
           set -euo pipefail
           mkdir -p target/rust-units
           filter="$(python3 -m validation.rust_units devcheck-filter --crates "$UNITS")"
+          case "$UNITS_SCOPE" in
+            targeted)
+              read -r -a crates <<< "$UNITS"
+              packages=()
+              for crate in "${crates[@]}"; do packages+=(--package "$crate"); done
+              ;;
+            workspace) packages=(--workspace --exclude plurx-cluster-check) ;;
+          esac
+          echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
+          cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
@@ -233,9 +285,11 @@ jobs:
       - name: Write the development check's crate receipts
         id: units
         if: ${{ inputs.units != '' && steps.units-run.outcome == 'success' }}
+        env:
+          UNITS_SCOPE: ${{ inputs.units_scope || 'targeted' }}
         run: python3 -m validation.rust_units devcheck-receipts
       - name: Publish the plurx-compat-jellyfin receipt
-        if: ${{ steps.units.outputs.key_plurx_compat_jellyfin != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_compat_jellyfin != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-compat-jellyfin-${{ steps.units.outputs.key_plurx_compat_jellyfin }}
@@ -244,7 +298,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-compat-plex receipt
-        if: ${{ steps.units.outputs.key_plurx_compat_plex != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_compat_plex != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-compat-plex-${{ steps.units.outputs.key_plurx_compat_plex }}
@@ -253,7 +307,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-core receipt
-        if: ${{ steps.units.outputs.key_plurx_core != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_core != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-core-${{ steps.units.outputs.key_plurx_core }}
@@ -262,7 +316,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-desktop-control receipt
-        if: ${{ steps.units.outputs.key_plurx_desktop_control != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_desktop_control != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-desktop-control-${{ steps.units.outputs.key_plurx_desktop_control }}
@@ -271,7 +325,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-notification-broker receipt
-        if: ${{ steps.units.outputs.key_plurx_notification_broker != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_notification_broker != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-notification-broker-${{ steps.units.outputs.key_plurx_notification_broker }}
@@ -280,7 +334,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-pgs receipt
-        if: ${{ steps.units.outputs.key_plurx_pgs != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_pgs != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-pgs-${{ steps.units.outputs.key_plurx_pgs }}
@@ -289,7 +343,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-support receipt
-        if: ${{ steps.units.outputs.key_plurx_support != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_support != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-support-${{ steps.units.outputs.key_plurx_support }}
@@ -298,7 +352,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-tray receipt
-        if: ${{ steps.units.outputs.key_plurx_tray != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_tray != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-tray-${{ steps.units.outputs.key_plurx_tray }}
@@ -307,7 +361,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurx-worker-control receipt
-        if: ${{ steps.units.outputs.key_plurx_worker_control != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_worker_control != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurx-worker-control-${{ steps.units.outputs.key_plurx_worker_control }}
@@ -316,7 +370,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurxd receipt
-        if: ${{ steps.units.outputs.key_plurxd != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurxd-${{ steps.units.outputs.key_plurxd }}
@@ -331,7 +385,7 @@ jobs:
           COMPLETE: ${{ steps.units.outputs.complete }}
         run: |
           [ "$FAILURES" = false ] && [ "$COMPLETE" = true ] || {
-            echo "::error::The development check has failures or unrun tests; its passes are still published"
+            echo "::error::The development check has failures or unrun tests"
             exit 1
           }
       - name: Collect the artifacts
@@ -363,6 +417,13 @@ jobs:
           name: compile-${{ inputs.id }}
           path: ${{ runner.temp }}/compile-out
           retention-days: 3
+      - name: Report and close the compiler cache
+        if: always() && steps.compiler-cache.outputs.tool != ''
+        continue-on-error: true
+        env:
+          SCCACHE_TOOL: ${{ steps.compiler-cache.outputs.tool }}
+        run: |
+          "$SCCACHE_TOOL" --stop-server
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

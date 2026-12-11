@@ -1323,6 +1323,7 @@ class CiCacheContractCase(unittest.TestCase):
                 if "=" in line
             )
             self.assertEqual(outputs["local"], "true")
+            self.assertNotIn("compiler_cache_dir", outputs)
             # Unique per runner INSTANCE, not per host: media1 runs four runners
             # and lab5 five, and two sharing a Cargo root would prune each
             # other's target directories mid-build.
@@ -1382,6 +1383,11 @@ class CiCacheContractCase(unittest.TestCase):
                         self.assertIn(f"CARGO_HOME={tool_cache.resolve()}/", written)
                         self.assertIn(f"target_dir={target}\n", outputs)
                         self.assertIn("local=true\n", outputs)
+                        values = dict(line.split("=", 1) for line in outputs.splitlines())
+                        self.assertEqual(
+                            Path(values["compiler_cache_dir"]),
+                            Path(values["cache_root"]) / environment["CACHE_LANE"] / "target" / "sccache",
+                        )
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(
