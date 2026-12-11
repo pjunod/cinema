@@ -1,21 +1,32 @@
+//! Subtitle downloads from OpenSubtitles: provider settings, the automatic
+//! download loop and its schedule, english-match acquisition, search and the
+//! selected download. The HTTP routes are in `http::subtitle_downloads`.
 
-const KEY: &str = "subtitles.opensubtitles.api_key";
-const USERNAME: &str = "subtitles.opensubtitles.username";
-const PASSWORD: &str = "subtitles.opensubtitles.password";
-const AUTO: &str = AUTOMATIC_KEY;
+use crate::api_error::ApiError;
+use crate::online_subtitles::{Candidate, Provider, Search};
+use crate::state::AppState;
+use axum::http::StatusCode;
+use plurx_core::domain::{DownloadedSubtitle, ItemKind, MediaFile};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub(crate) const KEY: &str = "subtitles.opensubtitles.api_key";
+pub(crate) const USERNAME: &str = "subtitles.opensubtitles.username";
+pub(crate) const PASSWORD: &str = "subtitles.opensubtitles.password";
+pub(crate) const AUTO: &str = AUTOMATIC_KEY;
 /// The automatic subtitle download switch; AI subtitles derives its
 /// `download_match` default from it.
 pub(crate) const AUTOMATIC_KEY: &str = "subtitles.automatic";
-const LANGUAGES: &str = "subtitles.languages";
-const CURSOR: &str = "subtitles.auto_cursor";
+pub(crate) const LANGUAGES: &str = "subtitles.languages";
+pub(crate) const CURSOR: &str = "subtitles.auto_cursor";
 pub(crate) const AUTOMATIC_LEASE: &str = "subtitles:automatic";
 pub(crate) const NEXT_RUN: &str = "subtitles.auto_next_run";
 
-async fn setting(state: &AppState, key: &str) -> Result<String, ApiError> {
+pub(crate) async fn setting(state: &AppState, key: &str) -> Result<String, ApiError> {
     Ok(state.store.get_setting(key).await?.unwrap_or_default())
 }
 
-async fn provider(state: &AppState) -> Result<Provider, ApiError> {
+pub(crate) async fn provider(state: &AppState) -> Result<Provider, ApiError> {
     Provider::new(
         setting(state, KEY).await?,
         setting(state, USERNAME).await?,
@@ -24,7 +35,7 @@ async fn provider(state: &AppState) -> Result<Provider, ApiError> {
     .map_err(provider_error)
 }
 
-fn provider_error(error: crate::online_subtitles::Error) -> ApiError {
+pub(crate) fn provider_error(error: crate::online_subtitles::Error) -> ApiError {
     let status = if error.code == "subtitle_provider_quota" {
         StatusCode::TOO_MANY_REQUESTS
     } else {
@@ -38,8 +49,7 @@ fn provider_error(error: crate::online_subtitles::Error) -> ApiError {
     }
 }
 
-
-async fn languages(state: &AppState) -> Result<Vec<String>, ApiError> {
+pub(crate) async fn languages(state: &AppState) -> Result<Vec<String>, ApiError> {
     let raw = setting(state, LANGUAGES).await?;
     Ok(if raw.is_empty() {
         vec!["en".into()]
@@ -238,7 +248,6 @@ fn automatic_candidate(candidate: &Candidate, language: &str) -> bool {
         && candidate.language.eq_ignore_ascii_case(language)
 }
 
-
 pub(crate) async fn search_request(
     state: &AppState,
     id: i64,
@@ -379,12 +388,11 @@ fn hash_held_source(mut handle: impl HeldSource, size: u64, mtime: i64) -> Optio
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadRequest {
-    language: String,
-    provider_file_id: i64,
+    pub(crate) language: String,
+    pub(crate) provider_file_id: i64,
 }
 
-
-async fn download_selected(
+pub(crate) async fn download_selected(
     state: &AppState,
     id: i64,
     request: &DownloadRequest,

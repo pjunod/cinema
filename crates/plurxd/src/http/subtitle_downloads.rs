@@ -1,15 +1,18 @@
-//! Search and acquire captions without rewriting the original media.
+//! Search and acquire captions without rewriting the original media: the
+//! HTTP routes. The download domain is in `crate::subtitle_downloads`.
 
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
-use crate::online_subtitles::{Candidate, Provider, Search};
 use crate::state::AppState;
+use crate::subtitle_downloads::{
+    download_selected, languages, provider, provider_error, search_request, setting,
+    DownloadRequest, AUTO, CURSOR, KEY, LANGUAGES, NEXT_RUN, PASSWORD, USERNAME,
+};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::Json;
-use plurx_core::domain::{DownloadedSubtitle, ItemKind, MediaFile};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
 pub async fn settings(
     _admin: AdminUser,
     State(state): State<AppState>,

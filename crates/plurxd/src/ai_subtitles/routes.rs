@@ -135,7 +135,7 @@ pub(crate) async fn start(
         {
             if selection::existing_english(&file).is_none() {
                 if let Err(error) =
-                    crate::http::subtitle_downloads::try_english_match(&state, file.id).await
+                    crate::subtitle_downloads::try_english_match(&state, file.id).await
                 {
                     tracing::debug!(
                         file_id = file.id,
@@ -1074,7 +1074,7 @@ pub(crate) async fn describe(
             "target":preferred, "allowed":false, "existing_index":existing,
             "blocked":null, "route":null, "label":null, "estimate":null,
             "source":null, "alternatives":[], "operation":null,
-            "search_online":crate::http::subtitle_downloads::configured(&state).await?,
+            "search_online":crate::subtitle_downloads::configured(&state).await?,
         })));
     }
     let current = settings::read(&state).await?.settings;
@@ -1127,7 +1127,7 @@ pub(crate) async fn describe(
     } else {
         (false, false)
     };
-    let online = crate::http::subtitle_downloads::configured(&state).await?;
+    let online = crate::subtitle_downloads::configured(&state).await?;
     let auto_download = may_start && existing.is_none() && current.download_match && online;
     let selected = candidates.iter().find(|source| match source {
         selection::Source::Text(..) => text_ready,
