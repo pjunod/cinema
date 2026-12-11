@@ -69,6 +69,21 @@ pub enum AnalysisAdmissionRefusal {
     Draining,
 }
 
+/// What a replicated Store call answers when its bounded per-attempt wait for
+/// consensus expires. The request may still commit after the answer, so for a
+/// write this is "outcome unknown", never "refused".
+pub const REPLICATED_STORE_TIMEOUT: &str = "replicated store operation timed out";
+
+impl StoreError {
+    /// A replicated call that timed out without an answer: a write may have
+    /// committed behind it. Callers holding an exact-identity, replay-safe
+    /// write resolve it by replaying under current authority; nothing else is
+    /// commit-unknown (refusals and real database faults stay what they are).
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, Self::Database(message) if message == REPLICATED_STORE_TIMEOUT)
+    }
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         StoreError::Database(err.to_string())

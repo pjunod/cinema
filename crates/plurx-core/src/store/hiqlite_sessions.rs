@@ -3346,17 +3346,24 @@ async fn activate_with_authority(
         ));
     }
     let statement_count = statements.len();
+    // `txn` already answers a StoreError. Re-wrapping it would bury the
+    // exact commit-unknown timeout under a second "database error:" prefix,
+    // and the caller's exact activation reconciler must still recognise it.
     let committed = store.session_client().txn(method, statements).await;
     #[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
     let committed = match committed {
-        Ok(_) if authority.is_some() && source_activation_answer_lost(activation) => {
+        Ok(results)
+            if authority.is_some()
+                && results.iter().all(Result::is_ok)
+                && source_activation_answer_lost(activation) =>
+        {
             Err(StoreError::Database(
-                super::hiqlite::REPLICATED_STORE_TIMEOUT.to_owned(),
+                crate::error::REPLICATED_STORE_TIMEOUT.to_owned(),
             ))
         }
         other => other,
     };
-    let committed = match committed.map_err(database_error) {
+    let committed = match committed {
         Ok(committed) => committed,
         Err(error)
             if (authority.is_some()

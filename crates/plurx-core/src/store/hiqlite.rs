@@ -312,7 +312,7 @@ const IDEMPOTENT_WRITE_RETRY_DELAY: Duration =
     crate::cluster::timing::store::IDEMPOTENT_WRITE_RETRY_DELAY;
 const IDEMPOTENT_WRITE_MAX_ATTEMPTS: usize =
     crate::cluster::timing::store::IDEMPOTENT_WRITE_MAX_ATTEMPTS;
-pub(super) const REPLICATED_STORE_TIMEOUT: &str = "replicated store operation timed out";
+pub(super) const REPLICATED_STORE_TIMEOUT: &str = crate::error::REPLICATED_STORE_TIMEOUT;
 const AUTH_TOKEN_POLICY_WRITE_SQL: &str = "INSERT INTO settings (key, value, updated_at) \
      SELECT $1, $2, $3 WHERE EXISTS (\
        SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id = $4) \

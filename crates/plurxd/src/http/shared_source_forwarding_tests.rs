@@ -531,9 +531,7 @@ async fn actual_nonowner_forwarding(
             .as_str()
             .expect("request ID")
             .to_owned();
-        plurx_core::store::HiqliteAuthStore::validation_lose_source_activation_answer(
-            &request_id,
-        );
+        plurx_core::store::HiqliteAuthStore::validation_lose_source_activation_answer(&request_id);
         request_id
     });
     let request = axum::http::Request::builder()
