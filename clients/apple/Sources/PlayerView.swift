@@ -287,7 +287,7 @@ private struct PlayerMetadataBadgeIcon: Shape {
     }
 }
 
-private struct PlayerMetadataBadgeView: View {
+struct PlayerMetadataBadgeView: View {
     let badge: PlayerMetadataBadge
 
     var body: some View {
@@ -333,6 +333,23 @@ private struct PlayerMetadataBadgeView: View {
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(badge.accessibilityLabel)
+    }
+}
+
+/// The player's quality pills, plus whatever trails them (the pending
+/// enhancement chip). The one place the pills are put in a row, so the row's
+/// wrapping is what both the player and its layout test exercise.
+struct PlayerMetadataBadgeRow<Trailing: View>: View {
+    let badges: [PlayerMetadataBadge]
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        PlayerChromeFlow {
+            ForEach(badges) { badge in
+                PlayerMetadataBadgeView(badge: badge)
+            }
+            trailing
+        }
     }
 }
 
@@ -405,7 +422,10 @@ struct PlayerChromeFlow: Layout {
                 subviews[index].place(
                     at: CGPoint(x: x, y: y + line.height / 2),
                     anchor: .leading,
-                    proposal: ProposedViewSize(sizes[index])
+                    proposal: ProposedViewSize(
+                        width: min(sizes[index].width, bounds.width),
+                        height: sizes[index].height
+                    )
                 )
                 x += sizes[index].width + spacing
             }
@@ -593,6 +613,16 @@ struct PlayerTouchWideRow<Transport: View, Timeline: View, Options: View>: View 
     }
 }
 #endif
+
+/// The portrait phone's option buttons. Up to eight fixed-width buttons are
+/// more than a narrow phone holds on one line, so they wrap.
+struct PlayerCompactOptionRow<Options: View>: View {
+    @ViewBuilder var options: Options
+
+    var body: some View {
+        PlayerChromeFlow(spacing: 8, lineSpacing: 8) { options }
+    }
+}
 
 /// The production marker content shared by the player and its layout tests.
 ///
@@ -2215,10 +2245,7 @@ struct PlayerView: View {
             activeGeneration: controller.effectiveProcessingGeneration
         )
         return VStack(alignment: .leading, spacing: 8) {
-            PlayerChromeFlow {
-                ForEach(badges) { badge in
-                    PlayerMetadataBadgeView(badge: badge)
-                }
+            PlayerMetadataBadgeRow(badges: badges) {
                 if let pending { pendingEnhancementChip(pending) }
             }
             #if os(tvOS)
@@ -2816,8 +2843,7 @@ struct PlayerView: View {
     private var compactControlRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             transportControlGroup
-            // Up to eight fixed-width buttons: more than a narrow phone holds.
-            PlayerChromeFlow(spacing: 8, lineSpacing: 8) { playbackOptionItems }
+            PlayerCompactOptionRow { playbackOptionItems }
         }
         .frame(maxWidth: .infinity)
     }
