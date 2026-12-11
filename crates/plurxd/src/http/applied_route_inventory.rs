@@ -104,7 +104,12 @@ const STORE_READS: &[(&str, &str, &str, usize)] = &[
     ),
     // Control exchanges.
     ("media_sessions.rs", "control_route", "Control", 1),
-    ("playback_control.rs", "verify_authority", "Control", 1),
+    (
+        "media_sessions/control_authority.rs",
+        "verify_control_authority",
+        "Control",
+        1,
+    ),
     // Final verdicts and the status bracket/reclassification, by site.
     (
         "media_sessions.rs",

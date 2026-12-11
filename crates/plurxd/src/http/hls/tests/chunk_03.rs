@@ -280,7 +280,7 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
     assert_eq!(playlist_url, &start.playlist_url);
     assert_eq!(
         effective_selection.as_ref(),
-        &crate::playback_control::EffectiveSelection::from_recipe(
+        &crate::media_sessions::effective_selection_from_recipe(
             &recipe,
             start.height,
             start.delivered_dynamic_range,
@@ -667,7 +667,7 @@ async fn a_client_without_prepare_vocabulary_skips_the_staged_store_read() {
 async fn accepted_apple_quality_handoff_pins_fitted_copy_without_reopen_fields() {
     use crate::playback_control::{
         ClientPlatform, ClientSelection, CodecPolicy, DynamicCapabilities,
-        DynamicRangePolicy, EffectiveSelection, QualitySelection, SubtitleMode,
+        DynamicRangePolicy, QualitySelection, SubtitleMode,
         SubtitleSelection,
     };
 
@@ -698,7 +698,7 @@ async fn accepted_apple_quality_handoff_pins_fitted_copy_without_reopen_fields()
             dual_layer_as_copied: false,
         };
         recipe.request.automatic = true;
-        let delivered = EffectiveSelection::from_request(&recipe.request, 2160, None);
+        let delivered = crate::transcode::effective_selection_from_request(&recipe.request, 2160, None);
         let selection = ClientSelection {
             quality: QualitySelection::Original,
             audio_track: None,
@@ -1360,7 +1360,7 @@ async fn an_admitted_preparation_candidate_reaches_the_ledger() {
     // transcode whenever the asked height is not the source's, and an
     // unprobed source is `None`, so the copy → transcode arm fires either
     // way — which is the delivery-method half of the transition.
-    let delivered = crate::playback_control::EffectiveSelection::from_request(&recipe, 2160, None);
+    let delivered = crate::transcode::effective_selection_from_request(&recipe, 2160, None);
     assert_eq!(delivered.codec, "source", "the predecessor direct-plays");
     let asked_height = 1080;
 

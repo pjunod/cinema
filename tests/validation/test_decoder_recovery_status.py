@@ -784,7 +784,7 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
         every discovery pass forever.
         """
         daemon = module_source(DAEMON_TRANSCODE)
-        state = (ROOT / "crates/plurxd/src/state.rs").read_text(encoding="utf-8")
+        state = (ROOT / "crates/plurxd/src/state/job_manager.rs").read_text(encoding="utf-8")
         offline = (ROOT / "crates/plurxd/src/offline.rs").read_text(encoding="utf-8")
 
         # One rule, both directions, reading the manifest rather than any

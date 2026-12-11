@@ -251,7 +251,7 @@ impl VodServe {
                         Err(_) => {
                             return Some(Err(
                                 crate::playback_control::ControlStateError::Unavailable,
-                            ))
+                            ));
                         }
                     }
                 } else {
@@ -295,7 +295,7 @@ impl VodServe {
             if let Err(error) = authority.refresh(&control).await {
                 return Some(Err(error));
             }
-        } else if let Err(error) = crate::playback_control::verify_authority(
+        } else if let Err(error) = crate::media_sessions::verify_control_authority(
             self.shared.store.as_ref(),
             control.session_id,
             control.generation,

@@ -611,7 +611,7 @@ async fn a_late_qualification_resumes_once_with_fresh_authority_and_keeps_its_re
     assert!(fixture.state.transcode.validate_candidate_planning_binding(&intent.request,None,None).await.is_err(),
         "reusing the old intent would fail normal binding validation");
     let recipe: RemoteStartRequest=serde_json::from_str(&route.recipe_json).expect("recipe");
-    let delivered=crate::playback_control::EffectiveSelection::from_recipe(&recipe,1080,Some("dolby_vision".into()));
+    let delivered=crate::media_sessions::effective_selection_from_recipe(&recipe,1080,Some("dolby_vision".into()));
     let observed=std::sync::Arc::new(std::sync::Mutex::new(None));
     let resumed=observed.clone();
     let base=recipe.request.clone();
@@ -658,7 +658,7 @@ async fn a_viewer_change_cancels_a_pending_receipt_check_before_it_can_resume() 
     assert_eq!(super::processed_upgrade::run_upgrade_with(&fixture.state,&intent,&run,
         move |_,_|std::future::ready(Err(encoded.clone()))).await,"qualification_pending");drop(run);
     let recipe:RemoteStartRequest=serde_json::from_str(&route.recipe_json).expect("recipe");
-    let delivered=crate::playback_control::EffectiveSelection::from_recipe(&recipe,1080,Some("dolby_vision".into()));
+    let delivered=crate::media_sessions::effective_selection_from_recipe(&recipe,1080,Some("dolby_vision".into()));
     let (started_tx,started_rx)=tokio::sync::oneshot::channel();
     let state=fixture.state.clone();let route_for_check=route.clone();let selection=control.selection.clone();
     let check=tokio::spawn(async move {
@@ -1526,7 +1526,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
     incumbent.processed_dv = false;
     let incumbent_id = incumbent.id;
     named_predecessor.candidate_id = Some(incumbent_id);
-    let effective = crate::playback_control::EffectiveSelection::from_recipe(
+    let effective = crate::media_sessions::effective_selection_from_recipe(
         &serialized,
         start.height,
         start.delivered_dynamic_range.clone(),

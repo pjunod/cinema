@@ -3,7 +3,8 @@
 **Status:** built · effort E-E9EA298538 (slice S4 of E-C93C62BED1), 2026-12-10
 
 `scripts/plurxd-split` measures the plurxd crate split (effort E-C93C62BED1)
-without compiling anything: every number comes from the source text. Each
+without compiling anything: every number comes from the source text (the
+build-memory baseline below is the one measured exception). Each
 command is a module in `scripts/plurxd_split/`, whose docstring defines what it
 counts. All of them share `rust.py`, which:
 
@@ -18,6 +19,27 @@ The baselines for the effort branch's base are in
 `/Volumes/Untitled/agent/handoffs/plurxd-crate-split/census/` (agent storage,
 outside the repository).
 
+### Build-memory baseline (86335e8ec, before the split)
+
+`BASELINE.md` there records it in full. Local compile VMs have 4 CPUs, a
+20 GiB cgroup (22 GiB VM), one cargo job and a cold `target/`.
+
+| Stage | Command | Run | Peak | Wall |
+|---|---|---|---|---|
+| A | `cargo test --no-run -p plurxd` | 14045 | rustc RSS 18.00 GiB, container 19.22 GiB | 22 min |
+| B | `cargo check -p plurxd --tests` | 14200 | anon 11.63 GiB, memory.current 13.19 GiB | 9 min |
+| C–F | `-Z time-passes`, codegen-units=4, clippy, release | 14479 | did not complete in run 14479: the VM was lost silently 25 min into C; no figures survived | — |
+
+The whole-crate plurxd rustc is at the edge of a local VM: stage A ran within
+about 0.8 GiB of the limit. In run 14479 the VM was lost in stage C. The
+in-guest guard (MemAvailable < 1.5 GiB / rustc RSS > 18.5 GiB, every 2 s) was
+silent, and no memory samples were logged, so the cause is unknown. A host-side
+kill is likely but unverified, as in S0's run 14468. C–F are unmeasured, and
+will be re-measured on a larger host only if that is approved. Stage C's
+`-Z time-passes` ran with `RUSTC_BOOTSTRAP=1` on the pinned stable toolchain
+(1.97.1). A slice compares its build against A and B: the split should lower
+the largest single-rustc peak.
+
 | Command | Answers | A slice's PR |
 |---|---|---|
 | `census [--depth N] --out DIR [--compare BASE/census.json]` | Per module edge: references (written paths plus use sites of imported names) and distinct items, split into prod and test. Also the largest SCC (prod, prod+test, crate root left out), who imports `http`, who names `AppState`, and item lists for the media core. | Paste `delta.md`: SCC size, edges removed or added, and media-core items no longer named. `--compare` refuses a baseline taken at another `--depth`. |
@@ -25,6 +47,7 @@ outside the repository).
 | `test-count [--compare BASE.json]` | Test functions (`#[test]`, `#[tokio::test]`, `#[rstest]`, `#[test_case]`) per crate and cargo target, counted once for each target that compiles them, with their names. The total covers lib, bins, tests, benches and examples; targets with `required-features` are marked. | Exit 1 if the workspace total drops or a test is gone by name (a test may move to another crate or module, keeping its function name). |
 | `registries [--check --baseline BASE.json] [--moved OLD=NEW …]` | Every tracked reference to the source of each plurxd crate (the workspace members named `plurxd*`): paths, globs and `{a,b}` patterns, `file.rs::module::test` ids, module-path ids (nextest names and filters, `plurxd_base::…`), `include_str!` literals, and the binary (`bin/plurxd`, `--bin plurxd`, `"--bin", "plurxd"`, `('plurxd', 'bin')`). It classes each referencing file as registry, tooling, rust, docs or historical, and lists the code that reads each registry. | Run `--moved` for each moved file and module and rewrite what it lists, but never the historical class. A pattern that covers a moved file is listed as "pattern covers": extend or split it (entries naming the whole `src` tree are only counted). `--check` must stay at 0 beyond the baseline; it fails a pattern when any `{…}` alternative matches nothing, and the baseline excuses only the alternatives already dead in it. |
 | `test-support` | The `cfg(test)` helpers that another top-level module names, with their definitions and users. | Before moving a module into another crate, give each helper it defines (and other modules use) a home both sides can see. |
+| `cargo-test-check -- <command>` or `--command '<shell command>'` | Each single-process `cargo test` in a shell command (not `cargo nextest`): lines (and `\`-continued lines), `&&`/`;`/`|` lists, `VAR=… cargo`, `$CARGO`, wrappers such as `env`/`timeout`, `cargo -C dir`, `$(…)`, backticks and quoted `sh -c` strings (up to 4 levels) are all read. From the static test names of the lib targets it builds (kept by `--tests`, `--benches` and `--all-targets`; left out only by `--test NAME`, `--bench NAME`, `--doc`, `--bin(s)` and `--example(s)` with none of those nor `--lib`), it works out whether its libtest filters (substring, or whole path with `--exact`, less `--skip`) select a native-root test of any workspace package (`-p` takes a name, `name@version` or a glob). A native-root test names `configure_finite_native_root` or `open_before_cleanup`, or a test-only helper that does at any depth (followed by name when the package defines it once, always as `Type::method`), or sits under a `source_actor` module; production functions are not followed. At 2ce0347ec that was 305 plurxd lib tests (transcode source_actor, http shared_source_playback, `vodserve::tests`, http jellyfin and others; none in vodencode) and 24 in plurx-core's adaptive_resources runtime; run the check for today's count. They share plurx-core's process-global native state (NATIVE_FACTORY's single-ledger slot): in one process 8 always fail, on base and head alike. A command it cannot read (an open quote, nesting past 4 levels) or a package that is not a workspace member is "cannot judge", exit 1, never ok. Not read: cargo subcommands that run tests themselves (`cargo llvm-cov`, `miri`, `hack`, `watch -x`) and a command held in another variable (`$x`). | Standalone: nothing calls it, so run it yourself on a hand-written focused `cargo test` before using it. Exit 1 means run those tests with nextest (`ci-fleet compile submit --units <crate> --units-filter <filterset>`, or `cargo nextest run`) or leave them to the gate. Exit 0 is not proof of safety: a helper reached through a trait object, a stored closure, a macro, or an unqualified name defined twice (including `Self::m()` and `.m()` calls to such a method) is not followed. PLAN.md's rule ("Focused Rust tests run in units mode") governs whatever it says. |
 
 Limits of the counts:
 

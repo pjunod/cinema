@@ -4643,7 +4643,7 @@ async fn shipped_shape_primes_an_admitted_candidate() {
         convert_dolby_vision: false,
         dual_layer_as_copied: false,
     };
-    let delivered = crate::playback_control::EffectiveSelection::from_request(&recipe, 2160, None);
+    let delivered = crate::transcode::effective_selection_from_request(&recipe, 2160, None);
     let selection = crate::playback_control::ClientSelection {
         quality: crate::playback_control::QualitySelection::Manual { height: 1080 },
         audio_track: None,
@@ -8899,7 +8899,7 @@ async fn auto_transcode_selects_an_executable_route_before_normalization() {
 async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
     use super::preparation;
     use crate::playback_control::{
-        ClientSelection, CodecPolicy, DynamicRangePolicy, EffectiveSelection, QualitySelection,
+        ClientSelection, CodecPolicy, DynamicRangePolicy, QualitySelection,
         SubtitleMode, SubtitleSelection,
     };
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
@@ -9027,7 +9027,7 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
     let predecessor: RemoteStartRequest =
         serde_json::from_str(&route.recipe_json).expect("parse durable route");
     assert!(predecessor.request.candidate_context.is_none());
-    let delivered = EffectiveSelection::from_recipe(&predecessor, 2160, None);
+    let delivered = crate::media_sessions::effective_selection_from_recipe(&predecessor, 2160, None);
     let mut selection = ClientSelection {
         quality: QualitySelection::Auto {
             height: None,

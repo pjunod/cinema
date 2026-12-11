@@ -982,10 +982,14 @@ reason = "the Windows child supervisor was removed with its tests"
 
 The baseline is each commit as the merge target maps it; a fix new in the
 change is mapped under the target's catalog and table, and a commit that is no
-longer audited at all has lost every point. A row is new when its point and
-commits are not on the merge target (rewording a landed row admits nothing); a
-new row must admit a loss, and a row without `commits` is only for a point the
-catalog no longer has. If the merge target cannot be audited, the guard fails
+longer audited at all has lost every point. The rows are a record: every row
+the change's history had (its fork point's rows) must stay exactly as it landed
+(deleting or rewording one is an error; rows the merge target gained after the
+fork are not the change's to keep), and a landed row admits nothing again. A row the change adds is
+new, even when a landed row names the same point and commit: that is how a
+point restored to a fix and then lost again is acknowledged a second time. A
+new row must admit a real loss against the merge target, and a row without
+`commits` is only for a point the catalog no longer has. If the merge target cannot be audited, the guard fails
 rather than passing what it never compared. Gaining points is never an error.
 
 ### One mapping, one file

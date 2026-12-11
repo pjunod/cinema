@@ -2188,10 +2188,10 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 1
 "crates/plurxd/src/media_sessions.rs" = 19
 "crates/plurxd/src/media_sessions/cleanup_tests.rs" = 13
+"crates/plurxd/src/media_sessions/control_authority.rs" = 1
 "crates/plurxd/src/media_sessions/lease_inventory_tests.rs" = 2
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 1
 "crates/plurxd/src/media_sessions/tests.rs" = 4
-"crates/plurxd/src/playback_control.rs" = 1
 "crates/plurxd/src/playback_control/tests.rs" = 5
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 7
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 2
@@ -3365,8 +3365,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 5
 "crates/plurxd/src/startup_tests.rs" = 27
 # The node starts one split TrueHD worker at a time under its working guard.
-"crates/plurxd/src/state.rs" = 26
-"crates/plurxd/src/state/tests.rs" = 17
+"crates/plurxd/src/state/job_manager.rs" = 26
+"crates/plurxd/src/state/store_metrics_tests.rs" = 1
+"crates/plurxd/src/state/tests.rs" = 16
 "crates/plurxd/src/storeprobe.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 1
@@ -4910,7 +4911,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/prodrun.rs" = 3
 "crates/plurxd/src/source_probe/levels_work.rs" = 1
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 1
-"crates/plurxd/src/state.rs" = 1
+"crates/plurxd/src/state/job_manager.rs" = 1
 "crates/plurxd/src/subtitle_translation/installer.rs" = 1
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 1
 "crates/plurxd/src/telemetry/tests.rs" = 2
@@ -5294,6 +5295,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/macos_video/p5.rs" = 1
 "crates/plurxd/src/media_pool.rs" = 24
 "crates/plurxd/src/media_sessions.rs" = 47
+"crates/plurxd/src/media_sessions/control_authority.rs" = 1
 "crates/plurxd/src/media_sessions/lease_inventory_tests.rs" = 3
 "crates/plurxd/src/media_sessions/takeover_gate_tests.rs" = 6
 "crates/plurxd/src/media_sessions/tests.rs" = 9
@@ -5301,7 +5303,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/pgs_overlay.rs" = 8
 "crates/plurxd/src/pipeprobe/census.rs" = 12
 "crates/plurxd/src/playback_cache.rs" = 30
-"crates/plurxd/src/playback_control.rs" = 12
+"crates/plurxd/src/playback_control.rs" = 11
 "crates/plurxd/src/playback_control/rolling_ingress.rs" = 1
 "crates/plurxd/src/playback_control/rolling_lifetime.rs" = 2
 "crates/plurxd/src/playback_control/tests.rs" = 15
@@ -5333,7 +5335,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 13
 "crates/plurxd/src/startup_tests.rs" = 32
-"crates/plurxd/src/state.rs" = 19
+"crates/plurxd/src/state.rs" = 1
+"crates/plurxd/src/state/job_manager.rs" = 18
 "crates/plurxd/src/state/tests.rs" = 41
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
@@ -6009,7 +6012,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # owns; expiry leaves that future to the next poll, and the test drops it at
 # the end. No producer, no timer outside the test.
 # 874 -> 875 with #463's review: one test-only 25 ms `tokio::time::sleep` in
-# `state::tests::the_queue_worker_row_carries_its_ride_along`, between the
+# `job_manager::tests::the_queue_worker_row_carries_its_ride_along`, between the
 # test's own calls to `work_cluster_fragment_index_queue` while the queued
 # request resolves, is claimed and builds (at most 40 rounds). It owns no
 # producer and outlives nothing: the test awaits each round.
@@ -6767,7 +6770,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # bounds its own wait with one tokio::time::timeout, so a regression to the
 # 45 s prime deadline fails instead of hanging.
 # Scan reports an unreachable provider (bcf68266f): +2, test-only, in
-# state::tests::a_scan_with_tmdb_unreachable_reports_it_once_in_its_problems:
+# job_manager::tests::a_scan_with_tmdb_unreachable_reports_it_once_in_its_problems:
 # one 30 s timeout around a 10 ms poll for the scan status to stop running,
 # both awaited in place. No production timer.
 # Remote receiver-credit follow-up: +1 cfg(test)-only sleep in
@@ -7797,7 +7800,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/source_probe/m7_title/publication.rs" = 1
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 2
 "crates/plurxd/src/startup_tests.rs" = 2
-"crates/plurxd/src/state.rs" = 1
+"crates/plurxd/src/state/job_manager.rs" = 1
 "crates/plurxd/src/subtitle_ranges.rs" = 2
 "crates/plurxd/src/subtitle_ride_along.rs" = 2
 "crates/plurxd/src/subtitle_ride_along/testing.rs" = 1
@@ -8065,7 +8068,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/source_probe/levels_work.rs" = 2
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 2
 "crates/plurxd/src/startup_tests.rs" = 10
-"crates/plurxd/src/state.rs" = 1
+"crates/plurxd/src/state/job_manager.rs" = 1
 "crates/plurxd/src/subtitle_models/artifacts.rs" = 2
 "crates/plurxd/src/subtitle_ranges.rs" = 2
 "crates/plurxd/src/subtitle_ride_along/tests.rs" = 4
@@ -9001,7 +9004,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/source_probe/levels_work.rs" = 1
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 3
 "crates/plurxd/src/startup_tests.rs" = 2
-"crates/plurxd/src/state.rs" = 3
+"crates/plurxd/src/state/job_manager.rs" = 3
 "crates/plurxd/src/subtitle_translation/installer.rs" = 2
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 5
 "crates/plurxd/src/telemetry/tests.rs" = 3
@@ -9664,7 +9667,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd/src/source_probe/dv_title.rs" = 1
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 6
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 1
-"crates/plurxd/src/state.rs" = 1
+"crates/plurxd/src/state/job_manager.rs" = 1
 "crates/plurxd/src/subtitle_ride_along.rs" = 1
 "crates/plurxd/src/subtitle_transcription.rs" = 1
 "crates/plurxd/src/subtitle_translation/installer.rs" = 1

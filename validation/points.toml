@@ -1037,6 +1037,12 @@ paths = [
   "crates/plurxd/src/http/activity_controls.rs",
   "crates/plurxd/src/http/activity_controls/**",
   "crates/plurxd/src/state.rs",
+  "crates/plurxd/src/state/clock.rs",
+  "crates/plurxd/src/state/dirs.rs",
+  "crates/plurxd/src/state/job_manager.rs",
+  "crates/plurxd/src/state/playback_viewer_demand.rs",
+  "crates/plurxd/src/state/store_metrics_tests.rs",
+  "crates/plurxd/src/state/system_info.rs",
   "crates/plurxd/src/cache_preparation.rs",
   "crates/plurxd/src/background_jobs.rs",
   "crates/plurxd/src/background_jobs/source.rs",
@@ -2238,10 +2244,11 @@ depends_on = ["server.api", "playback.pipeline"]
 [[points]]
 id = "validation.plurxd-split-tools"
 title = "plurxd crate split measurements"
-contract = "scripts/plurxd-split reports, from source text alone, the plurxd module tree as rustc builds it (#[path] mounts, include!, cfg(test) subtrees), per-edge references and items with the largest SCC and a delta against a baseline; proves a commit only moves code or lists every edited line; counts #[test] and #[tokio::test] per crate and target and fails when the workspace total drops; lists every path-keyed reference to plurxd source with its stale entries and the rewrites a move needs; and lists the cfg(test) helpers used across subsystems."
+contract = "scripts/plurxd-split reports, from source text alone, the plurxd module tree as rustc builds it (#[path] mounts, include!, cfg(test) subtrees), per-edge references and items with the largest SCC and a delta against a baseline; proves a commit only moves code or lists every edited line; counts #[test] and #[tokio::test] per crate and target and fails when the workspace total drops; lists every path-keyed reference to plurxd source with its stale entries and the rewrites a move needs; lists the cfg(test) helpers used across subsystems; and warns (exit 1) when a shell command runs a single-process cargo test that selects a native-root test (one that configures plurx-core's native root, directly or through test helpers, or sits under source_actor), or names a package or quoting it cannot read."
 paths = [
   "scripts/plurxd-split",
   "scripts/plurxd_split/**",
+  "tests/operations/test_plurxd_split_cargo_test_check.py",
   "tests/operations/test_plurxd_split_census.py",
   "tests/operations/test_plurxd_split_move_proof.py",
   "tests/operations/test_plurxd_split_registries.py",

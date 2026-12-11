@@ -484,7 +484,7 @@ impl ControlState {
     }
 }
 
-impl crate::vodserve::VodSessionInfo {
+impl VodSessionInfo {
     pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = add(self.id.capacity(), string(&self.producer_failed))?;
         if let Some(format) = &self.stream_format {
@@ -507,10 +507,7 @@ impl LocalControlResult {
         }
         bytes = add(bytes, self.selection.requested_heap_bytes()?)?;
         if let HlsSessionInfo::Vod(status) = &self.status {
-            bytes = add(
-                bytes,
-                std::mem::size_of::<crate::vodserve::VodSessionInfo>(),
-            )?;
+            bytes = add(bytes, std::mem::size_of::<VodSessionInfo>())?;
             bytes = add(bytes, status.requested_heap_bytes()?)?;
             Some(bytes)
         } else {
@@ -550,15 +547,12 @@ impl LocalControlResult {
         }
         bytes = add(bytes, self.selection.requested_heap_bytes()?)?;
         match &self.status {
-            crate::transcode::HlsSessionInfo::Vod(status) => {
-                bytes = add(
-                    bytes,
-                    std::mem::size_of::<crate::vodserve::VodSessionInfo>(),
-                )?;
+            HlsSessionInfo::Vod(status) => {
+                bytes = add(bytes, std::mem::size_of::<VodSessionInfo>())?;
                 bytes = add(bytes, status.requested_heap_bytes()?)?;
             }
-            crate::transcode::HlsSessionInfo::Live(status) => {
-                bytes = add(bytes, std::mem::size_of::<crate::transcode::SessionInfo>())?;
+            HlsSessionInfo::Live(status) => {
+                bytes = add(bytes, std::mem::size_of::<SessionInfo>())?;
                 bytes = add(bytes, status.requested_heap_bytes()?)?;
             }
         }
@@ -729,9 +723,9 @@ impl RollingControlOutcome {
     }
 }
 
-impl crate::transcode::SessionInfo {
+impl SessionInfo {
     pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
-        let crate::transcode::SessionInfo {
+        let SessionInfo {
             dolby_vision_refit,
             dv_refit_digest,
             dv_refit_identity_reason,
@@ -1127,7 +1121,7 @@ impl RollingControlActor {
         let consumer_bytes = add(
             add(
                 std::mem::size_of::<LocalControlResult>(),
-                std::mem::size_of::<crate::transcode::SessionInfo>(),
+                std::mem::size_of::<SessionInfo>(),
             )
             .ok_or(())?,
             add(
