@@ -247,18 +247,30 @@ class _Batch:
         )
 
     def read(self, sha):
-        self.proc.stdin.write(sha.encode() + b"\n")
-        self.proc.stdin.flush()
-        header = self.proc.stdout.readline().split()
-        if len(header) < 3 or header[1] == b"missing":
+        """The blob's text, or None when git answers "missing". Anything else that is
+        not a complete, well-formed answer raises _Unreadable: never a short or empty text."""
+        try:
+            self.proc.stdin.write(sha.encode() + b"\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except (BrokenPipeError, OSError) as e:
+            raise _Unreadable(f"{sha}: git cat-file died ({e})") from e
+        header = line.split()
+        if len(header) >= 2 and header[1] == b"missing":
             return None  # the caller raises for a listed blob
+        if len(header) != 3 or not header[2].isdigit():
+            raise _Unreadable(f"{sha}: unexpected git cat-file reply {line[:80]!r}")
         size = int(header[2])
         data = self.proc.stdout.read(size)
-        self.proc.stdout.read(1)
+        if len(data) != size or self.proc.stdout.read(1) != b"\n":
+            raise _Unreadable(f"{sha}: short read from git cat-file ({len(data)} of {size} bytes)")
         return data.decode("utf-8", "surrogateescape")
 
     def close(self) -> int:
-        self.proc.stdin.close()
+        try:
+            self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass  # it died; wait() reports how
         return self.proc.wait()
 
 
@@ -698,10 +710,8 @@ class _Tree:
             if path:
                 try:
                     t = self.src[side](path)
-                except _Unreadable:  # listed but not readable: never a proof
+                except Exception:  # noqa: BLE001 - any failure to read is unreadable, never "no file"
                     self.unreadable.add(key)
-                except Exception:  # noqa: BLE001 - an unreadable file does not exist for us
-                    t = None
             self._text[key] = t
         return self._text[key]
 

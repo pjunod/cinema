@@ -16,11 +16,13 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from plurxd_split import move_proof  # noqa: E402
 from plurxd_split.move_proof import check_commit, run  # noqa: E402
 
 # split so the registry scan does not read these fixture paths as real references
@@ -647,6 +649,63 @@ class MoveProofTest(unittest.TestCase):
         v = self.check()
         self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
         self.assertIn("far.rs", "\n".join(v.items))
+
+    def logbuf_rename(self):
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod logbuf;\n")
+        self.write(P + "logbuf.rs", "pub fn rotate() {}\n")
+        self.write("crates/plurx-core/tests/far.rs", "fn far() {}\n")
+        self.commit("a far file")
+        far = self.git("rev-parse", "HEAD:crates/plurx-core/tests/far.rs").strip()
+        self.git("mv", P + "logbuf.rs", P + "ringlog.rs")
+        self.write(P + "main.rs", "mod a;\nmod b;\nmod ringlog;\n")
+        self.commit("rename logbuf")
+        return far
+
+    def test_clean_rename_control_is_move_only(self):
+        self.logbuf_rename()
+        self.assertEqual(self.check().verdict, "MOVE-ONLY")
+
+    def test_any_read_error_fails_closed(self):
+        far = self.logbuf_rename()
+        real = move_proof._Batch.read
+
+        def read(batch, sha):
+            if sha == far:
+                raise ValueError("malformed header")
+            return real(batch, sha)
+
+        with mock.patch.object(move_proof._Batch, "read", read):
+            v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+
+    def test_cat_file_exit_code_fails_closed(self):
+        self.logbuf_rename()
+        real = move_proof._Batch.close
+        with mock.patch.object(move_proof._Batch, "close", lambda batch: real(batch) or 1):
+            v = self.check()
+        self.assertEqual(v.verdict, "MOVE-ITEMS", v.report())
+        self.assertIn("exited 1", "\n".join(v.items))
+
+    def test_dead_cat_file_raises_unreadable(self):
+        far = self.logbuf_rename()
+        batch = move_proof._Batch(str(self.repo))
+        batch.proc.kill()
+        batch.proc.wait()
+        with self.assertRaises(move_proof._Unreadable):
+            batch.read(far)
+        self.assertNotEqual(batch.close(), 0)
+
+    def fake_batch(self, reply):
+        batch = move_proof._Batch.__new__(move_proof._Batch)
+        batch.proc = mock.Mock(stdin=io.BytesIO(), stdout=io.BytesIO(reply))
+        return batch
+
+    def test_malformed_or_short_cat_file_replies_raise_unreadable(self):
+        for reply in (b"abc blob xyz\n", b"abc blob 10\nshort\n", b"", b"abc blob 3\nabcX"):
+            with self.subTest(reply=reply), self.assertRaises(move_proof._Unreadable):
+                self.fake_batch(reply).read("abc")
+        self.assertIsNone(self.fake_batch(b"abc missing\n").read("abc"))
+        self.assertEqual(self.fake_batch(b"abc blob 3\nabc\n").read("abc"), "abc")
 
     def test_git_diff_opts_in_the_environment_are_ignored(self):
         os.environ["GIT_DIFF_OPTS"] = "--unified=5"
