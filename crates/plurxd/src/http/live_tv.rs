@@ -820,7 +820,10 @@ async fn select_start_worker(
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         candidates.extend(worker_candidates(&peers));
     }
-    let preferred = state.media_pool.live_tv_worker(state).await;
+    let preferred = state
+        .media_pool
+        .live_tv_worker(&crate::media_pool::MediaPoolDeps::from(state))
+        .await;
     candidates.sort_by_key(|node| node != &preferred);
     let mut last = LiveTvError::OwnerUnavailable("no reachable channel worker".into());
     for candidate in candidates.into_iter().take(3) {

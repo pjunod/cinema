@@ -3810,7 +3810,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
             let catalogue_result = if stored_catalogue_only {
                 state
                     .media_pool
-                    .stored_quality_catalog(state, &catalog_request)
+                    .stored_quality_catalog(
+                        &crate::media_pool::MediaPoolDeps::from(state),
+                        &catalog_request,
+                    )
                     .await
             } else {
                 state
@@ -6543,7 +6546,10 @@ async fn create_with_purpose_attempt(
         vec![owner]
     } else if !state
         .media_pool
-        .remote_placement_ready(&state, start_plan.as_deref())
+        .remote_placement_ready(
+            &crate::media_pool::MediaPoolDeps::from(&state),
+            start_plan.as_deref(),
+        )
         .await
     {
         vec![state.node_id.clone()]
@@ -6570,7 +6576,14 @@ async fn create_with_purpose_attempt(
                     }
                     offer_request
                 };
-                let offers = state.media_pool.offers(&state, offer_request).await.offers;
+                let offers = state
+                    .media_pool
+                    .offers(
+                        &crate::media_pool::MediaPoolDeps::from(&state),
+                        offer_request,
+                    )
+                    .await
+                    .offers;
                 #[cfg(target_os = "linux")]
                 if adaptive_software_source.is_some() {
                     ranked_software_offers = Some(
@@ -6610,7 +6623,10 @@ async fn create_with_purpose_attempt(
                 "exact FEL preparation has no supported source plan".into(),
             ));
         }
-        owner_candidates = state.media_pool.adaptive_fel_workers(&state, false).await;
+        owner_candidates = state
+            .media_pool
+            .adaptive_fel_workers(&crate::media_pool::MediaPoolDeps::from(&state), false)
+            .await;
         if owner_candidates.is_empty() {
             return Err(ApiError::ServiceUnavailable(
                 "no eligible worker advertises exact FEL preparation".into(),
@@ -6651,14 +6667,21 @@ async fn create_with_purpose_attempt(
                     );
                     tokio::time::timeout_at(
                         deadline,
-                        crate::media_pool::local_offer(&state, &offer),
+                        crate::media_pool::local_offer(
+                            &crate::media_pool::MediaPoolDeps::from(&state),
+                            &offer,
+                        ),
                     )
                     .await
                     .ok()
                     .into_iter()
                     .collect()
                 } else {
-                    state.media_pool.offers(&state, offer).await.offers
+                    state
+                        .media_pool
+                        .offers(&crate::media_pool::MediaPoolDeps::from(&state), offer)
+                        .await
+                        .offers
                 };
                 offers
                     .into_iter()
@@ -6762,7 +6785,10 @@ async fn create_with_purpose_attempt(
                 } else {
                     tokio::time::timeout_at(
                         placement_deadline,
-                        state.media_pool.adaptive_worker_quote(&state, &candidate),
+                        state.media_pool.adaptive_worker_quote(
+                            &crate::media_pool::MediaPoolDeps::from(&state),
+                            &candidate,
+                        ),
                     )
                     .await
                     .map_err(|_| {
@@ -7210,7 +7236,9 @@ async fn create_with_purpose_attempt(
                     .ok()?;
                     tokio::time::timeout_at(
                         placement_deadline,
-                        state.media_pool.offers(&state, offer),
+                        state
+                            .media_pool
+                            .offers(&crate::media_pool::MediaPoolDeps::from(&state), offer),
                     )
                     .await
                     .ok()?

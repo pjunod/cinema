@@ -2996,13 +2996,13 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
         crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
             .expect("valid offer request");
 
-    let idle = crate::media_pool::local_offer(&state, &request).await;
+    let idle = crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request).await;
     assert!(idle.eligible, "fixture must offer: {:?}", idle.refusal_code);
     state
         .transcode
         .active_session_count
         .store(usize::MAX, Relaxed);
-    let occupied = crate::media_pool::local_offer(&state, &request).await;
+    let occupied = crate::media_pool::local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request).await;
     assert!(
         occupied.eligible,
         "active sessions refused the offer: {:?}",
@@ -3016,7 +3016,7 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
             .egress_pressure,
         None
     );
-    let snapshot = crate::media_pool::local_snapshot(&state).await;
+    let snapshot = crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state)).await;
     assert_eq!(crate::media_pool::placement_refusal(&snapshot), None);
 }
 

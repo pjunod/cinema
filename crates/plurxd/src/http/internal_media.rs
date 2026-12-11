@@ -102,7 +102,7 @@ async fn advertised_snapshot(
 ) {
     (
         private_no_store_headers(),
-        Json(local_snapshot(state).await),
+        Json(local_snapshot(&crate::media_pool::MediaPoolDeps::from(state)).await),
     )
 }
 
@@ -539,7 +539,7 @@ pub(crate) async fn offers(
         .ok()
         .filter(MediaOfferRequest::is_valid)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let mut offer = local_offer(&state, &request).await;
+    let mut offer = local_offer(&crate::media_pool::MediaPoolDeps::from(&state), &request).await;
     if offer.finite_service.is_some()
         || offer.initial_hardware_vod
         || offer.whole_planner_quote.is_some()
@@ -686,7 +686,12 @@ pub(crate) async fn directory(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Json<MediaDirectoryDiagnostics> {
-    Json(state.media_pool.diagnostics(&state).await)
+    Json(
+        state
+            .media_pool
+            .diagnostics(&crate::media_pool::MediaPoolDeps::from(&state))
+            .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -735,7 +740,12 @@ pub(crate) async fn diagnostic_offers(
         false,
     )
     .map_err(|reason| ApiError::BadRequest(reason.to_owned()))?;
-    Ok(Json(state.media_pool.offers(&state, request).await))
+    Ok(Json(
+        state
+            .media_pool
+            .offers(&crate::media_pool::MediaPoolDeps::from(&state), request)
+            .await,
+    ))
 }
 
 #[cfg(test)]
@@ -776,7 +786,7 @@ mod tests {
             .expect("Linux custody runtime");
         let mut state = crate::http::internal_media_sessions::output_capture_test_state();
         state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
-        let local = local_snapshot(&state)
+        let local = local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state))
             .await
             .adaptive_worker_quote
             .expect("a ready, accepting node quotes its custody owner");
