@@ -604,8 +604,9 @@ impl DeviceCaps {
     pub const AUDIO_SINK_EVIDENCE_VERSION: u8 = 2;
 
     /// A versioned claim is all-or-nothing: every sink states its evidence,
-    /// the evidence names a way to reproduce the codec, objects need a codec
-    /// that carries them, and the legacy `passthrough` flag agrees with it so
+    /// the evidence names a way to reproduce the codec, a decode ceiling
+    /// belongs to a decoder, objects need a codec that carries them, and the
+    /// legacy `passthrough` flag agrees with it so
     /// readers that predate the evidence reach the same answer. Evidence
     /// without the version is refused rather than half-read.
     fn validate_audio_sink_evidence(&self) -> Result<(), &'static str> {
@@ -629,6 +630,14 @@ impl DeviceCaps {
             }
             if evidence.passthrough != sink.passthrough {
                 return Err("audio_sinks passthrough must match its evidence");
+            }
+            if let Some(ceiling) = evidence.decode_max_channels {
+                if !(evidence.decode || evidence.offload) {
+                    return Err("audio_sinks decode_max_channels requires decode or offload");
+                }
+                if !(1..=16).contains(&ceiling) {
+                    return Err("audio_sinks decode_max_channels must be between 1 and 16");
+                }
             }
             let codec = sink.codec.trim().to_ascii_lowercase();
             if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {

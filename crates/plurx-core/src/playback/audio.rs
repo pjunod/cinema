@@ -121,8 +121,14 @@ impl AudioClaim {
 
     /// Whether a prepared TrueHD rendition may carry `source` to this client
     /// beside split video: its player names the split carrier's sample entry
-    /// and its receiver takes the 48 kHz bitstream at the source's channel
-    /// count. A sync offset always encodes.
+    /// and either its receiver takes the 48 kHz bitstream at the source's
+    /// channel count, or the client states that its own decoder takes that
+    /// count (`decode_max_channels`), whatever its output then reproduces. A
+    /// claim that states no decode ceiling keeps the receiver rule alone. A
+    /// decoder folding to its output does not displace a receiver on the
+    /// same route that reproduces more channels from another codec: that
+    /// client keeps the encode its receiver plays as surround. A sync offset
+    /// always encodes.
     pub fn admits_split_truehd(&self, source: &AudioStream, offset_ms: i64) -> bool {
         let Carriage::WithSampleEntryClaim(entry) =
             carriage(Packager::SplitAudioRendition, &source.codec)
@@ -135,10 +141,16 @@ impl AudioClaim {
             && self.hls_truehd_sample_entry.as_deref() == Some(entry)
             && source.channels.is_some_and(|channels| {
                 self.sinks.iter().any(|sink| {
+                    let fits = |ceiling: u8| (1..=i64::from(ceiling)).contains(&channels);
+                    let decoded = sink
+                        .evidence
+                        .filter(|evidence| evidence.decode || evidence.offload)
+                        .and_then(|evidence| evidence.decode_max_channels)
+                        .is_some_and(fits)
+                        && !receiver_outreaches(self.sinks.iter(), sink.max_channels);
                     sink.codec == "truehd"
-                        && sink.passthrough
                         && sink.sample_rates_hz.contains(&AUDIO_SAMPLE_RATE)
-                        && (1..=i64::from(sink.max_channels)).contains(&channels)
+                        && ((sink.passthrough && fits(sink.max_channels)) || decoded)
                 })
             })
     }
@@ -249,7 +261,12 @@ impl MuxedFmp4CopyClaim {
         let decodes = caps
             .audio
             .iter()
-            .any(|name| name.trim().eq_ignore_ascii_case(codec.codec()));
+            .any(|name| name.trim().eq_ignore_ascii_case(codec.codec()))
+            && caps
+                .audio_sinks
+                .iter()
+                .filter(|sink| sink.codec.trim().eq_ignore_ascii_case(codec.codec()))
+                .all(|sink| sink.decoder_takes(channels(source)));
         let passthrough = |name: &str| {
             let channels = source.channels.and_then(|value| u8::try_from(value).ok());
             let rate = source
@@ -279,6 +296,9 @@ impl MuxedFmp4CopyClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct AudioSink {
     pub codec: String,
+    /// Channels the current output route reproduces, and the most a receiver
+    /// on it takes when `codec` is passed through. It is not what the
+    /// client's own decoder takes: see [`AudioSink::decode_channels`].
     pub max_channels: u8,
     #[serde(default)]
     pub passthrough: bool,
@@ -291,6 +311,49 @@ pub struct AudioSink {
     /// `DeviceCaps::audio_sink_version` carries this on every sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<AudioSinkEvidence>,
+}
+
+impl AudioSink {
+    /// The most channels the client's own decoder takes for `codec`, or
+    /// `None` when the versioned claim does not say the client decodes it. A
+    /// decoding client folds the decoded layout to its output itself, so
+    /// this, not `max_channels`, bounds what the server may send it to
+    /// decode. A claim that does not state the ceiling keeps `max_channels`.
+    pub fn decode_channels(&self) -> Option<u8> {
+        let evidence = self.evidence?;
+        (evidence.decode || evidence.offload)
+            .then(|| evidence.decode_max_channels.unwrap_or(self.max_channels))
+    }
+
+    /// The most channels the server may encode to in `codec` for this
+    /// client: its decoder's ceiling where it decodes, the route's where the
+    /// bitstream is passed through, the larger where both hold.
+    pub fn channel_ceiling(&self) -> u8 {
+        match self.decode_channels() {
+            Some(decoded) if self.passthrough => decoded.max(self.max_channels),
+            Some(decoded) => decoded,
+            None => self.max_channels,
+        }
+    }
+
+    /// Whether a stated decode ceiling admits `channels`. A decoder that
+    /// states none keeps the rule every direct play has always had: it takes
+    /// any layout of a codec it decodes.
+    pub fn decoder_takes(&self, channels: u8) -> bool {
+        self.evidence
+            .and_then(|evidence| evidence.decode_max_channels)
+            .is_none_or(|ceiling| channels <= ceiling)
+    }
+}
+
+/// Whether a receiver on the client's route reproduces more channels, from
+/// some passed-through codec, than `output_channels` of decoded PCM. A
+/// decoder folding to that output must not then displace it.
+fn receiver_outreaches<'a>(
+    mut sinks: impl Iterator<Item = &'a AudioSink>,
+    output_channels: u8,
+) -> bool {
+    sinks.any(|sink| sink.passthrough && sink.max_channels > output_channels)
 }
 
 /// The separate kinds of evidence a client has for one codec on its current
@@ -313,6 +376,14 @@ pub struct AudioSinkEvidence {
     /// `codec` can carry (Atmos for TrueHD or E-AC-3 JOC, DTS:X for DTS).
     #[serde(default)]
     pub objects: bool,
+    /// The most channels the client's decoder (`decode` or `offload`) takes
+    /// for `codec`, independent of the output route's `max_channels`: a
+    /// laptop on stereo speakers still decodes 7.1 and folds it itself.
+    /// Absent is the sink's `max_channels` for an encode, no ceiling for a
+    /// copy and no decoded split TrueHD rendition: the answers a claim
+    /// without it has always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_max_channels: Option<u8>,
 }
 
 impl AudioSinkEvidence {
@@ -848,17 +919,18 @@ pub fn resolve_audio(
         .audio_codecs
         .iter()
         .any(|candidate| candidate.eq_ignore_ascii_case(&codec));
-    // A sink describes what the client's route reproduces, which decides what
-    // the server *encodes*. A client that decodes the codec itself mixes any
-    // decodable layout down and resamples any rate for its own output —
-    // exactly what it does with a direct play — so channel count and rate
-    // only have to fit when the bitstream is passed through undecoded to a
-    // receiver. A codec the claim does not mention keeps the legacy answer.
+    // A sink's `max_channels` describes what the client's route reproduces. A
+    // client that decodes the codec itself mixes any decodable layout down
+    // and resamples any rate for its own output — exactly what it does with
+    // a direct play — so the route's channel count and rate only have to fit
+    // when the bitstream is passed through undecoded to a receiver. A
+    // decoder is bound only by the decode ceiling it states, if any. A codec
+    // the claim does not mention keeps the legacy answer.
     let decodes = profile.claimed_audio_decoders.contains(&codec);
     // A sink that lists no rates is only a channel ceiling (the flat
     // `achannels` form): it carries no route evidence and authorizes no copy.
     let sink_admits = explicit_sink.is_some_and(|sink| {
-        (!sink.sample_rates_hz.is_empty() && decodes)
+        (!sink.sample_rates_hz.is_empty() && decodes && sink.decoder_takes(source_channels))
             || (sink.passthrough
                 && source_channels <= sink.max_channels
                 && source.sample_rate.is_some_and(|rate| {
@@ -951,36 +1023,40 @@ fn encoded_fallback(
     }
 
     if route != AudioRoute::EncodedVod {
-        if output_admitted(profile, "eac3", 6) {
-            return encoded(
-                "eac3",
-                source_channels.min(6),
-                if source_channels.min(6) == 6 {
-                    640
-                } else {
-                    384
-                },
-                source,
-                "current sink admits E-AC-3",
-            );
-        }
-        if output_admitted(profile, "ac3", 6) {
-            return encoded(
-                "ac3",
-                source_channels.min(6),
-                640,
-                source,
-                "current sink admits AC-3",
-            );
+        // What the route itself reproduces as 5.1 comes first; a decoder
+        // that folds 5.1 to a smaller output takes these only when nothing
+        // on the route plays them as surround.
+        for by_route in [true, false] {
+            if output_admitted(profile, "eac3", 6, by_route) {
+                return encoded(
+                    "eac3",
+                    source_channels.min(6),
+                    if source_channels.min(6) == 6 {
+                        640
+                    } else {
+                        384
+                    },
+                    source,
+                    "current sink admits E-AC-3",
+                );
+            }
+            if output_admitted(profile, "ac3", 6, by_route) {
+                return encoded(
+                    "ac3",
+                    source_channels.min(6),
+                    640,
+                    source,
+                    "current sink admits AC-3",
+                );
+            }
         }
     }
 
-    let sink_channels = if output_admitted(profile, "aac", 1) {
+    let sink_channels = if output_admitted(profile, "aac", 1, false) {
         profile
-            .max_audio_channels
+            .audio_sink_claims
             .get("aac")
-            .copied()
-            .unwrap_or(2)
+            .map_or(2, AudioSink::channel_ceiling)
             .min(6)
     } else {
         2
@@ -1032,7 +1108,8 @@ fn lossless_budget_kbps(channels: u8, sample_rate: u32) -> u32 {
 
 /// Rank 3 of the ranked fallback: FLAC or ALAC at the source's own channel
 /// count and rate, for a client whose versioned claim says it decodes that
-/// codec at that layout and rate, on a packager that carries the codec and
+/// codec at that channel count (its decode ceiling, not its output's) and
+/// rate, on a packager that carries the codec and
 /// is `qualified` to carry the encoded stream.
 fn lossless_at_layout(
     source: &AudioStream,
@@ -1050,9 +1127,11 @@ fn lossless_at_layout(
         .filter(|rate| LOSSLESS_SAMPLE_RATES.contains(rate))?;
     LOSSLESS_CODECS.iter().find_map(|codec| {
         let sink = profile.audio_sink_claims.get(*codec)?;
-        let evidence = sink.evidence?;
-        ((evidence.decode || evidence.offload)
-            && sink.max_channels >= source_channels
+        (sink
+            .decode_channels()
+            .is_some_and(|ceiling| ceiling >= source_channels)
+            && (sink.max_channels >= source_channels
+                || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
             && sink.sample_rates_hz.contains(&rate)
             && carriage(route.packager(), codec) == Carriage::Carried
             && qualified(route.packager(), codec))
@@ -1073,9 +1152,23 @@ fn lossless_at_layout(
     })
 }
 
-fn output_admitted(profile: &DeviceProfile, codec: &str, minimum_channels: u8) -> bool {
+/// Whether the server may encode to `codec` at `minimum_channels` for this
+/// client. `by_route` asks whether the output route reproduces that many
+/// channels (`max_channels`); otherwise the decoder's ceiling also counts,
+/// for a client that decodes the layout and folds it to its output.
+fn output_admitted(
+    profile: &DeviceProfile,
+    codec: &str,
+    minimum_channels: u8,
+    by_route: bool,
+) -> bool {
     profile.audio_sink_claims.get(codec).is_some_and(|sink| {
-        sink.max_channels >= minimum_channels
+        let ceiling = if by_route {
+            sink.max_channels
+        } else {
+            sink.channel_ceiling()
+        };
+        ceiling >= minimum_channels
             && sink.sample_rates_hz.contains(&AUDIO_SAMPLE_RATE)
             && (sink.passthrough || profile.claimed_audio_decoders.contains(codec))
     })
@@ -1790,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn split_truehd_needs_the_sample_entry_and_a_matching_passthrough_receiver() {
+    fn split_truehd_needs_the_sample_entry_and_a_receiver_or_decoder_that_takes_its_channels() {
         let sink = |max_channels, passthrough| AudioSink {
             evidence: None,
             codec: "truehd".into(),
@@ -1821,9 +1914,196 @@ mod tests {
             !claim.admits_split_truehd(&truehd, 0),
             "decoding is not passthrough"
         );
-        claim.sinks = vec![sink(8, true)];
+        // A client that decodes TrueHD itself takes the rendition whatever
+        // its output reproduces: the decode ceiling, not the route, is judged.
+        let decoder = |max_channels, decode_max_channels| AudioSink {
+            evidence: Some(AudioSinkEvidence {
+                decode: true,
+                decode_max_channels,
+                ..AudioSinkEvidence::default()
+            }),
+            ..sink(max_channels, false)
+        };
+        claim.sinks = vec![decoder(2, Some(8))];
+        assert!(
+            claim.admits_split_truehd(&truehd, 0),
+            "a 7.1 decoder on a stereo output"
+        );
+        assert!(!claim.admits_split_truehd(&truehd, 40), "an offset encodes");
+        assert!(!claim.admits_split_truehd(&rate, 0));
+        claim.sinks = vec![decoder(2, Some(6))];
+        assert!(
+            !claim.admits_split_truehd(&truehd, 0),
+            "8 channels exceed the decoder"
+        );
+        claim.sinks = vec![decoder(2, None)];
+        assert!(
+            !claim.admits_split_truehd(&truehd, 0),
+            "an unstated decode ceiling is the output's channel count"
+        );
+        claim.sinks = vec![decoder(8, None)];
+        assert!(
+            !claim.admits_split_truehd(&truehd, 0),
+            "a claim that states no decode ceiling keeps the receiver rule"
+        );
+        // A receiver on the route that plays another codec as surround is
+        // not displaced by a decoder folding TrueHD to stereo.
+        let mut ac3_receiver = sink(6, true);
+        ac3_receiver.codec = "ac3".into();
+        claim.sinks = vec![decoder(2, Some(8)), ac3_receiver];
+        assert!(!claim.admits_split_truehd(&truehd, 0));
+        claim.sinks = vec![decoder(2, Some(8))];
         claim.hls_truehd_sample_entry = None;
         assert!(!claim.admits_split_truehd(&truehd, 0));
+        claim.sinks = vec![sink(8, true)];
+        assert!(!claim.admits_split_truehd(&truehd, 0));
+    }
+
+    /// A client that decodes to a stereo output (a laptop on its speakers)
+    /// states what its decoder takes apart from what the output reproduces.
+    fn stereo_output_decoder(codecs: &[&str], decode_max_channels: Option<u8>) -> DeviceProfile {
+        let sinks: Vec<_> = codecs.iter().map(|codec| (*codec, 2)).collect();
+        let mut profile = versioned(&sinks);
+        for sink in profile.audio_sink_claims.values_mut() {
+            if let Some(evidence) = &mut sink.evidence {
+                evidence.decode_max_channels = decode_max_channels;
+            }
+        }
+        profile
+    }
+
+    /// The fallback ranks encode to what the client's decoder takes, not to
+    /// what its output reproduces: a decoder on a stereo output is sent the
+    /// source's surround layout and folds it itself, identically on the split
+    /// and rolling routes. A claim that states no decode ceiling, and a
+    /// receiver that only passes the bitstream through, keep their answers.
+    #[test]
+    fn a_decoder_is_encoded_for_at_its_decode_ceiling_not_its_output_channels() {
+        let codecs = ["aac", "ac3", "eac3", "flac", "truehd", "dts"];
+        let laptop = stereo_output_decoder(&codecs, Some(8));
+        let mut dts_ma = source("dts", 8);
+        dts_ma.profile = Some("DTS-HD MA".into());
+        let truehd = source("truehd", 8);
+        let routes = [AudioRoute::SplitAudio, AudioRoute::RollingHls];
+        for input in [&dts_ma, &truehd] {
+            let split = resolve_audio(Some(input), &laptop, AudioRoute::SplitAudio, 0);
+            for route in routes {
+                let delivery = resolve_audio(Some(input), &laptop, route, 0);
+                assert_eq!(
+                    delivery.action,
+                    AudioAction::Encode {
+                        codec: "eac3".into(),
+                        channels: 6,
+                        layout: Some("5.1".into()),
+                        bitrate_kbps: 640,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                    },
+                    "{} on {route:?}",
+                    input.codec
+                );
+                assert!(delivery.valid_snapshot());
+                assert!(delivery.same_bytes(&split), "{route:?} matches split");
+            }
+            // Once a packager is qualified for the encoded stream, the
+            // lossless rank keeps all eight channels.
+            let lossless =
+                lossless_at_layout(input, &laptop, AudioRoute::Progressive, 8, |_, _| true)
+                    .expect("lossless at the source layout");
+            assert_eq!(lossless.codec(), Some("flac"));
+            assert_eq!(lossless.presentation_identity(), Some(("flac", 8)));
+        }
+        // What the client decodes is copied on both routes.
+        for input in [source("eac3", 6), source("ac3", 6), source("aac", 6)] {
+            for route in routes {
+                assert_eq!(
+                    resolve_audio(Some(&input), &laptop, route, 0).action,
+                    AudioAction::Copy {
+                        codec: input.codec.clone(),
+                        channels: 6
+                    },
+                    "{} on {route:?}",
+                    input.codec
+                );
+            }
+        }
+        // Without E-AC-3 or AC-3 the AAC tail takes the decoder's layout too.
+        let aac_only = stereo_output_decoder(&["aac"], Some(8));
+        assert!(matches!(
+            resolve_audio(Some(&dts_ma), &aac_only, AudioRoute::RollingHls, 0).action,
+            AudioAction::Encode { ref codec, channels: 6, bitrate_kbps: 320, .. } if codec == "aac"
+        ));
+
+        // A claim that states no decode ceiling is encoded for at its
+        // output's channel count, as before.
+        let unstated = stereo_output_decoder(&codecs, None);
+        for route in routes {
+            let delivery = resolve_audio(Some(&dts_ma), &unstated, route, 0);
+            assert!(
+                matches!(
+                    delivery.action,
+                    AudioAction::Encode { ref codec, channels: 2, bitrate_kbps: 160, .. }
+                        if codec == "aac"
+                ),
+                "{route:?}: {delivery:?}"
+            );
+            assert!(
+                lossless_at_layout(&dts_ma, &unstated, route, 8, |_, _| true).is_none(),
+                "{route:?}"
+            );
+        }
+
+        // A stated ceiling also bounds a copy; an unstated one never did.
+        let eight = source("aac", 8);
+        let six = stereo_output_decoder(&["aac"], Some(6));
+        assert!(resolve_audio(Some(&eight), &six, AudioRoute::RollingHls, 0).transcodes());
+        assert!(!six.allows_audio_stream(&eight));
+        assert!(matches!(
+            resolve_audio(Some(&eight), &unstated, AudioRoute::RollingHls, 0).action,
+            AudioAction::Copy { channels: 8, .. }
+        ));
+        assert!(unstated.allows_audio_stream(&eight));
+        assert!(laptop.allows_audio_stream(&eight));
+
+        // A route that passes AC-3 through to a receiver as 5.1 keeps it:
+        // the E-AC-3 decoder would only fold the same 5.1 to stereo.
+        let mut soundbar = laptop.clone();
+        if let Some(sink) = soundbar.audio_sink_claims.get_mut("ac3") {
+            sink.max_channels = 8;
+            sink.passthrough = true;
+            if let Some(evidence) = &mut sink.evidence {
+                evidence.passthrough = true;
+            }
+        }
+        for route in routes {
+            assert!(
+                matches!(
+                    resolve_audio(Some(&dts_ma), &soundbar, route, 0).action,
+                    AudioAction::Encode { ref codec, channels: 6, .. } if codec == "ac3"
+                ),
+                "{route:?}"
+            );
+            assert!(
+                lossless_at_layout(&dts_ma, &soundbar, AudioRoute::Progressive, 8, |_, _| true)
+                    .is_none(),
+                "a stereo fold of FLAC does not displace the receiver's surround"
+            );
+        }
+
+        // A receiver that only passes E-AC-3 through at two channels is not
+        // a decoder: the route still bounds the encode.
+        let mut receiver = stereo_output_decoder(&["aac", "eac3"], None);
+        receiver.claimed_audio_decoders.remove("eac3");
+        if let Some(sink) = receiver.audio_sink_claims.get_mut("eac3") {
+            sink.passthrough = true;
+            sink.evidence = Some(AudioSinkEvidence {
+                passthrough: true,
+                ..AudioSinkEvidence::default()
+            });
+        }
+        assert!(matches!(
+            resolve_audio(Some(&dts_ma), &receiver, AudioRoute::RollingHls, 0).action,
+            AudioAction::Encode { ref codec, channels: 2, .. } if codec == "aac"
+        ));
     }
 
     /// Every server gate re-checks a stored claim with `valid_snapshot`; a
@@ -1862,6 +2142,31 @@ mod tests {
             "a versioned claim must pass its snapshot check"
         );
         assert!(claim.profile().audio_sink_version_claimed());
+        assert!(!serde_json::to_string(&claim)
+            .expect("serialize claim")
+            .contains("decode_max_channels"));
+
+        // A stated decode ceiling survives the stored claim and reaches the
+        // profile apart from the output's channel count.
+        let mut stereo_output = caps.clone();
+        stereo_output.audio_sinks[1].max_channels = 2;
+        stereo_output.audio_sinks[1].evidence = Some(AudioSinkEvidence {
+            decode_max_channels: Some(8),
+            ..decode
+        });
+        let stated = AudioClaim::from_caps(&stereo_output)
+            .expect("a stated decode ceiling validates")
+            .expect("a claim");
+        assert!(stated.valid_snapshot());
+        let restored: AudioClaim =
+            serde_json::from_str(&serde_json::to_string(&stated).expect("serialize claim"))
+                .expect("restore claim");
+        assert_eq!(restored, stated);
+        assert!(restored.valid_snapshot());
+        let profile = restored.profile();
+        let aac = &profile.audio_sink_claims["aac"];
+        assert_eq!((aac.max_channels, aac.decode_channels()), (2, Some(8)));
+        assert_eq!(aac.channel_ceiling(), 8);
 
         let mut half = claim.clone();
         half.sinks[1].evidence = None;
@@ -1956,6 +2261,33 @@ mod tests {
             Err("audio_sinks objects require a codec that carries object audio")
         );
         caps.audio_sinks[1].evidence = Some(decoder);
+
+        // A decode ceiling belongs to a decoder and is a channel count.
+        caps.audio_sinks[1].evidence = Some(AudioSinkEvidence {
+            decode_max_channels: Some(8),
+            ..decoder
+        });
+        assert_eq!(caps.validate_audio_sinks(), Ok(()));
+        for ceiling in [0, 17] {
+            caps.audio_sinks[1].evidence = Some(AudioSinkEvidence {
+                decode_max_channels: Some(ceiling),
+                ..decoder
+            });
+            assert_eq!(
+                caps.validate_audio_sinks(),
+                Err("audio_sinks decode_max_channels must be between 1 and 16")
+            );
+        }
+        caps.audio_sinks[1].evidence = Some(decoder);
+        caps.audio_sinks[0].evidence = Some(AudioSinkEvidence {
+            decode_max_channels: Some(8),
+            ..receiver
+        });
+        assert_eq!(
+            caps.validate_audio_sinks(),
+            Err("audio_sinks decode_max_channels requires decode or offload")
+        );
+        caps.audio_sinks[0].evidence = Some(receiver);
 
         // Unknown versions and evidence without a version are refused.
         caps.audio_sink_version = Some(3);
@@ -2105,6 +2437,27 @@ mod tests {
         let mut other_track = truehd.clone();
         other_track.index += 1;
         assert!(resolve(&other_track, truehd_claim.muxed_copy_route()).transcodes());
+
+        // A decoder that states a ceiling under the source's channels does
+        // not take the muxed copy; one that covers them does.
+        let decoder = |decode_max_channels| AudioSink {
+            evidence: Some(AudioSinkEvidence {
+                decode: true,
+                decode_max_channels: Some(decode_max_channels),
+                ..AudioSinkEvidence::default()
+            }),
+            codec: "truehd".into(),
+            max_channels: 2,
+            passthrough: false,
+            sample_rates_hz: vec![48_000],
+        };
+        caps.audio_sink_version = Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION);
+        caps.audio_sinks = vec![decoder(6)];
+        assert!(claim(&caps, &truehd, 0).is_none_or(|claim| claim.muxed_copy.is_none()));
+        caps.audio_sinks = vec![decoder(8)];
+        assert!(claim(&caps, &truehd, 0).is_some_and(|claim| claim.muxed_copy.is_some()));
+        caps.audio_sinks.clear();
+        caps.audio_sink_version = None;
 
         caps.audio.clear();
         assert!(claim(&caps, &truehd, 0).is_none());

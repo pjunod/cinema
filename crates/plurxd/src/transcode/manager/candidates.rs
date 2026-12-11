@@ -2363,7 +2363,7 @@ pub(super) fn processed_audio_client_compatible(
                 ..
             } => claim.sinks.iter().any(|sink| {
                 &sink.codec == codec
-                    && sink.max_channels >= *channels
+                    && sink.channel_ceiling() >= *channels
                     && sink.sample_rates_hz.contains(sample_rate)
                     && (sink.passthrough || claim.decoders.contains(codec))
             }),

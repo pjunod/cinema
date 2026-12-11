@@ -24,7 +24,7 @@ demoted.
 | muxed remux | dts | with `mp4a.A9` claim | muxed |
 | rolling copy pipe | aac, ac3, eac3, mp3 | carried | muxed |
 | split audio rendition | aac, ac3, eac3 | carried | audio-only |
-| split audio rendition | truehd (prepared) | with `mlpa` claim and a 48 kHz TrueHD passthrough sink | audio-only |
+| split audio rendition | truehd (prepared) | with `mlpa` claim and a 48 kHz TrueHD passthrough sink, or a stated decode ceiling that covers the source (mpv decoding; receipt pending on the ROG, E-2F9343736C) | audio-only |
 | encoded VOD lattice | none | refused | — |
 
 ## 2. Cells to qualify

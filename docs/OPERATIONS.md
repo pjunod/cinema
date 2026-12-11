@@ -3376,17 +3376,18 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-09: protocol 23 adds SessionRequest `speaker_atmos_source`.
-- 2026-12-07: protocol 22 names a delivery's companion audio; 21 adds `route` reopens.
-- 2026-12-06: protocol 20 — bounded planning: `bounded_planning` offers,
+- 2026-12-10: protocol 24 reads claim `decode_max_channels`.
+- 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
+- 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.
+- 2026-12-06: 20 — bounded planning: `bounded_planning` offers,
   signed `whole_planner_quote`, Prepare purpose `whole_planner_create`.
-- 2026-12-03: protocol 19 keeps the HDR10+ peak decision on remote starts
+- 2026-12-03: 19 keeps the HDR10+ peak decision on remote starts
   and recovery; a conflict retries with a new request ID.
-- 2026-12-01: protocol 18 carries muxed fMP4 audio claim and delivery
+- 2026-12-01: 18 carries muxed fMP4 audio claim and delivery
   for qualified TrueHD.
-- 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
+- 2026-11-30: 17 lets the split VOD soundtrack identity bind a
   prepared TrueHD proof.
-- 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
+- 2026-11-28: 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
   [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).

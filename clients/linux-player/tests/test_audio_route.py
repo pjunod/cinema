@@ -154,6 +154,10 @@ class Claims(unittest.TestCase):
                 self.assertEqual(aac["max_channels"], pcm_channels)
                 self.assertEqual(truehd["passthrough"], passthrough)
                 self.assertEqual(truehd["max_channels"], 8 if passthrough else pcm_channels)
+                # The output route never lowers what mpv decodes: on stereo
+                # speakers the server still sends the surround layout.
+                for sink in caps["audio_sinks"]:
+                    self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
                 if passthrough:
                     self.assertEqual(truehd["sample_rates_hz"], [48000])
 

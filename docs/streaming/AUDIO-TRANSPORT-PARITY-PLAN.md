@@ -161,7 +161,8 @@ renderer*. Ranking, first admitted wins:
    route takes an equivalent JOC track before FLAC 7.1.
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
-   encoder qualified for that target layout.
+   encoder qualified for that target layout. The channel count is the
+   client's decode ceiling (below), not its output's.
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
@@ -175,6 +176,24 @@ renderer*. Ranking, first admitted wins:
 6. Lossy encode at the source layout up to the sink's channel ceiling
    (E-AC-3 7.1, then 5.1), with the encoder qualified for that layout.
 7. Today's ladder.
+
+**Decode ceiling.** A sink's `max_channels` is what the output route
+reproduces, and what a receiver takes when the bitstream is passed through.
+A client that decodes a codec itself folds the decoded layout to its output,
+so its output's channel count does not bound what it can be sent. Its
+evidence states `decode_max_channels`, the most channels its decoder takes
+for that codec, and every rank above judges a decoding client by it: the
+split TrueHD rendition, the lossless rank, the E-AC-3 and AC-3 layouts and
+the AAC tail. A stated ceiling also bounds a copy. A versioned claim that
+does not state it keeps `max_channels` for an encode, no ceiling for a copy
+and no decoded split TrueHD rendition, so a client's answers change only
+when it sends the field. Folding is the lower choice: a codec the route
+itself plays at the layout (a receiver taking AC-3 5.1 beside a stereo PCM
+output) is taken before one the client would decode and fold. The Linux
+player sends 8; web, Apple and Android do not send it yet. A client that
+sends it no longer matches the stereo AAC artifacts the producers plan
+under the canonical claim for multichannel sources, so those sessions
+encode live.
 
 **Absent claims [F-7].** Clients that send no claim keep the legacy contract
 exactly (copy/remux preserved, AAC 5.1 320k on six-channel copy-video
