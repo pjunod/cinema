@@ -135,6 +135,14 @@ class Claims(unittest.TestCase):
         self.assertIn("hls-split-av-v1", caps["transports"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
 
+    def test_decode_ceiling_does_not_follow_the_output_route(self):
+        # Stereo speakers bound max_channels, never what mpv decodes: the
+        # server plans surround for the decoder and mpv folds it.
+        caps = device_caps("t", split_truehd=True, route=SPEAKERS)
+        for sink in caps["audio_sinks"]:
+            self.assertEqual(sink["max_channels"], 2)
+            self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
         unknown_rate = Route("receiver", 6, ("TrueHD",))
         only_48k = Route("receiver", 6, ("TrueHD",), (("truehd", 48000),))
