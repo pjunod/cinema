@@ -964,6 +964,11 @@ pub async fn report(system: &crate::state::SystemInfo) -> SupportReport {
         .get_or_init(|| inspect(&system.ffmpeg, &system.ffprobe, &system.encoders))
         .await
         .clone();
+    apply_runtime_results(&mut report, system);
+    report
+}
+
+fn apply_runtime_results(report: &mut SupportReport, system: &crate::state::SystemInfo) {
     for row in &mut report.rows {
         if !row.applicable || !row.included {
             continue;
@@ -1003,16 +1008,130 @@ pub async fn report(system: &crate::state::SystemInfo) -> SupportReport {
                     }
                     .to_owned();
                     row.runtime_detail = verdict.rejected.clone();
+                    // Keep the named probe and package requirement intact. An AMD
+                    // node can satisfy HDR processing via its validated Vulkan path.
+                    if !verdict.passed
+                        && row.id == "vaapi_processing"
+                        && amd_vulkan_validated(system)
+                    {
+                        row.required = false;
+                        row.required_for =
+                            "Native VA-API processing (HDR tone mapping provided by Vulkan)".into();
+                    }
                 }
             }
         }
     }
-    report
+}
+
+fn amd_vulkan_validated(system: &crate::state::SystemInfo) -> bool {
+    let proof = &system.tone_map;
+    let selected = proof.selected();
+    if !proof.ran
+        || !matches!(selected, Pipeline::LibplaceboVaapi | Pipeline::Libplacebo)
+        || proof.parity(selected) != crate::pipeprobe::CpuParity::Passed
+    {
+        return false;
+    }
+    let caps = &system.encoders;
+    caps.device_bindings.iter().any(|binding| {
+        let [id] = binding.device_ids.as_slice() else {
+            return false;
+        };
+        binding.backend == Encoder::Vaapi.family_name()
+            && caps
+                .graphics_devices
+                .iter()
+                .any(|gpu| &gpu.id == id && gpu.vendor_id == "0x1002")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_vulkan_proof_satisfies_processing_but_preserves_native_diagnostics() {
+        use crate::pipeprobe::PipelineVerdict;
+        use plurx_core::transcode::{EncoderDeviceBinding, GraphicsDevice};
+
+        let mut system = crate::state::SystemInfo::default();
+        system.encoders.vaapi = true;
+        system.encoders.graphics_devices.push(GraphicsDevice {
+            id: "card".into(),
+            vendor: "AMD".into(),
+            vendor_id: "0x1002".into(),
+            device_id: "device".into(),
+            model: None,
+            render_node: Some("/dev/dri/renderD128".into()),
+        });
+        system.encoders.device_bindings.push(EncoderDeviceBinding {
+            backend: Encoder::Vaapi.family_name().into(),
+            binding: "configured".into(),
+            device_ids: vec!["card".into()],
+            detail: String::new(),
+        });
+        let verdict = |path: Pipeline, passed: bool| PipelineVerdict {
+            pipeline: path.name().into(),
+            label: path.label().into(),
+            passed,
+            speedup: None,
+            rejected: (!passed).then(|| "Driver lacks HDR".into()),
+            unavailable: false,
+        };
+        system.tone_map.ran = true;
+        system.tone_map.selected = Pipeline::LibplaceboVaapi.name().into();
+        system.tone_map.verdicts = vec![
+            verdict(Pipeline::TonemapVaapi, false),
+            verdict(Pipeline::LibplaceboVaapi, true),
+        ];
+        let native = |system: &crate::state::SystemInfo, included: bool| {
+            let mut inventory = Inventory::default();
+            if included {
+                inventory
+                    .groups
+                    .insert("filters".into(), BTreeSet::from(["tonemap_vaapi".into()]));
+            }
+            let mut report = SupportReport {
+                rows: rows(
+                    serde_json::from_str(CONTRACT).unwrap(),
+                    &hardware_profiles("linux", &BTreeSet::new(), &system.encoders),
+                    &inventory,
+                ),
+                ..Default::default()
+            };
+            apply_runtime_results(&mut report, system);
+            report
+                .rows
+                .into_iter()
+                .find(|r| r.id == "vaapi_processing")
+                .unwrap()
+        };
+        let row = native(&system, true);
+        assert!(!row.required);
+        assert!(row.required_for.contains("Vulkan"));
+        assert_eq!(row.runtime, "failed");
+        assert_eq!(row.runtime_detail.as_deref(), Some("Driver lacks HDR"));
+        assert!(native(&system, false).required);
+        system.encoders.graphics_devices[0].vendor_id = "0x8086".into();
+        assert!(native(&system, true).required);
+        system.encoders.graphics_devices[0].vendor_id = "0x1002".into();
+        system.tone_map.selected = Pipeline::Cpu.name().into();
+        assert!(native(&system, true).required);
+        system.tone_map.selected = Pipeline::LibplaceboVaapi.name().into();
+        system.tone_map.verdicts.pop();
+        assert!(native(&system, true).required);
+        system.tone_map.selected = Pipeline::Libplacebo.name().into();
+        system
+            .tone_map
+            .verdicts
+            .push(verdict(Pipeline::Libplacebo, false));
+        assert!(native(&system, true).required);
+        system.tone_map.verdicts[1] = verdict(Pipeline::Libplacebo, true);
+        assert!(!native(&system, true).required);
+        system.encoders.device_bindings[0].device_ids.clear();
+        assert!(native(&system, true).required);
+    }
 
     #[test]
     fn package_contract_separates_package_and_executable_versions() {
