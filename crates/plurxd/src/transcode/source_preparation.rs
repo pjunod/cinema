@@ -1297,6 +1297,18 @@ pub(crate) struct SourceCommandExecutor<'a> {
     cancel: &'a tokio_util::sync::CancellationToken,
     hooks: &'a SourceProbeHookOwner,
 }
+#[async_trait::async_trait]
+impl crate::ffmpeg::CommandOutput for SourceCommandExecutor<'_> {
+    async fn output(
+        &self,
+        command: tokio::process::Command,
+        cap: usize,
+    ) -> Result<crate::ffmpeg::BoundedOutput, String> {
+        // The inherent `output` below; removing it would make this call
+        // resolve to the trait method and recurse forever.
+        SourceCommandExecutor::output(self, command, cap).await
+    }
+}
 impl SourceCommandExecutor<'_> {
     pub(crate) async fn output(
         &self,
