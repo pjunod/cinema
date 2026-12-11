@@ -2774,6 +2774,30 @@ class PointLossGuardCase(MoveTableCase):
         self.assertTrue(any("deletes or rewords" in loss for loss in losses), losses)
         self.assert_lost(root, coverage, moves, fix)  # and the reworded row admits nothing
 
+    def behind_an_acknowledgement(self):
+        # main gains a row after the candidate forked from it.
+        root, _, coverage, moves, fix = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{fix[:8]}"]\n'
+                         'reason = "landed"\n')
+        self.commit(root, "chore: an acknowledgement on main")
+        subprocess.run(["git", "checkout", "-q", "-b", "behind", "main~1"], cwd=root, check=True)
+        return root, coverage, moves
+
+    def test_a_candidate_behind_its_target_deletes_no_row(self):
+        # Fable's B5 on #2429: rows main gained after the fork are not the candidate's to keep.
+        root, coverage, moves = self.behind_an_acknowledgement()
+        errors = self.errors(root, coverage, moves)
+        self.assertFalse([error for error in errors if "deletes or rewords" in error], errors)
+
+    def test_a_diverged_candidate_deletes_no_row_it_never_had(self):
+        root, coverage, moves = self.behind_an_acknowledgement()
+        (root / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+        self.commit(root, "chore: an unrelated change")
+        errors = self.errors(root, coverage, moves)
+        self.assertFalse([error for error in errors if "deletes or rewords" in error], errors)
+
     def test_a_restored_point_lost_again_takes_a_new_row(self):
         # Fable's N14 on #2423: a landed pair could never be acknowledged again,
         # so a second real loss after a restore had no way through.
