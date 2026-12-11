@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use futures_util::StreamExt;
 
-use crate::http::peer_transport::{PeerAuthMode, PeerTransport};
+use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
 
 mod source_digest;
 

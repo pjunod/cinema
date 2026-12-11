@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 use futures_util::StreamExt;
 
-use crate::http::peer_transport::{PeerAuthMode, PeerTransport};
+use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
 
 pub(crate) use crate::fragment_index_cluster::SourceStamp;
 
@@ -1036,7 +1036,7 @@ enum PeerArtifactVerdict {
 
 fn peer_artifact_verdict(
     row: &SubtitleSourcePublication,
-    response: &crate::http::peer_transport::PeerResponse,
+    response: &plurxd_cluster::cluster::calls::PeerResponse,
 ) -> PeerArtifactVerdict {
     if response.status == reqwest::StatusCode::NOT_FOUND {
         return PeerArtifactVerdict::Forget;
@@ -2860,7 +2860,7 @@ mod tests {
             .upsert_subtitle_source_publication(&next)
             .await
             .expect("second");
-        let bad = crate::http::peer_transport::PeerResponse {
+        let bad = plurxd_cluster::cluster::calls::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2874,7 +2874,7 @@ mod tests {
             PeerArtifactVerdict::Forget
         );
         forget_stale_publication(&catalog, &stale).await;
-        let good = crate::http::peer_transport::PeerResponse {
+        let good = plurxd_cluster::cluster::calls::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2898,7 +2898,7 @@ mod tests {
     #[test]
     fn a_404_holder_is_skipped_and_forgotten() {
         let holder = publication(0, "extracted", "kept", 1);
-        let missing = crate::http::peer_transport::PeerResponse {
+        let missing = plurxd_cluster::cluster::calls::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
@@ -2911,7 +2911,7 @@ mod tests {
             peer_artifact_verdict(&holder, &missing),
             PeerArtifactVerdict::Forget
         );
-        let unavailable = crate::http::peer_transport::PeerResponse {
+        let unavailable = plurxd_cluster::cluster::calls::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
             hdr10plus_header: None,
