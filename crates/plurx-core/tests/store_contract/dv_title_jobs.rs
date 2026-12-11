@@ -258,6 +258,95 @@ async fn title_publication_is_atomic_idempotent_and_never_self_enqueues() {
     })
     .await;
 }
+#[tokio::test]
+async fn maintenance_title_scan_waits_for_a_pending_index_pass_of_the_same_file() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let indexed = seed(&store, "title-waits-for-index").await;
+        let other = seed(&store, "title-without-index").await;
+        let pending = |store: Arc<dyn Store>, scanner: String| async move {
+            store
+                .dv_title_demands(&scanner, 0, 1_000)
+                .await
+                .expect("demands")
+                .into_iter()
+                .map(|demand| demand.file_id)
+                .collect::<Vec<_>>()
+        };
+        let before = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            before.contains(&indexed.id) && before.contains(&other.id),
+            "{backend}"
+        );
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index".into(),
+                file_id: indexed.id,
+                source_size: indexed.size,
+                source_mtime: indexed.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 1_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue index pass");
+        let during = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            !during.contains(&indexed.id),
+            "{backend}: the index pass's ride reads this title; a maintenance scan must wait"
+        );
+        assert!(
+            during.contains(&other.id),
+            "{backend}: other titles are unaffected"
+        );
+        let stale = store
+            .dv_title_demands(&scanner, 0, 1_000 + 86_400_001)
+            .await
+            .expect("demands a day later")
+            .into_iter()
+            .map(|demand| demand.file_id)
+            .collect::<Vec<_>>();
+        assert!(
+            stale.contains(&indexed.id),
+            "{backend}: a pass queued for a day no longer holds the scan back"
+        );
+        let backed_off = seed(&store, "title-index-in-backoff").await;
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index-backoff".into(),
+                file_id: backed_off.id,
+                source_size: backed_off.size,
+                source_mtime: backed_off.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 600_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue backed-off pass");
+        assert!(
+            pending(Arc::clone(&store), scanner.clone())
+                .await
+                .contains(&backed_off.id),
+            "{backend}: a pass in retry backoff does not read now; the scan may"
+        );
+    })
+    .await;
+}
+
 async fn demand_for(store: &Arc<dyn Store>, file: i64, scanner: &str) -> i64 {
     demand(store, file, scanner).await.probe_revision
 }

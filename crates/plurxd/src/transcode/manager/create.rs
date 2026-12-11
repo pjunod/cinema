@@ -7076,6 +7076,7 @@ impl TranscodeManager {
         adoption: SessionAdoptionToken,
         deadline: Instant,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.hooks.get().vod_recipe_resurrection_attempted();
         Box::pin(self.resurrect_vod_from_recipe_before(
             recipe_json,
             session_id,

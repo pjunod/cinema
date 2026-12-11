@@ -1609,7 +1609,7 @@ function analysisSettingsPanel(settings,snapshot,readiness){
       </div>
       <div class="err" id="an-error"></div>
       ${setCardFoot("saveAnalysisSettings")}`);
-  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/activity/analysis" style="text-decoration:none">Analysis queue in Activity</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{},"settings")}</div>
+  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.","")}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot)}</div>
     ${card}${subtitleBackfillCard(settings,readiness)}
     <div class="card"><h2 class="section" style="margin-top:0">How a file becomes VOD HLS ready</h2>
       <div class="analysis-diag-grid"><b>1 · Verify</b><span>Read and hash the exact source without blocking playback.</span><b>2 · Index</b><span>Build a complete fragment timeline on an eligible media worker.</span><b>3 · Publish</b><span>Store the content-addressed artifact and mark the file VOD HLS ready.</span></div>
