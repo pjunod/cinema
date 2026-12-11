@@ -390,7 +390,7 @@ async fn clustered_initial_vod_start_primes_a_cold_native_fel_head() {
         .await
         .expect("planning")
         .expect("file");
-    let plan = crate::http::hls::start_plan::StartPlan::new(snapshot, ViewSource::Authority);
+    let plan = crate::transcode::start_plan::StartPlan::new(snapshot, ViewSource::Authority);
     let mut req = ready_native_fel_request();
     req.file_id = file_id;
     req.request_id = Some(uuid::Uuid::new_v4().to_string());

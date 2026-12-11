@@ -2489,7 +2489,7 @@ mod requested_heap_tests {
 
     #[test]
     fn viewer_demand_heap_counts_its_playback_id() {
-        let viewer = crate::state::PlaybackViewerDemand {
+        let viewer = crate::playback_viewer_demand::PlaybackViewerDemand {
             principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 1 },
             playback_id: String::with_capacity(40),
         };

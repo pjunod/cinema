@@ -47,17 +47,17 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         deadline: std::time::Instant,
         mode: crate::sharing_connection_custody::DriverCloseMode,
-    ) -> Result<(), crate::http::error::ApiError>;
+    ) -> Result<(), crate::api_error::ApiError>;
 
     /// Project a Source start into its client response
     /// (`PreparedSourcePlayback::start_response`).
     async fn source_start_response(
         &self,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         info: &super::StartInfo,
         incarnation_id: &str,
         owner_epoch: i64,
-    ) -> Result<crate::http::hls::StartResponse, crate::http::error::ApiError>;
+    ) -> Result<crate::transcode::start_response::StartResponse, crate::api_error::ApiError>;
 }
 
 // Owner and coordinator tasks hold `Arc<TranscodeDeps>` where they held
@@ -110,7 +110,7 @@ impl TranscodeAppHooks for crate::state::AppState {
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
         deadline: std::time::Instant,
         mode: crate::sharing_connection_custody::DriverCloseMode,
-    ) -> Result<(), crate::http::error::ApiError> {
+    ) -> Result<(), crate::api_error::ApiError> {
         crate::http::shared_source_playback::settle_ingress_custody(
             self, assignment, deadline, mode,
         )
@@ -119,11 +119,11 @@ impl TranscodeAppHooks for crate::state::AppState {
 
     async fn source_start_response(
         &self,
-        prepared: &crate::http::hls::PreparedSourcePlayback,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
         info: &super::StartInfo,
         incarnation_id: &str,
         owner_epoch: i64,
-    ) -> Result<crate::http::hls::StartResponse, crate::http::error::ApiError> {
+    ) -> Result<crate::transcode::start_response::StartResponse, crate::api_error::ApiError> {
         prepared
             .start_response(self, info, incarnation_id, owner_epoch)
             .await

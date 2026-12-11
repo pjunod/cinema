@@ -473,7 +473,7 @@ impl TranscodeManager {
         })
     }
 
-    pub(crate) fn with_subtitle_jobs(mut self, jobs: Arc<crate::state::JobManager>) -> Self {
+    pub(crate) fn with_subtitle_jobs(mut self, jobs: Arc<crate::job_manager::JobManager>) -> Self {
         jobs.share_subtitle_admissions(self.admissions.clone());
         if let Some(identity) = &self.source_identity {
             jobs.configure_source_identity(identity.clone());
