@@ -2705,6 +2705,7 @@ async fn boot_observing(
     let progress = Arc::clone(&state.progress);
     let telemetry_store = Arc::clone(&state.store);
     let ordinary_finalizer_root = Arc::clone(&state.transcode);
+    let drain_transcode = Arc::clone(&state.transcode);
     let leave_shutdown = state.shutdown.clone();
     let live_tv_shutdown = Arc::clone(&state.live_tv);
     let operations_shutdown = state.cluster.operations();
@@ -2800,6 +2801,11 @@ async fn boot_observing(
                 let _ = raft_core_fatal_drain.set(error);
             }
         }
+        // Synchronous, and before anything that waits: the signal that began
+        // this drain also reaches FFmpeg, and the producer failures it causes
+        // are this node going away, which a takeover exists for, not
+        // verdicts that end their routes.
+        drain_transcode.begin_process_drain();
         // The drain's first act, while Raft and every listener are still
         // fully up: a stopping leader moves leadership to a caught-up voter
         // (bounded at 10 s), and every replicated node stops campaigning, so
