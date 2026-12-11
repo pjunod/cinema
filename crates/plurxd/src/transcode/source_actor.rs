@@ -2318,18 +2318,27 @@ impl TranscodeManager {
         Ok(())
     }
 
-    /// The local VOD sessions that serve a sharing source viewer. Their
-    /// cluster path (which node accepted the share) is not recorded here, so
-    /// the Activity page must not call them local.
-    pub(crate) fn source_session_ids(&self) -> std::collections::HashSet<String> {
+    /// The local VOD sessions that serve a sharing source viewer, each with
+    /// the node that accepted the share when this node's start registry
+    /// still records it. Without that node the Activity page claims no path.
+    pub(crate) fn source_session_ingress(
+        &self,
+    ) -> std::collections::HashMap<String, Option<String>> {
+        let ingress = self.source_http_starts.ingress_nodes();
         let entries = self.source_workers.entries.lock().expect("Source workers");
         entries
             .iter()
             .filter_map(|owner| {
-                let current = owner.state.lock().expect("Source worker state");
-                (!current.finished)
-                    .then(|| current.planned_session.clone())
-                    .flatten()
+                let session = {
+                    let current = owner.state.lock().expect("Source worker state");
+                    (!current.finished)
+                        .then(|| current.planned_session.clone())
+                        .flatten()?
+                };
+                let node = ingress
+                    .get(&owner.assignment.binding().incarnation_id())
+                    .cloned();
+                Some((session, node))
             })
             .collect()
     }

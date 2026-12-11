@@ -1655,7 +1655,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
         .map(|detail| (detail.0.id.clone(), detail))
         .collect::<HashMap<_, _>>();
     let mut deliveries = Vec::with_capacity(candidates.len());
-    let sharing_sources = state.transcode.source_session_ids();
+    let sharing_sources = state.transcode.source_session_ingress();
     let titles = candidate_titles(&candidates, |ids| async move {
         state.store.item_titles(&ids).await
     })
@@ -2124,18 +2124,25 @@ fn attach_dvr_snapshot(
 }
 
 /// A VOD session's path. One that serves a sharing source viewer reached
-/// this node through the share's ingress, which it does not record, so it
-/// carries no path rather than a false "local".
+/// this node through the share's ingress: `source_forward` from the node the
+/// ingress ledger recorded, `local` when that is this node, and no path at
+/// all when the ingress is no longer known (never a guessed "local").
 pub(crate) fn vod_route(
     session_id: &str,
     placement: &crate::transcode::SessionPlacement,
-    sharing_sources: &std::collections::HashSet<String>,
+    sharing_sources: &HashMap<String, Option<String>>,
     node_id: &str,
 ) -> ActivityRoute {
-    if sharing_sources.contains(session_id) {
-        ActivityRoute::default()
-    } else {
-        ActivityRoute::for_session(placement, node_id)
+    match sharing_sources.get(session_id) {
+        None => ActivityRoute::for_session(placement, node_id),
+        Some(None) => ActivityRoute::default(),
+        Some(Some(ingress)) if ingress == node_id => ActivityRoute::local(node_id),
+        Some(Some(ingress)) => ActivityRoute {
+            ingress_node_id: Some(ingress.clone()),
+            worker_node_id: Some(node_id.to_owned()),
+            via: Some(ActivityVia::SourceForward),
+            ..ActivityRoute::default()
+        },
     }
 }
 
@@ -3540,12 +3547,27 @@ mod tests {
         assert_eq!(taken.worker_node_id.as_deref(), Some("node-b"));
         assert_eq!(taken.ingress_node_id, None, "the relay is not guessed");
 
-        // A sharing source session records no path here, so it claims none.
-        let sources = std::collections::HashSet::from(["shared".to_owned()]);
+        // A sharing source session takes its path from the ingress ledger:
+        // forwarded by another node, accepted here, or no longer known.
+        let sources = HashMap::from([
+            ("shared".to_owned(), None),
+            ("forwarded".to_owned(), Some("node-a".to_owned())),
+            ("accepted_here".to_owned(), Some("node-b".to_owned())),
+        ]);
         let none = SessionPlacement::default();
         assert_eq!(
             vod_route("shared", &none, &sources, "node-b"),
-            ActivityRoute::default()
+            ActivityRoute::default(),
+            "an unknown ingress claims no path"
+        );
+        let forwarded = vod_route("forwarded", &none, &sources, "node-b");
+        assert_eq!(forwarded.via, Some(ActivityVia::SourceForward));
+        assert_eq!(forwarded.ingress_node_id.as_deref(), Some("node-a"));
+        assert_eq!(forwarded.worker_node_id.as_deref(), Some("node-b"));
+        assert_eq!(
+            vod_route("accepted_here", &none, &sources, "node-b"),
+            ActivityRoute::local("node-b"),
+            "a share accepted on the owner is local"
         );
         assert_eq!(
             vod_route("own", &none, &sources, "node-b"),
