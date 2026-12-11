@@ -29,9 +29,9 @@ pub(crate) use crate::transcode::start_response::{
     AudioTrackDto, DecisionResponse, DecisionSelection, DeliveryPlan, SourceSummary, SubTrackDto,
 };
 
+pub(crate) use crate::admission::relay_lifetime::RelayLifetime;
 #[cfg(target_os = "linux")]
-pub(crate) use crate::admission::relay_lifetime::ProtectedOriginalWork;
-pub(crate) use crate::admission::relay_lifetime::{protect_body, RelayLifetime};
+pub(crate) use crate::admission::relay_lifetime::{protect_body, ProtectedOriginalWork};
 
 #[cfg(target_os = "linux")]
 fn try_acquire_protected_original(
