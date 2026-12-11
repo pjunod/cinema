@@ -511,11 +511,13 @@ async fn a_created_playback_points_at_the_ask_its_create_recorded() {
 /// test calls it a hang. Not a latency claim: on a loaded runner the ownership
 /// transition the other create holds can take tens of seconds.
 const OVERLAPPING_CREATE_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-/// The test honours `retry_after_seconds` within these bounds: never a busy
-/// loop on a zero, and never more than a second, to keep the test brisk.
-const OVERLAPPING_CREATE_TEST_RETRY_FLOOR: std::time::Duration =
-    std::time::Duration::from_millis(50);
-const OVERLAPPING_CREATE_TEST_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+/// The player's create-retry ladder (`CREATE_RETRY.backoff_ms` in
+/// `web/playback-policy.js`): three retries, then the owner is exhausted.
+const OVERLAPPING_CREATE_TEST_RETRY_LADDER: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
 
 /// Two creates for one playback, with the control protocol off.
 ///
@@ -553,14 +555,16 @@ async fn overlapping_creates_with_control_off_settle_on_one_ask() {
     let spawn_create = |quality| {
         let state = state.clone();
         let user = user.clone();
-        // A typed-retry answer (here `media_owner_transition` while the
-        // other create holds the ownership transition on a loaded runner) is
-        // the client contract's "not yet": the player asks again with the
-        // same ask (playback-policy `create_503_not_yet`). The test does what
-        // the player does, bounded by a hang guard, and then asserts on what
-        // the two asks settled on. Any other answer is returned at once.
+        // A 503 carrying a start "not yet" code (here `media_owner_transition`
+        // while the other create holds the ownership transition on a loaded
+        // runner) is the client contract's `create_503_not_yet`: the player
+        // re-posts the same ask on its 1/2/4 s ladder and stops after the
+        // third retry. The test does exactly that, under a hang guard, and
+        // then asserts on what the two asks settled on. Any other answer,
+        // including a typed retry with another code, is returned at once.
         tokio::spawn(async move {
             tokio::time::timeout(OVERLAPPING_CREATE_TEST_HANG_GUARD, async {
+                let mut ladder = OVERLAPPING_CREATE_TEST_RETRY_LADDER.iter();
                 loop {
                     let answer = create(
                         crate::http::extract::AuthUser(user.clone()),
@@ -577,20 +581,18 @@ async fn overlapping_creates_with_control_off_settle_on_one_ask() {
                         }),
                     )
                     .await;
-                    match answer {
-                        Err(ApiError::TypedRetry {
-                            retry_after_seconds,
-                            ..
-                        }) => {
-                            tokio::time::sleep(
-                                std::time::Duration::from_secs(retry_after_seconds).clamp(
-                                    OVERLAPPING_CREATE_TEST_RETRY_FLOOR,
-                                    OVERLAPPING_CREATE_TEST_RETRY_CAP,
-                                ),
-                            )
-                            .await
+                    match (answer, ladder.next()) {
+                        (
+                            Err(ApiError::TypedRetry {
+                                status: StatusCode::SERVICE_UNAVAILABLE,
+                                code,
+                                ..
+                            }),
+                            Some(delay),
+                        ) if crate::playstart::START_NOT_YET_CODES.contains(&code) => {
+                            tokio::time::sleep(*delay).await
                         }
-                        settled => break settled,
+                        (settled, _) => break settled,
                     }
                 }
             })

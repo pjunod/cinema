@@ -5424,11 +5424,6 @@ impl crate::HttpAcceptor for GatedStartListener {
         ))
     }
 }
-/// How long the queued-writer test waits for Hyper to drain the body and
-/// block the writer before calling it a hang; not a latency claim.
-const QUEUED_WRITER_TEST_HANG_GUARD: Duration = Duration::from_secs(60);
-/// How often the queued-writer test looks again.
-const QUEUED_WRITER_TEST_POLL: Duration = Duration::from_millis(10);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_queued_h1_h2_writer_closes_before_actual_settlement() {
     Box::pin(actual_queued_source_start()).await;
@@ -5561,13 +5556,9 @@ async fn actual_queued_source_start() {
                 .expect("actual H1 request");
         }
         let connection = captured.await.expect("accepted connection");
-        // Poll on a short sleep, not `yield_now`: a spinning wait takes a
-        // worker thread from the very server task it waits on, and a loaded
-        // runner then misses the bound. The bound is a hang guard; the
-        // assertions below are what happened.
-        tokio::time::timeout(QUEUED_WRITER_TEST_HANG_GUARD, async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !probe.blocked.load(Ordering::SeqCst) || !body_dropped.load(Ordering::SeqCst) {
-                tokio::time::sleep(QUEUED_WRITER_TEST_POLL).await;
+                tokio::task::yield_now().await;
             }
         })
         .await
