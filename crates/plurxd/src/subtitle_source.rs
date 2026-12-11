@@ -467,6 +467,30 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, MissReason> {
     serde_json::from_slice(bytes).map_err(|_| MissReason::Stale)
 }
 
+/// What the stored-source consumers need from the background job queue:
+/// the foreground request a playback lookup files, the operator's queue
+/// switch, and playback's bounded self-claim of a queued extraction.
+/// Implemented by the job manager; the consumers hold it
+/// as a port so this module does not name the job manager. The method
+/// names differ from the job manager's inherent ones, so importing this
+/// trait never redirects a call made on the concrete type.
+#[async_trait::async_trait]
+pub(crate) trait JobsPort: Send + Sync {
+    fn request_foreground_source(
+        &self,
+        file: &MediaFile,
+        lifetime: &str,
+    ) -> Option<crate::source_custody::SourceRequest>;
+
+    async fn source_queue_enabled(&self) -> bool;
+
+    async fn claim_queued_source(
+        self: std::sync::Arc<Self>,
+        request_id: &str,
+        runtime_cache: &Path,
+    ) -> bool;
+}
+
 /// Whether the consumers may read the store, and where it is.
 ///
 /// The consumer half of the off switch: with `enabled` false both consumers
@@ -487,7 +511,7 @@ pub(crate) struct StoreAccess {
     node_id: Option<String>,
     calls: Option<PeerTransport>,
     directory: Option<crate::cluster::Directory>,
-    jobs: Option<std::sync::Arc<crate::job_manager::JobManager>>,
+    jobs: Option<std::sync::Arc<dyn JobsPort>>,
 }
 
 #[derive(Clone)]
@@ -556,10 +580,7 @@ impl StoreAccess {
         self
     }
 
-    pub(crate) fn with_jobs(
-        mut self,
-        jobs: std::sync::Arc<crate::job_manager::JobManager>,
-    ) -> Self {
+    pub(crate) fn with_jobs(mut self, jobs: std::sync::Arc<dyn JobsPort>) -> Self {
         self.jobs = Some(jobs);
         self
     }
@@ -579,10 +600,10 @@ impl StoreAccess {
     ) -> Option<crate::source_custody::SourceRequest> {
         self.jobs
             .as_ref()
-            .and_then(|jobs| jobs.foreground_source_request(file, lifetime))
+            .and_then(|jobs| jobs.request_foreground_source(file, lifetime))
     }
 
-    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<crate::job_manager::JobManager>> {
+    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<dyn JobsPort>> {
         self.jobs.as_ref()
     }
 
@@ -2629,6 +2650,14 @@ impl crate::playback_cache::CacheOwner for SubtitleCacheOwner {
         };
         crate::subtitles::evict_playback_sidecar(&candidate.path, &parent, &name).await
     }
+}
+
+pub(crate) async fn subtitle_source_pipeline_version() -> String {
+    format!(
+        "subtitle-source:{}:{}",
+        crate::subtitle_source::MANIFEST_VERSION,
+        crate::ffmpeg::fragment_index_engine_digest().await
+    )
 }
 
 #[cfg(test)]

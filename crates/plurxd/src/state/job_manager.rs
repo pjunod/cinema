@@ -16,6 +16,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+// Old paths (PLAN.md shims): these moved to crate::background_work; job_manager
+// and its tests still name them here.
+#[cfg(test)]
+use crate::background_work::ANALYSIS_ATTESTATION_GENERATION;
+pub(crate) use crate::background_work::{analysis_request_generation, box_background_work};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,14 +65,6 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
-
-// Construct each future outside its caller's poll frame. In debug builds,
-// constructing worker futures by value can use stack space even on paths
-// that return before reaching the construction.
-#[inline(never)]
-pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
-    Box::pin(make())
-}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -1180,13 +1177,13 @@ fn measured_index_budget_secs(
 }
 
 pub(crate) struct OriginalDisposableSourceRead {
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     pressure: Arc<crate::admission::DisposableBackground>,
 }
 
 impl OriginalDisposableSourceRead {
     pub(crate) fn register(
-        admission: Arc<crate::transcode::FragmentAdmission>,
+        admission: Arc<crate::fragment_admission::FragmentAdmission>,
     ) -> Option<Arc<Self>> {
         let pressure = admission.register_disposable_background()?;
         Some(Arc::new(Self {
@@ -1472,21 +1469,6 @@ impl AnalysisRetryPolicy {
         )
     }
 }
-
-/// The attestation regime a non-forced request belongs to.
-///
-/// `enqueue_analysis_request` refuses a request whose `requested_generation`
-/// already exists in **any** state, terminal included, so a row that failed
-/// under a broken queue blocks every later request for the same file forever.
-/// Moving this token moves every non-forced generation once, which lets
-/// discovery re-request a library whose rows are stranded — without deleting
-/// or editing a single row, so the tombstones stay as history.
-///
-/// Change it only when the attestation itself changes meaning, and change it
-/// alongside `ATTESTATION_REGIME` and `SAMPLE_DOMAIN` in
-/// `fragment_index_cluster`: this token reopens the request, and that one
-/// invalidates the memo the reopened request would otherwise short-circuit to.
-const ANALYSIS_ATTESTATION_GENERATION: &str = "source-attestation/sampled-v1";
 
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
@@ -2014,41 +1996,6 @@ impl LeaseHeartbeat {
     }
 }
 
-pub(crate) fn analysis_request_generation(
-    file: &MediaFile,
-    component: &str,
-    pipeline_version: &str,
-    video_identity: &str,
-    force_rebuild: bool,
-) -> String {
-    if force_rebuild {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        plurx_core::segplan::argv_fingerprint(&[
-            "analysis-request".to_owned(),
-            file.id.to_string(),
-            file.size.to_string(),
-            file.mtime.to_string(),
-            component.to_owned(),
-            pipeline_version.to_owned(),
-            // Only fragment-index work attests a source, so only its
-            // generations belong to an attestation regime. Stamping this
-            // on `skip_markers` as well would re-request every semantic
-            // pass and republish its annotations under a new generation
-            // id, for a change that has nothing to do with them.
-            if component == "fragment_index" {
-                ANALYSIS_ATTESTATION_GENERATION.to_owned()
-            } else {
-                String::new()
-            },
-            // The identity is part of the generation, which is what lets
-            // one file hold one request per identity instead of one
-            // request that tombstones the rest.
-            video_identity.to_owned(),
-        ])
-    }
-}
-
 /// Persist the exact copy recipe needed by a playback request before any
 /// source read. The existing analysis worker owns attestation, indexing and
 /// retries; playback keeps its usable rolling fallback while that work waits.
@@ -2166,14 +2113,6 @@ pub(crate) async fn enqueue_copy_preparation_for_object_with_viewer(
 /// Wake the Analysis dispatcher: a viewer joined, or a copy range committed.
 pub(crate) fn wake_fragment_analysis() {
     let _ = fragment_analysis_wake().send(());
-}
-
-pub(crate) async fn subtitle_source_pipeline_version() -> String {
-    format!(
-        "subtitle-source:{}:{}",
-        crate::subtitle_source::MANIFEST_VERSION,
-        crate::ffmpeg::fragment_index_engine_digest().await
-    )
 }
 
 fn subtitle_source_argv(
@@ -4246,7 +4185,7 @@ impl JobManager {
                 file_id,
                 source_size: file.size,
                 source_mtime: file.mtime,
-                pipeline_version: subtitle_source_pipeline_version().await,
+                pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
             };
             let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
             let request = self
@@ -8337,7 +8276,7 @@ impl JobManager {
             .store
             .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, BACKFILL_PER_TICK)
             .await;
-        let pipeline_version = subtitle_source_pipeline_version().await;
+        let pipeline_version = crate::subtitle_source::subtitle_source_pipeline_version().await;
         let mut enqueued = 0_i64;
         let mut considered = 0_i64;
         match candidates {
@@ -9104,7 +9043,8 @@ impl JobManager {
     ) -> Result<(), AnalysisResolutionError> {
         if !request.video_identity.is_empty()
             || !request.target_node_id.is_empty()
-            || request.pipeline_version != subtitle_source_pipeline_version().await
+            || request.pipeline_version
+                != crate::subtitle_source::subtitle_source_pipeline_version().await
         {
             return Err(AnalysisResolutionError::Terminal(
                 "pipeline_version_unavailable",
@@ -10562,7 +10502,7 @@ impl JobManager {
     async fn wait_for_fragment_worker_stop(
         &self,
         transcode: &TranscodeManager,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         lost: &tokio_util::sync::CancellationToken,
     ) {
         loop {
@@ -10707,7 +10647,7 @@ impl JobManager {
         job: plurx_core::store::ClusterFragmentIndexJob,
         worker: ClusterFragmentIndexWorker,
         fence: crate::background_jobs::JobFence,
-        admission: &Arc<crate::transcode::FragmentAdmission>,
+        admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     ) -> bool {
         const LOCAL_REFUSAL_MS: i64 = 30_000;
         /// Hard background I/O budget. HEVC copy proof hashes the full source;
@@ -11339,7 +11279,7 @@ impl JobManager {
         transcode: &TranscodeManager,
         lead: &plurx_core::store::ClusterFragmentIndexJob,
         worker: &ClusterFragmentIndexWorker,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         file: &MediaFile,
         attested: &crate::fragment_index_cluster::AttestedSource,
         node_id: &str,
@@ -11508,7 +11448,7 @@ impl JobManager {
         job: &plurx_core::store::ClusterFragmentIndexJob,
         worker: &ClusterFragmentIndexWorker,
         fence: &crate::background_jobs::JobFence,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &crate::fragment_admission::FragmentAdmission,
         file: &MediaFile,
         video: plurx_core::transcode::CopyVideoOptions,
         attested: &crate::fragment_index_cluster::AttestedSource,
@@ -13076,6 +13016,25 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
             .as_deref()
             .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
             .is_some()
+}
+
+#[async_trait::async_trait]
+impl crate::subtitle_source::JobsPort for JobManager {
+    fn request_foreground_source(
+        &self,
+        file: &MediaFile,
+        lifetime: &str,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        JobManager::foreground_source_request(self, file, lifetime)
+    }
+
+    async fn source_queue_enabled(&self) -> bool {
+        JobManager::subtitle_source_queue_enabled(self).await
+    }
+
+    async fn claim_queued_source(self: Arc<Self>, request_id: &str, runtime_cache: &Path) -> bool {
+        JobManager::self_claim_subtitle_source(&self, request_id, runtime_cache).await
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::http::hls::subtitle_names::{language_name, subtitle_characteristics, track_is_forced};
+use crate::subtitle_names::{language_name, subtitle_characteristics, track_is_forced};
 use crate::subtitle_transcription::normalized_language;
 use plurx_core::domain::{AudioStream, MediaFile, SubtitleStream};
 use serde::{Deserialize, Serialize};

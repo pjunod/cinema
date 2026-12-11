@@ -528,7 +528,8 @@ pub(crate) mod source_preparation;
 mod source_subtitles;
 pub(crate) mod start_plan;
 pub(crate) mod start_response;
-pub(crate) mod subtitle_names;
+// Old path (PLAN.md shim): subtitle naming moved to crate::subtitle_names.
+pub(crate) use crate::subtitle_names;
 
 // split: begin cluster-adoption
 #[path = "transcode/cluster_adoption.rs"]
@@ -556,6 +557,10 @@ use requests::*;
 #[path = "transcode/pretranscode/source.rs"]
 mod pretranscode_source;
 pub use pretranscode_source::*;
+// Old paths (PLAN.md shims): the admission types moved to crate::fragment_admission.
+pub(crate) use crate::fragment_admission::{
+    EncodedPreparationAdmission, FragmentAdmission, PRODUCER_POLL,
+};
 // split: end pretranscode-source
 
 // split: begin pretranscode-renewal-tests

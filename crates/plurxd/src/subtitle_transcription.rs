@@ -444,7 +444,7 @@ async fn transcribe_selected(
 struct ManagedAttempt<'a> {
     state: &'a AppState,
     fence: &'a crate::background_jobs::JobFence,
-    admission: &'a crate::transcode::FragmentAdmission,
+    admission: &'a crate::fragment_admission::FragmentAdmission,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -1345,7 +1345,7 @@ pub(crate) async fn transcribe_managed(
     engine: &crate::subtitle_models::artifacts::Engine,
     model: &crate::subtitle_models::artifacts::ManagedModel,
     fence: &crate::background_jobs::JobFence,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     manager_cancel: &CancellationToken,
 ) -> Result<DownloadedSubtitle, StoreError> {
     let JobPayload::SubtitleTranscribeManaged {
@@ -1443,7 +1443,7 @@ pub(crate) async fn self_test_managed(
     engine: &crate::subtitle_models::artifacts::Engine,
     model: &crate::subtitle_models::artifacts::ManagedModel,
     fence: &crate::background_jobs::JobFence,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     manager_cancel: &CancellationToken,
 ) -> Result<(), StoreError> {
     managed_artifacts_unchanged(engine, model)?;
@@ -1709,7 +1709,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
 async fn await_claimed_inference<T>(
     operation: impl std::future::Future<Output = Result<T, StoreError>>,
     transcode: &crate::transcode::TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
     shutdown: &CancellationToken,
     cancel: &CancellationToken,
     pressure: &CancellationToken,
@@ -1728,13 +1728,13 @@ async fn await_claimed_inference<T>(
 #[cfg(test)]
 pub(crate) async fn watch_capacity(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
 ) {
     watch_capacity_until(|| transcode.fragment_worker_idle(admission)).await
 }
 pub(crate) async fn watch_speech_capacity(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
 ) {
     watch_capacity_until(|| transcode.speech_capacity_available(admission)).await
 }

@@ -1,6 +1,5 @@
 //! Managed local subtitle artifacts over the common durable job ownership.
 pub(crate) mod admitted_work;
-pub(crate) mod api;
 pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod self_install;
@@ -1303,7 +1302,7 @@ pub(crate) async fn worker_pass(
         let cancel = fence.loss_token().child_token();
         // Keep the claimed job's inference and verification futures out of the
         // worker frame that also polls receipt reads and lease heartbeats.
-        let operation = crate::state::box_background_work(|| async {
+        let operation = crate::background_work::box_background_work(|| async {
             if let JobPayload::SubtitleModelOperation { action, .. } = &payload {
                 if !fence
                     .observe_subtitle(if *action == ModelAction::Install {
@@ -1576,7 +1575,7 @@ async fn admit_model_test(
     state: &AppState,
     fence: &crate::background_jobs::JobFence,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<std::sync::Arc<crate::transcode::FragmentAdmission>, StoreError> {
+) -> Result<std::sync::Arc<crate::fragment_admission::FragmentAdmission>, StoreError> {
     use plurx_core::store::background_jobs_transcription::SubtitlePhase;
     if !fence
         .observe_subtitle(SubtitlePhase::WaitingForCapacity)
@@ -1602,7 +1601,7 @@ async fn hash_admitted_model(
     state: &AppState,
     spec: &CatalogModel,
     cancel: &tokio_util::sync::CancellationToken,
-    admission: &std::sync::Arc<crate::transcode::FragmentAdmission>,
+    admission: &std::sync::Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<artifacts::ManagedModel, StoreError> {
     if !state.transcode.speech_capacity_available(admission) {
         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
@@ -1693,7 +1692,7 @@ mod tests {
         let root = tempfile::tempdir().expect("subtitle worker fixture");
         let state = state(root.path());
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let pass = crate::state::box_background_work(|| worker_pass(&state, &shutdown));
+        let pass = crate::background_work::box_background_work(|| worker_pass(&state, &shutdown));
         let bytes = std::mem::size_of_val(pass.as_ref().get_ref());
         eprintln!("managed worker future: {bytes} bytes");
         assert!(

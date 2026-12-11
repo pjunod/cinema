@@ -172,7 +172,7 @@ pub(super) fn stderr_tail(stderr: &[u8]) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    crate::scratch_put::redact(&line)
+    plurx_core::process::redact_loopback_capabilities(&line)
 }
 
 /// Classify the scanner's exit before its aggregate is trusted. A failed
@@ -366,7 +366,7 @@ async fn scan_owned(
                     &source.handle,
                     source.object_version(),
                 )?,
-                crate::http::stream::file_content_type(&file.path),
+                crate::source_input::file_range::file_content_type(&file.path),
                 budget,
             )
             .await?,

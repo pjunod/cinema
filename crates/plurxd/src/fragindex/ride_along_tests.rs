@@ -32,7 +32,7 @@ fn pass_over(source: &Path, file: &MediaFile, plan: Option<RideAlongPlan>) -> In
 /// viewer needs the lane. `None` is that preemption.
 async fn until_foreground<T>(
     transcode: &crate::transcode::TranscodeManager,
-    admission: &Arc<crate::transcode::FragmentAdmission>,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     build: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     let original = crate::state::OriginalDisposableSourceRead::register(Arc::clone(admission))?;

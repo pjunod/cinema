@@ -536,7 +536,7 @@ async fn execute(
     source: &JobPayload,
     fence: &JobFence,
     cancel: &CancellationToken,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &crate::fragment_admission::FragmentAdmission,
 ) -> Result<bool, StoreError> {
     let (revision, selected) = match source {
         JobPayload::SubtitleTranslationPrepare {

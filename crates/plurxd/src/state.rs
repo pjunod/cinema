@@ -5,9 +5,8 @@ pub use crate::dirs::Dirs;
 pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
-    analysis_completed_prometheus, analysis_request_generation, box_background_work,
-    dv_title_stage, fragment_index_validation_prometheus, fragment_index_video_identity_options,
-    subtitle_source_pipeline_version, wake_fragment_analysis, AnalysisProgressGuard,
+    analysis_completed_prometheus, dv_title_stage, fragment_index_validation_prometheus,
+    fragment_index_video_identity_options, wake_fragment_analysis, AnalysisProgressGuard,
     AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
 };
 pub use crate::job_manager::{
@@ -849,7 +848,7 @@ impl AppState {
         )
         .on_node(Some(&self.node_id))
         .with_cluster(self.cluster.calls(), self.cluster.directory())
-        .with_jobs(Arc::clone(&self.jobs))
+        .with_jobs(Arc::clone(&self.jobs) as Arc<dyn crate::subtitle_source::JobsPort>)
     }
 
     pub(crate) async fn subtitle_backfill_status(

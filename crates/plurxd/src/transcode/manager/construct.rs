@@ -493,7 +493,9 @@ impl TranscodeManager {
             _ => access,
         };
         match &self.subtitle_jobs {
-            Some(jobs) => access.with_jobs(Arc::clone(jobs)),
+            Some(jobs) => {
+                access.with_jobs(Arc::clone(jobs) as Arc<dyn crate::subtitle_source::JobsPort>)
+            }
             None => access,
         }
     }
@@ -1448,16 +1450,15 @@ impl TranscodeManager {
                         },
                         Priority::Live,
                     ) {
-                        let admission = FragmentAdmission {
-                            _restart_admission: restart_admission,
-                            coexist: false,
-                            playback_qualification: false,
-                            maintenance: false,
-                            _heavy: Some(heavy),
+                        let admission = FragmentAdmission::admitted(
+                            restart_admission,
+                            permit,
+                            heavy,
                             threads,
-                            _permit: Some(permit),
-                            extension: std::sync::Mutex::new(None),
-                        };
+                            /* playback_qualification */ false,
+                            /* maintenance */ false,
+                            /* coexist */ false,
+                        );
                         // Our registration may not reject its own reservation.
                         // A remaining viewer/offline waiter still takes priority.
                         drop(waiting);
@@ -1525,15 +1526,16 @@ impl TranscodeManager {
                 },
                 Priority::Speculative,
             )
-            .map(|permit| FragmentAdmission {
-                _restart_admission: restart_admission,
-                coexist: false,
-                playback_qualification: false,
-                maintenance: false,
-                _heavy: Some(heavy),
-                threads,
-                _permit: Some(permit),
-                extension: std::sync::Mutex::new(None),
+            .map(|permit| {
+                FragmentAdmission::admitted(
+                    restart_admission,
+                    permit,
+                    heavy,
+                    threads,
+                    /* playback_qualification */ false,
+                    /* maintenance */ false,
+                    /* coexist */ false,
+                )
             })
     }
 
@@ -1550,7 +1552,7 @@ impl TranscodeManager {
     }
 
     pub(crate) fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
-        (2..=8).contains(&admission.threads)
+        (2..=8).contains(&admission.cpu_threads())
             && !self.admissions.live_is_waiting()
             && !self
                 .offline_waiting
@@ -1710,15 +1712,16 @@ impl TranscodeManager {
                 },
                 Priority::Companion,
             )
-            .map(|permit| FragmentAdmission {
-                _restart_admission: restart_admission,
-                playback_qualification: true,
-                maintenance: false,
-                coexist: false,
-                _heavy: Some(heavy),
-                threads: 1,
-                extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+            .map(|permit| {
+                FragmentAdmission::admitted(
+                    restart_admission,
+                    permit,
+                    heavy,
+                    1,
+                    /* playback_qualification */ true,
+                    /* maintenance */ false,
+                    /* coexist */ false,
+                )
             })
     }
 
@@ -1754,15 +1757,16 @@ impl TranscodeManager {
                 },
                 Priority::Background,
             )
-            .map(|permit| FragmentAdmission {
-                _restart_admission: restart_admission,
-                coexist: true,
-                playback_qualification: false,
-                maintenance: true,
-                _heavy: Some(heavy),
-                threads,
-                extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
+            .map(|permit| {
+                FragmentAdmission::admitted(
+                    restart_admission,
+                    permit,
+                    heavy,
+                    threads,
+                    /* playback_qualification */ false,
+                    /* maintenance */ true,
+                    /* coexist */ true,
+                )
             })
     }
 
@@ -1814,15 +1818,16 @@ impl TranscodeManager {
                 },
                 Priority::Background,
             )
-            .map(|permit| FragmentAdmission {
-                coexist: false,
-                playback_qualification: false,
-                maintenance: true,
-                _heavy: Some(heavy),
-                threads,
-                extension: std::sync::Mutex::new(None),
-                _permit: Some(permit),
-                _restart_admission: restart_admission,
+            .map(|permit| {
+                FragmentAdmission::admitted(
+                    restart_admission,
+                    permit,
+                    heavy,
+                    threads,
+                    /* playback_qualification */ false,
+                    /* maintenance */ true,
+                    /* coexist */ false,
+                )
             })
     }
 
@@ -1848,7 +1853,7 @@ impl TranscodeManager {
             self.software_budget().await,
             resources,
             software_threads,
-            if admission.playback_qualification {
+            if admission.playback_qualification() {
                 Priority::Companion
             } else {
                 Priority::Background
@@ -1856,9 +1861,17 @@ impl TranscodeManager {
             None,
         )
         .map_err(|_| "the GPU slot or CPU this step needs is in use".to_owned())?;
-        admission
-            .install_extension(permit)
-            .ok_or_else(|| "this job already holds an extended admission".into())
+        let retained = permit.retained_resources();
+        let hardware = usize::from(retained.hardware.is_some());
+        let threads = retained
+            .software
+            .map_or(0, crate::admission::SwPermit::threads);
+        let permit_handle = crate::vodencode::EncodePermit::from(permit);
+        if admission.set_extension(hardware, threads, Box::new(permit_handle.clone())) {
+            Ok(permit_handle)
+        } else {
+            Err("this job already holds an extended admission".into())
+        }
     }
 
     /// Own the existing heavy-worker lane, not an encoder estimate invented
@@ -1871,10 +1884,7 @@ impl TranscodeManager {
         let heavy = Arc::clone(&self.background_heavy)
             .try_acquire_owned()
             .ok()?;
-        Some(EncodedPreparationAdmission {
-            _heavy: heavy,
-            _restart_admission: restart_admission,
-        })
+        Some(EncodedPreparationAdmission::new(heavy, restart_admission))
     }
 
     pub(crate) async fn initialize_ordinary_finalizer(
@@ -1937,10 +1947,10 @@ impl TranscodeManager {
             // keeps going while a viewer plays (contract v2 §5.1).
             return true;
         }
-        if admission.maintenance && *self.playback_qualification_waiters.borrow() > 0 {
+        if admission.is_maintenance() && *self.playback_qualification_waiters.borrow() > 0 {
             return false;
         }
-        if admission.playback_qualification {
+        if admission.playback_qualification() {
             // Every live start registers as waiting before its first attempt.
             // The qualification is companion work, which a live start that
             // fits runs beside (`Priority::Companion`), so it yields only to
@@ -1974,7 +1984,7 @@ impl TranscodeManager {
     /// own reservation is not competing work.
     pub(crate) fn fragment_must_yield(&self, admission: &FragmentAdmission) -> bool {
         !self.fragment_worker_idle(admission)
-            || (!admission.playback_qualification && self.admissions.background_must_yield())
+            || (!admission.playback_qualification() && self.admissions.background_must_yield())
     }
 
     /// Why background work that holds no admission should not start now:

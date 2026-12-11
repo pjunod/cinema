@@ -1459,7 +1459,7 @@
         "anchor": "pub(super) fn new(",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn new",
-        "item_sha256": "faeb58bb8c11de0a397c57505e3f37fa5f89c9f5e7831afaa30706a6f52ca35b"
+        "item_sha256": "c9fa04b0173945b3e4637dbdcea0e65538feff9199c86d0cd723b18d85be56df"
       },
       {
         "table": "same-file dependency of perform: env.rs fn poll_work",
