@@ -2454,6 +2454,28 @@ class MoveTableCase(RepositoryFixture):
             with self.assertRaisesRegex(HistoryError, "cycle"):
                 load_moves(path)
 
+    def test_a_table_that_reuses_a_row_fails_closed_at_audit_time(self):
+        # Fable's NB on #2421: some finite folder tables (b/ -> c/ with c/b/ ->
+        # b/keep/) pass load_moves but send a path back through a row it used;
+        # resolve refuses them as a cycle, and the audit reports, never crashes.
+        root, catalog, coverage = self.repository()
+        (root / "crates/b/b").mkdir(parents=True)
+        (root / "crates/b/b/x.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+        self.commit(root, "feat: seed x")
+        (root / "crates/b/b/x.rs").write_text("pub fn x() { }\n", encoding="utf-8")
+        self.commit(root, "fix: x")
+        (root / "crates/b/b/x.rs").unlink()
+        self.commit(root, "refactor: x moves away")
+        moves = root / "moves.toml"
+        moves.write_text(
+            'version = 1\nwatch = ["crates/**"]\n'
+            '[[moves]]\nfrom = "crates/b/"\nto = "crates/c/"\n'
+            '[[moves]]\nfrom = "crates/c/b/"\nto = "crates/b/keep/"\n',
+            encoding="utf-8",
+        )
+        report = audit_history(root, catalog, coverage, moves_path=moves)
+        self.assertIn("validation/moves.toml sends crates/b/b/x.rs round a cycle of moves", report.errors)
+
     def test_malformed_tables_are_refused(self):
         from validation.history import load_moves
 
