@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderName, Response, StatusCode};
@@ -1209,6 +1209,9 @@ where
     store.media_session_route(session_id).await
 }
 
+mod control_authority;
+pub(crate) use control_authority::{classify_control_owner, verify_control_authority};
+
 /// The one way production code reads a session-keyed route through the
 /// node's applied view (E1c, §4.4), counted by the site that asked and by
 /// what answered. Only ordinary routing and read-only observers may call it;
@@ -1940,6 +1943,28 @@ fn remote_wire_principal(
 pub(crate) struct InitialHardwareRemoteStart<T> {
     pub cutoff_unix_ms: i64,
     pub start: T,
+}
+
+pub(crate) fn effective_selection_from_recipe(
+    recipe: &RemoteStartRequest,
+    delivered_height: i64,
+    dynamic_range: Option<String>,
+) -> crate::playback_control::EffectiveSelection {
+    let mut effective = crate::transcode::effective_selection_from_request(
+        &recipe.request,
+        delivered_height,
+        dynamic_range,
+    );
+    effective.candidate_id = recipe.candidate_id;
+    effective
+}
+
+pub(crate) fn target_duration_ms(recipe: &RemoteStartRequest) -> i64 {
+    let seconds = match &recipe.request.kind {
+        SessionKind::Copy { .. } => plurx_core::transcode::COPY_SEGMENT_MAX_SECS,
+        SessionKind::Transcode { .. } => plurx_core::transcode::SEGMENT_SECONDS,
+    };
+    i64::from(seconds) * 1_000
 }
 
 impl RemoteStartRequest {
@@ -6622,13 +6647,7 @@ fn relay_response_with_limits_observed(
     Ok(lifetime.protect(response))
 }
 
-pub(crate) fn unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-        .unwrap_or_default()
-}
+pub(crate) use crate::playback_control::unix_ms;
 
 fn durable_route_is_vod(route: &MediaSessionRoute) -> bool {
     serde_json::from_str::<RemoteStartRequest>(&route.recipe_json).map_or(true, |request| {

@@ -1059,7 +1059,7 @@ impl VodServe {
                 dv_refit_identity_reason: (rendition.recipe.video.converts_dolby_vision()
                     && rendition.recipe.video.dolby_vision_refit().is_none())
                 .then(|| "No F+ curve table is pinned to this rendition".to_owned()),
-                stream_format: StreamFormat::for_rendition(&rendition),
+                stream_format: stream_format::for_rendition(&rendition),
                 active_encode_milli_realtime: active_production.map(|proof| proof.milli_realtime),
                 active_encode_age_ms: active_production.map(|proof| {
                     u32::try_from(proof.observed_at.elapsed().as_millis()).unwrap_or(u32::MAX)

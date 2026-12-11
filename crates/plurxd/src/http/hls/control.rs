@@ -962,7 +962,7 @@ fn local_control_response(
 ) -> crate::playback_control::ControlResponseV1 {
     control_response_with_selection(
         route,
-        crate::playback_control::EffectiveSelection::from_recipe(
+        crate::media_sessions::effective_selection_from_recipe(
             recipe,
             start.height,
             start.delivered_dynamic_range.clone(),
@@ -2858,7 +2858,7 @@ async fn control_inner_observed(
     };
     if let Err(field) = request.validate(
         start.duration_ms,
-        crate::playback_control::target_duration_ms(&recipe),
+        crate::media_sessions::target_duration_ms(&recipe),
     ) {
         crate::playback_control::record(crate::playback_control::MetricOutcome::Invalid);
         return control_error(
@@ -3396,7 +3396,7 @@ async fn staged_successor_action(
         )
         .await
     };
-    let effective_selection = crate::playback_control::EffectiveSelection::from_recipe(
+    let effective_selection = crate::media_sessions::effective_selection_from_recipe(
         &recipe,
         start.height,
         start.delivered_dynamic_range,
@@ -3516,7 +3516,7 @@ pub(in crate::http) fn control_owner_answer(
     owner_epoch: Option<u64>,
     now_unix_ms: i64,
 ) -> Response {
-    match crate::playback_control::classify_control_owner(route, now_unix_ms) {
+    match crate::media_sessions::classify_control_owner(route, now_unix_ms) {
         crate::playback_control::ControlStateError::OwnerLost => {
             control_owner_lost(route, owner_epoch)
         }
@@ -3777,7 +3777,7 @@ async fn control_local_with_observation(
     };
     if let Err(field) = request.validate(
         start.duration_ms,
-        crate::playback_control::target_duration_ms(&recipe),
+        crate::media_sessions::target_duration_ms(&recipe),
     ) {
         crate::playback_control::record(crate::playback_control::MetricOutcome::Invalid);
         return control_error(
@@ -4255,7 +4255,7 @@ async fn control_local_with_observation(
                     Some(owner_epoch),
                     Some(500),
                     None,
-                )
+                );
             }
         }
     } else {
@@ -4529,7 +4529,7 @@ async fn control_local_with_observation(
             recipe.request.file_id,
             &request.selection,
             &response.effective_selection,
-            crate::playback_control::GradeIntent::from_request(&recipe.request),
+            crate::transcode::grade_intent_from_request(&recipe.request),
         )
     } else {
         None
@@ -4544,7 +4544,7 @@ async fn control_local_with_observation(
         };
         let proposed_view = crate::playback_control::RecipeView {
             selection: &response.effective_selection,
-            grade: crate::playback_control::GradeIntent::from_request(&recipe.request),
+            grade: crate::transcode::grade_intent_from_request(&recipe.request),
         };
         let conditions = crate::playback_control::PreparationConditions {
             observed_download_bps: request.observed_download_bps,

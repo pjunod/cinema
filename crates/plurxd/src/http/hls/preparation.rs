@@ -1801,7 +1801,7 @@ async fn plan_preparation_with_candidate(
         // document (or one this build cannot parse) can still have a
         // successor staged as a burn that tone-maps the picture at the moment
         // it is committed, which is the failure this guard exists for.
-        let mut candidate = crate::playback_control::candidate_request(
+        let mut candidate = crate::transcode::candidate_request(
             &predecessor.request,
             selection,
             height,
@@ -2423,7 +2423,7 @@ pub(super) async fn process_preparation_candidate(
         crate::playback_control::record_preparation_staged(false);
         return;
     }
-    let proposed = crate::playback_control::EffectiveSelection::from_request(
+    let proposed = crate::transcode::effective_selection_from_request(
         &candidate,
         match candidate.kind {
             crate::transcode::SessionKind::Transcode { height } => height,
@@ -2437,11 +2437,11 @@ pub(super) async fn process_preparation_candidate(
     // disagree about what the transition was — only about the client gate.
     let delivered_view = crate::playback_control::RecipeView {
         selection: &delivered,
-        grade: crate::playback_control::GradeIntent::from_request(&recipe.request),
+        grade: crate::transcode::grade_intent_from_request(&recipe.request),
     };
     let proposed_view = crate::playback_control::RecipeView {
         selection: &proposed,
-        grade: crate::playback_control::GradeIntent::from_request(&candidate),
+        grade: crate::transcode::grade_intent_from_request(&candidate),
     };
     let candidate_auto = matches!(
         selection.quality,

@@ -84,7 +84,7 @@ fn a05_prepared_observation_survives_same_intent_poll_but_not_away_back_or_epoch
 async fn terminal_commit_retry_starts_before_but_not_at_or_after_exact_expiry() {
     fn receipt(starts: Arc<AtomicUsize>) -> TerminalCommitReceipt {
         TerminalCommitReceipt::deferred_retryable_until(
-            crate::media_sessions::unix_ms().saturating_add(60_000),
+            unix_ms().saturating_add(60_000),
             move |attempt| {
                 starts.fetch_add(1, Ordering::AcqRel);
                 attempt.complete(Err(()));
@@ -179,17 +179,15 @@ async fn terminal_commit_success_completion_and_waiter_cannot_cross_exact_expiry
     }
 
     let pending_attempt = Arc::new(std::sync::Mutex::new(None::<TerminalCommitAttempt>));
-    let completing = TerminalCommitReceipt::deferred_retryable_until(
-        crate::media_sessions::unix_ms().saturating_add(60_000),
-        {
+    let completing =
+        TerminalCommitReceipt::deferred_retryable_until(unix_ms().saturating_add(60_000), {
             let pending_attempt = Arc::clone(&pending_attempt);
             move |attempt| {
                 *pending_attempt
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attempt);
             }
-        },
-    );
+        });
     let completion_deadline = completing.deadline_for_test();
     tokio::time::advance(
         completion_deadline
@@ -214,10 +212,10 @@ async fn terminal_commit_success_completion_and_waiter_cannot_cross_exact_expiry
         "an attempt completing at expiry cannot publish success"
     );
 
-    let stored = TerminalCommitReceipt::retryable_until(
-        crate::media_sessions::unix_ms().saturating_add(60_000),
-        |attempt| attempt.complete(Ok(response())),
-    );
+    let stored =
+        TerminalCommitReceipt::retryable_until(unix_ms().saturating_add(60_000), |attempt| {
+            attempt.complete(Ok(response()))
+        });
     assert!(
         stored.wait().await.is_ok(),
         "success is visible before expiry"
@@ -989,7 +987,7 @@ fn vod_status_delivering(
     fetched_end_ms: i64,
     delivered_bps: Option<i64>,
 ) -> HlsSessionInfo {
-    HlsSessionInfo::Vod(Box::new(crate::vodserve::VodSessionInfo {
+    HlsSessionInfo::Vod(Box::new(VodSessionInfo {
         resource_service: None,
         audio_resource_service: None,
         dolby_vision_refit: None,
@@ -1009,7 +1007,7 @@ fn vod_status_delivering(
         http_wait_count: 0,
         http_wait_oldest_ms: None,
         http_wait_segment: None,
-        status_generated_unix_ms: crate::media_sessions::unix_ms(),
+        status_generated_unix_ms: unix_ms(),
         id: "vod-session".to_owned(),
         file_id: 7,
         target_height: 1080,
@@ -2855,7 +2853,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
     }
 
     let mut invalid_selection = effective_selection;
-    invalid_selection.height = crate::transcode::MAX_HEIGHT + 1;
+    invalid_selection.height = MAX_HEIGHT + 1;
     let invalid_nested = ControlAction::Prepare {
         delivered_dolby_vision_profile: None,
         processed_transition: None,
@@ -4955,7 +4953,7 @@ fn relay_request() -> ControlRelayRequest {
         generation: control.generation.clone(),
         expected_owner_node_id: "node-a".to_owned(),
         expected_owner_epoch: 1,
-        deadline_unix_ms: crate::media_sessions::unix_ms().saturating_add(4_000),
+        deadline_unix_ms: unix_ms().saturating_add(4_000),
         control,
     }
 }
@@ -5117,10 +5115,10 @@ fn a_snapped_ask_is_not_a_change_every_second() {
         RollingControlActor::new(started, "session-start", Arc::new(AtomicBool::new(false)));
     let mut base = request();
     base.selection.quality = QualitySelection::Manual {
-        height: crate::transcode::snap_height(1079) - 1,
+        height: snap_height(1079) - 1,
     };
     assert_ne!(
-        crate::transcode::snap_height(1079),
+        snap_height(1079),
         1079,
         "the fixture is only meaningful if 1079 actually snaps",
     );
@@ -5577,7 +5575,7 @@ async fn preparation_ownership_transfers_before_a_dropped_actor_reply() {
         // Echo the offer this test announced; a commit naming a
         // different origin is refused.
         committed_media_origin_ms: Some(offered_origin_ms),
-        first_frame_unix_ms: Some(crate::media_sessions::unix_ms()),
+        first_frame_unix_ms: Some(unix_ms()),
     });
     let (reply, response) = tokio::sync::oneshot::channel();
     let admission = Arc::new(DropReplyOnPreparationAdmission {
@@ -9026,9 +9024,9 @@ async fn actor_timer_publishes_the_fence_at_each_modes_exact_deadline() {
     assert!(!explicit.is_retired());
     let before_deadline = explicit.snapshot().await.expect("live explicit snapshot");
     assert_eq!(before_deadline.remaining, Duration::from_millis(1));
-    let wall_before = crate::media_sessions::unix_ms();
+    let wall_before = unix_ms();
     let advertised_expiry = before_deadline.expires_at_unix_ms();
-    let wall_after = crate::media_sessions::unix_ms();
+    let wall_after = unix_ms();
     assert!(
         advertised_expiry >= wall_before && advertised_expiry <= wall_after.saturating_add(1),
         "wire expiry uses the same paused monotonic clock as the actor"
@@ -9180,7 +9178,7 @@ async fn dropped_replies_preserve_the_shared_fence_and_committed_sequence() {
     expired
         .enqueue_command(RollingControlCommand::Control {
             request: Box::new(owned_control(&request)),
-            deadline_unix_ms: crate::media_sessions::unix_ms(),
+            deadline_unix_ms: unix_ms(),
             terminal_admission: None,
             preparation_admission: None,
             reply,
@@ -9820,7 +9818,7 @@ fn metrics_expose_bounded_platform_and_relay_dimensions() {
     ));
 }
 
-async fn activate_route(
+pub(crate) async fn activate_route(
     store: &plurx_core::store::SqliteStore,
     now_ms: i64,
     lease_expires_at_ms: i64,
@@ -9832,7 +9830,7 @@ async fn activate_route(
 /// take it over — and so which of the two owner-transition answers the
 /// authority check returns. `None` is the `{}` recipe every other test
 /// here uses, which no takeover can act on.
-async fn activate_route_with_recipe(
+pub(crate) async fn activate_route_with_recipe(
     store: &plurx_core::store::SqliteStore,
     now_ms: i64,
     lease_expires_at_ms: i64,
@@ -9903,91 +9901,6 @@ async fn activate_route_with_recipe(
     (incarnation, session)
 }
 
-#[tokio::test]
-async fn durable_authority_fences_generation_owner_expiry_and_end() {
-    use plurx_core::store::{MediaSessionStore as _, SqliteStore};
-
-    let store = SqliteStore::open_in_memory().expect("store");
-    let now = crate::media_sessions::unix_ms();
-    let (generation, session) = activate_route(&store, now, now + 60_000).await;
-    assert_eq!(
-        verify_authority(&store, &session, &generation, "node-a", 1).await,
-        Ok(())
-    );
-    assert_eq!(
-        verify_authority(
-            &store,
-            &session,
-            &uuid::Uuid::new_v4().to_string(),
-            "node-a",
-            1
-        )
-        .await,
-        Err(ControlStateError::StaleGeneration)
-    );
-    assert_eq!(
-        verify_authority(&store, &session, &generation, "node-b", 1).await,
-        Err(ControlStateError::OwnerChanged)
-    );
-    assert_eq!(
-        verify_authority(&store, &session, &generation, "node-a", 2).await,
-        Err(ControlStateError::OwnerChanged)
-    );
-
-    store
-        .end_media_session(&session, "deleted", now + 1)
-        .await
-        .expect("end route")
-        .expect("route existed");
-    assert_eq!(
-        verify_authority(&store, &session, &generation, "node-a", 1).await,
-        Err(ControlStateError::SessionEnded)
-    );
-
-    // An expired lease is an owner transition only while a successor could
-    // still answer. This route's `{}` recipe is one no takeover can act
-    // on, so nothing is coming and the answer says so rather than asking
-    // for a retry the client would repeat forever.
-    let expired_store = SqliteStore::open_in_memory().expect("expired store");
-    let (expired_generation, expired_session) = activate_route(&expired_store, 1, 2).await;
-    assert_eq!(
-        verify_authority(
-            &expired_store,
-            &expired_session,
-            &expired_generation,
-            "node-a",
-            1,
-        )
-        .await,
-        Err(ControlStateError::OwnerLost)
-    );
-
-    // The same expiry with a recipe the takeover path accepts stays the
-    // retryable answer it has always been.
-    let eligible_store = SqliteStore::open_in_memory().expect("eligible store");
-    let build = |incarnation: &str| {
-        let route = crate::media_sessions::takeover_eligible_route(
-            &uuid::Uuid::new_v4().to_string(),
-            incarnation,
-        );
-        route.recipe_json
-    };
-    let (eligible_generation, eligible_session) =
-        activate_route_with_recipe(&eligible_store, 1, 2, Some(&build)).await;
-    assert_eq!(
-        verify_authority(
-            &eligible_store,
-            &eligible_session,
-            &eligible_generation,
-            "node-a",
-            1,
-        )
-        .await,
-        Err(ControlStateError::OwnerTransition),
-        "a rolling session a survivor can still claim keeps its retry"
-    );
-}
-
 fn playing(height: i64) -> EffectiveSelection {
     EffectiveSelection {
         audio_alternates: false,
@@ -10020,7 +9933,7 @@ fn hdr10() -> GradeIntent {
     }
 }
 
-fn view(selection: &EffectiveSelection) -> RecipeView<'_> {
+pub(crate) fn view(selection: &EffectiveSelection) -> RecipeView<'_> {
     RecipeView {
         selection,
         grade: sdr(),
@@ -10031,7 +9944,7 @@ fn view_at(selection: &EffectiveSelection, grade: GradeIntent) -> RecipeView<'_>
     RecipeView { selection, grade }
 }
 
-fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
+pub(crate) fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
     DynamicCapabilities {
         presentation_target: None,
         decoder_caps: None,
@@ -10044,7 +9957,7 @@ fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
 }
 
 /// Representative advisory telemetry. Admission deliberately ignores it.
-fn roomy() -> PreparationConditions {
+pub(crate) fn roomy() -> PreparationConditions {
     PreparationConditions {
         observed_download_bps: Some(80_000_000),
         delivered_bps: Some(12_000_000),
@@ -10328,54 +10241,6 @@ fn every_axis_is_prepared_and_names_itself() {
     }
 }
 
-fn session_request(kind: SessionKind) -> crate::transcode::SessionRequest {
-    crate::transcode::SessionRequest {
-        split_audio: false,
-        vod_copy_layout: None,
-        rolling_hls_layout: None,
-        source_telemetry: None,
-        speaker_atmos_source: None,
-        dv_processing_destination: None,
-        retain_output: None,
-        dv_refit_digest: None,
-        continuous_media: None,
-        quality_catalog: None,
-        candidate_context: None,
-        accepted_processed_ask: None,
-        hdr10plus_known_peak: false,
-        vod_only: false,
-        passive_vod: false,
-        finite_bitrate_limit_bps: None,
-        file_id: 5615,
-        playback_id: "player-a".to_owned(),
-        request_id: None,
-        control_sequence: None,
-        automatic: false,
-        previous_session_id: None,
-        reopen_reason: None,
-        kind,
-        start_seconds: 12.5,
-        audio_index: Some(0),
-        audio_delivery: None,
-        audio_claim: None,
-        subtitle_burn: None,
-        audio_offset_ms: 0,
-        hdr10: false,
-        presentation: crate::transcode::Presentation::Vod,
-        block_budget_secs: None,
-        transport: None,
-    }
-}
-
-fn converting_copy() -> crate::transcode::SessionRequest {
-    session_request(SessionKind::Copy {
-        aac: false,
-        preserve_dolby_vision: true,
-        convert_dolby_vision: true,
-        dual_layer_as_copied: false,
-    })
-}
-
 /// The normalized selection loses nothing the wire struct distinguishes.
 ///
 /// `observe` now answers "did the viewer ask for something else" by
@@ -10490,7 +10355,7 @@ fn the_normalized_selection_distinguishes_every_ask_the_wire_does() {
     assert_eq!(digests.len(), wire.len());
 }
 
-fn selection_at(quality: QualitySelection) -> ClientSelection {
+pub(crate) fn selection_at(quality: QualitySelection) -> ClientSelection {
     ClientSelection {
         quality,
         audio_track: Some(0),
@@ -10502,186 +10367,6 @@ fn selection_at(quality: QualitySelection) -> ClientSelection {
         codec: CodecPolicy::Auto,
         dynamic_range: DynamicRangePolicy::Auto,
     }
-}
-
-/// The property that ruled the candidate's shape: a converting Profile 7
-/// session, with the client changing nothing, must read `Unchanged`.
-///
-/// It fails on both obvious implementations. A candidate round-tripped
-/// through a `CreateSession` loses `convert_dolby_vision` — `into_request`
-/// hardcodes it false, because a client cannot ask to be handed a
-/// conversion — so the candidate's `GradeIntent` differs from the
-/// delivered one on that field alone, and every exchange reports a grade
-/// crossing for a viewer who changed nothing. Dolby Vision titles would
-/// simply never prepare, and the metric would look entirely plausible.
-#[test]
-fn a_converting_session_that_changed_nothing_is_unchanged() {
-    let current = converting_copy();
-    let candidate = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Manual { height: 2160 }),
-        2160,
-        Some(2160),
-    );
-    assert_eq!(
-        candidate.kind, current.kind,
-        "a source-height ask on a copy is that copy, asked for by name",
-    );
-    assert_eq!(
-        GradeIntent::from_request(&candidate),
-        GradeIntent::from_request(&current),
-        "the conversion must survive the round trip, or DV never prepares",
-    );
-
-    let delivered = EffectiveSelection::from_request(&current, 2160, Some("dolby_vision".into()));
-    let proposed = EffectiveSelection::from_request(&candidate, 2160, None);
-    assert_eq!(
-        decide_preparation(
-            RecipeView {
-                selection: &delivered,
-                grade: GradeIntent::from_request(&current),
-            },
-            RecipeView {
-                selection: &proposed,
-                grade: GradeIntent::from_request(&candidate),
-            },
-            Some(&can_prepare(true)),
-            roomy(),
-        ),
-        PreparationDecision::Unchanged,
-    );
-}
-
-#[test]
-fn original_keeps_a_copy_and_revokes_automatic_authority() {
-    let current = converting_copy();
-    let candidate = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Original),
-        2160,
-        None,
-    );
-    assert_eq!(candidate.kind, current.kind);
-    assert!(!candidate.automatic);
-}
-
-/// A copy has no rung, so a manual rung that is not the source's own is a
-/// request to stop copying — and the candidate must say so rather than
-/// silently keep copying. The decision then refuses it, which is the
-/// point: the candidate reports what was asked for, and the decision is
-/// what says no.
-///
-/// It is refused as a **grade** change, not a delivery-method one, and
-/// that is not an accident of this fixture: leaving a Dolby Vision copy
-/// *always* crosses the grade axis, because a transcode carries no RPUs at
-/// all — `GradeIntent::from_request` answers both DV questions `false` for
-/// a transcode as a statement about its output. So the hardest axis names
-/// it, and for a DV title that is `dynamic_range`.
-#[test]
-fn a_rung_a_copy_cannot_serve_becomes_a_transcode() {
-    let current = converting_copy();
-    let candidate = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Manual { height: 1080 }),
-        1080,
-        Some(2160),
-    );
-    assert_eq!(candidate.kind, SessionKind::Transcode { height: 1080 });
-
-    let delivered = EffectiveSelection::from_request(&current, 2160, None);
-    let proposed = EffectiveSelection::from_request(&candidate, 1080, None);
-    assert_eq!(
-        decide_preparation(
-            RecipeView {
-                selection: &delivered,
-                grade: GradeIntent::from_request(&current),
-            },
-            RecipeView {
-                selection: &proposed,
-                grade: GradeIntent::from_request(&candidate),
-            },
-            Some(&can_prepare(true)),
-            roomy(),
-        ),
-        PreparationDecision::Prepare {
-            axis: PreparationAxis::DynamicRange,
-        },
-        "method, height and grade all move; the hardest names it",
-    );
-    // A copy with no Dolby Vision to lose crosses method and height only.
-    // That pair is the set the 2026-09-03 hardware run admitted, so it
-    // prepares, and the delivery method is the hardest axis moving.
-    let plain = session_request(SessionKind::Copy {
-        aac: false,
-        preserve_dolby_vision: false,
-        convert_dolby_vision: false,
-        dual_layer_as_copied: false,
-    });
-    let plain_candidate = candidate_request(
-        &plain,
-        &selection_at(QualitySelection::Manual { height: 1080 }),
-        1080,
-        Some(2160),
-    );
-    let plain_delivered = EffectiveSelection::from_request(&plain, 2160, None);
-    let plain_proposed = EffectiveSelection::from_request(&plain_candidate, 1080, None);
-    assert_eq!(
-        decide_preparation(
-            RecipeView {
-                selection: &plain_delivered,
-                grade: GradeIntent::from_request(&plain),
-            },
-            RecipeView {
-                selection: &plain_proposed,
-                grade: GradeIntent::from_request(&plain_candidate),
-            },
-            Some(&can_prepare(true)),
-            roomy(),
-        ),
-        PreparationDecision::Prepare {
-            axis: PreparationAxis::DeliveryMethod,
-        },
-    );
-}
-
-/// The comparison that decides it is against the **source** height, never
-/// against the resolved one. A 1080 ask on a 2160 source resolves to 1080
-/// — it is already a ladder rung, so the snap is the identity — and
-/// comparing the ask to the result would find them equal and leave a copy
-/// copying a rung it cannot serve.
-#[test]
-fn the_copy_escape_is_the_source_height_not_the_resolved_one() {
-    let current = converting_copy();
-    let resolved_equals_ask = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Manual { height: 1080 }),
-        1080,
-        Some(2160),
-    );
-    assert_eq!(
-        resolved_equals_ask.kind,
-        SessionKind::Transcode { height: 1080 },
-        "ask == resolved height is not the escape; ask == source height is",
-    );
-}
-
-/// Auto never changes the delivery method. It asks the server to choose a
-/// rung, not to stop copying — turning a direct play into a transcode
-/// because the viewer selected Auto would be a downgrade nobody asked for.
-#[test]
-fn auto_leaves_a_copy_copying() {
-    let current = converting_copy();
-    let candidate = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Auto {
-            height: None,
-            candidate_id: None,
-        }),
-        1080,
-        Some(2160),
-    );
-    assert_eq!(candidate.kind, current.kind);
-    assert!(candidate.automatic, "and it is Auto now");
 }
 
 /// D3-a. An Auto controller that moves rung has to be able to SAY so, and
@@ -10821,225 +10506,6 @@ fn quality_selection_auto_height_round_trips_and_stays_optional() {
             "{out_of_range} is outside the ladder's bounds",
         );
     }
-}
-
-/// A named Auto rung is an explicit ask on the candidate, and it does NOT
-/// switch the server's own Auto policy off for the successor.
-///
-/// Both halves matter. Without the first the staged successor is built at
-/// the rung the client is already on and the switch delivers nothing. With
-/// `automatic` cleared, the viewer would silently leave Auto by having
-/// used it.
-#[test]
-fn quality_selection_auto_rung_is_an_explicit_ask_that_stays_automatic() {
-    let current = session_request(SessionKind::Transcode { height: 720 });
-    let candidate = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Auto {
-            height: Some(1080),
-            candidate_id: None,
-        }),
-        1080,
-        Some(2160),
-    );
-    assert_eq!(
-        candidate.kind,
-        SessionKind::Transcode { height: 1080 },
-        "the rung the client named is the rung the successor is built at",
-    );
-    assert!(
-        candidate.automatic,
-        "Auto with a rung is still Auto; the server may move again",
-    );
-
-    // Unnamed Auto is unchanged in every respect.
-    let plain = candidate_request(
-        &current,
-        &selection_at(QualitySelection::Auto {
-            height: None,
-            candidate_id: None,
-        }),
-        720,
-        Some(2160),
-    );
-    assert_eq!(plain.kind, current.kind);
-    assert!(plain.automatic);
-
-    // And Auto never turns a copy into a transcode, named rung or not.
-    let copying = converting_copy();
-    assert_eq!(
-        candidate_request(
-            &copying,
-            &selection_at(QualitySelection::Auto {
-                height: Some(1080),
-                candidate_id: None
-            }),
-            1080,
-            Some(2160),
-        )
-        .kind,
-        copying.kind,
-        "Auto is a request to let the server choose, not to stop copying",
-    );
-}
-
-/// Only a burn is a burn. Off, Native and Overlay are not video
-/// replacements at all, and mapping their track into `subtitle_burn` would
-/// turn every native-subtitle change into a whole new encode recipe.
-#[test]
-fn only_a_burn_reaches_subtitle_burn() {
-    let mut current = session_request(SessionKind::Transcode { height: 1080 });
-    current.subtitle_burn = Some(2);
-
-    for mode in [
-        SubtitleMode::Off,
-        SubtitleMode::Native,
-        SubtitleMode::Overlay,
-    ] {
-        let mut selection = selection_at(QualitySelection::Manual { height: 1080 });
-        selection.subtitle = SubtitleSelection {
-            mode,
-            track: if matches!(mode, SubtitleMode::Off) {
-                None
-            } else {
-                Some(3)
-            },
-        };
-        let candidate = candidate_request(&current, &selection, 1080, Some(2160));
-        assert_eq!(candidate.subtitle_burn, None, "{mode:?} is not a burn");
-    }
-
-    let mut burning = selection_at(QualitySelection::Manual { height: 1080 });
-    burning.subtitle = SubtitleSelection {
-        mode: SubtitleMode::Burn,
-        track: Some(3),
-    };
-    assert_eq!(
-        candidate_request(&current, &burning, 1080, Some(2160)).subtitle_burn,
-        Some(3),
-    );
-}
-
-/// The client's codec and dynamic-range answers are *policies*, and the
-/// server's are answers. A selection carries the first and cannot carry the
-/// second, so the session's own are carried through untouched — a change on
-/// those axes means re-review, which nothing does yet.
-#[test]
-fn a_selection_cannot_rewrite_the_servers_plan_answers() {
-    let mut current = converting_copy();
-    current.hdr10 = true;
-    let mut selection = selection_at(QualitySelection::Auto {
-        height: None,
-        candidate_id: None,
-    });
-    selection.codec = CodecPolicy::Av1;
-    selection.dynamic_range = DynamicRangePolicy::Sdr;
-
-    let candidate = candidate_request(&current, &selection, 1080, Some(2160));
-    assert_eq!(
-        GradeIntent::from_request(&candidate),
-        GradeIntent::from_request(&current),
-        "a policy is not an answer",
-    );
-    // And everything the selection does not name survives.
-    assert_eq!(candidate.file_id, current.file_id);
-    assert_eq!(candidate.start_seconds, current.start_seconds);
-    assert_eq!(candidate.playback_id, current.playback_id);
-}
-
-/// The grade intent is read off the request, and a transcode answers both
-/// Dolby Vision questions `false` as a statement rather than a default:
-/// a transcode never carries RPUs through.
-#[test]
-fn a_grade_intent_comes_off_the_request() {
-    use crate::transcode::SessionRequest;
-
-    fn request(kind: SessionKind, hdr10: bool) -> SessionRequest {
-        SessionRequest {
-            split_audio: false,
-            vod_copy_layout: None,
-            rolling_hls_layout: None,
-            source_telemetry: None,
-            speaker_atmos_source: None,
-            dv_processing_destination: None,
-            retain_output: None,
-            dv_refit_digest: None,
-            continuous_media: None,
-            quality_catalog: None,
-            candidate_context: None,
-            accepted_processed_ask: None,
-            hdr10plus_known_peak: false,
-            vod_only: false,
-            passive_vod: false,
-            finite_bitrate_limit_bps: None,
-            file_id: 1,
-            playback_id: "player-a".to_owned(),
-            request_id: None,
-            control_sequence: None,
-            automatic: false,
-            previous_session_id: None,
-            reopen_reason: None,
-            kind,
-            start_seconds: 0.0,
-            audio_index: None,
-            audio_delivery: None,
-            audio_claim: None,
-            subtitle_burn: None,
-            audio_offset_ms: 0,
-            hdr10,
-            presentation: crate::transcode::Presentation::Vod,
-            block_budget_secs: None,
-            transport: None,
-        }
-    }
-
-    assert_eq!(
-        GradeIntent::from_request(&request(SessionKind::Transcode { height: 1080 }, true)),
-        GradeIntent {
-            hdr10: true,
-            preserve_dolby_vision: false,
-            convert_dolby_vision: false,
-        },
-    );
-    assert_eq!(
-        GradeIntent::from_request(&request(
-            SessionKind::Copy {
-                aac: true,
-                preserve_dolby_vision: true,
-                convert_dolby_vision: true,
-                dual_layer_as_copied: false,
-            },
-            false,
-        )),
-        GradeIntent {
-            hdr10: false,
-            preserve_dolby_vision: true,
-            convert_dolby_vision: true,
-        },
-        "the AAC re-encode is an audio fact and is not a grade fact",
-    );
-    // Preserving without converting is a third answer, not a rounding of
-    // the other two: the RPUs survive but are not rewritten.
-    assert_ne!(
-        GradeIntent::from_request(&request(
-            SessionKind::Copy {
-                aac: false,
-                preserve_dolby_vision: true,
-                convert_dolby_vision: false,
-                dual_layer_as_copied: false,
-            },
-            false,
-        )),
-        GradeIntent::from_request(&request(
-            SessionKind::Copy {
-                aac: false,
-                preserve_dolby_vision: true,
-                convert_dolby_vision: true,
-                dual_layer_as_copied: false,
-            },
-            false,
-        )),
-    );
 }
 
 /// The wire vocabulary is the operator's, so it is pinned rather than
@@ -18066,8 +17532,6 @@ fn rolling_seek_projection_uses_the_explicit_target_instead_of_the_predecessor_c
 /// HTTP 410 body keeps an existing durable reason so older clients decode it.
 #[test]
 fn release_and_stop_causes_keep_existing_durable_reasons() {
-    use crate::vodserve::Terminal;
-
     assert_eq!(
         [
             RollingTerminalCause::Released,
@@ -18359,60 +17823,6 @@ fn split_copy_soundtrack_changes_are_served_in_place_but_offsets_still_prepare()
             axis: PreparationAxis::AudioTrackOrOffset
         },
     );
-}
-
-#[test]
-fn only_a_copy_that_negotiated_split_audio_delivers_alternates() {
-    let mut request = session_request(SessionKind::Copy {
-        aac: false,
-        preserve_dolby_vision: false,
-        convert_dolby_vision: false,
-        dual_layer_as_copied: false,
-    });
-    assert!(!EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
-    request.split_audio = true;
-    assert!(EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
-    // Delivered alternates follow the presentation the start actually named:
-    // a negotiated split admitted as the muxed copy delivers none.
-    let started =
-        |url: &str| EffectiveSelection::from_request(&request, 1080, None).started_as(url);
-    assert!(started("/api/v1/hls/s/master.m3u8").audio_alternates);
-    assert!(!started("/api/v1/hls/s/index.m3u8").audio_alternates);
-    // A rolling split copy carries one soundtrack behind its master, so
-    // another track is a new recipe, not an alternate.
-    let mut rolling = request.clone();
-    rolling.rolling_hls_layout = Some(crate::transcode::RollingHlsLayout::SplitV1 {
-        video: "a".repeat(64),
-        audio: "b".repeat(64),
-        audio_index: 0,
-    });
-    let rolling_started = EffectiveSelection::from_request(&rolling, 1080, None)
-        .started_as("/api/v1/hls/s/master.m3u8");
-    assert!(!rolling_started.audio_alternates);
-    let mut other_track = rolling_started.clone();
-    other_track.audio_track = Some(1);
-    assert!(matches!(
-        decide_preparation(
-            view(&rolling_started),
-            view(&other_track),
-            Some(&can_prepare(true)),
-            roomy()
-        ),
-        PreparationDecision::Prepare { .. }
-    ));
-    // A staged rolling successor leaves its layout to the engine, so its
-    // durable recipe has no layout; its Live delivery still carries one
-    // soundtrack.
-    let mut successor = request.clone();
-    successor.presentation = crate::transcode::Presentation::Live;
-    assert!(successor.rolling_hls_layout.is_none());
-    assert!(
-        !EffectiveSelection::from_request(&successor, 1080, None)
-            .started_as("/api/v1/hls/s/master.m3u8")
-            .audio_alternates
-    );
-    request.kind = SessionKind::Transcode { height: 1080 };
-    assert!(!EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
 }
 
 /// Auto and Original both deliver the copy's own bytes: copy to copy is no
