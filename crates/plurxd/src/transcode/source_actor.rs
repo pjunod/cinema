@@ -1482,7 +1482,7 @@ impl SourceViewerActor {
             SharingHlsResourceKind::Master if split_master.is_some() => {
                 let publication = split_master.expect("split master publication");
                 let presentation = publication.result.map_err(|_| pending)?.ok_or(ended)?;
-                let bytes = crate::http::hls::source_split_master(
+                let bytes = crate::transcode::playlist_text::source_split_master(
                     presentation,
                     &facts.file,
                     native.as_ref().and_then(|tracks| tracks.selected()),
@@ -1608,21 +1608,21 @@ impl SourceViewerActor {
                 }
                 let (file, context) = source_native_presentation(facts, probe.as_deref());
                 let payload = match (kind, tracks) {
-                    (SharingHlsResourceKind::Master, tracks) => {
-                        SourceResourcePayload::Playlist(crate::http::hls::source_native_master(
+                    (SharingHlsResourceKind::Master, tracks) => SourceResourcePayload::Playlist(
+                        crate::transcode::playlist_text::source_native_master(
                             &file,
                             tracks.and_then(|tracks| tracks.selected()),
                             &context,
                             &tracks.map(|tracks| tracks.indexes()).unwrap_or_default(),
-                        ))
-                    }
+                        ),
+                    ),
                     (SharingHlsResourceKind::SubtitlePlaylist { index }, Some(tracks)) => {
                         if !tracks.has_track(index) {
                             return Err(unsupported);
                         }
-                        SourceResourcePayload::Playlist(crate::http::hls::source_native_playlist(
-                            &video,
-                        ))
+                        SourceResourcePayload::Playlist(
+                            crate::transcode::playlist_text::source_native_playlist(&video),
+                        )
                     }
                     (SharingHlsResourceKind::SubtitleSegment { index }, Some(tracks)) => {
                         if !tracks.has_track(index) {

@@ -937,7 +937,7 @@ async fn processed_profile81_master_declares_hdr10_compatibility() {
         };
         // Exercise the real admitted Encoding and publication path, then the
         // shared master writer; a hardcoded supplemental string misses the bug.
-        let master = String::from_utf8(crate::http::hls::source_native_master(
+        let master = String::from_utf8(crate::transcode::playlist_text::source_native_master(
             &file,
             None,
             &context,
@@ -2549,7 +2549,7 @@ async fn assert_admitted_delivery(f: &Fixture, session: &str, destination: DvDes
     assert_eq!(file.video_codec.as_deref(), Some("hevc"));
     assert_eq!(file.bit_depth, Some(10));
     assert!(context.codecs.starts_with("hvc1") || context.codecs.starts_with("hev1"));
-    let master = String::from_utf8(crate::http::hls::source_native_master(
+    let master = String::from_utf8(crate::transcode::playlist_text::source_native_master(
         &file,
         None,
         &context,

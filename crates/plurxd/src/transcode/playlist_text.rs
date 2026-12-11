@@ -1,4 +1,9 @@
-use super::*;
+use plurx_core::domain::{MediaFile, SubtitleStream};
+use plurx_core::tracks::is_native_text_subtitle;
+
+use super::subtitle_names::{
+    language_tag, quoted, subtitle_characteristics, track_is_forced, unique_subtitle_names,
+};
 
 /// Candidate master-playlist changes from the §5.4 ladder, each off by
 /// default and enabled one at a time for one deploy.
@@ -10,11 +15,11 @@ use super::*;
 /// tried, observed on Bedroom, and either kept or dropped without another
 /// build. Once a rung is accepted, delete the flag and make it unconditional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct MasterRungs {
+pub(crate) struct MasterRungs {
     /// `AUTOSELECT=YES` on forced renditions, which Apple's authoring rules
     /// require and this master currently withholds when two forced tracks
     /// share a language.
-    pub(super) forced_autoselect: bool,
+    pub(crate) forced_autoselect: bool,
 }
 
 impl MasterRungs {
@@ -38,7 +43,7 @@ impl MasterRungs {
     }
 }
 
-pub(super) fn master_playlist(
+pub(crate) fn master_playlist(
     file: &MediaFile,
     selected: Option<i64>,
     context: &crate::transcode::HlsContext,
@@ -55,7 +60,7 @@ pub(super) fn master_playlist(
 
 /// The prepared attachment supplies the frame rate bound and the child
 /// keeps the scalar media playlist's absolute VOD timeline.
-pub(super) fn prepared_single_variant_master(
+pub(crate) fn prepared_single_variant_master(
     file: &MediaFile,
     context: &crate::transcode::HlsContext,
     prepared_frame_rate: Option<f64>,
@@ -89,7 +94,7 @@ impl Default for MasterShape {
     }
 }
 
-pub(super) fn master_playlist_diagnostic(
+pub(crate) fn master_playlist_diagnostic(
     file: &MediaFile,
     selected: Option<i64>,
     context: &crate::transcode::HlsContext,
@@ -122,7 +127,7 @@ pub(super) fn master_playlist_diagnostic(
 }
 
 #[cfg(test)]
-pub(super) fn master_playlist_with(
+pub(crate) fn master_playlist_with(
     file: &MediaFile,
     selected: Option<i64>,
     context: &crate::transcode::HlsContext,
@@ -173,7 +178,7 @@ fn native_subtitle_tracks(file: &MediaFile) -> Vec<(usize, &SubtitleStream)> {
 /// authored names and order across a prepare while binding each URI to the
 /// exact successor attachment's stored track (whose file ordinal may move).
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct PreparedSubtitleCatalog {
+pub(crate) struct PreparedSubtitleCatalog {
     file_id: i64,
     size: i64,
     mtime: i64,
@@ -187,7 +192,7 @@ enum PreparedSubtitleTrack {
 }
 
 impl PreparedSubtitleCatalog {
-    pub(super) fn capture(file: &MediaFile) -> Option<Self> {
+    pub(crate) fn capture(file: &MediaFile) -> Option<Self> {
         let tracks = native_subtitle_tracks(file);
         if tracks.is_empty() {
             return None;
@@ -213,7 +218,7 @@ impl PreparedSubtitleCatalog {
         })
     }
 
-    pub(super) fn matches_file(&self, file: &MediaFile) -> bool {
+    pub(crate) fn matches_file(&self, file: &MediaFile) -> bool {
         (self.file_id, self.size, self.mtime) == (file.id, file.size, file.mtime)
     }
 
@@ -254,7 +259,7 @@ impl PreparedSubtitleCatalog {
         Some(resolved)
     }
 
-    pub(super) fn file_index(&self, file: &MediaFile, slot: i64) -> Option<i64> {
+    pub(crate) fn file_index(&self, file: &MediaFile, slot: i64) -> Option<i64> {
         let track = self.tracks.get(usize::try_from(slot).ok()?)?;
         let index = self
             .file_indexes(file, std::slice::from_ref(track))?
@@ -262,7 +267,7 @@ impl PreparedSubtitleCatalog {
         i64::try_from(index).ok()
     }
 
-    pub(super) fn stored_slot_for_source(&self, file: &MediaFile, slot: i64) -> bool {
+    pub(crate) fn stored_slot_for_source(&self, file: &MediaFile, slot: i64) -> bool {
         self.matches_file(file)
             && usize::try_from(slot).ok().is_some_and(|index| {
                 matches!(
@@ -272,7 +277,7 @@ impl PreparedSubtitleCatalog {
             })
     }
 
-    pub(super) fn media(&self, file: &MediaFile) -> Option<String> {
+    pub(crate) fn media(&self, file: &MediaFile) -> Option<String> {
         // The public URI carries the immutable catalog slot. Only the exact
         // attachment reading the playlist or segment may resolve its file index.
         let resolved = self
@@ -381,7 +386,7 @@ fn subtitle_media_lines(
 
 /// Build the rolling master from the codec, color and raster of the
 /// committed projected inits. Both roles share one producer budget.
-pub(super) fn native_split_presentation(
+pub(crate) fn native_split_presentation(
     file: &MediaFile,
     context: &crate::transcode::HlsContext,
     ids: &crate::copyseg::NativeSplitInitIds,
@@ -466,7 +471,7 @@ pub(super) fn native_split_presentation(
 
 /// Render a split presentation with the native text group from the one
 /// subtitle writer. Source bitrate/raster never replace family media facts.
-pub(super) fn split_master_with_subtitles(
+pub(crate) fn split_master_with_subtitles(
     presentation: plurx_core::transcode::split_master::SplitPresentation,
     file: &MediaFile,
     selected: Option<i64>,
@@ -478,7 +483,7 @@ pub(super) fn split_master_with_subtitles(
     )
 }
 
-pub(super) fn render_split_master(
+pub(crate) fn render_split_master(
     mut presentation: plurx_core::transcode::split_master::SplitPresentation,
     subtitles: String,
 ) -> Result<Vec<u8>, String> {
@@ -501,7 +506,7 @@ fn master_playlist_with_shape(
     render_master(file, context, shape, &subtitles, "index.m3u8", None)
 }
 
-pub(super) fn prepared_subtitle_master(
+pub(crate) fn prepared_subtitle_master(
     file: &MediaFile,
     context: &crate::transcode::HlsContext,
     subtitles: &str,
@@ -711,11 +716,11 @@ fn subtitle_timeline(video_playlist: &[u8]) -> SubtitleTimeline {
     }
 }
 
-pub(super) fn subtitle_media_playlist(video_playlist: &[u8]) -> String {
+pub(crate) fn subtitle_media_playlist(video_playlist: &[u8]) -> String {
     subtitle_media_playlist_with_prefix(video_playlist, "")
 }
 
-pub(super) fn subtitle_media_playlist_with_prefix(video_playlist: &[u8], prefix: &str) -> String {
+pub(crate) fn subtitle_media_playlist_with_prefix(video_playlist: &[u8], prefix: &str) -> String {
     let timeline = subtitle_timeline(video_playlist);
     let mut out = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
@@ -762,7 +767,7 @@ fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
     Some(hours * 3600.0 + minutes * 60.0 + seconds)
 }
 
-pub(super) fn format_vtt_timestamp(seconds: f64) -> String {
+pub(crate) fn format_vtt_timestamp(seconds: f64) -> String {
     let millis = (seconds.max(0.0) * 1000.0).round() as u64;
     let hours = millis / 3_600_000;
     let minutes = millis / 60_000 % 60;
@@ -771,7 +776,7 @@ pub(super) fn format_vtt_timestamp(seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-pub(super) fn slice_webvtt(
+pub(crate) fn slice_webvtt(
     bytes: &[u8],
     offset_seconds: f64,
     segment_start: f64,

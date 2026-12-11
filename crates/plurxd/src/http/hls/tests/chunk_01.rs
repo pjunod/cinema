@@ -867,6 +867,7 @@ fn sample_effective_selection() -> crate::playback_control::EffectiveSelection {
 /// on the real clock would rot the moment a fixture aged out.
 const NOW_MS: i64 = 1_756_400_000_000;
 use crate::transcode::HlsDeliveryFixture;
+use plurx_core::domain::SubtitleStream;
 use http_body_util::BodyExt;
 use std::time::Duration;
 
