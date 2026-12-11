@@ -83,7 +83,7 @@ pub(crate) async fn automatic_loop(state: AppState, shutdown: tokio_util::sync::
             result = tokio::time::timeout(std::time::Duration::from_secs(120),automatic_page(&state,&lease))=>result.unwrap_or(Ok(())),
         };
         if let Err(error) = result {
-            tracing::debug!(error=?error,"automatic subtitle pass stopped");
+            tracing::debug!(target: "plurxd::http::subtitle_downloads", error = ?error, "automatic subtitle pass stopped");
         }
         let _ = lease.release().await;
     }
