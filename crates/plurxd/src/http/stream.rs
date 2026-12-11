@@ -25,155 +25,24 @@ use super::extract::AuthUser;
 use crate::ffmpeg::{ffmpeg_bin, ffprobe_bin, pacing_caps, PacingCaps};
 use crate::state::AppState;
 
-/// Keep the original egress owner through both body polling and any frames
-/// handed to the HTTP connection before cancellation or end-of-stream.
-pub(crate) fn protect_body<L: Clone + Send + Sync + Unpin + 'static>(
-    response: Response,
-    lane: L,
-) -> Response {
-    response.map(|body| Body::new(ProtectedBody { body, lane }))
-}
+pub(crate) use crate::transcode::start_response::{
+    AudioTrackDto, DecisionResponse, DecisionSelection, DeliveryPlan, SourceSummary, SubTrackDto,
+};
 
-struct ProtectedBody<L> {
-    body: Body,
-    lane: L,
-}
-
-struct ProtectedFrame<L> {
-    bytes: bytes::Bytes,
-    _lane: L,
-}
-
-impl<L> AsRef<[u8]> for ProtectedFrame<L> {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl<L: Clone + Send + Sync + Unpin + 'static> http_body::Body for ProtectedBody<L> {
-    type Data = bytes::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
-        match frame {
-            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame
-                .map_data(|bytes| {
-                    bytes::Bytes::from_owner(ProtectedFrame {
-                        bytes,
-                        _lane: self.lane.clone(),
-                    })
-                })))),
-            other => other,
-        }
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-}
-
-/// The original lifetimes that follow a relayed response on this node.
-#[derive(Clone, Default)]
-pub(crate) struct RelayLifetime {
-    restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
-    #[cfg(target_os = "linux")]
-    playback: Option<std::sync::Arc<crate::admission::ProtectedPlaybackLane>>,
-}
-
-impl RelayLifetime {
-    pub(crate) fn new(
-        restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
-        #[cfg(target_os = "linux")] playback: Option<
-            std::sync::Arc<crate::admission::ProtectedPlaybackLane>,
-        >,
-    ) -> Self {
-        Self {
-            restart,
-            #[cfg(target_os = "linux")]
-            playback,
-        }
-    }
-
-    pub(crate) fn is_owned(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.playback.is_some() {
-            return true;
-        }
-        self.restart.is_some()
-    }
-
-    pub(crate) fn protect(self, response: Response) -> Response {
-        if self.restart.is_some() {
-            return protect_body(response, self);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(lane) = self.playback {
-            return protect_body(response, lane);
-        }
-        response
-    }
-}
-
-/// One actual lane spans its original native owner and the work it spawned.
+pub(crate) use crate::admission::relay_lifetime::RelayLifetime;
 #[cfg(target_os = "linux")]
-pub(crate) struct ProtectedOriginalWork {
-    lane: crate::admission::ProtectedPlaybackLane,
-    native_possible: std::sync::atomic::AtomicBool,
-    uncertain_helper: std::sync::atomic::AtomicBool,
-}
+pub(crate) use crate::admission::relay_lifetime::{protect_body, ProtectedOriginalWork};
 
 #[cfg(target_os = "linux")]
-impl ProtectedOriginalWork {
-    fn try_acquire(state: &AppState) -> Result<std::sync::Arc<Self>, ApiError> {
-        let lane = state
-            .transcode
-            .admissions()
-            .try_acquire_protected_playback_lane()
-            .map_err(|reason| ApiError::ServiceUnavailable(reason.into()))?;
-        Ok(Self::new(lane))
-    }
-
-    pub(crate) fn new(lane: crate::admission::ProtectedPlaybackLane) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            lane,
-            native_possible: std::sync::atomic::AtomicBool::new(false),
-            uncertain_helper: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
-
-    pub(crate) fn track_original(&self, possible: bool) {
-        self.native_possible
-            .store(possible, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl plurx_core::process::bounded::OriginalWorkKeeper for ProtectedOriginalWork {
-    fn retain_uncertainty(&self, _reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
-        self.uncertain_helper
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    fn requires_group_quiescence(&self) -> bool {
-        true
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ProtectedOriginalWork {
-    fn drop(&mut self) {
-        if *self.native_possible.get_mut() || *self.uncertain_helper.get_mut() {
-            self.lane.arm_physical();
-        }
-    }
+fn try_acquire_protected_original(
+    state: &AppState,
+) -> Result<std::sync::Arc<ProtectedOriginalWork>, ApiError> {
+    let lane = state
+        .transcode
+        .admissions()
+        .try_acquire_protected_playback_lane()
+        .map_err(|reason| ApiError::ServiceUnavailable(reason.into()))?;
+    Ok(ProtectedOriginalWork::new(lane))
 }
 
 /// How fast a remux is allowed to run, as a multiple of real time, and how much
@@ -270,45 +139,6 @@ pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, Ap
         .get_file(id)
         .await?
         .ok_or(ApiError::NotFound("file"))
-}
-
-fn content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .as_deref()
-    {
-        Some("mp4") | Some("m4v") | Some("mov") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mkv") => "video/x-matroska",
-        Some("ts") | Some("m2ts") => "video/mp2t",
-        Some("avi") => "video/x-msvideo",
-        Some("m4a") | Some("m4b") => "audio/mp4",
-        Some("aac") => "audio/aac",
-        Some("mp3") => "audio/mpeg",
-        Some("flac") => "audio/flac",
-        Some("ogg") | Some("opus") => "audio/ogg",
-        Some("wav") => "audio/wav",
-        Some("wma") => "audio/x-ms-wma",
-        Some("epub") => "application/epub+zip",
-        Some("pdf") => "application/pdf",
-        Some("mobi") => "application/x-mobipocket-ebook",
-        Some("azw") | Some("azw3") => "application/vnd.amazon.ebook",
-        Some("fb2") => "application/x-fictionbook+xml",
-        Some("cbz") => "application/vnd.comicbook+zip",
-        Some("cbr") => "application/vnd.comicbook-rar",
-        // Home libraries serve stills through the same range-capable helper.
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        // Safari renders HEIC natively; everyone else falls back to the
-        // generated JPEG thumbnail (see http/photos.rs).
-        Some("heic") => "image/heic",
-        Some("heif") => "image/heif",
-        _ => "application/octet-stream",
-    }
 }
 
 /// Runtime client capabilities + a manual quality override, sent by web and
@@ -540,104 +370,6 @@ impl Caps {
     }
 }
 
-#[derive(Serialize)]
-pub struct AudioTrackDto {
-    /// Position among audio streams (`a:{index}` for ffmpeg mapping).
-    pub index: i64,
-    pub codec: String,
-    pub channels: Option<i64>,
-    pub language: Option<String>,
-    pub title: Option<String>,
-    pub default: bool,
-}
-
-#[derive(Serialize)]
-pub struct SubTrackDto {
-    /// Acquired/generated captions are sidecars and are absent from direct media.
-    pub source: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloaded_subtitle_id: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub ai: bool,
-    /// Position among subtitle streams (`s:{index}`).
-    pub index: i64,
-    pub codec: String,
-    pub language: Option<String>,
-    pub title: Option<String>,
-    pub default: bool,
-    pub forced: bool,
-    /// **This track has text a client can be handed.** True for every
-    /// non-bitmap codec, so it answers exactly one question: can the server
-    /// extract a WebVTT sidecar for it (`GET /files/{id}/subs/{index}.vtt`,
-    /// a `<track>` on a direct/remux `<video>`)? Bitmap subs (PGS/VobSub) are
-    /// pictures and have nothing to extract. Their non-text delivery, when
-    /// available, is described independently by `overlay` below.
-    ///
-    /// **`text` is not permission to ask for a native HLS rendition** — see
-    /// `native`. A `mov_text` or ASS/SSA track is `text: true, native: false`:
-    /// the sidecar works, the rendition does not.
-    pub text: bool,
-    /// Can this track become a native HLS WebVTT rendition?
-    ///
-    /// NOT the same question as `text`, and the difference has bitten every
-    /// client that assumed it was: ASS/SSA carry text, so `text` is true, but
-    /// their authored positioning and typefaces do not survive WebVTT
-    /// conversion — so the master never advertises them and
-    /// `POST …/hls/sessions` rejects one with "the selected subtitle requires
-    /// burn-in". A client that routes on `text` therefore asks for a session
-    /// the server refuses, and the natural recovery from that refusal is the
-    /// burn this whole arc exists to avoid.
-    ///
-    /// Computed by the same `is_native_text_subtitle` the HLS master and that
-    /// 400 use, so there is one classifier rather than a copy of the codec
-    /// list in each client. Additive: older clients ignore it.
-    pub native: bool,
-    /// Optional application-overlay protocol. This remains distinct from a
-    /// native HLS text rendition and is omitted unless this process can serve
-    /// the advertised PGS contract.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub overlay: Option<&'static str>,
-}
-
-/// A compact description of the source file's video, for the stats overlay's
-/// "source → target" line. Numbers the player already has no cheap way to learn
-/// (the browser only sees the transcoded output).
-#[derive(Serialize)]
-pub struct SourceSummary {
-    pub container: Option<String>,
-    pub video_codec: Option<String>,
-    pub video_profile: Option<String>,
-    pub width: Option<i64>,
-    pub height: Option<i64>,
-    pub bit_depth: Option<i64>,
-    /// "hdr10" | "hlg" | "dolby_vision" | null (SDR/unknown).
-    pub hdr: Option<String>,
-    /// Rich HDR label for display ("Dolby Vision · Profile 7 (HDR10-compatible)").
-    pub hdr_format: Option<String>,
-    /// The Dolby Vision profile as a number, from the configuration record
-    /// rather than parsed back out of the label above. Null for a non-DV file
-    /// and for a row the M2 backfill has not reached.
-    ///
-    /// Sent because clients and the stats overlay have been reading it off the
-    /// display string, which cannot express "Dolby Vision, profile unknown" —
-    /// the state that makes a file unclaimable by every client.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dv_profile: Option<i64>,
-    /// Does this Dolby Vision source carry an enhancement layer? True for the
-    /// dual-layer profiles, which no consumer decoder takes — so it is the
-    /// fact that says whether a disc remux needs converting rather than
-    /// merely stripping.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dv_el_present: Option<bool>,
-    /// Overall bitrate in bits/sec, if the container reported one.
-    pub bitrate: Option<i64>,
-    pub duration_ms: Option<i64>,
-    /// First playable video stream cadence, preserving ffprobe's rational so
-    /// clients can distinguish 24000/1001 from 24/1 before they prepare.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_rate: Option<String>,
-}
-
 /// A skippable region of the timeline (opening titles, end credits). Derived
 /// from a chapter title that names it when the file has one, otherwise inferred
 /// for end credits only (`chapter: false`) — from the file's final chapter
@@ -672,58 +404,6 @@ pub struct Marker {
     pub generation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detector_version: Option<String>,
-}
-
-/// The server-owned execution plan for a verdict.
-///
-/// `method` says what was decided; this says what to *do* about it, so a
-/// client executes the plan instead of re-deriving policy from the verdict —
-/// which is how Android came to play transcode verdicts through a copy path
-/// and Apple came to re-encode remux verdicts at a hardcoded 1080p. Every
-/// URL and flag a client needs is here — including the caller's audio
-/// selection, so a track choice is executed rather than re-derived; the only
-/// things a client adds to a session create are its own identity
-/// (`playback_id`, `request_id`) and its position (`start`).
-#[derive(Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum DeliveryPlan {
-    /// Play the original file over HTTP range.
-    Direct { url: String },
-    /// Copy the video untouched. `url` is the progressive fMP4 for players
-    /// whose `<video>` accepts one; a player that needs HLS transport
-    /// (AVPlayer) POSTs `sessions_url` with `copy: true` and this `aac`
-    /// instead — same bytes, different envelope. `aac` is whether the copy
-    /// session must re-encode the audio (the client said it can't take the
-    /// source codec); it is the session-shaped spelling of
-    /// `transcode_audio`.
-    Remux {
-        url: String,
-        sessions_url: String,
-        aac: bool,
-        /// The progressive copy output carries a sample entry the caller did
-        /// not admit, so this remux must use the HLS envelope. Omitted when
-        /// false to preserve the plan read by older clients.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        requires_hls: bool,
-        /// Keep Dolby Vision signaling and dynamic metadata through the copy
-        /// remux. False means expose the compatible HDR base for this client.
-        preserve_dolby_vision: bool,
-        /// The audio stream index this plan carries, when the caller selected
-        /// one. Already applied to `url`; repeated here because the HLS
-        /// transport takes it in the session-create body instead of a query.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        audio: Option<i64>,
-    },
-    /// Re-encode. POST `sessions_url`, omitting `height`: Auto is the
-    /// server's choice because the rung depends on which encoder wins, and
-    /// only the create response knows that (`TranscodeManager::auto_height`).
-    Transcode {
-        sessions_url: String,
-        /// The audio stream index to put in the session-create body, when the
-        /// caller selected one.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        audio: Option<i64>,
-    },
 }
 
 /// Turn the pure playback verdict into the API execution plan every client
@@ -1014,100 +694,6 @@ fn remux_requires_hls(
             })
             .transpose()?
             .unwrap_or(false))
-}
-
-/// Effective request-local choices returned only when the caller supplied an
-/// audio or subtitle selection. Omitting both query parameters preserves the
-/// existing `/decision` JSON shape for older clients.
-#[derive(Serialize)]
-pub struct DecisionSelection {
-    pub audio_index: Option<i64>,
-    pub subtitle_index: Option<i64>,
-    /// True when the selected subtitle is bitmap data with no enabled
-    /// application-overlay route, so showing it requires drawing into a video
-    /// transcode. Text sidecars and an advertised PGS overlay remain false.
-    pub subtitle_requires_burn_in: bool,
-    /// The existing HDR guard refuses that burn instead of silently replacing
-    /// HDR/Dolby Vision with SDR. False when no burn is needed.
-    pub subtitle_burn_in_blocked_by_hdr: bool,
-    /// How this selection's cues reach the viewer: `native`, `overlay`,
-    /// `sidecar` or `burn`. See `subtitle_route`. Absent when nothing is
-    /// selected; additive, so older clients ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subtitle_route: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-pub struct DecisionResponse {
-    /// Metadata preserved by original-file delivery. This is delivery evidence,
-    /// not a claim of server processing or measured panel output; clients must
-    /// reconcile it with their active playback format. HLS supplies its own.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_aware_auto_protocol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quality_candidate_id: Option<plurx_core::playback::candidate::CandidateId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quality_candidates: Option<Vec<plurx_core::playback::candidate::QualityCandidate>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) measured_candidate_outputs:
-        Option<Vec<crate::vodserve::retained::MeasuredCandidateOutput>>,
-    pub file_id: i64,
-    /// Whether this node has a fragment index matching the current file and
-    /// the copy-video identity selected by this decision.
-    pub vod_indexed: bool,
-    #[serde(flatten)]
-    pub decision: Decision,
-    /// The URL the client should use to play, given the verdict.
-    ///
-    /// Legacy: predates `delivery`, and for a transcode verdict it points at
-    /// the remux endpoint (the only progressive URL there is). Clients should
-    /// execute `delivery`; this stays for ones that don't yet.
-    pub play_url: String,
-    /// What to actually do about the verdict — see [`DeliveryPlan`].
-    pub delivery: DeliveryPlan,
-    /// Source video/container facts for the stats overlay.
-    pub source: SourceSummary,
-    /// Selectable audio tracks (for the player's audio-language menu).
-    pub audio: Vec<AudioTrackDto>,
-    /// Selectable text subtitle tracks (served as WebVTT sidecars).
-    pub subtitles: Vec<SubTrackDto>,
-    /// Effective audio/subtitle choices for a selection-aware request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<DecisionSelection>,
-    /// Skippable intro/credits regions (chapter-derived where possible).
-    pub markers: Vec<Marker>,
-    /// Initial manual A/V correction. Always zero: corrections belong to one
-    /// active playback and travel on that playback's stream/session requests.
-    /// Retained in the response for older client compatibility.
-    pub audio_offset_ms: i64,
-    /// What the container itself declares (audio start − video start), when
-    /// nonzero. Diagnostic only — declared offsets are already honored.
-    pub declared_offset_ms: Option<i64>,
-    /// The quality ladder for this source, top rung first (ADAPTIVE-QUALITY.md
-    /// Phase 1): each rung's height, nominal wire cost, and rate-control peak,
-    /// filtered to what the source can feed — so the client's quality menu and
-    /// Auto controller stop hardcoding any of it.
-    pub ladder: Vec<crate::transcode::Rung>,
-    /// Node-local sustained-throughput prior for this coarse client/network
-    /// tuple. Additive and absent while the opt-in feature is disabled or the
-    /// tuple has no history.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prior_kbps: Option<u32>,
-    /// Why this remux should be delivered as HLS segments rather than
-    /// progressively (PERF-PLAN §4.3bis). `None` means the progressive path is
-    /// fine, which is the common case.
-    ///
-    /// A hint and not an instruction: the server knows the bitrate and what
-    /// the storage under the file reads at, but only the browser knows whether
-    /// its MSE implementation will accept this codec — Chrome decodes plenty
-    /// through `<video src>` that it refuses through MediaSource. So the
-    /// server says "this one would be better segmented" and the client
-    /// verifies before acting, falling back to the progressive path it would
-    /// otherwise have used.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_segmented: Option<String>,
 }
 
 /// What this server proved of its own ffmpeg at boot.
@@ -3900,7 +3486,7 @@ async fn serve_stream_mp4(
         ));
     }
     #[cfg(target_os = "linux")]
-    let protection = ProtectedOriginalWork::try_acquire(&state)?;
+    let protection = try_acquire_protected_original(&state)?;
     #[cfg(target_os = "linux")]
     let probe_json = {
         let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
@@ -4124,150 +3710,12 @@ pub async fn stream_status(
 
 // --- direct-play range serving ---------------------------------------------
 
-/// Parse byte ranges without conflating absence with invalid/unsatisfiable
-/// demand. RFC 9110 permits a response with one requested satisfiable range;
-/// validate the complete bounded list before choosing its first usable member.
-fn parse_range(headers: &HeaderMap, len: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(value) = headers.get(header::RANGE) else {
-        return Ok(None);
-    };
-    // These raw-file routes do not publish a strong representation validator.
-    // An If-Range precondition therefore cannot authorize a partial response.
-    if headers.contains_key(header::IF_RANGE) {
-        return Ok(None);
-    }
-    let raw = value.to_str().map_err(|_| ())?;
-    let (unit, spec) = raw.split_once('=').ok_or(())?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return Ok(None); // An origin must ignore an unknown range unit.
-    }
-    if headers.get_all(header::RANGE).iter().count() != 1 {
-        return Err(());
-    }
-    let mut chosen = None;
-    let mut empty_suffix = false;
-    let mut members = 0;
-    for member in spec.split(',').filter(|member| !member.trim().is_empty()) {
-        members += 1;
-        if members > 16 {
-            return Err(());
-        }
-        let (start, end) = member.trim().split_once('-').ok_or(())?;
-        let range = if start.is_empty() {
-            let suffix = range_decimal(end)?;
-            // A nonzero suffix is satisfiable even for an empty file
-            // (RFC 9110 §14.1.2). Ignore Range rather than inventing -1.
-            empty_suffix |= suffix > 0 && len == 0;
-            (suffix > 0 && len > 0).then(|| (len.saturating_sub(suffix), len - 1))
-        } else {
-            let first = range_decimal(start)?;
-            let last = if end.is_empty() {
-                u64::MAX
-            } else {
-                let last = range_decimal(end)?;
-                // Validate original decimal order before saturating to a
-                // machine offset: two huge numbers can both become MAX.
-                let first_digits = start.trim_start_matches('0');
-                let last_digits = end.trim_start_matches('0');
-                if (first_digits.len(), first_digits) > (last_digits.len(), last_digits) {
-                    return Err(());
-                }
-                last
-            };
-            (first < len).then(|| (first, last.min(len - 1)))
-        };
-        if chosen.is_none() {
-            chosen = range;
-        }
-    }
-    if empty_suffix {
-        Ok(None)
-    } else {
-        chosen.map(Some).ok_or(())
-    }
-}
+#[cfg(test)]
+use crate::source_input::file_range::{file_content_type as content_type, parse_range};
 
-/// Decimal positions may exceed machine integers. Saturation keeps their
-/// ordering against every representable file length without overflow or
-/// treating a huge suffix/end as an absent request.
-fn range_decimal(value: &str) -> Result<u64, ()> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(());
-    }
-    Ok(value.bytes().fold(0_u64, |number, digit| {
-        number
-            .saturating_mul(10)
-            .saturating_add(u64::from(digit - b'0'))
-    }))
-}
-
-/// The byte answer one raw-file request receives. Local direct play and the
-/// shared Source direct lane derive it from the same inputs with the same
-/// function, so their 200/206/416 and If-Range behaviour cannot drift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileRangePlan {
-    /// The whole representation (also every HEAD and every ignored Range).
-    Full,
-    /// One satisfiable inclusive byte range.
-    Partial { start: u64, end: u64 },
-    /// A Range this file cannot satisfy (416).
-    Unsatisfiable,
-}
-
-/// Plan a raw-file response. HEAD never ranges; an If-Range precondition
-/// cannot authorize a partial response because these routes publish no
-/// strong validator, so the Range is ignored and the whole file is sent.
-pub(crate) fn plan_file_range(headers: &HeaderMap, method: &Method, len: u64) -> FileRangePlan {
-    if method != Method::GET {
-        return FileRangePlan::Full;
-    }
-    match parse_range(headers, len) {
-        Err(()) => FileRangePlan::Unsatisfiable,
-        Ok(Some((start, end))) => FileRangePlan::Partial { start, end },
-        Ok(None) => FileRangePlan::Full,
-    }
-}
-
-/// The exact status and header set a planned raw-file response carries.
-/// Shared by Local direct play and the Source direct lane.
-pub(crate) fn file_range_head(
-    plan: FileRangePlan,
-    len: u64,
-    ctype: &str,
-) -> (StatusCode, Vec<(header::HeaderName, String)>) {
-    match plan {
-        FileRangePlan::Unsatisfiable => (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            vec![
-                (header::CONTENT_RANGE, format!("bytes */{len}")),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-                (header::CONTENT_LENGTH, "0".to_owned()),
-            ],
-        ),
-        FileRangePlan::Partial { start, end } => (
-            StatusCode::PARTIAL_CONTENT,
-            vec![
-                (header::CONTENT_TYPE, ctype.to_owned()),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-                (header::CONTENT_LENGTH, (end - start + 1).to_string()),
-                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
-            ],
-        ),
-        FileRangePlan::Full => (
-            StatusCode::OK,
-            vec![
-                (header::CONTENT_TYPE, ctype.to_owned()),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-                (header::CONTENT_LENGTH, len.to_string()),
-            ],
-        ),
-    }
-}
-
-/// The media type a raw-file response names for `path`.
-pub(crate) fn file_content_type(path: &Path) -> &'static str {
-    content_type(path)
-}
+pub(crate) use crate::source_input::file_range::{
+    file_content_type, file_range_head, plan_file_range, FileRangePlan,
+};
 
 /// Serve an authenticated local file through its original admitted native
 /// owner. The ordinary scanner row supplies the bounded plan; the first
@@ -4422,7 +3870,7 @@ async fn serve_bound_file_range(
                 Body::empty()
             }
         };
-        let (status, fields) = file_range_head(plan, length, content_type(&file.path));
+        let (status, fields) = file_range_head(plan, length, file_content_type(&file.path));
         let mut response = (status, body).into_response();
         for (name, value) in fields {
             response.headers_mut().insert(
@@ -4519,7 +3967,7 @@ async fn serve_original_file_range(
     let body = crate::source_custody::file_body(source, start, length, request)
         .await
         .map_err(ApiError::Internal)?;
-    let (status, fields) = file_range_head(plan, len, content_type(&file.path));
+    let (status, fields) = file_range_head(plan, len, file_content_type(&file.path));
     let mut response = (status, body).into_response();
     for (name, value) in fields {
         response.headers_mut().insert(
@@ -4550,7 +3998,7 @@ pub(crate) async fn serve_file_range(
     if expected_len.is_some_and(|expected| expected != len) {
         return Err(ApiError::NotFound("file on disk"));
     }
-    let ctype = content_type(path);
+    let ctype = file_content_type(path);
     let plan = plan_file_range(headers, method, len);
     let body = match plan {
         FileRangePlan::Unsatisfiable => Body::empty(),

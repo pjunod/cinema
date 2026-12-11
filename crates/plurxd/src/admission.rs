@@ -30,6 +30,8 @@
 //! session whose viewer already owns its slot. The two uses share a syscall and
 //! nothing else.)
 
+pub(crate) mod relay_lifetime;
+
 #[cfg(target_os = "linux")]
 mod playback_trial;
 #[cfg(target_os = "linux")]

@@ -8,8 +8,9 @@
 //! ([`crate::transcode::TranscodeManager::stop_output_retention`]).
 use super::*;
 
-pub(crate) const RETAIN_OUTPUT_PATH: &str = "/internal/cluster/media/sessions/retain-output";
-pub(crate) const RETAIN_OUTPUT_MAX_BYTES: usize = 1024;
+pub(crate) use crate::media_sessions::retain_output::{
+    RETAIN_OUTPUT_MAX_BYTES, RETAIN_OUTPUT_PATH,
+};
 
 /// The public body: `{"retain_output": false}`. `true` is refused, because
 /// turning retention back on mid-playback is not offered.

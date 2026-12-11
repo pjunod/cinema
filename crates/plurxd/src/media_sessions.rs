@@ -2539,6 +2539,10 @@ pub(crate) struct RemoteStartResponse {
     pub activation_generation: Option<u64>,
 }
 
+pub(crate) mod processed_upgrade_wire;
+pub(crate) mod retain_output;
+pub(crate) mod source_link_identity;
+
 #[cfg(any(target_os = "linux", test))]
 mod adaptive_intent;
 #[cfg(target_os = "linux")]

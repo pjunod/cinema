@@ -32,86 +32,18 @@
 //! ([`confirm_unbound_remote`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
 use std::sync::Arc;
 
-use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
-use plurx_core::store::{
-    AppliedTable, AppliedView, PlaybackPlanningSnapshot, ViewFallback, ViewSource,
-};
+use plurx_core::store::{AppliedTable, AppliedView, ViewFallback, ViewSource};
 
 use crate::media_pool::PlanningBinding;
 
-/// One create's planning inputs, read once.
-#[derive(Clone, Debug)]
-pub(crate) struct StartPlan {
-    /// The file, its probe, the planning keys, the generation and the title.
-    pub(crate) snapshot: Arc<PlaybackPlanningSnapshot>,
-    /// The binding a peer checks its own plan against (unchanged wire type).
-    pub(crate) binding: PlanningBinding,
-    /// Where the snapshot came from: the replica, or Authority.
-    pub(crate) source: ViewSource,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    origin: OriginPlanning,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-#[derive(Clone, Debug)]
-enum OriginPlanning {
-    Ordinary,
-    Bounded {
-        _funding:
-            Option<Arc<plurx_core::adaptive_resources::runtime::attempt_root::OriginPlanPermit>>,
-    },
-    OrdinaryAfterBoundedRefusal,
-}
-
-impl StartPlan {
-    pub(crate) fn new(snapshot: PlaybackPlanningSnapshot, source: ViewSource) -> Self {
-        let binding = PlanningBinding::from_snapshot(&snapshot);
-        Self {
-            snapshot: Arc::new(snapshot),
-            binding,
-            source,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-            origin: OriginPlanning::Ordinary,
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    pub(super) fn bounded_origin(&self) -> bool {
-        matches!(self.origin, OriginPlanning::Bounded { .. })
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    pub(super) fn allows_exact_fel(&self) -> bool {
-        !matches!(self.origin, OriginPlanning::OrdinaryAfterBoundedRefusal)
-    }
-
-    /// One planning setting as stored; `None` when unset.
-    pub(crate) fn setting(&self, key: &str) -> Option<&str> {
-        self.snapshot.settings.get(key).map(String::as_str)
-    }
-
-    /// A boolean planning setting with the store's own parsing and default.
-    pub(crate) fn switch(&self, key: &str, default: bool) -> bool {
-        plurx_core::store::stored_switch(self.setting(key), default)
-    }
-
-    /// Whether the plan describes exactly this file revision: id, size and
-    /// modification time.
-    pub(crate) fn describes(&self, file: &MediaFile) -> bool {
-        let planned = &self.snapshot.file;
-        planned.id == file.id && planned.size == file.size && planned.mtime == file.mtime
-    }
-
-    /// The stored probe the plan holds for `file`, when it describes exactly
-    /// that revision; `None` asks the caller to read it.
-    pub(crate) fn probe_for(&self, file: &MediaFile) -> Option<Option<&str>> {
-        self.describes(file)
-            .then(|| self.snapshot.probe_json.as_deref())
-    }
-}
+pub(crate) use crate::transcode::start_plan::StartPlan;
 
 /// The ingress create's plan: one read through the applied view (§4.2).
 /// A create that re-planned after a stale view ([`replan_once_after_stale`])
@@ -158,7 +90,7 @@ pub(super) async fn bounded_ingress_plan(
             .is_some_and(|size| size <= SNAPSHOT_BYTES) =>
         {
             let mut plan = StartPlan::new(*snapshot, source);
-            plan.origin = OriginPlanning::Bounded { _funding: funding };
+            plan.mark_bounded_origin(funding);
             Ok(Some(plan))
         }
         BoundedPlaybackPlanningSnapshot::Found(_)
@@ -176,7 +108,7 @@ pub(super) async fn ordinary_after_bounded_refusal(
     file_id: i64,
 ) -> Result<Option<StartPlan>, StoreError> {
     Ok(ingress_plan(applied, file_id).await?.map(|mut plan| {
-        plan.origin = OriginPlanning::OrdinaryAfterBoundedRefusal;
+        plan.mark_ordinary_after_bounded_refusal();
         plan
     }))
 }
