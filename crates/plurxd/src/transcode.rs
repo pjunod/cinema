@@ -523,8 +523,11 @@ pub(crate) mod session_description;
 #[allow(dead_code)] // Finite owned actor API; ordinary Shared ingress remains closed.
 #[path = "transcode/source_actor.rs"]
 pub(crate) mod source_actor;
+pub(crate) mod source_playback;
 pub(crate) mod source_preparation;
 mod source_subtitles;
+pub(crate) mod start_plan;
+pub(crate) mod start_response;
 pub(crate) mod subtitle_names;
 
 // split: begin cluster-adoption

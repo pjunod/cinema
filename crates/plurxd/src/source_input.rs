@@ -1393,6 +1393,8 @@ async fn read_source(
     Ok(output)
 }
 
+pub(crate) mod file_range;
+
 #[cfg(test)]
 #[path = "source_input/tests.rs"]
 mod tests;
