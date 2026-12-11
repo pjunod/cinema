@@ -402,7 +402,8 @@ async fn source_copy_preadmission_fixture_with_video(
     restart_case: Option<u8>,
 ) {
     let hdr10 = !matches!(video, SourceFixtureVideo::H264);
-    use crate::http::hls::{prepare_source_playback, CreateSession, SourcePlaybackTarget};
+    use crate::http::hls::{prepare_source_playback, CreateSession};
+    use crate::transcode::source_playback::SourcePlaybackTarget;
     use plurx_core::{
         config::Config,
         domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
