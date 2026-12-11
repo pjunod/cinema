@@ -953,7 +953,7 @@ the gap is the change's own, so the move's pull request is what fails.
 After a move, let Git propose the rows instead of writing them:
 
 ```bash
-python3 -m validation.history --record-moves --merge-target origin/main
+python3 -m validation.history --record-moves
 ```
 
 It appends a row for each rename, commit by commit, since `since` (or the
@@ -961,6 +961,32 @@ fork point, in a table without one), collapsing chains; a move that already
 landed without its rows is found too. Review the rows like any other diff: the
 audit judges the table, not the detection, and a file rewritten as it moved
 (which rename detection misses) still fails until its row is written by hand.
+
+### A pull request may not take a point away from a fix
+
+The move table is checked by mechanism; the merge-target guard checks the
+result. In pull request mode (`--merge-target`, `scripts/paperwork`, the
+landing check) every corrective commit the merge target audits must keep every
+point it has there. That closes, in one comparison, each way a move could
+still drop a fix's evidence: a shim left at the old path while the glob moves
+on, a deleted move table, a bumped `since`, a narrowed `watch`, a moved file
+retired, or a glob simply dropped. A loss that is meant (the guarded code is
+gone) is acknowledged by a reviewed row in `validation/moves.toml`:
+
+```toml
+[[acknowledged_point_loss]]
+point = "playback.pipeline"
+commits = ["45e2da44"]   # omit to acknowledge the point's loss for every commit
+reason = "the Windows child supervisor was removed with its tests"
+```
+
+The baseline is each commit as the merge target maps it; a fix new in the
+change is mapped under the target's catalog and table, and a commit that is no
+longer audited at all has lost every point. A row is new when its point and
+commits are not on the merge target (rewording a landed row admits nothing); a
+new row must admit a loss, and a row without `commits` is only for a point the
+catalog no longer has. If the merge target cannot be audited, the guard fails
+rather than passing what it never compared. Gaining points is never an error.
 
 ### One mapping, one file
 

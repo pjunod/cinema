@@ -9,7 +9,7 @@
 # gone from the tree must be moved here to a path that is in the tree, or retired
 # (`retired = "<why>"`). Paths already gone at `since` are outside the rule.
 #
-# After a move: `python3 -m validation.history --record-moves --merge-target <base>`
+# After a move: `python3 -m validation.history --record-moves` (rows since `since`)
 # appends the rows Git's rename detection finds; review them like any other diff.
 # `from`/`to` ending in `/` move a whole folder.
 version = 1
