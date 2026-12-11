@@ -211,8 +211,8 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, Store
                 value
                     .filter(|v| {
                         v.node_id == *node_id
-                            && v.expires_at_ms > crate::state::clock_ms()
-                            && v.observed_at_ms <= crate::state::clock_ms().saturating_add(5000)
+                            && v.expires_at_ms > crate::clock::clock_ms()
+                            && v.observed_at_ms <= crate::clock::clock_ms().saturating_add(5000)
                             && v.models.len() <= 5
                             && v.waits.len() <= 32
                             && v.requirements.as_ref().is_none_or(|rows| {
@@ -335,7 +335,7 @@ pub(super) async fn enqueue_model_operation(
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&payload).map_err(|e| StoreError::Task(e.to_string()))?,
     ));
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     state
         .store
         .enqueue_job(EnqueueJob {
@@ -368,7 +368,7 @@ fn generation_enqueue(
 ) -> Result<EnqueueJob, StoreError> {
     let payload = managed_payload(file, audio_index, language, model);
     let key = plurx_core::store::background_jobs_transcription::artifact_key(&payload)?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     Ok(EnqueueJob {
         id: uuid::Uuid::new_v4().to_string(),
         payload,
@@ -573,7 +573,7 @@ pub(crate) async fn verified_speech_vad(
 }
 
 async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let inspected = artifacts::inspect_engine().await;
     let engine = inspected.as_ref().ok();
     let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
@@ -805,7 +805,7 @@ async fn retire_obsolete_model_operation(
         .store
         .cancel_job(plurx_core::store::background_jobs::CancelJob {
             job_id: job.id.clone(),
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
         })
         .await?;
     // A failed or stale queued attempt must not suppress a fresh current-boot
@@ -970,7 +970,7 @@ async fn next_candidates(
             node_id: state.node_id.clone(),
             kinds,
             after: cursor.clone(),
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         })
@@ -996,7 +996,7 @@ async fn automatic_page(
     {
         return Ok(());
     }
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let raw = state.store.get_setting(MANAGED_SCHEDULE_KEY).await?;
     let mut schedule = Schedule::current(raw.as_deref(), &settings.revision);
     if schedule.next_run_ms > now {
@@ -1083,7 +1083,7 @@ pub(crate) async fn worker_pass(
                 .store
                 .cancel_job(plurx_core::store::background_jobs::CancelJob {
                     job_id: candidate.id.clone(),
-                    now_ms: crate::state::clock_ms(),
+                    now_ms: crate::clock::clock_ms(),
                 })
                 .await?;
             continue;
@@ -1244,7 +1244,7 @@ pub(crate) async fn worker_pass(
                         .store
                         .cancel_job(plurx_core::store::background_jobs::CancelJob {
                             job_id: candidate.id.clone(),
-                            now_ms: crate::state::clock_ms(),
+                            now_ms: crate::clock::clock_ms(),
                         })
                         .await?;
                     continue;
@@ -1269,7 +1269,7 @@ pub(crate) async fn worker_pass(
         } else {
             None
         };
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
             state.store.as_ref(),
             &candidate,
@@ -1546,7 +1546,7 @@ pub(crate) async fn worker_pass(
                                 .into(),
                             ),
                             checkpoint: None,
-                            not_before_ms: crate::state::clock_ms().saturating_add(5000),
+                            not_before_ms: crate::clock::clock_ms().saturating_add(5000),
                         })
                         .await;
                 } else {
@@ -1674,7 +1674,7 @@ mod tests {
         AppState::new(
             "Subtitle manager test".into(),
             std::sync::Arc::new(SqliteStore::open_in_memory().expect("SQLite")),
-            crate::state::Dirs {
+            crate::dirs::Dirs {
                 artwork: root.join("artwork"),
                 transcode: root.join("transcode"),
                 cache: root.join("cache"),
@@ -1732,7 +1732,7 @@ mod tests {
             .await
             .expect("read")
             .expect("job");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let ClaimOutcome::Claimed { job } = state
             .store
             .claim_artifact_job(ClaimJob {
@@ -1955,7 +1955,7 @@ mod tests {
                 node_id: next_boot.node_id.clone(),
                 kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleModelOperation],
                 after: None,
-                now_ms: crate::state::clock_ms() + 10,
+                now_ms: crate::clock::clock_ms() + 10,
                 limit: 32,
                 admissible_only: false,
             })
@@ -2189,7 +2189,7 @@ mod tests {
         let root = crate::test_tempdir().expect("private root");
         let state = state(root.path());
         let spec = &catalog().models[0];
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let mut ids = Vec::new();
         for index in 0..8 {
             let id = uuid::Uuid::new_v4().to_string();
@@ -2278,7 +2278,7 @@ mod tests {
                 node_id: state.node_id.clone(),
                 kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleModelOperation],
                 after: None,
-                now_ms: crate::state::clock_ms(),
+                now_ms: crate::clock::clock_ms(),
                 limit: 32,
                 admissible_only: false,
             })
@@ -2385,7 +2385,7 @@ mod tests {
         let key = plurx_core::store::background_jobs_transcription::artifact_key(&payload)
             .expect("artifact");
         let id = uuid::Uuid::new_v4().to_string();
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         state
             .store
             .enqueue_job(EnqueueJob {
@@ -2667,7 +2667,7 @@ mod tests {
             .iter()
             .find(|job| job.id == job_id)
             .expect("later eligible install");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         assert!(matches!(
             state
                 .store
@@ -2738,7 +2738,7 @@ mod tests {
             node_id: state.node_id.clone(),
             kinds: vec![JobKind::SubtitleTranscribeManaged],
             after: None,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         };
@@ -2856,7 +2856,7 @@ mod tests {
                 node_id: state.node_id.clone(),
                 kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleModelOperation],
                 after: None,
-                now_ms: crate::state::clock_ms() + 10,
+                now_ms: crate::clock::clock_ms() + 10,
                 limit: 32,
                 admissible_only: false,
             })
@@ -2880,7 +2880,7 @@ mod tests {
         let root = crate::test_tempdir().expect("private root");
         let state = persistent_state(root.path(), &root.path().join("self-install.sqlite"));
         refresh_local(&state).await.expect("observe");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let off = self_install::pass_with(&state, &ai_settings(false), &capable(), now)
             .await
             .expect("pass with the audio route off");
@@ -2998,7 +2998,7 @@ mod tests {
             &state,
             &ai_settings(true),
             &full_disk,
-            crate::state::clock_ms(),
+            crate::clock::clock_ms(),
         )
         .await
         .expect("pass");
@@ -3035,7 +3035,7 @@ mod tests {
         let root = crate::test_tempdir().expect("private root");
         let state = persistent_state(root.path(), &root.path().join("backoff.sqlite"));
         refresh_local(&state).await.expect("observe");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let settings = ai_settings(true);
         self_install::pass_with(&state, &settings, &capable(), now)
             .await
@@ -3109,7 +3109,7 @@ mod tests {
         let state = persistent_state(root.path(), &root.path().join("legacy.sqlite"));
         let selected = crate::subtitle_translation::profile::selected_profile();
         let id = uuid::Uuid::new_v4().to_string();
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let payload = JobPayload::SubtitleModelOperation {
             translation_profile: Some(selected.clone()),
             action: ModelAction::TranslationVerify,

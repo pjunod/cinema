@@ -113,7 +113,7 @@ impl CheckpointOwner<'_> {
                     .checkpoint_analysis_source(
                         (*request).clone(),
                         checkpoint,
-                        crate::state::clock_ms(),
+                        crate::clock::clock_ms(),
                     )
                     .await
             }
@@ -134,7 +134,7 @@ impl CheckpointOwner<'_> {
                         && current.fence == request.fence
                         && current.owner_node_id == request.owner_node_id
                         && current.requested_generation == request.requested_generation
-                        && current.lease_expires_ms > crate::state::clock_ms()
+                        && current.lease_expires_ms > crate::clock::clock_ms()
                 })),
         }
     }

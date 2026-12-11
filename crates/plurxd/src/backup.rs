@@ -14,8 +14,8 @@ use plurx_core::store::{keys, Store};
 
 use crate::http::error::ApiError;
 use crate::http::extract::AdminUser;
+use crate::job_manager::JobManager;
 use crate::state::AppState;
-use crate::state::JobManager;
 
 const BACKUP_RESOURCE: &str = "backup:cluster";
 const POINTER_MAX_BYTES: u64 = 128;

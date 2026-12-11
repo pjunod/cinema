@@ -414,7 +414,7 @@ async fn enqueue(
     payload: JobPayload,
 ) -> Result<Json<Value>, ApiError> {
     let key = plurx_core::store::subtitle_translation::digest(&payload)?;
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let outcome = state
         .store
         .enqueue_job(EnqueueJob {

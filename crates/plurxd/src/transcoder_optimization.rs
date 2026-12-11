@@ -7,7 +7,8 @@ use plurx_core::store::Store;
 use plurx_core::transcode::{Encoder, EncoderCaps};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{AppState, SystemInfo};
+use crate::state::AppState;
+use crate::system_info::SystemInfo;
 
 pub const ENCODERS: [Encoder; 5] = [
     Encoder::Software,

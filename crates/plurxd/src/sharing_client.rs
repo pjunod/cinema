@@ -1239,7 +1239,7 @@ mod tests {
         let envelope =
             CatalogueRevisionKey::generate_sealed(&key, identity.clone()).expect("fixture key");
         let key = CatalogueRevisionKey::open(&key, identity.clone(), &envelope).expect("open");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let resource = key
             .issue_art(
                 &SourceArtReference {
@@ -1306,7 +1306,7 @@ mod tests {
         let envelope =
             CatalogueRevisionKey::generate_sealed(&key, identity.clone()).expect("fixture key");
         let key = CatalogueRevisionKey::open(&key, identity.clone(), &envelope).expect("open");
-        let now = crate::state::clock_ms();
+        let now = crate::clock::clock_ms();
         let resource = key
             .issue_art(
                 &SourceArtReference {

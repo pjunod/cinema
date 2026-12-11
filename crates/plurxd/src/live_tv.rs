@@ -31,7 +31,7 @@ use crate::live_tv_delivery::{
     LivePlaybackRequest, LiveQualityPolicy, LiveSourceFacts, LiveTrackAction,
 };
 use crate::settings_changes::SettingsChangeSource;
-use crate::state::SystemInfo;
+use crate::system_info::SystemInfo;
 
 pub(crate) mod dvr;
 mod resource;

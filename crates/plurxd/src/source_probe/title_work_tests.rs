@@ -23,7 +23,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
     let mut state = AppState::new(
         "test".into(),
         Arc::clone(&store),
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: dir.path().join("artwork"),
             transcode: dir.path().join("transcode"),
             cache: dir.path().join("cache"),
@@ -570,7 +570,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
     let mut state = AppState::new(
         "test".into(),
         Arc::clone(&store),
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: dir.join("artwork"),
             transcode: dir.join("transcode"),
             cache: dir.join("cache"),
@@ -1819,7 +1819,10 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
         Pipeline::Cpu,
     );
     let admission = Arc::new(manager.admit_fragment().await.expect("admission"));
-    let jobs = Arc::new(crate::state::JobManager::new(store, dir.path().into()));
+    let jobs = Arc::new(crate::job_manager::JobManager::new(
+        store,
+        dir.path().into(),
+    ));
     let token = plurx_core::store::background_jobs::JobToken {
         job_id,
         node_id: "node".into(),

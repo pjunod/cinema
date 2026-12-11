@@ -694,8 +694,8 @@ async fn evicting_a_v3_blob_forgets_this_nodes_holder_rows_for_it() {
     );
 }
 
-fn local_viewer(user_id: i64) -> crate::state::PlaybackViewerDemand {
-    crate::state::PlaybackViewerDemand {
+fn local_viewer(user_id: i64) -> crate::playback_viewer_demand::PlaybackViewerDemand {
+    crate::playback_viewer_demand::PlaybackViewerDemand {
         principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id },
         playback_id: "playback-1".into(),
     }
@@ -797,7 +797,7 @@ fn a_local_copy_authority_is_never_made_from_a_sharing_principal() {
     );
     assert!(LocalCopyAuthority::of(&local_viewer(0)).is_err(), "no user");
 
-    let shared = crate::state::PlaybackViewerDemand {
+    let shared = crate::playback_viewer_demand::PlaybackViewerDemand {
         principal: plurx_core::playback_principal::PlaybackPrincipal::sharing(
             uuid::Uuid::new_v4(),
             &hex64('b'),
@@ -962,7 +962,7 @@ async fn an_ended_generation_is_told_apart_from_a_busy_one() {
         request.request_id, asked,
         "the request is persisted under the id that names who asked"
     );
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     fixture
         .context
         .store
@@ -1180,7 +1180,7 @@ async fn a_restarted_worker_takes_up_the_demands_its_predecessor_left() {
         panic!("a fresh generation is queued");
     };
     // The predecessor died holding the claim.
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     fixture
         .context
         .store
@@ -1195,7 +1195,7 @@ async fn a_restarted_worker_takes_up_the_demands_its_predecessor_left() {
         .await
         .expect("claim")
         .expect("the predecessor's claim");
-    let later = crate::state::clock_ms() + 60_000;
+    let later = crate::clock::clock_ms() + 60_000;
 
     let mut demands = recover_demands(&fixture.context, later)
         .await

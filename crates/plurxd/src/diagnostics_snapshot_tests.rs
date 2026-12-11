@@ -1,6 +1,7 @@
 //! Real SQLite-backed diagnostic snapshot ownership and retention regressions.
 use super::*;
-use crate::state::{AppState, Dirs};
+use crate::dirs::Dirs;
+use crate::state::AppState;
 use plurx_core::{
     domain::MediaSessionActivation, playback_principal::PlaybackPrincipal, store::SqliteStore,
 };

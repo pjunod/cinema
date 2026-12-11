@@ -68,7 +68,7 @@ async fn begin(state: &AppState, job_id: &str, kind: JobKind) -> ActiveBackgroun
             node_id: state.node_id.clone(),
             kinds: vec![kind],
             after: None,
-            now_ms: crate::state::clock_ms(),
+            now_ms: crate::clock::clock_ms(),
             limit: 32,
             admissible_only: false,
         })
@@ -78,7 +78,7 @@ async fn begin(state: &AppState, job_id: &str, kind: JobKind) -> ActiveBackgroun
         .into_iter()
         .find(|candidate| candidate.id == job_id)
         .expect("owned candidate");
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let (job, deadline) = crate::background_jobs::claim_with_resolution(
         state.store.as_ref(),
         &candidate,
@@ -113,7 +113,7 @@ async fn fixture(media: bool) -> Fixture {
     let state = AppState::new(
         "test".into(),
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("SQLite schema")),
-        crate::state::Dirs {
+        crate::dirs::Dirs {
             artwork: directory.join("artwork"),
             transcode: directory.join("transcode"),
             cache: directory.join("cache"),
@@ -268,7 +268,7 @@ async fn fixture(media: bool) -> Fixture {
     // The runtime accepts a typed recipe; production's registry check remains
     // in the manager. Bind this synthetic recipe to the actual tiny test model.
     profile.model_sha256 = hex::encode(Sha256::digest(MODEL));
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let receipt = state
         .store
         .mutate_subtitle_translation(TranslationMutation {
@@ -366,7 +366,7 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
     };
     recipe.asset_id = recipe.expected_asset_id().expect("asset identity");
     let id = uuid::Uuid::new_v4().to_string();
-    let now = crate::state::clock_ms();
+    let now = crate::clock::clock_ms();
     let outcome = f
         .state
         .store
