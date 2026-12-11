@@ -1807,7 +1807,7 @@ pub(crate) async fn reconcile_loop(state: AppState, shutdown: tokio_util::sync::
     loop {
         let mutation = tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = catalogue_mutations().notified() => true,
+            _ = crate::job_manager::catalogue_mutations().notified() => true,
             _ = tokio::time::sleep(RECONCILE) => false,
         };
         if mutation {

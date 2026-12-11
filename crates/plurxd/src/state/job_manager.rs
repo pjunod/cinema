@@ -61,7 +61,7 @@ use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
 use crate::playback_viewer_demand::PlaybackViewerDemand;
 
-fn catalogue_mutations() -> &'static tokio::sync::Notify {
+pub(crate) fn catalogue_mutations() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
     NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
@@ -69,7 +69,7 @@ fn catalogue_mutations() -> &'static tokio::sync::Notify {
 /// Catalogue writers emit one cheap edge; the reconciler coalesces all edges
 /// for 30 seconds and the durable per-channel timestamp enforces the 15-minute
 /// floor across process restarts.
-pub(crate) fn notify_catalogue_mutation() {
+fn notify_catalogue_mutation() {
     catalogue_mutations().notify_one();
 }
 
@@ -5562,7 +5562,7 @@ impl JobManager {
             self.finish(library_id, error_status(&e.to_string())).await;
             return Err(e);
         }
-        crate::http::library_channels::notify_catalogue_mutation();
+        notify_catalogue_mutation();
         let result = TargetedScan {
             report: status.last_scan.clone().unwrap_or_default(),
             items: Vec::new(),
