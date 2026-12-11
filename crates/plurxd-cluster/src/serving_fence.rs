@@ -1387,7 +1387,7 @@ impl ServingFence {
         restart_drain_status(&self.restart_drain, &state, active_sessions)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn restart_drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
@@ -1675,7 +1675,7 @@ impl ServingFence {
         // Capture at the loss boundary, before media teardown can await. A later
         // sampler timeout joins by sequence and cannot renew this generation.
         if previous && !desired {
-            tracing::warn!(attempt = ?self.metrics.quorum_attempt(),
+            tracing::warn!(target: "plurxd::serving_fence", attempt = ?self.metrics.quorum_attempt(),
                 proof = ?self.metrics.snapshot(),
                 loss_generation = self.authority().state().loss_generation.saturating_add(1),
                 "serving authority expiring; in-flight quorum evidence");
@@ -1683,21 +1683,27 @@ impl ServingFence {
         self.publish(desired).await;
         if previous != desired {
             if desired {
-                tracing::info!("serving authority recovered from a fresh quorum watermark");
+                tracing::info!(
+                    target: "plurxd::serving_fence",
+                    "serving authority recovered from a fresh quorum watermark"
+                );
             } else {
-                tracing::warn!("serving authority expired; mutable media is self-fenced");
+                tracing::warn!(
+                    target: "plurxd::serving_fence",
+                    "serving authority expired; mutable media is self-fenced"
+                );
             }
         }
     }
 
     /// Hold the planned-outage state so every `accepting_new_media` read
     /// waits behind it: a deterministic slow admission read for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn hold_planned_outage_reads_for_test(&self) -> impl Sized + '_ {
         self.restart_drain.state.lock().await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn validation_set_ready(&self, ready: bool) {
         self.quorum_managed.store(true, Ordering::Release);
         self.publish(ready).await;
