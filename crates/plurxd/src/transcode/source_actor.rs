@@ -2030,7 +2030,7 @@ impl TranscodeManager {
     /// no-spawn/registered retirement; HTTP futures only retain waiters.
     pub(crate) async fn start_source_worker(
         self: &Arc<Self>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
@@ -2810,7 +2810,7 @@ impl TranscodeManager {
     async fn run_source_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         prepared: crate::http::hls::PreparedSourcePlayback,
         deadline: Instant,
     ) {

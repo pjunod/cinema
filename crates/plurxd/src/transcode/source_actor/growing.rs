@@ -1044,7 +1044,7 @@ impl TranscodeManager {
     pub(super) async fn run_source_growing_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         prepared: crate::http::hls::PreparedSourcePlayback,
         deadline: Instant,
     ) {

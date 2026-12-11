@@ -1825,7 +1825,7 @@ async fn source_actual_actor(
         }
         let refusal = manager
             .start_source_worker(
-                crate::transcode::TranscodeDeps::from(&*other),
+                crate::transcode::TranscodeDeps::shared(&*other),
                 assignment.clone(),
                 *activation,
                 ingress_permission,
@@ -2023,7 +2023,7 @@ async fn source_actual_actor(
         None
     };
     let admitted = Box::pin(manager.start_source_worker(
-        crate::transcode::TranscodeDeps::from(&*state),
+        crate::transcode::TranscodeDeps::shared(&*state),
         assignment.clone(),
         *activation,
         ingress_permission,
@@ -4712,7 +4712,7 @@ async fn source_two_owner_generation_fixture(
         panic!("first activation");
     };
     let actor_a = Box::pin(manager.start_source_worker(
-        crate::transcode::TranscodeDeps::from(&*state),
+        crate::transcode::TranscodeDeps::shared(&*state),
         assignment_a.clone(),
         *activation_a,
         initial_a.clone(),
@@ -4748,7 +4748,7 @@ async fn source_two_owner_generation_fixture(
         panic!("second activation");
     };
     let actor_b = Box::pin(manager.start_source_worker(
-        crate::transcode::TranscodeDeps::from(&*state),
+        crate::transcode::TranscodeDeps::shared(&*state),
         assignment_b.clone(),
         *activation_b,
         initial_b.clone(),

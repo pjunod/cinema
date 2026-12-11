@@ -967,7 +967,7 @@ async fn prepare_claimed_adaptive_origin(
             match state
                 .transcode
                 .begin_adaptive_prepare(
-                    crate::transcode::TranscodeDeps::from(state),
+                    crate::transcode::TranscodeDeps::shared(state),
                     prepare.clone(),
                     deadline.into_std(),
                     admission,

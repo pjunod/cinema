@@ -703,7 +703,7 @@ impl TranscodeManager {
     /// as VOD owners, so direct sessions consume the same Source slots.
     pub(crate) async fn start_source_direct_worker(
         self: &Arc<Self>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         assignment: SourceDispatchAssignment,
         activation: SourceSessionWriteAuthority,
         ingress: SourceIngressAdmissionPermission,
@@ -1102,7 +1102,7 @@ impl TranscodeManager {
     async fn run_source_direct_owner_registered(
         self: Arc<Self>,
         owner: Option<Arc<SourceViewerInner>>,
-        deps: Option<crate::transcode::TranscodeDeps>,
+        deps: Option<std::sync::Arc<crate::transcode::TranscodeDeps>>,
         deadline: Instant,
     ) -> DirectWorkerResult {
         self.run_source_direct_owner(
@@ -1116,7 +1116,7 @@ impl TranscodeManager {
     async fn run_source_direct_owner(
         self: Arc<Self>,
         owner: Arc<SourceViewerInner>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         deadline: Instant,
     ) -> DirectWorkerResult {
         let actor = SourceViewerActor(Arc::clone(&owner));

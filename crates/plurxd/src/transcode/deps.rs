@@ -60,6 +60,15 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
     ) -> Result<crate::http::hls::StartResponse, crate::http::error::ApiError>;
 }
 
+impl TranscodeDeps {
+    /// Shared deps for an owner or coordinator task. Tasks hold the `Arc`
+    /// where they held `Arc<AppState>` or `AppState` before, so the
+    /// measured and admitted future frames never grow.
+    pub(crate) fn shared(state: &crate::state::AppState) -> Arc<Self> {
+        Arc::new(Self::from(state))
+    }
+}
+
 impl From<&crate::state::AppState> for TranscodeDeps {
     fn from(state: &crate::state::AppState) -> Self {
         Self {

@@ -2246,7 +2246,7 @@ impl super::TranscodeManager {
 
     pub(crate) async fn begin_remote_adaptive_registration(
         self: &Arc<Self>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptiveRemoteRegistrationStart, String> {
@@ -2413,7 +2413,7 @@ impl super::TranscodeManager {
 
     pub(crate) async fn begin_adaptive_prepare(
         self: &Arc<Self>,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         deadline: std::time::Instant,
         restart_admission: crate::serving_fence::RestartAdmission,
@@ -2476,7 +2476,7 @@ impl super::TranscodeManager {
 
     async fn run_adaptive_prepare(
         &self,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         entry: AttemptRef,
         deadline: std::time::Instant,
@@ -2507,7 +2507,7 @@ impl super::TranscodeManager {
     }
     async fn run_adaptive_prepare_with_frame(
         &self,
-        deps: crate::transcode::TranscodeDeps,
+        deps: std::sync::Arc<crate::transcode::TranscodeDeps>,
         mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         entry: AttemptRef,
         mut deadline: std::time::Instant,
