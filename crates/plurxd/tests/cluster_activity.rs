@@ -3893,25 +3893,32 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-    // A Stop for a stream on node B, sent to node A, is carried to B over the
-    // same signed control path and comes back as B's own answer: here, that
-    // nothing by that id is playing there. A refused or broken forward would
-    // answer 401, 502 or 503 instead.
+    // A Stop names the node that runs the stream. Sent to node A, a Stop for
+    // node B is carried over the signed control path and comes back as B's
+    // own answer (nothing by that id is playing there: 404 not_found), while
+    // the same Stop for a node no member knows is refused by A itself
+    // (node_not_found). A node that ran every Stop locally would answer both
+    // alike; a broken forward would answer 401, 502 or 503.
     let missing = format!("direct-{}", "0".repeat(64));
-    let response = client
-        .post(format!("{a_base}/api/v1/activity/streams/stop"))
-        .bearer_auth(&token)
-        .timeout(Duration::from_secs(60))
-        .json(&json!({"node_id": b_id, "kind": "direct", "id": missing}))
-        .send()
-        .await
-        .expect("stop through node A");
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or_default();
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::NOT_FOUND, Some("not_found")),
-        "node B's answer to a forwarded stop: {body}\n{}",
-        cluster.diagnostics()
-    );
+    for (node, expected) in [
+        (b_id.as_str(), "not_found"),
+        ("no-such-node", "node_not_found"),
+    ] {
+        let response = client
+            .post(format!("{a_base}/api/v1/activity/streams/stop"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(60))
+            .json(&json!({"node_id": node, "kind": "direct", "id": missing}))
+            .send()
+            .await
+            .expect("stop through node A");
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or_default();
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some(expected)),
+            "a stop for {node} through node A: {body}\n{}",
+            cluster.diagnostics()
+        );
+    }
 }

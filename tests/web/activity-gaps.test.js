@@ -298,13 +298,19 @@ test("an analysis job's progress keeps the old workspace's facts", () => {
 
 test("source capacity that cannot be judged is said to be unknown, never as no leases", () => {
   const me = {is_admin: true, admin: true};
-  const stale = load({analysis: {available: true, now_ms: Date.now() - 120000, source_io_holders: []}}, {me});
-  const items = JSON.parse(stale.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))"));
-  assert.ok(items.includes("Source capacity unknown"), items.join(" | "));
+  const said = (h) => JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))"));
+  // The store read behind the summary failed: the server says so.
+  const unread = load({analysis: {available: false, error: "store unavailable"}}, {me});
+  assert.ok(said(unread).includes("Source capacity unknown"), said(unread).join(" | "));
   const fresh = load({analysis: {available: true, now_ms: Date.now(), source_io_holders: []}}, {me});
-  assert.ok(!JSON.parse(fresh.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))")).includes("Source capacity unknown"));
+  assert.ok(!said(fresh).includes("Source capacity unknown"));
+  // A browser clock off the server's, or a paused page, is not the server's answer.
+  for (const skew of [45000, -120000]) {
+    const skewed = load({analysis: {available: true, now_ms: Date.now() + skew, source_io_holders: []}}, {me});
+    assert.ok(!said(skewed).includes("Source capacity unknown"), `skew ${skew}`);
+  }
   const none = load({}, {me});
-  assert.ok(!JSON.parse(none.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(i => i.t))")).includes("Source capacity unknown"), "no summary at all is not a warning");
+  assert.ok(!said(none).includes("Source capacity unknown"), "no summary at all is not a warning");
 });
 
 // ---- standalone ---------------------------------------------------------------------------
@@ -349,6 +355,17 @@ test("a standalone server's Now, Work and Starts never talk about nodes either",
   const detail = text(h.run(`activityJobDetailHtml(${j(job)})`));
   assert.doesNotMatch(detail, /\bnodes?\b|\bsolo\b/i, detail);
   assert.match(detail, /Runs on This server/);
+  // A running job and one pinned to the server's own id never show that id.
+  const running = {id: "job-run", kind: "fragment_index_build", group: "analysis", state: "running", owner_node_id: "solo", created_at_ms: 1};
+  const pinned = {id: "job-pin", kind: "fragment_index_build", group: "analysis", state: "queued", target_node_id: "solo", refused_by: "solo", blocked: true, created_at_ms: 1};
+  h.run(`ACTIVITY_DATA.jobDetail.set('job-run', {at: Date.now(), detail: ${j({job: running, attempts: []})}})`);
+  h.run(`ACTIVITY_DATA.jobDetail.set('job-pin', {at: Date.now(), detail: ${j({job: pinned, attempts: []})}})`);
+  for (const job of [running, pinned, {...running, id: "job-fail", state: "failed", error_code: "source_unavailable"}]) {
+    for (const html of [h.run(`activityWorkRowHtml(${j(job)})`), h.run(`activityJobLaneRow(${j(job)})`), h.run(`activityJobDetailHtml(${j(job)})`), h.run(`activityJobProgressHtml(${j(job)})`)]) {
+      assert.doesNotMatch(text(html), /\bnodes?\b|\bsolo\b/i, `${job.id}: ${text(html)}`);
+    }
+  }
+  assert.notEqual(h.run(`activityJobWaitText(${j(pinned)})`), "Waiting for solo");
   // Starts: no Node column, no handled-by, no other node to report to.
   h.run(`ACTIVITY_DATA.starts = ${j({rows: [{attempt: "a1", at_unix_ms: now, node_id: "solo", owner_node: "solo", user: "paul", file_id: 9, title: "Avatar",
     client_build: "web/Chrome", route: "rolling", phases: [], outcome: "unobserved", index: {status: "indexed", action: {kind: "none"}}}], nodes: []})}`);

@@ -432,7 +432,7 @@ function activityJobProgressHtml(j){
   if(scan){const pr=scan.status.progress,pct=pr&&pr.found?Math.round(pr.processed/pr.found*100):null;
     return pct!=null?actProgress(pct,`${actNum(pr.processed)} of ${actNum(pr.found)} files`):`<div class="d">${esc(scan.status.phase==="enriching"?"Fetching metadata":"Finding files")}</div>`;}
   if(j.state==="running")return '<div class="d">Running · no progress reported</div>';
-  if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${j.owner_node_id?` on ${esc(activityNodeName(j.owner_node_id))}`:""}</div>`;
+  if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${activityClusterNode(j.owner_node_id)?` on ${esc(activityClusterNode(j.owner_node_id))}`:""}</div>`;
   if(j.state==="queued")return `<div class="d">${esc(j.reason||activityJobWaitText(j))}</div>`;
   return `<div class="d">${esc(j.updated_at_ms?`Finished ${actAgo(j.updated_at_ms)}`:"")}</div>`;
 }
@@ -446,7 +446,7 @@ function activityScanFor(j){
 function activityJobWaitText(j){
   if(j.not_before_ms>Date.now())return `Retrying at ${new Date(j.not_before_ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}`;
   if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`})[k]||w;}
-  if(j.target_node_id)return `Waiting for ${activityNodeName(j.target_node_id)}`;
+  if(j.target_node_id&&activityClustered())return `Waiting for ${activityNodeName(j.target_node_id)}`;
   return "Waiting for a free slot";
 }
 function activityRequestedBy(j){
@@ -513,8 +513,8 @@ function activityJobDetailHtml(j){
   // apart, and the yields that remain are hand-backs of work that had begun.
   const refused=attempts.filter(a=>activityAttemptRefused(a)).length,yields=Math.max(0,(job.yield_count||0)-refused);
   const tried=detail?attempts.length-refused:charged+yields+lost;
-  const tries=`${tried} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):"",refused?`refused ${refused===1?"once":refused+" times"}`:""].filter(Boolean).join(", ")||(job.blocked?(job.refused_by?`${activityNodeName(job.refused_by)} can’t run it`:"not started"):"no failures")}`;
-  const facts=actFacts([["Requested by",esc(activityRequestedBy(detail&&detail.waiters?{...job,waiters:detail.waiters}:job))],["Priority",esc(job.front?"Front of queue":({0:"Background",1:"Normal",2:"Manual",3:"Foreground"})[job.priority]||"Background")],["Runs on",esc(job.owner_node_id&&job.state==="running"?activityNodeName(job.owner_node_id):job.target_node_id?activityNodeName(job.target_node_id):activityClustered()?"Any node":"This server")],["Since requested",esc(actSpan(job.age_ms??(Date.now()-job.created_at_ms)))],["Tries",esc(tries)],["Process",esc(p&&p.pid?`${p.program||"worker"} · pid ${p.pid}`:"—")]]);
+  const tries=`${tried} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):"",refused?`refused ${refused===1?"once":refused+" times"}`:""].filter(Boolean).join(", ")||(job.blocked?(job.refused_by?`${activityClusterNode(job.refused_by)||"This server"} can’t run it`:"not started"):"no failures")}`;
+  const facts=actFacts([["Requested by",esc(activityRequestedBy(detail&&detail.waiters?{...job,waiters:detail.waiters}:job))],["Priority",esc(job.front?"Front of queue":({0:"Background",1:"Normal",2:"Manual",3:"Foreground"})[job.priority]||"Background")],["Runs on",esc(!activityClustered()?"This server":job.owner_node_id&&job.state==="running"?activityNodeName(job.owner_node_id):job.target_node_id?activityNodeName(job.target_node_id):"Any node")],["Since requested",esc(actSpan(job.age_ms??(Date.now()-job.created_at_ms)))],["Tries",esc(tries)],["Process",esc(p&&p.pid?`${p.program||"worker"} · pid ${p.pid}`:"—")]]);
   // Read and Speed only for work that reports bytes. The shared progress
   // registry sends zeros when a pass measures none (a Dolby Vision title scan
   // reports stage and elapsed time alone), so zero everywhere means no columns.
@@ -576,7 +576,7 @@ function activityIndexDiagnosticHtml(d,key){
 }
 function activityWorkRowHtml(j){
   const key="job:"+j.id,open=activityIsOpen(key),sel=ACTIVITY_UI.selected.has(j.id),cluster=activityClustered();
-  const where=j.state==="running"||["failed","cancelled"].includes(j.state)?(j.owner_node_id?`${esc(activityNodeName(j.owner_node_id))}${j.state!=="running"?'<div class="d">last tried</div>':""}`:"—"):j.target_node_id?esc(activityNodeName(j.target_node_id)):cluster?`Any node${j.refused_by?`<div class="d">${esc(activityNodeName(j.refused_by))} can’t read it</div>`:""}`:"This server";
+  const where=!cluster?`This server${["failed","cancelled"].includes(j.state)&&j.owner_node_id?'<div class="d">last tried</div>':""}`:j.state==="running"||["failed","cancelled"].includes(j.state)?(j.owner_node_id?`${esc(activityNodeName(j.owner_node_id))}${j.state!=="running"?'<div class="d">last tried</div>':""}`:"—"):j.target_node_id?esc(activityNodeName(j.target_node_id)):cluster?`Any node${j.refused_by?`<div class="d">${esc(activityNodeName(j.refused_by))} can’t read it</div>`:""}`:"This server";
   const by=activityRequestedBy(j);
   return `<tr class="nrow${sel?" sel":""}" data-key="${esc(key)}" data-row-key="${esc(j.id)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td><input type="checkbox"${sel?" checked":""} aria-label="Select ${esc(j.title||activityKindLabel(j.kind))}" onchange='activitySelect(${esc(JSON.stringify(j.id))},this.checked)'></td><td>${activityChevron(key)}</td><td><div class="t">${esc(j.title||activityKindLabel(j.kind))}</div><div class="d">${esc([activityGroupLabel(j.group),activityJobKindLabel(j)].join(" · "))}</div></td><td>${activityJobState(j)}</td><td>${where}</td><td>${activityJobProgressHtml(j)}</td><td>${esc(by)}<div class="d">${esc(actAgo(j.created_at_ms))}</div></td><td class="act-racts">${activityJobActions(j)}</td></tr><tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="8">${open?activityJobDetailHtml(j):""}</td></tr>`;
 }

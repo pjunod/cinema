@@ -66,6 +66,9 @@ function activityAdmin(){return !!(ME&&ME.is_admin);}
 function activityClustered(d=ACTIVITY_DATA.detail||{}){return d.clustered??(Array.isArray(d.activity_nodes)||d.node_hostnames!=null);}
 function activityNames(){return (ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.node_hostnames)||(ACTIVITY_DATA.overview&&ACTIVITY_DATA.overview.node_hostnames)||{};}
 function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";}
+// A node named only where there is more than one: a standalone server's
+// own id is never shown, so callers fall back to "This server".
+function activityClusterNode(id){return activityClustered()?activityNodeName(id):"";}
 function activityLocalNode(){const d=ACTIVITY_DATA.detail||{};return d.local_node_id||d.retained_output_node||"";}
 // How the page names the machine it is describing: a standalone install is one
 // server, never a node of a cluster it is not in.

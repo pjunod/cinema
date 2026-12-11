@@ -213,8 +213,11 @@ function actFacts(list){
 // A detail table without column `i`, the rest widened to fill its share:
 // a standalone server has no Node column to show.
 function actOmitColumn(head,rows,i){
-  const gone=parseFloat(head[i][1])||0,rest=100-gone||100;
-  return [head.filter((_,k)=>k!==i).map(h=>[h[0],`${Math.round((parseFloat(h[1])||0)*100/rest)}%`,...h.slice(2)]),rows.map(r=>r.filter((_,k)=>k!==i))];
+  const gone=parseFloat(head[i][1])||0,rest=100-gone||100,kept=head.filter((_,k)=>k!==i);
+  // Whole percents that still sum to 100: the last column takes the remainder.
+  const widths=kept.map(h=>Math.floor((parseFloat(h[1])||0)*100/rest));
+  if(widths.length)widths[widths.length-1]+=100-widths.reduce((a,b)=>a+b,0);
+  return [kept.map((h,k)=>[h[0],`${widths[k]}%`,...h.slice(2)]),rows.map(r=>r.filter((_,k)=>k!==i))];
 }
 function actSection(label,count,head,rows,empty){
   return `<div class="act-dsec"><div class="act-dhead"><b>${esc(label)}</b><span>${esc(String(count??""))}</span></div>${rows.length?`<table class="act-dtab"><colgroup>${head.map(h=>`<col style="width:${h[1]}">`).join("")}</colgroup><thead><tr>${head.map(h=>`<th${h[2]?` class="${h[2]}"`:""}>${esc(h[0])}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${head[i]&&head[i][2]?` class="${head[i][2]}"`:""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`:`<div class="act-dempty">${esc(empty||"")}</div>`}</div>`;

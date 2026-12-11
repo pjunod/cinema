@@ -225,6 +225,12 @@ function activityRecDoneRow(r){
 // in the store: they stopped counting a minute after expiry, so nothing waits
 // on them, but the sweep that deletes them every minute is not running. Null
 // when there is no fresh observation to judge by.
+// True when the server sent an analysis summary without a lease observation:
+// the store read behind it failed. A missing summary is not a warning.
+function activitySourceUnreported(d){
+  const summary=d.analysis;
+  return !!summary&&typeof summary==="object"&&(summary.available!==true||!Number.isSafeInteger(summary.now_ms)||summary.now_ms<=0||!Array.isArray(summary.source_io_holders));
+}
 function activitySourceRecovery(d){
   const summary=d.analysis,observed=summary?.now_ms;
   // The summary is one Store observation. Browser time only bounds its age;
@@ -253,9 +259,11 @@ function activityAttentionItems(d){
   }
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
   for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
-  // Unknown is said, never shown as "no leases": a summary too old or too
-  // partial to judge leaves source capacity unknown, as the old page said.
-  if(admin&&d.analysis&&typeof d.analysis==="object"&&activitySourceRecovery(d)===null)items.push({key:"attn:leases-unknown",tone:"warn",t:"Source capacity unknown",s:"The store has not reported reader leases in the last 30 seconds, so leases that were not collected cannot be checked.",acts:""});
+  // Unknown is said, never shown as "no leases": when the server's own answer
+  // carries no lease observation (the store could not be read), source
+  // capacity is unknown, as the old page said. Judged from the answer alone,
+  // never from this browser's clock.
+  if(admin&&activitySourceUnreported(d))items.push({key:"attn:leases-unknown",tone:"warn",t:"Source capacity unknown",s:"The server could not read reader leases from the store, so leases that were not collected cannot be checked.",acts:""});
   if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:"They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running.",
     acts:`<button aria-expanded="${activityIsOpen("attn:leases")}" onclick="activityToggle('attn:leases')">${activityIsOpen("attn:leases")?"Hide them":"Show them"}</button>`,det:()=>activityLeasesHtml(d,holders)});}
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
@@ -326,7 +334,7 @@ function activityBackgroundHtml(d){
     if(!(o&&(o.running||[]).some(j=>j.library_id===sc.library_id)))rows.get("library").push(actRow({fixedKey:`scan:${sc.node_id||""}:${sc.library_id}`,icon:"work",t:`Scanning ${sc.library}`,d:"Library scan",mid:`<div class="d">${esc(statusText(sc.status))}</div>`,where:"",state:actState("acc","Running")}));
   for(const p of activityNodeWork(d,"producing"))if(activityInScope(p.node_id))rows.get("prep").push(actRow({key:"prep:producer:"+(p.node_id||""),icon:"work",t:p.title,d:`Pre-transcode · ${p.reason} · ${p.index} of ${p.total} this pass`,mid:actProgress(p.percent,`${p.percent!=null?p.percent+"% · ":""}gives up the encoder when someone presses play`),where:actNode(activityNodeName(p.node_id||activityLocalNode())),state:actState("acc","Running"),
     acts:admin?activityProducerActs(p,false):"",
-    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot("Stop pass finishes this title, then stops the pass. Skip abandons this title; the pass moves on to the next.",admin?activityProducerActs(p,true):""))}));
+    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityClusterNode(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot("Stop pass finishes this title, then stops the pass. Skip abandons this title; the pass moves on to the next.",admin?activityProducerActs(p,true):""))}));
   for(const ow of activityNodeWork(d,"offline"))if(activityInScope(ow.node_id))rows.get("prep").push(activityOfflineRow(ow,admin));
   const counts=g=>o&&o.groups.find(x=>x.id===g);
   const lanes=[],idle=[];
@@ -358,7 +366,7 @@ function activityOfflineRow(ow,admin){
   const text=send?`Sending · ${fmtBytes(ow.bytes_sent)||"0 B"}${ow.bytes_total?` of ${fmtBytes(ow.bytes_total)}`:""}`:ow.state==="queued"?"Waiting for the encoder":`${(ow.phase||"preparing").replace(/_/g," ")}${ow.percent!=null?` · ${ow.percent}%`:""}`;
   const stop=admin?`<button${activityBusy("offline:"+ow.id)} onclick='activityStopOffline(${esc(JSON.stringify(ow.node_id||""))},${esc(JSON.stringify(ow.id))})'>Stop</button>`:"";
   return actRow({key:"offline:"+ow.id,icon:"dl",t:ow.title,d:`Offline download · ${ow.user}${ow.device?`’s ${ow.device}`:""} · ${ow.target_height}p`,mid:actProgress(pct,text),where:actNode(activityNodeName(ow.node_id||activityLocalNode())),state:actState("acc",send?"Sending":ow.state==="queued"?"Queued":"Preparing"),acts:stop,
-    det:()=>actBox(actFacts([["Requested by",esc(ow.user)],["Priority","Background"],["Runs on",esc(activityNodeName(ow.node_id||activityLocalNode())||"This server")],["Since requested",esc(fmtAgo(ow.started_unix))],["Profile",esc(`${ow.target_height}p`)]])
+    det:()=>actBox(actFacts([["Requested by",esc(ow.user)],["Priority","Background"],["Runs on",esc(activityClusterNode(ow.node_id||activityLocalNode())||"This server")],["Since requested",esc(fmtAgo(ow.started_unix))],["Profile",esc(`${ow.target_height}p`)]])
       +actSection("Stage",send?"sending":ow.state||"",[["Stage","30%"],["Progress","40%","mono"],["Started","30%","mono"]],[[esc(send?"Sending to device":(ow.phase||"preparing").replace(/_/g," ")),esc(text),esc(ow.started_unix?new Date(ow.started_unix*1000).toLocaleTimeString():"—")]],"")+actFoot("",`${stop}${ow.item_id!=null?`<a class="ghost sm" href="#/item/${esc(ow.item_id)}">Open title →</a>`:""}`))});
 }
 
