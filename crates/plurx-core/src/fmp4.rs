@@ -441,11 +441,12 @@ fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Err
         rest
     };
     // ETSI TS 102 366 F.6: flag_ec3_extension_type_a, then
-    // complexity_index_type_a. A JOC stream always names its object count.
+    // complexity_index_type_a, 1 to 16. A JOC stream always names its object
+    // count, and the value is written verbatim into the HLS master.
     let joc_complexity = match extension {
         [] | [0] => None,
-        [1, 0] => return malformed("dec3 JOC extension has no complexity index"),
-        [1, complexity] => Some(*complexity),
+        [1, complexity @ 1..=16] => Some(*complexity),
+        [1, _] => return malformed("dec3 JOC complexity index is outside 1 to 16"),
         _ => return malformed("unsupported dec3 extension"),
     };
     Ok(DolbyAudioSampleEntryFacts {
