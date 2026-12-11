@@ -62,6 +62,7 @@ mod ffmpeg_support;
 mod fontenv;
 mod fragindex;
 mod fragment_index_cluster;
+mod fs_space;
 mod hdr10plus_copy_serving;
 mod hdr10plus_generation;
 mod hdr10plus_rolling;

@@ -1,3 +1,6 @@
+//! Filesystem free-space query (statvfs / GetDiskFreeSpaceExW) on the
+//! media-I/O pool. A leaf: used by live_tv's DVR and subtitle model installs.
+
 /// Free bytes on the filesystem holding `path`, or `None` when the path is
 /// empty or this node cannot see it.
 ///
@@ -58,4 +61,3 @@ fn free_space_bytes_blocking(path: &str) -> Option<u64> {
     };
     (ok != 0).then_some(available)
 }
-

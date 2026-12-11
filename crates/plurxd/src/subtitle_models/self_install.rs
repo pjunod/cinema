@@ -154,7 +154,7 @@ async fn free_disk_bytes(root: &std::path::Path) -> Option<u64> {
             .await
             .is_ok_and(|meta| meta.is_dir())
         {
-            return crate::live_tv::free_space_bytes(path.to_str()?).await;
+            return crate::fs_space::free_space_bytes(path.to_str()?).await;
         }
         path = path.parent()?;
     }

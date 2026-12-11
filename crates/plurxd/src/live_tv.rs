@@ -3415,6 +3415,9 @@ fn private_webhook_host(host: &str) -> bool {
     }
 }
 
+// Old path (PLAN.md shim): the free-space query moved to crate::fs_space.
+pub(crate) use crate::fs_space::free_space_bytes;
+
 fn remaining_guide_budget(deadline: tokio::time::Instant) -> Result<Duration, LiveTvError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
