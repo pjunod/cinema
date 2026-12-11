@@ -95,3 +95,23 @@ to = "crates/plurxd/src/transcode/playlist_text.rs"
 [[moves]]
 from = "crates/plurxd/src/http/hls/subtitle_names.rs"
 to = "crates/plurxd/src/transcode/subtitle_names.rs"
+
+[[moves]]
+from = "crates/plurxd/src/cluster_features.rs"
+to = "crates/plurxd-cluster/src/cluster_features.rs"
+
+[[moves]]
+from = "crates/plurxd/src/cluster_features_tests.rs"
+to = "crates/plurxd-cluster/src/cluster_features_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/serving_fence.rs"
+to = "crates/plurxd-cluster/src/serving_fence.rs"
+
+[[moves]]
+from = "crates/plurxd/src/wal_cli.rs"
+to = "crates/plurxd-cluster/src/wal_cli.rs"
+
+[[moves]]
+from = "crates/plurxd/src/wal_offline_tests.rs"
+to = "crates/plurxd-cluster/src/wal_offline_tests.rs"
