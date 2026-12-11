@@ -48,7 +48,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The Store query-efficiency change adds only a cluster-wal-check run.
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
-MAKEFILE_SHA256 = '22ce209fccdcabd6fcb657072a4966e0adb405e4babe70546afc525045a395d0'
+# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
+MAKEFILE_SHA256 = '55676ce87f38a0877798978baad81d3ce06164568324b46d4bb15e55ea57a610'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
