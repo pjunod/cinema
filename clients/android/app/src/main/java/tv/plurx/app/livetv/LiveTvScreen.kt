@@ -1481,6 +1481,16 @@ private fun WideLiveTvBrowser(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        // Leaving and stopping are basic controls, so they lead the row
+        // rather than closing out the More menu.
+        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+            Text("‹ Leave", style = type.primary)
+        }
+        if (state.playing) {
+            TextButton(onClick = { controller.stop() }, compact = true, modifier = Modifier.testTag("live-tv-stop")) {
+                Text("■ Stop", style = type.primary)
+            }
+        }
         LiveTvSegment("On now", !recordingsOpen && browse == LiveTvBrowseView.List) {
             onRecordings(false)
             onBrowse(LiveTvBrowseView.List)
@@ -1564,8 +1574,6 @@ private fun WideLiveTvBrowser(
                     text = { Text(if (hideProtected) "Show protected" else "Hide protected") },
                     onClick = { moreOpen = false; onToggleProtected() },
                 )
-                DropdownMenuItem(text = { Text("Stop") }, onClick = { moreOpen = false; controller.stop() })
-                DropdownMenuItem(text = { Text("Leave Live TV") }, onClick = { moreOpen = false; onLeave() })
             }
         }
     }
@@ -2432,6 +2440,9 @@ private fun LiveTvOverlay(
                 TextButton(modifier = Modifier.remoteAction("live-overlay:playing", if (paused) "Play live" else "Pause") { onTogglePause(); RemoteOutcome.Applied }, onClick = onTogglePause) {
                     Text(if (paused) "Play live" else "Pause", color = Color.White)
                 }
+                TextButton(modifier = Modifier.remoteAction("live-overlay:stop", "Stop") { onStop(); RemoteOutcome.Applied }, onClick = onStop) {
+                    Text("Stop", color = Color.White)
+                }
                 TextButton(onClick = onInfo) { Text("Info", color = Color.White) }
                 tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
                 TextButton(modifier = Modifier.remoteAction("live-overlay:captions", "Captions") { onCaptions(); RemoteOutcome.Applied }, onClick = onCaptions) { Text("Captions", color = Color.White) }
@@ -2452,10 +2463,6 @@ private fun LiveTvOverlay(
                                 onClick = { onLayout(choice) },
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("Stop") },
-                            onClick = { onDismissMore(); onStop() },
-                        )
                         DropdownMenuItem(
                             text = { Text("Leave Live TV") },
                             onClick = { onDismissMore(); onLeave() },
