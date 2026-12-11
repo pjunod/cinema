@@ -1874,9 +1874,11 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
     }
 
     async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+        // A local replica read: it only sizes the backfill runway. See the
+        // trait method for why a stale answer is safe.
         Ok(self
             .client()
-            .query_consistent_map::<SchemaCountRow, _>(
+            .query_map::<SchemaCountRow, _>(
                 "subtitle_backfill_queued",
                 SUBTITLE_BACKFILL_QUEUED,
                 params!(),
