@@ -623,7 +623,7 @@ pub(super) async fn run(
                     source.object_version(),
                 )
                 .map_err(transient)?,
-                crate::http::stream::file_content_type(&file.path),
+                crate::source_input::file_range::file_content_type(&file.path),
                 budget,
             )
             .await

@@ -366,7 +366,7 @@ async fn scan_owned(
                     &source.handle,
                     source.object_version(),
                 )?,
-                crate::http::stream::file_content_type(&file.path),
+                crate::source_input::file_range::file_content_type(&file.path),
                 budget,
             )
             .await?,
