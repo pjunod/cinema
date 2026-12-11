@@ -2506,6 +2506,7 @@ mod tests {
             root.clone(),
             root.join("../../plurxd/src"),
             root.join("../../plurxd-base/src"),
+            root.join("../../plurxd-cluster/src"),
         ] {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
@@ -2577,6 +2578,7 @@ mod tests {
             root.clone(),
             root.join("../../plurxd/src"),
             root.join("../../plurxd-base/src"),
+            root.join("../../plurxd-cluster/src"),
         ] {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
@@ -2755,11 +2757,13 @@ mod tests {
         let root = crate_src();
         let daemon = root.join("../../plurxd/src");
         let daemon_base = root.join("../../plurxd-base/src");
+        let daemon_cluster = root.join("../../plurxd-cluster/src");
         let mut writers = std::collections::BTreeSet::new();
         for (crate_name, dir) in [
             ("plurx-core", &root),
             ("plurxd", &daemon),
             ("plurxd-base", &daemon_base),
+            ("plurxd-cluster", &daemon_cluster),
         ] {
             for (path, text) in production_sources(dir, "") {
                 if sql_texts(&path, &text).into_iter().any(writes_files) {
@@ -2796,11 +2800,13 @@ mod tests {
         let root = crate_src();
         let daemon = root.join("../../plurxd/src");
         let daemon_base = root.join("../../plurxd-base/src");
+        let daemon_cluster = root.join("../../plurxd-cluster/src");
         let mut writers = std::collections::BTreeSet::new();
         for (crate_name, dir) in [
             ("plurx-core", &root),
             ("plurxd", &daemon),
             ("plurxd-base", &daemon_base),
+            ("plurxd-cluster", &daemon_cluster),
         ] {
             for (path, text) in production_sources(dir, "") {
                 if sql_texts(&path, &text).into_iter().any(|sql| {

@@ -168,6 +168,7 @@
         "tests/playback/rolling-producer-owners.toml",
         "crates/plurxd/src/**/*.rs",
         "crates/plurxd-base/src/**/*.rs",
+        "crates/plurxd-cluster/src/**/*.rs",
         "crates/plurx-core/src/process/**/*.rs",
         "crates/plurx-core/src/scan/**/*.rs"
       ],
@@ -931,6 +932,7 @@
         "Makefile",
         "crates/plurxd/src/**/*.rs",
         "crates/plurxd-base/src/**/*.rs",
+        "crates/plurxd-cluster/src/**/*.rs",
         "validation/__init__.py",
         "validation/history.py",
         "validation/main_preflight_adoption.py",

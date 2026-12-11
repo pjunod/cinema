@@ -16,6 +16,7 @@ source = "crates/plurxd/src/transcode.rs"
 module_roots = [
   "crates/plurxd/src",
   "crates/plurxd-base/src",
+  "crates/plurxd-cluster/src",
   "crates/plurx-core/src/process",
   "crates/plurx-core/src/scan",
 ]
@@ -1749,6 +1750,7 @@ pattern = "ServingAuthority"
 # live ServingAuthority directly rather than obtaining it from a raw fence.
 # Arrival and answer sample the original source; no lease, task or timer added.
 [module_symbols.occurrences]
+"crates/plurxd-cluster/src/serving_fence.rs" = 8
 "crates/plurxd/src/cluster.rs" = 2
 "crates/plurxd/src/http/hls/control.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 4
@@ -1760,7 +1762,6 @@ pattern = "ServingAuthority"
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 3
 "crates/plurxd/src/live_tv/tests.rs" = 2
 "crates/plurxd/src/media_pool.rs" = 3
-"crates/plurxd/src/serving_fence.rs" = 8
 "crates/plurxd/src/transcode.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 3
@@ -1786,10 +1787,10 @@ pattern = "commit_guard_before"
 # which returns the refusal reason for publication commits only);
 # publication.rs -1 (moved onto it). Existing callers keep the old signature.
 [module_symbols.occurrences]
+"crates/plurxd-cluster/src/serving_fence.rs" = 5
 "crates/plurxd/src/http/hls/control.rs" = 2
 "crates/plurxd/src/http/hls/create.rs" = 5
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 2
-"crates/plurxd/src/serving_fence.rs" = 5
 "crates/plurxd/src/vod/serve/create.rs" = 1
 # Recheck serving authority when committing the selected encoded layout.
 "crates/plurxd/src/vod/serve/encoded_split.rs" = 1
@@ -3171,6 +3172,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-base/src/online_subtitles.rs" = 2
 "crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd-base/src/trakt.rs" = 5
+"crates/plurxd-cluster/src/serving_fence.rs" = 8
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
 "crates/plurxd/src/admission.rs" = 18
 "crates/plurxd/src/availability.rs" = 1
@@ -3338,7 +3340,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/scratch_ledger.rs" = 1
 "crates/plurxd/src/scratch_put.rs" = 9
 "crates/plurxd/src/seam_hooks.rs" = 7
-"crates/plurxd/src/serving_fence.rs" = 8
 "crates/plurxd/src/shared_cache.rs" = 8
 "crates/plurxd/src/sharing.rs" = 6
 "crates/plurxd/src/sharing_asset_client.rs" = 1
@@ -5100,6 +5101,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-base/src/progress.rs" = 3
 "crates/plurxd-base/src/store_result.rs" = 1
 "crates/plurxd-base/src/trakt.rs" = 12
+"crates/plurxd-cluster/src/serving_fence.rs" = 12
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
 "crates/plurxd/src/admission.rs" = 21
 "crates/plurxd/src/admission/playback_trial.rs" = 1
@@ -5116,7 +5118,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/cluster.rs" = 10
 # Cluster feature visibility (#2198): the 15 s interval of the one
 # shutdown-cancelled admission refresh and counter sampling loop.
-"crates/plurxd/src/cluster_features.rs" = 1
+"crates/plurxd/src/cluster_feature_facts.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
 # The worker pressure interval cancels and awaits its held-source work before returning.
@@ -5315,7 +5317,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/scratch_ledger.rs" = 2
 "crates/plurxd/src/scratch_put.rs" = 12
 "crates/plurxd/src/seam_hooks.rs" = 7
-"crates/plurxd/src/serving_fence.rs" = 12
 "crates/plurxd/src/shared_cache.rs" = 12
 "crates/plurxd/src/sharing.rs" = 26
 "crates/plurxd/src/sharing_asset_client.rs" = 1

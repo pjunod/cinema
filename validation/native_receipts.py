@@ -136,7 +136,9 @@ BUILD_SPECS = {
     # docker-up comment; no native recipe changes.
     # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
     # library (`-p plurxd --lib`); no native recipe changes.
-    'Makefile': '55676ce87f38a0877798978baad81d3ce06164568324b46d4bb15e55ea57a610',
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    'Makefile': '0e9863af24e4421b72f0332657fd4342dba31fbb1049fb8c9c37d0584cad36c5',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
