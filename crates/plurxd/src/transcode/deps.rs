@@ -1,10 +1,11 @@
 //! What transcode borrows from the daemon's composition root.
 //!
 //! Transcode reads a fixed set of node services and makes two calls up into
-//! the HTTP layer. Both pass through this file, so it is the only place in
-//! transcode that names `AppState` or calls into `crate::http`. When transcode
-//! leaves the daemon crate, the `From<&AppState>` and `TranscodeAppHooks`
-//! impls below stay behind with `AppState`.
+//! the HTTP layer through `TranscodeAppHooks`. This file is the only
+//! production code in transcode that names `AppState` or makes those two
+//! calls; transcode still imports HTTP types elsewhere, and its tests still
+//! build `AppState` fixtures. When transcode leaves the daemon crate, the
+//! `From<&AppState>` and `TranscodeAppHooks` impls below move with `AppState`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,13 @@ pub(crate) struct TranscodeDeps {
     pub(crate) store: Arc<dyn plurx_core::store::Store>,
     pub(crate) sharing: Arc<crate::sharing::SharingManager>,
     pub(crate) cluster: crate::cluster::Cluster,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Only the Linux direct-source paths admit against the node resource runtime."
+        )
+    )]
     pub(crate) resource_runtime:
         Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     pub(crate) copy_analysis: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
