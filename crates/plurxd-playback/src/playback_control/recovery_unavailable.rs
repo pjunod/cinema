@@ -2,7 +2,7 @@
 /// the bind has its own reason, and a deadline names the read it was waiting
 /// on, so a refused upgrade says what to fix instead of one generic wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveryUnavailable {
+pub enum RecoveryUnavailable {
     /// The deadline passed during the playback's route read.
     DeadlineRouteRead,
     /// The deadline passed while fencing the source for the link identity.
@@ -59,7 +59,7 @@ pub(crate) enum RecoveryUnavailable {
 }
 
 impl RecoveryUnavailable {
-    pub(crate) const ALL: [Self; 25] = [
+    pub const ALL: [Self; 25] = [
         Self::DeadlineRouteRead,
         Self::DeadlineSourceIdentity,
         Self::DeadlineRouteReread,
@@ -89,7 +89,7 @@ impl RecoveryUnavailable {
 
     /// This reason's position in [`Self::ALL`]. Exhaustive, so a new variant
     /// does not compile until it has a slot (a test pins `ALL[index] == self`).
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Self::DeadlineRouteRead => 0,
             Self::DeadlineSourceIdentity => 1,
@@ -120,7 +120,7 @@ impl RecoveryUnavailable {
     }
 
     /// The metric label and the reason's name in a refusal.
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::DeadlineRouteRead => "deadline_route_read",
             Self::DeadlineSourceIdentity => "deadline_source_identity",
@@ -151,7 +151,7 @@ impl RecoveryUnavailable {
     }
 
     /// Whether the read ran out of time rather than answering.
-    pub(crate) const fn is_deadline(self) -> bool {
+    pub const fn is_deadline(self) -> bool {
         matches!(
             self,
             Self::DeadlineRouteRead

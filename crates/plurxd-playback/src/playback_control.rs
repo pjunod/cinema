@@ -6,7 +6,7 @@
 //! leaking into HTTP routing or reintroducing several independent recovery
 //! owners.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -18,18 +18,18 @@ use sha2::{Digest as _, Sha256};
 
 use self::recovery_unavailable::RecoveryUnavailable;
 
-pub(crate) mod quality_control;
+pub mod quality_control;
 
 #[cfg(any(target_os = "linux", test))]
 #[path = "playback_control/finite_memory.rs"]
 mod finite_memory;
 #[cfg(target_os = "linux")]
-pub(crate) use finite_memory::arc_requested_layout;
+pub use finite_memory::arc_requested_layout;
 #[cfg(target_os = "linux")]
 use finite_memory::PreparedFiniteControl;
 
 mod quality_bounds;
-pub(crate) mod recovery_unavailable;
+pub mod recovery_unavailable;
 mod status;
 mod terminal;
 mod wall_clock;
@@ -40,14 +40,14 @@ pub use status::{
     VodActivityObservation, VodSessionInfo,
 };
 pub use terminal::Terminal;
-pub(crate) use wall_clock::unix_ms;
+pub use wall_clock::unix_ms;
 
-pub(crate) const PROTOCOL_V1: &str = "plurx-playback-control-v1";
-pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_RELAY_BYTES: usize = 20 * 1024;
-pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-pub(crate) const EXCHANGE_DEADLINE: Duration = Duration::from_secs(4);
-pub(crate) const NEXT_EXCHANGE_MS: u32 = 5_000;
+pub const PROTOCOL_V1: &str = "plurx-playback-control-v1";
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+pub const MAX_RELAY_BYTES: usize = 20 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+pub const EXCHANGE_DEADLINE: Duration = Duration::from_secs(4);
+pub const NEXT_EXCHANGE_MS: u32 = 5_000;
 
 /// How long a `no_room` hold asks to be left alone.
 ///
@@ -57,15 +57,15 @@ pub(crate) const NEXT_EXCHANGE_MS: u32 = 5_000;
 /// spending exchanges on a node that has already said it has nothing to give.
 /// Long enough that the waiting is cheap; short enough that a viewer whose
 /// room appears is not left sitting on a stale answer.
-pub(crate) const NO_ROOM_REVISIT_MS: u32 = 4 * NEXT_EXCHANGE_MS;
-pub(crate) const ROLLING_LEASE_TIMEOUT_MS: u32 = 60_000;
-pub(crate) const ROLLING_EXPLICIT_LEASE_TIMEOUT_MS: u32 = 30_000;
-pub(crate) const VOD_LEASE_TIMEOUT_MS: u32 = 300_000;
+pub const NO_ROOM_REVISIT_MS: u32 = 4 * NEXT_EXCHANGE_MS;
+pub const ROLLING_LEASE_TIMEOUT_MS: u32 = 60_000;
+pub const ROLLING_EXPLICIT_LEASE_TIMEOUT_MS: u32 = 30_000;
+pub const VOD_LEASE_TIMEOUT_MS: u32 = 300_000;
 /// Bounded idempotency window for an accepted terminal response. This is
 /// retained delivery evidence, not a playback or owner lease.
-pub(crate) const TERMINAL_ACK_REPLAY_TTL_MS: i64 = 60_000;
+pub const TERMINAL_ACK_REPLAY_TTL_MS: i64 = 60_000;
 
-pub(crate) const MAX_MEDIA_ORIGIN_MILLIS: i64 = 9_007_199_254_740_991;
+pub const MAX_MEDIA_ORIGIN_MILLIS: i64 = 9_007_199_254_740_991;
 const MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
 const MAX_OBSERVED_DOWNLOAD_BPS: u64 = 10_000_000_000_000;
 const MAX_ERROR_DETAIL_BYTES: usize = 512;
@@ -85,7 +85,7 @@ const RETRY_RESOURCE_ACTION: &str = "retry_resource";
 /// `abort_replacement`, and this is the first of them. A client that has not
 /// declared it is never sent one, which is what makes shipping the server half
 /// ahead of the client half safe.
-pub(crate) const PREPARE_REPLACEMENT_ACTION: &str = "prepare_replacement";
+pub const PREPARE_REPLACEMENT_ACTION: &str = "prepare_replacement";
 /// The name a client declares, beside [`PREPARE_REPLACEMENT_ACTION`], when it
 /// can consume a `prepare` on a Shared session: at commit it moves its Shared
 /// progress beats, status and bound playback context to the successor B
@@ -94,10 +94,10 @@ pub(crate) const PREPARE_REPLACEMENT_ACTION: &str = "prepare_replacement";
 /// the `preparation: "none"` reopen. Like `prepare_replacement`, it lets the
 /// server half ship ahead of the client halves, and a server that does not
 /// know the name ignores it.
-pub(crate) const SHARED_PREPARE_REPLACEMENT_ACTION: &str = "shared_prepare_replacement";
+pub const SHARED_PREPARE_REPLACEMENT_ACTION: &str = "shared_prepare_replacement";
 /// The actions that report what production is doing and carry no
 /// transaction, session or URL: a relay may forward exactly these.
-pub(crate) fn is_advisory_action_name(name: &str) -> bool {
+pub fn is_advisory_action_name(name: &str) -> bool {
     matches!(name, HOLD_ACTION | TERMINAL_ACTION | RETRY_RESOURCE_ACTION)
 }
 /// An `action_id` is minted by this server as a UUID; the bound exists for the
@@ -112,7 +112,7 @@ const MIN_CONTROL_INTERVAL: Duration = Duration::from_millis(250);
 const RELAY_BUCKETS_MS: [u64; 9] = [10, 25, 50, 100, 250, 500, 1_000, 2_500, 4_000];
 /// Compatibility budget retained only by legacy actor fixtures. Production
 /// attempts use their typed hardware, software, or copy policy budget.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const PRODUCER_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const PREPUBLICATION_HARDWARE_STARTUP_BUDGET: Duration = Duration::from_secs(12);
 const PREPUBLICATION_SOFTWARE_STARTUP_BUDGET: Duration = Duration::from_secs(30);
@@ -126,20 +126,17 @@ const PRODUCER_PROGRESS_BUDGET: Duration = Duration::from_secs(10);
 const PRODUCER_EXIT_CLASSIFICATION_BUDGET: Duration = Duration::from_secs(5);
 /// Maximum time a served rolling playlist may wait for accepted presentation
 /// progress. Playlist reloads and producer retries do not renew this budget.
-pub(crate) const ROLLING_PRESENTATION_STARTUP_BUDGET: Duration = Duration::from_secs(30);
+pub const ROLLING_PRESENTATION_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 /// Minimum forward media-clock movement that proves presentation began.
-pub(crate) const ROLLING_PRESENTATION_PROGRESS_MS: i64 = 250;
+pub const ROLLING_PRESENTATION_PROGRESS_MS: i64 = 250;
 /// A paused rolling presentation continues bounded maintenance publication,
 /// but cannot retain producer and scratch ownership indefinitely.
-pub(crate) const ROLLING_PAUSE_GRACE: Duration = Duration::from_secs(180);
+pub const ROLLING_PAUSE_GRACE: Duration = Duration::from_secs(180);
 
 /// Preserve the ingress's absolute exchange deadline across a cluster hop.
 /// The cap also prevents a malformed trusted-peer envelope from extending the
 /// public four-second contract.
-pub(crate) fn inherited_exchange_budget(
-    deadline_unix_ms: i64,
-    now_unix_ms: i64,
-) -> Option<Duration> {
+pub fn inherited_exchange_budget(deadline_unix_ms: i64, now_unix_ms: i64) -> Option<Duration> {
     let remaining_ms = u64::try_from(deadline_unix_ms.saturating_sub(now_unix_ms))
         .ok()
         .filter(|remaining| *remaining > 0)?;
@@ -148,7 +145,7 @@ pub(crate) fn inherited_exchange_budget(
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlBootstrap {
+pub struct ControlBootstrap {
     pub protocol: String,
     pub url: String,
     pub generation: String,
@@ -158,7 +155,7 @@ pub(crate) struct ControlBootstrap {
 }
 
 impl ControlBootstrap {
-    pub(crate) fn new(
+    pub fn new(
         session_id: &str,
         generation: &str,
         owner_epoch: i64,
@@ -181,19 +178,14 @@ impl ControlBootstrap {
         })
     }
 
-    pub(crate) fn refreshed(
-        &self,
-        session_id: &str,
-        generation: &str,
-        owner_epoch: i64,
-    ) -> Option<Self> {
+    pub fn refreshed(&self, session_id: &str, generation: &str, owner_epoch: i64) -> Option<Self> {
         Self::new(session_id, generation, owner_epoch, self.lease_timeout_ms)
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlRequestV1 {
+pub struct ControlRequestV1 {
     pub protocol: String,
     pub generation: String,
     pub control_epoch: u64,
@@ -242,7 +234,7 @@ pub(crate) struct ControlRequestV1 {
 }
 
 impl ControlRequestV1 {
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         duration_ms: Option<i64>,
         target_duration_ms: i64,
@@ -383,12 +375,12 @@ impl ControlRequestV1 {
     }
 
     /// Whether this client said it will apply `hold`.
-    pub(crate) fn accepts_hold(&self) -> bool {
+    pub fn accepts_hold(&self) -> bool {
         self.accepts(HOLD_ACTION)
     }
 
     /// Whether this client said it will apply the named action.
-    pub(crate) fn accepts(&self, action: &str) -> bool {
+    pub fn accepts(&self, action: &str) -> bool {
         self.supported_actions
             .as_deref()
             .is_some_and(|actions| actions.iter().any(|name| name == action))
@@ -396,7 +388,7 @@ impl ControlRequestV1 {
 
     /// Canonical digest for binding a retained terminal acknowledgement to
     /// the complete parsed request, not merely to its sequence number.
-    pub(crate) fn fingerprint(&self) -> Option<String> {
+    pub fn fingerprint(&self) -> Option<String> {
         let encoded = serde_json::to_vec(self).ok()?;
         Some(hex::encode(Sha256::digest(encoded)))
     }
@@ -404,7 +396,7 @@ impl ControlRequestV1 {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PlaybackDemand {
+pub enum PlaybackDemand {
     Active,
     Hold,
     End,
@@ -412,7 +404,7 @@ pub(crate) enum PlaybackDemand {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RenderState {
+pub enum RenderState {
     Starting,
     Rendering,
     Waiting,
@@ -424,7 +416,7 @@ pub(crate) enum RenderState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ClientSelection {
+pub struct ClientSelection {
     pub quality: QualitySelection,
     pub audio_track: Option<i64>,
     pub subtitle: SubtitleSelection,
@@ -443,7 +435,7 @@ impl ClientSelection {
     /// converts faithfully; an unvalidated one converts to the nearest legal
     /// reading rather than panicking, because a decision this feeds must not be
     /// able to take the process down.
-    pub(crate) fn desired(&self) -> plurx_core::playback::DesiredSelection {
+    pub fn desired(&self) -> plurx_core::playback::DesiredSelection {
         use plurx_core::playback::{
             DesiredCodec, DesiredDynamicRange, DesiredQuality, DesiredSelection, DesiredSubtitles,
         };
@@ -517,7 +509,7 @@ impl ClientSelection {
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum QualitySelection {
+pub enum QualitySelection {
     /// `height` is the client's automatic controller naming the rung it wants
     /// while leaving the choice with the server. Absent on every client
     /// shipped before D3-a, and absent is plain Auto rather than a refusal to
@@ -573,7 +565,7 @@ impl<'de> serde::Deserialize<'de> for QualitySelection {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SubtitleSelection {
+pub struct SubtitleSelection {
     pub mode: SubtitleMode,
     pub track: Option<i64>,
 }
@@ -598,7 +590,7 @@ impl SubtitleSelection {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SubtitleMode {
+pub enum SubtitleMode {
     Off,
     Native,
     Overlay,
@@ -607,7 +599,7 @@ pub(crate) enum SubtitleMode {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CodecPolicy {
+pub enum CodecPolicy {
     Auto,
     H264,
     Hevc,
@@ -616,7 +608,7 @@ pub(crate) enum CodecPolicy {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DynamicRangePolicy {
+pub enum DynamicRangePolicy {
     Auto,
     DolbyVision,
     Hdr10,
@@ -663,7 +655,7 @@ fn merge_quality_capabilities(
 /// tokens are retained for forwarding, never treated as a capability grant.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "DecoderCapsSnapshotWire")]
-pub(crate) struct DecoderCapsSnapshot {
+pub struct DecoderCapsSnapshot {
     pub revision: u64,
     pub video: Vec<RuntimeVideoConstraint>,
 }
@@ -677,7 +669,7 @@ struct DecoderCapsSnapshotWire {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RuntimeVideoConstraint {
+pub struct RuntimeVideoConstraint {
     pub codec: String,
     pub profiles: Vec<String>,
     pub available: bool,
@@ -695,13 +687,13 @@ pub(crate) struct RuntimeVideoConstraint {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RuntimeFrameRate {
+pub struct RuntimeFrameRate {
     pub numerator: u32,
     pub denominator: u32,
 }
 
 impl DecoderCapsSnapshot {
-    pub(crate) fn from_device_caps(
+    pub fn from_device_caps(
         caps: &plurx_core::playback::DeviceCaps,
         revision: u64,
     ) -> Result<Self, &'static str> {
@@ -717,7 +709,7 @@ impl DecoderCapsSnapshot {
             .map_err(|_| "decoder_snapshot_unavailable")
     }
 
-    pub(crate) fn device_caps(&self) -> plurx_core::playback::DeviceCaps {
+    pub fn device_caps(&self) -> plurx_core::playback::DeviceCaps {
         let video: Vec<_> = self.video.iter().filter(|entry| entry.available).map(|entry| serde_json::json!({
             "codec": entry.codec, "profiles": entry.profiles, "max_width": entry.max_width, "max_height": entry.max_height,
             "max_frame_rate": entry.max_frame_rate, "max_bitrate_bps": entry.max_bitrate_bps,
@@ -788,7 +780,7 @@ impl TryFrom<DecoderCapsSnapshotWire> for DecoderCapsSnapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DynamicCapabilities {
+pub struct DynamicCapabilities {
     /// Tolerated and preserved by the parser floor; no policy consumes it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_target: Option<plurx_core::playback::candidate::PresentationTarget>,
@@ -803,7 +795,7 @@ pub(crate) struct DynamicCapabilities {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ClientPlatform {
+pub enum ClientPlatform {
     Web,
     Apple,
     Android,
@@ -813,9 +805,8 @@ pub(crate) enum ClientPlatform {
 
 /// How many [`ClientPlatform`]s there are, and their metric labels in the
 /// enum's own order: every per-platform counter is indexed by it.
-pub(crate) const CLIENT_PLATFORMS: usize = 4;
-pub(crate) const CLIENT_PLATFORM_LABELS: [&str; CLIENT_PLATFORMS] =
-    ["web", "apple", "android", "linux"];
+pub const CLIENT_PLATFORMS: usize = 4;
+pub const CLIENT_PLATFORM_LABELS: [&str; CLIENT_PLATFORMS] = ["web", "apple", "android", "linux"];
 
 impl DynamicCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
@@ -835,7 +826,7 @@ impl DynamicCapabilities {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ClientObservation {
+pub struct ClientObservation {
     pub dropped_frames: Option<u64>,
     pub decoder_state: Option<DecoderState>,
     pub error_code: Option<ClientErrorCode>,
@@ -861,7 +852,7 @@ impl ClientObservation {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DecoderState {
+pub enum DecoderState {
     Unknown,
     Ready,
     Starved,
@@ -870,7 +861,7 @@ pub(crate) enum DecoderState {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ClientErrorCode {
+pub enum ClientErrorCode {
     Network,
     Manifest,
     Media,
@@ -881,7 +872,7 @@ pub(crate) enum ClientErrorCode {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ActionAcknowledgement {
+pub struct ActionAcknowledgement {
     pub action_id: String,
     pub state: AcknowledgementState,
     pub buffered_through_ms: Option<i64>,
@@ -960,7 +951,7 @@ impl ActionAcknowledgement {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AcknowledgementState {
+pub enum AcknowledgementState {
     MetadataReady,
     BufferReady,
     Committed,
@@ -998,7 +989,7 @@ pub(crate) enum AcknowledgementState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlResponseV1 {
+pub struct ControlResponseV1 {
     pub protocol: String,
     pub generation: String,
     pub control_epoch: u64,
@@ -1011,7 +1002,7 @@ pub(crate) struct ControlResponseV1 {
 }
 
 impl ControlResponseV1 {
-    pub(crate) fn is_valid_for(&self, request: &ControlRelayRequest) -> bool {
+    pub fn is_valid_for(&self, request: &ControlRelayRequest) -> bool {
         let terminal_end = request.control.demand == PlaybackDemand::End;
         self.protocol == PROTOCOL_V1
             && self.generation == request.generation
@@ -1187,7 +1178,7 @@ impl ControlResponseV1 {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PlaybackLeaseView {
+pub struct PlaybackLeaseView {
     pub state: String,
     pub renew_after_ms: u32,
     pub expires_at_unix_ms: i64,
@@ -1221,7 +1212,7 @@ pub(crate) struct PlaybackLeaseView {
 /// the identical hazard for the next field added to any of them. Nothing in
 /// this change adds one, so they are named rather than moved.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(crate) struct DeliveryView {
+pub struct DeliveryView {
     pub presentation: String,
     pub producer_state: String,
     pub produced_through_ms: Option<i64>,
@@ -1294,7 +1285,7 @@ pub(crate) struct DeliveryView {
 /// plane needs it. Mirrors `subtitles::SidecarState` without depending on it,
 /// so the verdict below is decidable in a test with no filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubtitleTrackCache {
+pub enum SubtitleTrackCache {
     Ready,
     /// Nothing cached yet, and this includes "nothing running": from the
     /// client's side both mean the same thing — keep asking — and collapsing
@@ -1313,7 +1304,7 @@ pub(crate) enum SubtitleTrackCache {
 /// no track at all. Reporting on a track nobody selected is noise a client
 /// would have to learn to ignore, and a field that is sometimes about
 /// something else is worse than a field that is sometimes absent.
-pub(crate) fn subtitle_readiness_value(
+pub fn subtitle_readiness_value(
     selection: &SubtitleSelection,
     cache: Option<SubtitleTrackCache>,
 ) -> Option<String> {
@@ -1383,7 +1374,7 @@ fn buffered_runway_ms(
 }
 
 impl DeliveryView {
-    pub(crate) fn from_status(
+    pub fn from_status(
         status: &HlsSessionInfo,
         request: &ControlRequestV1,
         owner_node_id: &str,
@@ -1471,7 +1462,7 @@ impl DeliveryView {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EffectiveSelection {
+pub struct EffectiveSelection {
     /// Preserved through response relay and durable terminal replay. The
     /// parser-only prerequisite never produces an identity of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1512,7 +1503,7 @@ impl EffectiveSelection {
     /// served. A request may negotiate split audio and still be admitted as
     /// the muxed copy (too many soundtracks, a refused soundtrack); only a
     /// start whose entry point is its family master delivers alternates.
-    pub(crate) fn started_as(mut self, playlist_url: &str) -> Self {
+    pub fn started_as(mut self, playlist_url: &str) -> Self {
         let path = playlist_url
             .split(['?', '#'])
             .next()
@@ -1537,7 +1528,7 @@ impl EffectiveSelection {
 /// delivered grade* rather than "same codec".
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PreparationAxis {
+pub enum PreparationAxis {
     /// Same delivery method, same delivered grade, different height — or a
     /// move between Auto and a pinned rung.
     ResolutionOrBitrate,
@@ -1552,7 +1543,7 @@ pub(crate) enum PreparationAxis {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparationAxis {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ResolutionOrBitrate => "resolution_or_bitrate",
             Self::AudioTrackOrOffset => "audio_track_or_offset",
@@ -1566,7 +1557,7 @@ impl PreparationAxis {
 /// Why a transition that crosses an axis is not being prepared.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FallbackReason {
+pub enum FallbackReason {
     /// No retained `dual_player_preparation`. See [`decide_preparation`] on
     /// why this must be the *retained* capability rather than this exchange's.
     ClientCannotPrepare,
@@ -1574,7 +1565,7 @@ pub(crate) enum FallbackReason {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl FallbackReason {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ClientCannotPrepare => "client_cannot_prepare",
         }
@@ -1584,7 +1575,7 @@ impl FallbackReason {
 /// What M6 does about a delivered-selection change while a stream is playing.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreparationDecision {
+pub enum PreparationDecision {
     /// The **delivered selection** is unchanged. Deliberately not "the recipe
     /// is unchanged": [`EffectiveSelection`] describes the output, not the
     /// request, and carries no `file_id`, `start_seconds`, `aac` or
@@ -1616,7 +1607,7 @@ pub(crate) enum PreparationDecision {
 /// throughput estimate never vetoes the viewer's request.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PreparationConditions {
+pub struct PreparationConditions {
     /// The client's own observed download rate, as it reported it.
     pub observed_download_bps: Option<u64>,
     /// What this session is currently delivering, as the server measured it.
@@ -1643,7 +1634,7 @@ pub(crate) struct PreparationConditions {
 /// `RemoteStartRequest` and resolves the candidate's.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GradeIntent {
+pub struct GradeIntent {
     /// The HDR10 rung was asked for. After the plan review, so this is the
     /// server's answer to the client's ask rather than the ask itself.
     pub hdr10: bool,
@@ -1664,7 +1655,7 @@ pub(crate) struct GradeIntent {
 /// it.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RecipeView<'a> {
+pub struct RecipeView<'a> {
     pub selection: &'a EffectiveSelection,
     pub grade: GradeIntent,
 }
@@ -1685,7 +1676,7 @@ pub(crate) struct RecipeView<'a> {
 /// every transition a capable client ever makes. `None` here must therefore
 /// mean *this session has never been told*, and the caller owns the retention.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn decide_preparation(
+pub fn decide_preparation(
     delivered: RecipeView<'_>,
     candidate: RecipeView<'_>,
     retained: Option<&DynamicCapabilities>,
@@ -1705,7 +1696,7 @@ pub(crate) fn decide_preparation(
 /// what the same transition would do if the client declared preparation
 /// support; proof receipts and link estimates do not participate.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn decide_preparation_after_client_release(
+pub fn decide_preparation_after_client_release(
     delivered: RecipeView<'_>,
     candidate: RecipeView<'_>,
     conditions: PreparationConditions,
@@ -1783,7 +1774,7 @@ fn decide_preparation_given_client(
 /// reading either sees the same word.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HoldReason {
+pub enum HoldReason {
     Demand,
     Time,
     Bytes,
@@ -1802,14 +1793,14 @@ impl HoldReason {
     /// and the reason this method exists — nothing the client does clears it,
     /// so asking at the same rate is work spent on a node that is already out
     /// of room, and the honest interval is longer.
-    pub(crate) fn revisit_after_ms(self) -> u32 {
+    pub fn revisit_after_ms(self) -> u32 {
         match self {
             Self::NoRoom => NO_ROOM_REVISIT_MS,
             _ => NEXT_EXCHANGE_MS,
         }
     }
 
-    pub(crate) fn from_delivery(reason: &str) -> Option<Self> {
+    pub fn from_delivery(reason: &str) -> Option<Self> {
         Some(match reason {
             "demand" => Self::Demand,
             "time" => Self::Time,
@@ -1822,7 +1813,7 @@ impl HoldReason {
         })
     }
 
-    pub(crate) fn as_delivery_str(self) -> &'static str {
+    pub fn as_delivery_str(self) -> &'static str {
         match self {
             Self::Demand => "demand",
             Self::Time => "time",
@@ -1837,7 +1828,7 @@ impl HoldReason {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ControlAction {
+pub enum ControlAction {
     None,
     /// Production is deliberately not advancing, and this is not a failure.
     ///
@@ -1952,13 +1943,13 @@ pub(crate) enum ControlAction {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct ProcessedCandidateTransition {
+pub struct ProcessedCandidateTransition {
     pub predecessor_candidate_id: plurx_core::playback::candidate::CandidateId,
     pub successor_candidate: plurx_core::playback::candidate::QualityCandidate,
 }
 
 impl ProcessedCandidateTransition {
-    pub(crate) fn matches_delivery(
+    pub fn matches_delivery(
         &self,
         effective: &EffectiveSelection,
         profile: Option<u8>,
@@ -1992,7 +1983,7 @@ impl ProcessedCandidateTransition {
 /// exchanges and exact-sequence replays reuse it while the same preparation
 /// slot remains occupied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedSuccessorAction {
+pub struct PreparedSuccessorAction {
     /// The actor-slot identity. Never sent to the client; the public session
     /// id and the action id are its capabilities on the wire.
     pub staged_incarnation_id: String,
@@ -2028,12 +2019,12 @@ impl PreparedSuccessorAction {
 
 impl ControlAction {
     /// The one action a passive client is always safe to receive.
-    pub(crate) fn is_passive(&self) -> bool {
+    pub fn is_passive(&self) -> bool {
         matches!(self, Self::None)
     }
 
     /// The vocabulary name a client must declare to be sent this action.
-    pub(crate) fn vocabulary_name(&self) -> Option<&'static str> {
+    pub fn vocabulary_name(&self) -> Option<&'static str> {
         match self {
             Self::None => None,
             Self::Hold { .. } => Some(HOLD_ACTION),
@@ -2062,7 +2053,7 @@ impl ControlAction {
 /// The producer emits `index.m3u8`; `master.m3u8` remains valid for the relay
 /// contract and older peers. A query or fragment may carry bounded playback
 /// parameters, but never contributes to route identity.
-pub(crate) fn is_node_relative_playlist(playlist_url: &str, session_id: &str) -> bool {
+pub fn is_node_relative_playlist(playlist_url: &str, session_id: &str) -> bool {
     if playlist_url.len() > MAX_PLAYLIST_URL_LEN {
         return false;
     }
@@ -2079,7 +2070,7 @@ pub(crate) fn is_node_relative_playlist(playlist_url: &str, session_id: &str) ->
 /// `action_id` is absent while validating a durable row because the actor
 /// mints it only after accepting the staging. Relayed actions must provide the
 /// UUID that later acknowledgements use as their transaction fence.
-pub(crate) fn prepared_payload_is_valid(
+pub fn prepared_payload_is_valid(
     action_id: Option<&str>,
     session_id: &str,
     playlist_url: &str,
@@ -2103,7 +2094,7 @@ pub(crate) fn prepared_payload_is_valid(
 /// an operator should watch fall to zero before recovery authority moves off
 /// the clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ActionMetrics {
+pub struct ActionMetrics {
     pub action: ActionKind,
     pub hold_reason: Option<HoldReason>,
     pub suppressed: bool,
@@ -2118,7 +2109,7 @@ pub(crate) struct ActionMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActionKind {
+pub enum ActionKind {
     None = 0,
     Hold = 1,
     Terminal = 2,
@@ -2127,7 +2118,7 @@ pub(crate) enum ActionKind {
 }
 
 /// What this response's action says about the exchange, for metrics only.
-pub(crate) fn action_metrics(
+pub fn action_metrics(
     action: &ControlAction,
     delivery: &DeliveryView,
     request: &ControlRequestV1,
@@ -2205,11 +2196,11 @@ pub(crate) fn action_metrics(
 /// Runway at or below which a stalled client is starved. The same 10 s the
 /// Apple `DeliveryStarvationDetector` uses (`runwayCeilingSeconds`), so the
 /// two sides call the same player starved.
-pub(crate) const STARVED_RUNWAY_MS: i64 = 10_000;
+pub const STARVED_RUNWAY_MS: i64 = 10_000;
 
 /// Published-but-unfetched media that proves a reconnect has something to
 /// fetch. The Apple detector's `pendingMediaThresholdMs`.
-pub(crate) const FETCHABLE_GAP_MS: i64 = 10_000;
+pub const FETCHABLE_GAP_MS: i64 = 10_000;
 
 /// The two facts that outrank every advisory hold while active playback is
 /// stalled: the client either has complete contiguous media it is not
@@ -2222,7 +2213,7 @@ pub(crate) const FETCHABLE_GAP_MS: i64 = 10_000;
 /// client's explicit stalled presentation evidence. Decoder attribution is
 /// independent: ready or unknown does not make stationary loaded media play.
 /// A quiet or paused player must still receive the producer hold it asked for.
-pub(crate) fn recovery_outranks_hold(delivery: &DeliveryView, request: &ControlRequestV1) -> bool {
+pub fn recovery_outranks_hold(delivery: &DeliveryView, request: &ControlRequestV1) -> bool {
     let loaded_but_waiting = delivery.client_runway_ms > STARVED_RUNWAY_MS;
     let published_but_unfetched = delivery.produced_through_ms.is_some_and(|produced| {
         produced.saturating_sub(delivery.fetched_through_ms) >= FETCHABLE_GAP_MS
@@ -2232,7 +2223,7 @@ pub(crate) fn recovery_outranks_hold(delivery: &DeliveryView, request: &ControlR
         && (loaded_but_waiting || published_but_unfetched)
 }
 
-pub(crate) fn resolve_action(
+pub fn resolve_action(
     decided: &ControlAction,
     delivery: &DeliveryView,
     request: &ControlRequestV1,
@@ -2298,7 +2289,7 @@ pub(crate) fn resolve_action(
 ///
 /// Deliberately not the producer's own prose: that text carries file paths and
 /// ffmpeg diagnostics, and this travels to three clients and their logs.
-pub(crate) fn terminal_message(decision: ProducerDecisionReason) -> String {
+pub fn terminal_message(decision: ProducerDecisionReason) -> String {
     let text = match decision {
         ProducerDecisionReason::Unsupported => {
             "this source cannot be carried by this delivery pipeline"
@@ -2325,7 +2316,7 @@ pub(crate) fn terminal_message(decision: ProducerDecisionReason) -> String {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlErrorBody {
+pub struct ControlErrorBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
     pub code: String,
@@ -2341,7 +2332,7 @@ pub(crate) struct ControlErrorBody {
 }
 
 impl ControlErrorBody {
-    pub(crate) fn is_valid_for_status(&self, status: u16) -> bool {
+    pub fn is_valid_for_status(&self, status: u16) -> bool {
         matches!(
             (status, self.code.as_str()),
             (400, "invalid_control")
@@ -2371,7 +2362,7 @@ impl ControlErrorBody {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlRelayRequest {
+pub struct ControlRelayRequest {
     pub session_id: String,
     pub generation: String,
     pub expected_owner_node_id: String,
@@ -2383,7 +2374,7 @@ pub(crate) struct ControlRelayRequest {
 }
 
 impl ControlRelayRequest {
-    pub(crate) fn is_valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         uuid::Uuid::parse_str(&self.session_id).is_ok()
             && uuid::Uuid::parse_str(&self.generation).is_ok()
             && !self.expected_owner_node_id.is_empty()
@@ -2401,13 +2392,13 @@ impl ControlRelayRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ControlDisposition {
+pub enum ControlDisposition {
     Accepted,
     Replay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ControlStateError {
+pub enum ControlStateError {
     StaleGeneration,
     OwnerChanged,
     StaleClient,
@@ -2425,7 +2416,7 @@ pub(crate) enum ControlStateError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RollingTerminalRequestError {
+pub enum RollingTerminalRequestError {
     AdmissionDeadline,
     ControlUnavailable,
 }
@@ -2437,7 +2428,7 @@ enum RollingCommandAdmissionError {
 }
 
 #[derive(Clone)]
-pub(crate) struct LocalControlResult {
+pub struct LocalControlResult {
     pub disposition: ControlDisposition,
     pub accepted_sequence: u64,
     pub action: ControlAction,
@@ -2473,7 +2464,7 @@ pub(crate) struct LocalControlResult {
 }
 
 impl LocalControlResult {
-    pub(crate) fn try_clone_owned(&self) -> Result<Self, ControlStateError> {
+    pub fn try_clone_owned(&self) -> Result<Self, ControlStateError> {
         #[cfg(target_os = "linux")]
         let finite_client_slot = self
             .finite_client_slot
@@ -2507,13 +2498,13 @@ impl LocalControlResult {
 }
 
 #[derive(Clone)]
-pub(crate) struct TerminalResponseHandoff {
+pub struct TerminalResponseHandoff {
     pending: Arc<AtomicBool>,
     _lifetime: ActorPayloadLifetime,
 }
 
 impl TerminalResponseHandoff {
-    pub(crate) fn for_actor(pending: Arc<AtomicBool>, lifetime: ActorPayloadLifetime) -> Self {
+    pub fn for_actor(pending: Arc<AtomicBool>, lifetime: ActorPayloadLifetime) -> Self {
         pending.store(true, Ordering::Release);
         Self {
             pending,
@@ -2521,11 +2512,11 @@ impl TerminalResponseHandoff {
         }
     }
 
-    pub(crate) fn complete(&self) {
+    pub fn complete(&self) {
         self.pending.store(false, Ordering::Release);
     }
 
-    pub(crate) fn restart(&self) {
+    pub fn restart(&self) {
         self.pending.store(true, Ordering::Release);
     }
 }
@@ -2534,7 +2525,7 @@ type TerminalCommitValue = Option<Result<Arc<TerminalControlAnswer>, ()>>;
 type TerminalCommitSender = tokio::sync::watch::Sender<TerminalCommitValue>;
 
 #[derive(Clone)]
-pub(crate) struct TerminalCommitReceipt {
+pub struct TerminalCommitReceipt {
     result: tokio::sync::watch::Receiver<TerminalCommitValue>,
     retry: Option<Arc<TerminalCommitRetry>>,
     expiry: Arc<TerminalCommitExpiry>,
@@ -2542,7 +2533,7 @@ pub(crate) struct TerminalCommitReceipt {
 
 /// One immutable watch publication. Its DTO is shared between waiters; each
 /// waiter that needs an owned response reserves its own finite copy first.
-pub(crate) struct TerminalControlAnswer {
+pub struct TerminalControlAnswer {
     pub response: ControlResponseV1,
     #[cfg(target_os = "linux")]
     pub finite_slot:
@@ -2550,7 +2541,7 @@ pub(crate) struct TerminalControlAnswer {
 }
 
 impl TerminalControlAnswer {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     fn plain(response: ControlResponseV1) -> Self {
         Self {
             response,
@@ -2634,7 +2625,7 @@ struct TerminalCommitRetry {
     expiry: Arc<TerminalCommitExpiry>,
 }
 
-pub(crate) struct TerminalCommitAttempt {
+pub struct TerminalCommitAttempt {
     result: tokio::sync::watch::Sender<Option<Result<Arc<TerminalControlAnswer>, ()>>>,
     running: Arc<AtomicBool>,
     transition: Arc<std::sync::Mutex<()>>,
@@ -2642,16 +2633,16 @@ pub(crate) struct TerminalCommitAttempt {
 }
 
 impl TerminalCommitAttempt {
-    pub(crate) fn set_expires_at_unix_ms(&self, expires_at_unix_ms: i64) {
+    pub fn set_expires_at_unix_ms(&self, expires_at_unix_ms: i64) {
         self.expiry.set(expires_at_unix_ms);
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn complete(self, outcome: Result<ControlResponseV1, ()>) {
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn complete(self, outcome: Result<ControlResponseV1, ()>) {
         self.complete_answer(outcome.map(TerminalControlAnswer::plain));
     }
 
-    pub(crate) fn complete_answer(self, mut outcome: Result<TerminalControlAnswer, ()>) {
+    pub fn complete_answer(self, mut outcome: Result<TerminalControlAnswer, ()>) {
         let _transition = self
             .transition
             .lock()
@@ -2693,7 +2684,7 @@ impl TerminalCommitRetry {
 }
 
 impl TerminalCommitReceipt {
-    pub(crate) fn pending() -> (Self, TerminalCommitSender) {
+    pub fn pending() -> (Self, TerminalCommitSender) {
         let (sender, result) = tokio::sync::watch::channel(None);
         (
             Self {
@@ -2730,14 +2721,14 @@ impl TerminalCommitReceipt {
         receipt
     }
 
-    pub(crate) fn retryable_until(
+    pub fn retryable_until(
         expires_at_unix_ms: i64,
         start: impl Fn(TerminalCommitAttempt) + Send + Sync + 'static,
     ) -> Self {
         Self::retryable_inner(start, true, Some(expires_at_unix_ms))
     }
 
-    pub(crate) fn deferred_retryable(
+    pub fn deferred_retryable(
         start: impl Fn(TerminalCommitAttempt) + Send + Sync + 'static,
     ) -> Self {
         Self::retryable_inner(start, false, None)
@@ -2751,16 +2742,16 @@ impl TerminalCommitReceipt {
         Self::retryable_inner(start, false, Some(expires_at_unix_ms))
     }
 
-    pub(crate) fn expires_at_unix_ms(&self) -> Option<i64> {
+    pub fn expires_at_unix_ms(&self) -> Option<i64> {
         self.expiry.unix_ms()
     }
 
-    pub(crate) fn is_expired(&self) -> bool {
+    pub fn is_expired(&self) -> bool {
         self.expiry.expired()
     }
 
-    #[cfg(test)]
-    pub(crate) fn deadline_for_test(&self) -> tokio::time::Instant {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn deadline_for_test(&self) -> tokio::time::Instant {
         self.expiry
             .deadline
             .lock()
@@ -2768,13 +2759,13 @@ impl TerminalCommitReceipt {
             .expect("terminal receipt must carry an exact deadline")
     }
 
-    pub(crate) fn retry(&self) {
+    pub fn retry(&self) {
         if let Some(retry) = &self.retry {
             retry.start_if_needed();
         }
     }
 
-    pub(crate) async fn wait(&self) -> Result<TerminalControlAnswer, ()> {
+    pub async fn wait(&self) -> Result<TerminalControlAnswer, ()> {
         let mut result = self.result.clone();
         loop {
             if let Some(mut outcome) = result.borrow().clone() {
@@ -2812,12 +2803,11 @@ impl TerminalCommitReceipt {
 /// but it is a proc-macro dependency, and adding one to `plurxd` makes every
 /// lock-file-gated advisory lane run for the sake of eliding four lines of
 /// signature. Not worth it.
-pub(crate) type GateAnswer<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+pub type GateAnswer<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
 
 /// Private observational origin; never serialized or used as control authority.
 #[derive(Clone, Debug)]
-pub(crate) struct AcceptedControlIdentity {
+pub struct AcceptedControlIdentity {
     pub generation: String,
     pub owner_epoch: u64,
     pub client_instance_id: String,
@@ -2827,7 +2817,7 @@ pub(crate) struct AcceptedControlIdentity {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AcceptedControlFence {
+pub struct AcceptedControlFence {
     identity: AcceptedControlIdentity,
     desired_lifetime: u64,
     live: Arc<AtomicBool>,
@@ -2835,29 +2825,29 @@ pub(crate) struct AcceptedControlFence {
 }
 
 impl AcceptedControlFence {
-    pub(crate) fn still_live(&self) -> bool {
+    pub fn still_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
 }
 
-pub(crate) type ObservationAnswer<'a> =
+pub type ObservationAnswer<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<AcceptedControlFence>> + Send + 'a>>;
 
 #[derive(Clone, Debug)]
-pub(crate) struct StagedObservationFence(Arc<AtomicBool>, ActorPayloadLifetime);
+pub struct StagedObservationFence(Arc<AtomicBool>, ActorPayloadLifetime);
 impl StagedObservationFence {
-    pub(crate) fn still_live(&self) -> bool {
+    pub fn still_live(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
-pub(crate) type StagedObservationAnswer<'a> = std::pin::Pin<
+pub type StagedObservationAnswer<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<StagedObservationFence>> + Send + 'a>,
 >;
 
-pub(crate) type ClientPlatformAnswer<'a> =
+pub type ClientPlatformAnswer<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<ClientPlatform>> + Send + 'a>>;
 
-pub(crate) trait PreparationGate: Send + Sync {
+pub trait PreparationGate: Send + Sync {
     fn accepted_client_platform<'a>(
         &'a self,
         _generation: String,
@@ -2884,7 +2874,7 @@ pub(crate) trait PreparationGate: Send + Sync {
     fn observation_is_current<'a>(&'a self, _fence: AcceptedControlFence) -> GateAnswer<'a> {
         Box::pin(async { false })
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn stage_preparation<'a>(
         &'a self,
         staged_incarnation_id: String,
@@ -2915,7 +2905,7 @@ pub(crate) trait PreparationGate: Send + Sync {
         desired_digest: Option<String>,
     ) -> GateAnswer<'a>;
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn may_commit_preparation<'a>(&'a self, staged_incarnation_id: &'a str) -> GateAnswer<'a> {
         self.may_commit_preparation_for_owner(staged_incarnation_id, 1)
     }
@@ -2955,7 +2945,7 @@ pub(crate) trait PreparationGate: Send + Sync {
         expected_owner_epoch: i64,
     ) -> GateAnswer<'a>;
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn settle_preparation<'a>(
         &'a self,
         staged_incarnation_id: &'a str,
@@ -3110,7 +3100,7 @@ impl PreparationGate for RollingControlHandle {
     }
 }
 
-pub(crate) trait TerminalControlCommitter: Send + Sync {
+pub trait TerminalControlCommitter: Send + Sync {
     /// Requested heap retained by this committer after the exchange. A finite
     /// session requires an explicit measurement before accepting End; unknown
     /// implementations may still serve the legacy unbudgeted path.
@@ -3123,8 +3113,8 @@ pub(crate) trait TerminalControlCommitter: Send + Sync {
     fn start(&self, result: &LocalControlResult) -> TerminalCommitReceipt;
 }
 
-#[cfg(test)]
-pub(crate) fn terminal_response_for_test(result: &LocalControlResult) -> ControlResponseV1 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn terminal_response_for_test(result: &LocalControlResult) -> ControlResponseV1 {
     ControlResponseV1 {
         protocol: PROTOCOL_V1.to_owned(),
         generation: "test-terminal-generation".to_owned(),
@@ -3169,27 +3159,27 @@ pub(crate) fn terminal_response_for_test(result: &LocalControlResult) -> Control
     }
 }
 
-#[cfg(test)]
-pub(crate) struct RecoveringTerminalCommitter {
+#[cfg(any(test, feature = "test-support"))]
+pub struct RecoveringTerminalCommitter {
     attempts: Arc<AtomicUsize>,
     retry_pause: Option<Arc<tokio::sync::Barrier>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl RecoveringTerminalCommitter {
-    pub(crate) fn with_retry_pause(retry_pause: Arc<tokio::sync::Barrier>) -> Arc<Self> {
+    pub fn with_retry_pause(retry_pause: Arc<tokio::sync::Barrier>) -> Arc<Self> {
         Arc::new(Self {
             attempts: Arc::new(AtomicUsize::new(0)),
             retry_pause: Some(retry_pause),
         })
     }
 
-    pub(crate) fn attempts(&self) -> usize {
+    pub fn attempts(&self) -> usize {
         self.attempts.load(Ordering::Acquire)
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl TerminalControlCommitter for RecoveringTerminalCommitter {
     fn start(&self, result: &LocalControlResult) -> TerminalCommitReceipt {
         let response = terminal_response_for_test(result);
@@ -3232,7 +3222,7 @@ impl TerminalControlCommitter for RecoveringTerminalCommitter {
 }
 
 #[derive(Clone)]
-pub(crate) struct LocalControlRequest<'a> {
+pub struct LocalControlRequest<'a> {
     pub session_id: &'a str,
     pub generation: &'a str,
     pub owner_node_id: &'a str,
@@ -3252,7 +3242,7 @@ pub(crate) struct LocalControlRequest<'a> {
 /// preparation do not spend a quorum read, and that skipped read must not
 /// erase a transaction identity already bound to the actor's slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparedSuccessorObservation {
+pub enum PreparedSuccessorObservation {
     /// This exchange may not carry a preparation at all, for example `End`.
     Inactive,
     NotRequested,
@@ -3285,7 +3275,7 @@ pub(crate) enum PreparedSuccessorObservation {
 /// quality, subtitle, and handoff work from reconstructing state from media
 /// fetches or from whichever compatibility heuristic happened to fire.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PlaybackDemandSnapshot {
+pub struct PlaybackDemandSnapshot {
     pub intent: Option<plurx_core::playback::MediaIntentEnvelope>,
     /// Canonical hash of the complete public request, including action
     /// vocabulary. Equal sequence numbers are idempotency keys only for these
@@ -3313,25 +3303,25 @@ pub(crate) struct PlaybackDemandSnapshot {
 /// coordinates inside [`PlaybackDemandSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RollingStartupPhase {
+pub enum RollingStartupPhase {
     AwaitingPresentation,
     Presented,
     Expired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RollingStartupSnapshot {
+pub struct RollingStartupSnapshot {
     pub phase: RollingStartupPhase,
     pub remaining: Option<Duration>,
     pub presentation_progress_seen: bool,
 }
 
 impl RollingStartupSnapshot {
-    pub(crate) fn protects_from_time_hold(self) -> bool {
+    pub fn protects_from_time_hold(self) -> bool {
         self.phase == RollingStartupPhase::AwaitingPresentation
     }
 
-    pub(crate) fn status(self) -> &'static str {
+    pub fn status(self) -> &'static str {
         match self.phase {
             RollingStartupPhase::AwaitingPresentation => "awaiting_presentation",
             RollingStartupPhase::Presented => "presented",
@@ -3362,7 +3352,7 @@ impl From<&ControlRequestV1> for PlaybackDemandSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SettledTarget {
+pub struct SettledTarget {
     pub sequence: u64,
     pub anchor_ms: i64,
 }
@@ -3383,7 +3373,7 @@ const SETTLED_TARGET_SLACK_MS: i64 = 1_000;
 const SUBTITLE_WINDOW_FORWARD_REACH_MS: i64 = 180_000;
 
 impl SettledTarget {
-    pub(crate) fn supersedes(&self, sequence: u64, anchor_ms: i64) -> bool {
+    pub fn supersedes(&self, sequence: u64, anchor_ms: i64) -> bool {
         self.sequence > sequence && (self.anchor_ms - anchor_ms).abs() > SETTLED_TARGET_SLACK_MS
     }
 
@@ -3408,7 +3398,7 @@ impl SettledTarget {
     /// the viewer has left it, or unreasonably far ahead of it, which means the
     /// request belongs to a destination the client has since abandoned. In
     /// between is the forward reach a client legitimately buffers into.
-    pub(crate) fn covered_by_window(&self, anchor_seconds: i64, window_seconds: i64) -> bool {
+    pub fn covered_by_window(&self, anchor_seconds: i64, window_seconds: i64) -> bool {
         let window_seconds = window_seconds.max(0);
         let start_ms = anchor_seconds.saturating_mul(1_000);
         let end_ms = anchor_seconds
@@ -3431,11 +3421,11 @@ impl SettledTarget {
 }
 
 impl PlaybackDemandSnapshot {
-    pub(crate) fn buffer_anchor_ms(&self) -> i64 {
+    pub fn buffer_anchor_ms(&self) -> i64 {
         self.seek_target_ms.unwrap_or(self.position_ms)
     }
 
-    pub(crate) fn runway_ms(&self) -> i64 {
+    pub fn runway_ms(&self) -> i64 {
         buffered_runway_ms(
             self.position_ms,
             self.buffered_from_ms,
@@ -3444,12 +3434,12 @@ impl PlaybackDemandSnapshot {
         )
     }
 
-    pub(crate) fn platform(&self) -> Option<ClientPlatform> {
+    pub fn platform(&self) -> Option<ClientPlatform> {
         self.capabilities.as_ref().map(|caps| caps.platform)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_default(platform: ClientPlatform) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_default(platform: ClientPlatform) -> Self {
         Self {
             intent: None,
             demand: PlaybackDemand::Active,
@@ -3495,7 +3485,7 @@ impl PlaybackDemandSnapshot {
 /// Only active rendering consumes media. The estimate freezes at the explicit
 /// observation horizon even when authenticated media requests keep the lease
 /// alive, because HTTP activity is not a new playhead observation.
-pub(crate) fn rolling_estimated_position_ms(
+pub fn rolling_estimated_position_ms(
     demand: &PlaybackDemandSnapshot,
     observation_age: Duration,
 ) -> i64 {
@@ -3515,7 +3505,7 @@ pub(crate) fn rolling_estimated_position_ms(
 
 /// What one accepted exchange said about the viewer's intent and the device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SelectionObservation {
+pub struct SelectionObservation {
     /// The selection differs from the last accepted one. `false` on a replay
     /// and on the first accepted exchange.
     pub changed: bool,
@@ -3544,7 +3534,7 @@ pub(crate) struct SelectionObservation {
 
 /// The ask to write, in the two forms the durable row wants.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PersistDesired {
+pub struct PersistDesired {
     pub digest: String,
     /// Written beside the digest so it is checkable — see the store's own
     /// note on why a hash whose input is not recoverable is a value nobody
@@ -3553,7 +3543,7 @@ pub(crate) struct PersistDesired {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ControlState {
+pub struct ControlState {
     observational_stage_live: Arc<AtomicBool>,
     // Exhaustion is permanently Unknown; desired lifetimes must never wrap.
     observational_desired_lifetime: Option<u64>,
@@ -3684,7 +3674,7 @@ impl Default for ControlState {
 }
 
 #[derive(Clone)]
-pub(crate) struct ControlAcceptance {
+pub struct ControlAcceptance {
     capabilities: Option<DynamicCapabilities>,
     platform: Option<ClientPlatform>,
     prepared_successor: PreparedSuccessorObservation,
@@ -3723,7 +3713,7 @@ impl ControlAcceptance {
         }
     }
 
-    pub(crate) fn observed(
+    pub fn observed(
         platform: Option<ClientPlatform>,
         prepared_successor: &PreparedSuccessorObservation,
         acknowledgement: Option<&ActionAcknowledgement>,
@@ -3788,7 +3778,7 @@ struct PreparedActionBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparationDirective {
+pub enum PreparationDirective {
     Commit {
         staged_incarnation_id: String,
     },
@@ -3803,23 +3793,23 @@ pub(crate) enum PreparationDirective {
 
 /// One control exchange as [`accept_step`] reads it: the owner tuple and
 /// sequence the request carries, and what acceptance must see of its body.
-pub(crate) struct ControlRequestView<'a> {
-    pub(crate) generation: &'a str,
-    pub(crate) owner_epoch: u64,
-    pub(crate) client_instance_id: &'a str,
-    pub(crate) sequence: u64,
-    pub(crate) acceptance: ControlAcceptance,
+pub struct ControlRequestView<'a> {
+    pub generation: &'a str,
+    pub owner_epoch: u64,
+    pub client_instance_id: &'a str,
+    pub sequence: u64,
+    pub acceptance: ControlAcceptance,
 }
 
 /// What an accepted or replayed exchange answers: the tuple `accept` has
 /// always returned, with its fields named.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Disposition {
-    pub(crate) disposition: ControlDisposition,
-    pub(crate) sequence: u64,
-    pub(crate) action: ControlAction,
-    pub(crate) platform: ClientPlatform,
-    pub(crate) action_suppressed: bool,
+pub struct Disposition {
+    pub disposition: ControlDisposition,
+    pub sequence: u64,
+    pub action: ControlAction,
+    pub platform: ClientPlatform,
+    pub action_suppressed: bool,
 }
 
 type DispositionTuple = (ControlDisposition, u64, ControlAction, ClientPlatform, bool);
@@ -3837,7 +3827,7 @@ impl Disposition {
         }
     }
 
-    pub(crate) fn into_tuple(self) -> DispositionTuple {
+    pub fn into_tuple(self) -> DispositionTuple {
         (
             self.disposition,
             self.sequence,
@@ -3889,8 +3879,8 @@ impl Disposition {
 /// back to the tokens the outstanding fences hold. Production reaches the
 /// step only through `accept_at`, which needs those private copies to adopt;
 /// this form, which drops them, is the one the step's own tests drive.
-#[cfg(test)]
-pub(crate) fn accept_step(
+#[cfg(any(test, feature = "test-support"))]
+pub fn accept_step(
     state: &ControlState,
     now: Instant,
     request: ControlRequestView<'_>,
@@ -3975,7 +3965,7 @@ impl ControlState {
     /// Owner-local identity of the newest newly accepted control exchange.
     /// Replays do not advance this tuple, and a caller must also verify its
     /// retained snapshot and current media owner before using client facts.
-    pub(crate) fn accepted_policy_identity(&self) -> Option<(uuid::Uuid, u64, u64, Instant)> {
+    pub fn accepted_policy_identity(&self) -> Option<(uuid::Uuid, u64, u64, Instant)> {
         if self.owner_epoch == 0 || self.last_sequence == 0 {
             return None;
         }
@@ -3988,11 +3978,11 @@ impl ControlState {
     }
 
     /// The typed platform accepted for this session's current control epoch.
-    pub(crate) fn client_platform(&self) -> Option<ClientPlatform> {
+    pub fn client_platform(&self) -> Option<ClientPlatform> {
         self.client_platform
     }
 
-    pub(crate) fn client_platform_for_owner(
+    pub fn client_platform_for_owner(
         &self,
         generation: &str,
         owner_epoch: i64,
@@ -4006,10 +3996,10 @@ impl ControlState {
         self.client_platform()
     }
 
-    pub(crate) fn invalidate_observational_attachment(&mut self) {
+    pub fn invalidate_observational_attachment(&mut self) {
         self.advance_observational_lifetime();
     }
-    pub(crate) fn staged_observation_token(
+    pub fn staged_observation_token(
         &self,
         fence: &AcceptedControlFence,
         incarnation: &str,
@@ -4024,7 +4014,7 @@ impl ControlState {
             )
         })
     }
-    pub(crate) fn staged_observation_is_current(
+    pub fn staged_observation_is_current(
         &self,
         fence: &AcceptedControlFence,
         incarnation: &str,
@@ -4049,7 +4039,7 @@ impl ControlState {
         ));
     }
 
-    pub(crate) fn accepted_observation(
+    pub fn accepted_observation(
         &self,
         identity: AcceptedControlIdentity,
     ) -> Option<AcceptedControlFence> {
@@ -4066,7 +4056,7 @@ impl ControlState {
         .then_some(fence)
     }
 
-    pub(crate) fn observation_is_current(&self, fence: &AcceptedControlFence) -> bool {
+    pub fn observation_is_current(&self, fence: &AcceptedControlFence) -> bool {
         fence.still_live()
             && self.observational_desired_lifetime == Some(fence.desired_lifetime)
             && self.generation.as_deref() == Some(fence.identity.generation.as_str())
@@ -4079,7 +4069,7 @@ impl ControlState {
     /// Apply the second, owner-local fence after ingress or relay has proved
     /// the same tuple against the durable route. Advancing an epoch resets the
     /// client sequence space; an older epoch can never renew the new owner.
-    pub(crate) fn accept(
+    pub fn accept(
         &mut self,
         generation: &str,
         owner_epoch: u64,
@@ -4563,12 +4553,12 @@ impl ControlState {
     /// viewer wants. The accessor exists so that property can be pinned now,
     /// while the placement is being established, rather than after something
     /// depends on it.
-    #[cfg(test)]
-    pub(crate) fn desired_digest_for_test(&self) -> Option<&str> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn desired_digest_for_test(&self) -> Option<&str> {
         self.desired_digest.as_deref()
     }
 
-    pub(crate) fn preparation_directive(&self) -> Option<PreparationDirective> {
+    pub fn preparation_directive(&self) -> Option<PreparationDirective> {
         self.prior_preparation_directive.clone()
     }
 
@@ -4602,7 +4592,7 @@ impl ControlState {
     /// that preserves Auto, Original and Manual as different asks, rather than
     /// against a transport-shaped struct that happens not to carry transport
     /// yet. Everything §1 needs to compare durably compares *this*.
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         selection: &ClientSelection,
         capabilities: Option<&DynamicCapabilities>,
@@ -4641,7 +4631,7 @@ impl ControlState {
     /// ask is accepted and ignored: by the time a slow write returns the
     /// viewer may have moved on, and the next exchange will carry the newer
     /// one.
-    pub(crate) fn record_desired_persisted(&mut self, digest: &str) {
+    pub fn record_desired_persisted(&mut self, digest: &str) {
         if self
             .last_selection
             .as_ref()
@@ -4697,7 +4687,7 @@ impl ControlState {
     /// Liveness is the caller's: this struct does not know whether its session
     /// is retired, ended or tombstoned, and each engine answers that before
     /// asking.
-    pub(crate) fn stage_preparation(
+    pub fn stage_preparation(
         &mut self,
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -4724,7 +4714,7 @@ impl ControlState {
         true
     }
 
-    pub(crate) fn stage_preparation_for_owner(
+    pub fn stage_preparation_for_owner(
         &mut self,
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -4761,7 +4751,7 @@ impl ControlState {
     /// already under way. None of those is an error: an owner retrying after a
     /// crash must read back the same outcome, and a stale executor must not be
     /// able to tear down a successor that replaced the one it knew about.
-    pub(crate) fn abort_preparation(&mut self, staged_incarnation_id: &str) -> bool {
+    pub fn abort_preparation(&mut self, staged_incarnation_id: &str) -> bool {
         if !self.preparation.may_abort(staged_incarnation_id) {
             return false;
         }
@@ -4823,7 +4813,7 @@ impl ControlState {
         }
     }
 
-    pub(crate) fn begin_abort_preparation(&mut self, staged_incarnation_id: &str) -> bool {
+    pub fn begin_abort_preparation(&mut self, staged_incarnation_id: &str) -> bool {
         match &self.preparation {
             PreparationSlot::Staged {
                 staged_incarnation_id: staged,
@@ -4848,7 +4838,7 @@ impl ControlState {
         }
     }
 
-    pub(crate) fn begin_abort_preparation_for_owner(
+    pub fn begin_abort_preparation_for_owner(
         &mut self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -4859,7 +4849,7 @@ impl ControlState {
         self.begin_abort_preparation(staged_incarnation_id)
     }
 
-    pub(crate) fn reject_preparation_commit_for_owner(
+    pub fn reject_preparation_commit_for_owner(
         &mut self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -4919,7 +4909,7 @@ impl ControlState {
     /// recorded predecessor — reaches the caller as an abort rather than a
     /// commit, which is the rule that keeps a lost race from reaping a newer
     /// player generation.
-    pub(crate) fn settle_preparation(&mut self, staged_incarnation_id: &str) -> bool {
+    pub fn settle_preparation(&mut self, staged_incarnation_id: &str) -> bool {
         if self.preparation.staged_incarnation_id() != Some(staged_incarnation_id) {
             return false;
         }
@@ -4934,7 +4924,7 @@ impl ControlState {
         true
     }
 
-    pub(crate) fn settle_preparation_for_owner(
+    pub fn settle_preparation_for_owner(
         &mut self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -4947,14 +4937,14 @@ impl ControlState {
 
     /// The successor this slot is holding, if any.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn staged_incarnation_id(&self) -> Option<&str> {
+    pub fn staged_incarnation_id(&self) -> Option<&str> {
         self.preparation.staged_incarnation_id()
     }
 
     /// The successor incarnation this session is being replaced by right now
     /// (staged or committing). An aborting slot names nobody: that successor
     /// is being torn down and is owed nothing.
-    pub(crate) fn live_preparation_incarnation(&self) -> Option<&str> {
+    pub fn live_preparation_incarnation(&self) -> Option<&str> {
         match &self.preparation {
             PreparationSlot::Staged {
                 staged_incarnation_id,
@@ -4969,7 +4959,7 @@ impl ControlState {
     }
 
     /// The bounded lifetime of the exact still-owned successor.
-    pub(crate) fn live_preparation_deadline_ms(&self, incarnation: &str) -> Option<i64> {
+    pub fn live_preparation_deadline_ms(&self, incarnation: &str) -> Option<i64> {
         match &self.preparation {
             PreparationSlot::Staged {
                 staged_incarnation_id,
@@ -4994,7 +4984,7 @@ impl ControlState {
     }
 
     /// Whether this exact successor may still be committed.
-    pub(crate) fn may_commit_preparation(&self, staged_incarnation_id: &str) -> bool {
+    pub fn may_commit_preparation(&self, staged_incarnation_id: &str) -> bool {
         if !self.preparation_quality_current() {
             return false;
         }
@@ -5007,7 +4997,7 @@ impl ControlState {
             )
     }
 
-    pub(crate) fn may_commit_preparation_for_owner(
+    pub fn may_commit_preparation_for_owner(
         &self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -5020,7 +5010,7 @@ impl ControlState {
     /// without advancing any fence. Terminal sessions use this after their
     /// ordinary mutation path has closed so a lost `demand=end` response can
     /// still be retried idempotently.
-    pub(crate) fn replay_exact(
+    pub fn replay_exact(
         &self,
         generation: &str,
         owner_epoch: u64,
@@ -5074,7 +5064,7 @@ fn rolling_now() -> Instant {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RollingLeaseMode {
+pub enum RollingLeaseMode {
     Legacy,
     Explicit,
 }
@@ -5087,7 +5077,7 @@ impl RollingLeaseMode {
         }
     }
 
-    pub(crate) fn timeout_ms(self) -> u32 {
+    pub fn timeout_ms(self) -> u32 {
         match self {
             Self::Legacy => ROLLING_LEASE_TIMEOUT_MS,
             Self::Explicit => ROLLING_EXPLICIT_LEASE_TIMEOUT_MS,
@@ -5102,7 +5092,7 @@ impl RollingLeaseMode {
 /// and later retire based on that stale observation; they must atomically
 /// claim an expired lease through [`RollingControlHandle::claim_expiry`].
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RollingLeaseSnapshot {
+pub struct RollingLeaseSnapshot {
     pub mode: RollingLeaseMode,
     pub idle_for: Duration,
     pub remaining: Duration,
@@ -5146,7 +5136,7 @@ pub(crate) struct RollingLeaseSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
-pub(crate) enum ProducerDecisionReason {
+pub enum ProducerDecisionReason {
     StartupDeadline,
     ProgressDeadline,
     ExitClassificationDeadline,
@@ -5213,7 +5203,7 @@ pub(crate) enum ProducerDecisionReason {
 }
 
 impl ProducerDecisionReason {
-    pub(crate) fn status(self) -> &'static str {
+    pub fn status(self) -> &'static str {
         match self {
             Self::StartupDeadline => "startup_deadline",
             Self::ProgressDeadline => "progress_deadline",
@@ -5287,7 +5277,7 @@ impl ProducerDecisionReason {
     /// client seeing a failure has no way to tell "try again" from "this will
     /// never work", and every client currently guesses toward retry: it
     /// reopens the session, gets the same verdict, and reopens again.
-    pub(crate) fn is_permanent(self) -> bool {
+    pub fn is_permanent(self) -> bool {
         matches!(
             self,
             Self::Unsupported
@@ -5328,7 +5318,7 @@ impl ProducerDecisionReason {
     }
 
     /// The bounded vocabulary, in the order the wire and metrics use.
-    pub(crate) const ALL: [Self; 22] = [
+    pub const ALL: [Self; 22] = [
         Self::StartupDeadline,
         Self::ProgressDeadline,
         Self::ExitClassificationDeadline,
@@ -5353,7 +5343,7 @@ impl ProducerDecisionReason {
         Self::ProducerWriteFailed,
     ];
 
-    pub(crate) fn from_status(status: &str) -> Option<Self> {
+    pub fn from_status(status: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|reason| reason.status() == status)
@@ -5365,7 +5355,7 @@ impl ProducerDecisionReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum CleanupPolicy {
+pub enum CleanupPolicy {
     RetainPublished,
     DiscardPrepublication,
 }
@@ -5373,13 +5363,13 @@ pub(crate) enum CleanupPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum ProducerFailureCleanupKind {
+pub enum ProducerFailureCleanupKind {
     ProducerFailureCleanup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct ProducerFailureCleanup {
+pub struct ProducerFailureCleanup {
     pub kind: ProducerFailureCleanupKind,
     pub cleanup_policy: CleanupPolicy,
 }
@@ -5390,7 +5380,7 @@ pub(crate) struct ProducerFailureCleanup {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct ValidatedRetryRecipe {
+pub struct ValidatedRetryRecipe {
     pub identity: String,
     pub fingerprint: String,
     pub presentation_contract_fingerprint: String,
@@ -5402,7 +5392,7 @@ pub(crate) struct ValidatedRetryRecipe {
 }
 
 impl ValidatedRetryRecipe {
-    pub(crate) fn new(
+    pub fn new(
         identity: String,
         fingerprint: String,
         presentation_contract_fingerprint: String,
@@ -5417,7 +5407,7 @@ impl ValidatedRetryRecipe {
         }
     }
 
-    pub(crate) fn with_exit_classifier(mut self, exit_classifier: ProducerExitClassifier) -> Self {
+    pub fn with_exit_classifier(mut self, exit_classifier: ProducerExitClassifier) -> Self {
         self.exit_classifier = exit_classifier;
         self
     }
@@ -5440,7 +5430,7 @@ impl ValidatedRetryRecipe {
 /// copy producer must rendezvous that exit with the reader's typed result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ProducerExitClassifier {
+pub enum ProducerExitClassifier {
     Immediate,
     CopyReader,
 }
@@ -5449,7 +5439,7 @@ pub(crate) enum ProducerExitClassifier {
 /// narrower than process exit: only `Completed` needs the process half and
 /// completion probe, while the other variants are decisive failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CopyProducerExitClassification {
+pub enum CopyProducerExitClassification {
     Unsupported,
     InvalidConfiguration,
     ReaderFailed,
@@ -5458,7 +5448,7 @@ pub(crate) enum CopyProducerExitClassification {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ProducerStartupKind {
+pub enum ProducerStartupKind {
     Hardware,
     Software,
     /// Request hardware decode with CPU encoding; keep the software startup budget.
@@ -5474,7 +5464,7 @@ pub(crate) enum ProducerStartupKind {
 }
 
 impl ProducerStartupKind {
-    pub(crate) fn startup_budget(self) -> Duration {
+    pub fn startup_budget(self) -> Duration {
         match self {
             Self::Hardware => PREPUBLICATION_HARDWARE_STARTUP_BUDGET,
             Self::Software | Self::MixedSoftwareDecode | Self::HardwareDecodeSoftwareEncode => {
@@ -5513,7 +5503,7 @@ impl ProducerRetryEligibility {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InitialProducerPolicy {
+pub struct InitialProducerPolicy {
     pub startup_kind: ProducerStartupKind,
     pub progress_budget: Duration,
     pub retry_recipe: Option<ValidatedRetryRecipe>,
@@ -5544,7 +5534,7 @@ impl InitialProducerPolicy {
     /// budget, because the slow part of that start is the decode: calling it
     /// `Hardware` gives it twelve seconds to do thirty seconds of work, and it
     /// is killed for being slow at something it was never going to finish.
-    pub(crate) fn hardware_with_startup(
+    pub fn hardware_with_startup(
         presentation_contract_fingerprint: String,
         progress_budget: Duration,
         retry_recipe: ValidatedRetryRecipe,
@@ -5569,15 +5559,12 @@ impl InitialProducerPolicy {
     /// [`Self::hardware_with_startup`], because the alternate is optional for
     /// reasons that have nothing to do with the rest of the policy and every
     /// existing caller would otherwise gain a `None`.
-    pub(crate) fn with_decode_alternate(mut self, recipe: Option<ValidatedRetryRecipe>) -> Self {
+    pub fn with_decode_alternate(mut self, recipe: Option<ValidatedRetryRecipe>) -> Self {
         self.decode_alternate = recipe;
         self
     }
 
-    pub(crate) fn software(
-        presentation_contract_fingerprint: String,
-        progress_budget: Duration,
-    ) -> Self {
+    pub fn software(presentation_contract_fingerprint: String, progress_budget: Duration) -> Self {
         Self {
             startup_kind: ProducerStartupKind::Software,
             progress_budget,
@@ -5595,7 +5582,7 @@ impl InitialProducerPolicy {
     /// recipe, it is eligible only when the reader proves the input
     /// unsupported; no recipe means every failure is terminal. Runtime or
     /// configuration failures never become a generic second-attempt surface.
-    pub(crate) fn copy(
+    pub fn copy(
         presentation_contract_fingerprint: String,
         progress_budget: Duration,
         retry_recipe: Option<ValidatedRetryRecipe>,
@@ -5624,7 +5611,7 @@ impl InitialProducerPolicy {
     /// Direct and takeover copy attempts have no independent reader verdict;
     /// they retain the copy startup budget but classify their process exit
     /// immediately and cannot retry.
-    pub(crate) fn copy_immediate(
+    pub fn copy_immediate(
         presentation_contract_fingerprint: String,
         progress_budget: Duration,
     ) -> Self {
@@ -5641,7 +5628,7 @@ impl InitialProducerPolicy {
         }
     }
 
-    pub(crate) fn with_fragment_reader(mut self) -> Self {
+    pub fn with_fragment_reader(mut self) -> Self {
         self.exit_classifier = ProducerExitClassifier::CopyReader;
         self
     }
@@ -5649,7 +5636,7 @@ impl InitialProducerPolicy {
     /// Freeze the exact natural-exit completion policy beside attempt
     /// admission. The classifier may report playlist facts, but it cannot
     /// choose a more permissive expected duration or tolerance after exit.
-    pub(crate) fn with_completion_expectation(
+    pub fn with_completion_expectation(
         mut self,
         expected_remaining_ms: Option<i64>,
         completion_tolerance_ms: i64,
@@ -5734,7 +5721,7 @@ impl InitialProducerPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct ActionProposal {
+pub struct ActionProposal {
     pub proposal_id: String,
     pub kind: &'static str,
     pub reason: ProducerDecisionReason,
@@ -5759,7 +5746,7 @@ pub(crate) struct ActionProposal {
 /// between them is exactly why `settle` re-checks identity rather than
 /// trusting the gate's earlier `true`.
 #[derive(Clone)]
-pub(crate) struct PreparationExecutor {
+pub struct PreparationExecutor {
     store: std::sync::Arc<dyn plurx_core::store::Store>,
     control: std::sync::Arc<dyn PreparationGate>,
     principal: plurx_core::playback_principal::PlaybackPrincipal,
@@ -5783,7 +5770,7 @@ pub(crate) struct PreparationExecutor {
 /// commit that was never staged need different answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum RecoveryReservation {
+pub enum RecoveryReservation {
     /// This attempt holds the budget. Carries the stored row, because a
     /// replaying executor needs to read back what it had already decided —
     /// including the restriction the row carries, which is the only place a
@@ -5810,7 +5797,7 @@ pub(crate) enum RecoveryReservation {
 /// What a settlement found. `bool` hides the case the store fenced on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum RecoverySettlement {
+pub enum RecoverySettlement {
     /// The row moved to the state asked for, or was already in it.
     Settled,
     /// A row exists and this identity does not own it.
@@ -5836,7 +5823,7 @@ pub(crate) enum RecoverySettlement {
 /// an error, so it is not offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum RecoveryOutcome {
+pub enum RecoveryOutcome {
     Installed,
     Exhausted,
 }
@@ -5865,7 +5852,7 @@ impl RecoveryOutcome {
 /// reach an installer — is the whole correctness of using this type.
 #[derive(Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct ProducerRecoveryLedger {
+pub struct ProducerRecoveryLedger {
     store: std::sync::Arc<dyn plurx_core::store::Store>,
     principal: plurx_core::playback_principal::PlaybackPrincipal,
     playback_id: String,
@@ -5891,7 +5878,7 @@ impl ProducerRecoveryLedger {
     /// bytes, or the two digests being equal — depend on values this type does
     /// not hold, so [`Self::reserve`] still returns a `StoreError` and a caller
     /// still handles one.
-    pub(crate) fn new(
+    pub fn new(
         store: std::sync::Arc<dyn plurx_core::store::Store>,
         principal: plurx_core::playback_principal::PlaybackPrincipal,
         playback_id: &str,
@@ -5930,7 +5917,7 @@ impl ProducerRecoveryLedger {
     /// The read is deliberately local rather than a quorum read: it is used to
     /// explain a refusal, never to grant one. The grant is the conditional
     /// insert, which is linearizable.
-    pub(crate) async fn reserve(
+    pub async fn reserve(
         &self,
         failed_producer_attempt: u64,
         decision_sequence: u64,
@@ -6002,7 +5989,7 @@ impl ProducerRecoveryLedger {
     /// offering an alternate is what lets a playback that has already
     /// recovered reach its permanent verdict on its first qualified fault,
     /// instead of being told to retry and then failing at install.
-    pub(crate) async fn existing(
+    pub async fn existing(
         &self,
     ) -> Result<
         Option<plurx_core::domain::ProducerRecoveryReservation>,
@@ -6023,7 +6010,7 @@ impl ProducerRecoveryLedger {
     /// the reserving incarnation, and it does that so a stale holder cannot
     /// write an outcome over the real owner's. Collapsing `NotOurs` into "no
     /// row" is what would make that split-brain invisible.
-    pub(crate) async fn settle(
+    pub async fn settle(
         &self,
         outcome: RecoveryOutcome,
         now_ms: i64,
@@ -6069,7 +6056,7 @@ impl RecoveryReservation {
     /// that is the whole reason this is not a `bool` — but it must not carry
     /// the row, which is a durable record of somebody's decision and not a
     /// field in somebody else's message.
-    pub(crate) fn label(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::Held(_) => "held",
             Self::Spent(_) => "spent",
@@ -6082,7 +6069,7 @@ impl RecoveryReservation {
 #[cfg_attr(not(test), allow(dead_code))]
 impl RecoverySettlement {
     /// The operator-facing name of this answer, for the same reason.
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Settled => "settled",
             Self::NotOurs => "not_ours",
@@ -6093,7 +6080,7 @@ impl RecoverySettlement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparationCommitOutcome {
+pub enum PreparationCommitOutcome {
     Committed(plurx_core::domain::MediaSessionPreparationCommit),
     Replayed(plurx_core::domain::MediaSessionPreparationCommit),
     Refused,
@@ -6102,29 +6089,29 @@ pub(crate) enum PreparationCommitOutcome {
 /// Private logical Store settlement evidence for an original preparation
 /// controller. This grants no native entry, closure, or resource refund.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PreparationStoreOperation {
+pub struct PreparationStoreOperation {
     scope: [u8; 32],
     request: [u8; 32],
 }
 
-pub(crate) struct PreparationStoreTerminal {
+pub struct PreparationStoreTerminal {
     operation: PreparationStoreOperation,
 }
 impl PreparationStoreTerminal {
-    pub(crate) fn matches(&self, operation: PreparationStoreOperation) -> bool {
+    pub fn matches(&self, operation: PreparationStoreOperation) -> bool {
         self.operation == operation
     }
 }
 
-pub(crate) struct RetainedPreparationResult<T> {
-    pub(crate) value: T,
-    pub(crate) terminal: Option<PreparationStoreTerminal>,
+pub struct RetainedPreparationResult<T> {
+    pub value: T,
+    pub terminal: Option<PreparationStoreTerminal>,
 }
 
 impl PreparationExecutor {
     /// Bind the exact request and Store predecessor fence without owning or
     /// cloning any source payload. Neither digest grants settlement authority.
-    pub(crate) fn retained_operation_for_route(
+    pub fn retained_operation_for_route(
         route: &plurx_core::domain::MediaSessionRoute,
         staged_incarnation_id: &str,
         original_request_identity: &str,
@@ -6221,7 +6208,7 @@ impl PreparationExecutor {
         Some(PreparationStoreTerminal { operation })
     }
 
-    pub(crate) fn new(
+    pub fn new(
         store: std::sync::Arc<dyn plurx_core::store::Store>,
         control: std::sync::Arc<dyn PreparationGate>,
         principal: plurx_core::playback_principal::PlaybackPrincipal,
@@ -6241,7 +6228,7 @@ impl PreparationExecutor {
     }
 
     /// Record the ask this executor is staging for.
-    pub(crate) fn asking(mut self, desired_digest: Option<String>) -> Self {
+    pub fn asking(mut self, desired_digest: Option<String>) -> Self {
         self.desired_digest = desired_digest;
         self
     }
@@ -6250,7 +6237,7 @@ impl PreparationExecutor {
     /// a registered successor is work being done for the exchange in front of
     /// it. `None` means the staging path had no observed selection to record —
     /// no evidence either way, which a caller must not read as a mismatch.
-    pub(crate) fn asked(&self) -> Option<&str> {
+    pub fn asked(&self) -> Option<&str> {
         self.desired_digest.as_deref()
     }
 
@@ -6262,7 +6249,7 @@ impl PreparationExecutor {
     /// user's admission cap for a successor that will never commit. The
     /// reverse order would instead leave the actor believing in a successor
     /// the store rejected, which is worse: a commit could then name it.
-    pub(crate) async fn stage(
+    pub async fn stage(
         &self,
         preparation: &plurx_core::domain::MediaSessionPreparation,
     ) -> Result<bool, plurx_core::error::StoreError> {
@@ -6275,7 +6262,7 @@ impl PreparationExecutor {
     /// Reserve the durable row before a worker is attached. Keeping this
     /// phase separate lets the server prime real media before the actor makes
     /// the successor visible to a client.
-    pub(crate) async fn reserve(
+    pub async fn reserve(
         &self,
         preparation: &plurx_core::domain::MediaSessionPreparation,
     ) -> Result<bool, plurx_core::error::StoreError> {
@@ -6287,7 +6274,7 @@ impl PreparationExecutor {
 
     /// Publish an already reserved successor into the actor's one-slot
     /// lifecycle. The caller must have attached the worker first.
-    pub(crate) async fn activate_reserved(
+    pub async fn activate_reserved(
         &self,
         preparation: &plurx_core::domain::MediaSessionPreparation,
     ) -> Result<bool, plurx_core::error::StoreError> {
@@ -6312,7 +6299,7 @@ impl PreparationExecutor {
 
     /// Abort a durable reservation that was never installed into the actor
     /// slot, for example because worker priming failed.
-    pub(crate) async fn discard_reserved(
+    pub async fn discard_reserved(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6342,8 +6329,8 @@ impl PreparationExecutor {
     /// generation and **never reaps the newer player generation** that won,
     /// which is why the predecessor is recorded at preparation time rather
     /// than read fresh at commit.
-    #[cfg(test)]
-    pub(crate) async fn commit(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn commit(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6361,7 +6348,7 @@ impl PreparationExecutor {
         .map(|result| result.value)
     }
 
-    pub(crate) async fn commit_retained(
+    pub async fn commit_retained(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6459,7 +6446,7 @@ impl PreparationExecutor {
     /// Recover a commit reservation whose durable answer stayed transient.
     /// The exact actor token is converted to an abort before Store cleanup, so
     /// neither the ordinary deadline task nor a stale epoch can steal it.
-    pub(crate) async fn reject_commit_retained(
+    pub async fn reject_commit_retained(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6515,7 +6502,7 @@ impl PreparationExecutor {
     /// ended, or that was never staged, leaves nothing for the actor to hold —
     /// and an owner retrying an abort after a crash must read back the same
     /// outcome rather than a spurious loss.
-    pub(crate) async fn abort(
+    pub async fn abort(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6525,7 +6512,7 @@ impl PreparationExecutor {
             .map(|result| result.value)
     }
 
-    pub(crate) async fn abort_retained(
+    pub async fn abort_retained(
         &self,
         staged_incarnation_id: &str,
         now_ms: i64,
@@ -6598,7 +6585,7 @@ impl PreparationExecutor {
 /// mechanism, and a preparation lifecycle invented beside the decision
 /// lifecycle would be exactly that.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparationSlot {
+pub enum PreparationSlot {
     /// Nothing staged. The current generation is the only one.
     Empty,
     /// A successor is staged and the durable row exists. `predecessor` is the
@@ -6632,7 +6619,7 @@ pub(crate) enum PreparationSlot {
 }
 
 impl PreparationSlot {
-    pub(crate) fn staged_incarnation_id(&self) -> Option<&str> {
+    pub fn staged_incarnation_id(&self) -> Option<&str> {
         match self {
             Self::Empty => None,
             Self::Staged {
@@ -6655,7 +6642,7 @@ impl PreparationSlot {
     /// this slot is not holding is a stale executor speaking for a preparation
     /// that has already been replaced, and honouring it would advance the
     /// pointer to an incarnation the actor has forgotten.
-    pub(crate) fn may_commit(&self, staged_incarnation_id: &str) -> bool {
+    pub fn may_commit(&self, staged_incarnation_id: &str) -> bool {
         matches!(
             self,
             Self::Committing {
@@ -6690,7 +6677,7 @@ impl PreparationSlot {
     /// Whether an abort may be attempted for this exact successor. An abort
     /// already under way is idempotent — an owner retrying after a crash must
     /// read back the same outcome rather than a spurious loss.
-    pub(crate) fn may_abort(&self, staged_incarnation_id: &str) -> bool {
+    pub fn may_abort(&self, staged_incarnation_id: &str) -> bool {
         matches!(
             self,
             Self::Staged {
@@ -6713,7 +6700,7 @@ fn request_can_suppress_preparation(slot: &PreparationSlot, now_unix_ms: i64) ->
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum ProducerDecision {
+pub enum ProducerDecision {
     Retry {
         decision_sequence: u64,
         failed_attempt: u64,
@@ -6730,7 +6717,7 @@ pub(crate) enum ProducerDecision {
 }
 
 impl ProducerDecision {
-    pub(crate) fn decision_sequence(&self) -> u64 {
+    pub fn decision_sequence(&self) -> u64 {
         match self {
             Self::Retry {
                 decision_sequence, ..
@@ -6741,13 +6728,13 @@ impl ProducerDecision {
         }
     }
 
-    pub(crate) fn reason(&self) -> ProducerDecisionReason {
+    pub fn reason(&self) -> ProducerDecisionReason {
         match self {
             Self::Retry { reason, .. } | Self::Fail { reason, .. } => *reason,
         }
     }
 
-    pub(crate) fn failed_attempt(&self) -> u64 {
+    pub fn failed_attempt(&self) -> u64 {
         match self {
             Self::Retry { failed_attempt, .. } | Self::Fail { failed_attempt, .. } => {
                 *failed_attempt
@@ -6760,17 +6747,17 @@ impl ProducerDecision {
 /// Unlike `decision_reason`, this says *which* attempt and whether a
 /// successor is coming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FailedAttemptDecision {
-    pub(crate) failed_attempt: u64,
-    pub(crate) retry: bool,
-    pub(crate) reason: &'static str,
+pub struct FailedAttemptDecision {
+    pub failed_attempt: u64,
+    pub retry: bool,
+    pub reason: &'static str,
 }
 
 /// How a request bound to one exact producer attempt should treat a wait for
 /// that attempt's first served playlist (C5 of
 /// `docs/cluster/PLAYBACK-QUORUM-GAPS-RCA.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PrepublicationAttemptOutcome {
+pub enum PrepublicationAttemptOutcome {
     /// The attempt ended before its first served playlist, for this reason.
     Failed(String),
     /// A newer attempt has replaced it; the request's owner is stale.
@@ -6785,7 +6772,7 @@ pub(crate) enum PrepublicationAttemptOutcome {
 /// (`failure_applied`, `executor_lost`); otherwise only a non-retry decision
 /// that names it does. A retry, or a replacement in progress, keeps waiting,
 /// and a later attempt is never failed on a predecessor's account.
-pub(crate) fn classify_prepublication_attempt(
+pub fn classify_prepublication_attempt(
     producer: &RollingProducerOperationalSnapshot,
     current_attempt: u64,
     attempt: u64,
@@ -6815,7 +6802,7 @@ pub(crate) fn classify_prepublication_attempt(
 /// Only outward decision aliases retain the original actor owner. The actor's
 /// pending/last Arc<ProducerDecision> remains free of strong backlinks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RetainedProducerDecision {
+pub struct RetainedProducerDecision {
     value: Arc<ProducerDecision>,
     _lifetime: ActorPayloadLifetime,
 }
@@ -6830,7 +6817,7 @@ impl std::ops::Deref for RetainedProducerDecision {
         &self.value
     }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl From<Arc<ProducerDecision>> for RetainedProducerDecision {
     fn from(value: Arc<ProducerDecision>) -> Self {
         Self {
@@ -6841,7 +6828,7 @@ impl From<Arc<ProducerDecision>> for RetainedProducerDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProducerDecisionPoll {
+pub enum ProducerDecisionPoll {
     Idle,
     Decision(RetainedProducerDecision),
     ClassifyExit(RollingProducerExitProbe),
@@ -6849,7 +6836,7 @@ pub(crate) enum ProducerDecisionPoll {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RollingProducerExecutorPoll {
+pub enum RollingProducerExecutorPoll {
     Decision(RetainedProducerDecision),
     ClassifyExit(RollingProducerExitProbe),
     Terminal(RollingTerminalCause),
@@ -6860,14 +6847,14 @@ pub(crate) enum RollingProducerExecutorPoll {
 /// completion read. The actor's `ClassifyingExit` progress deadline is the
 /// sole verdict clock; the probe does not create a second watchdog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RollingProducerExitProbe {
+pub struct RollingProducerExitProbe {
     pub probe_sequence: u64,
     pub producer_attempt: u64,
     pub deadline: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RollingProducerCompletionEvidence {
+pub struct RollingProducerCompletionEvidence {
     pub probe_sequence: u64,
     pub producer_attempt: u64,
     pub end_list: bool,
@@ -6876,7 +6863,7 @@ pub(crate) struct RollingProducerCompletionEvidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RollingProducerCompletionDisposition {
+pub enum RollingProducerCompletionDisposition {
     CompleteVerifiedDuration,
     CompleteUnverifiedDuration,
     FailedPartialSuccess,
@@ -6962,11 +6949,11 @@ pub struct RollingProducerOperationalSnapshot {
     /// The retained decision and the exact attempt it failed. Process-local
     /// classification input only, never serialized.
     #[serde(skip)]
-    pub(crate) failed_attempt_decision: Option<FailedAttemptDecision>,
+    pub failed_attempt_decision: Option<FailedAttemptDecision>,
     /// Why the current attempt failed before first-media publication, when
     /// it has (`has_terminal_prepublication_failure`). Never serialized.
     #[serde(skip)]
-    pub(crate) terminal_prepublication_failure: Option<&'static str>,
+    pub terminal_prepublication_failure: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -6979,7 +6966,7 @@ pub struct RollingProducerProposalSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RollingTerminalCause {
+pub enum RollingTerminalCause {
     End,
     AuthorityFence,
     LeaseExpired,
@@ -6993,7 +6980,7 @@ pub(crate) enum RollingTerminalCause {
 }
 
 impl RollingTerminalCause {
-    pub(crate) fn status(self) -> &'static str {
+    pub fn status(self) -> &'static str {
         match self {
             Self::End => "ended",
             Self::AuthorityFence => "authority_fenced",
@@ -7010,7 +6997,7 @@ impl RollingTerminalCause {
     /// lifecycle cause of their own; every other durable terminal (takeover,
     /// revocation, replacement, lease loss) withdraws this node's authority
     /// to serve the generation and stays an authority fence.
-    pub(crate) fn release_for(terminal: Terminal) -> Option<Self> {
+    pub fn release_for(terminal: Terminal) -> Option<Self> {
         match terminal {
             Terminal::Deleted => Some(Self::Released),
             Terminal::AdminStop => Some(Self::Stopped),
@@ -7018,7 +7005,7 @@ impl RollingTerminalCause {
         }
     }
 
-    pub(crate) fn terminal_reason(self) -> Terminal {
+    pub fn terminal_reason(self) -> Terminal {
         match self {
             Self::End => Terminal::Deleted,
             Self::AuthorityFence => Terminal::AuthorityFenced,
@@ -7032,7 +7019,7 @@ impl RollingTerminalCause {
         }
     }
 
-    pub(crate) fn control_error(self) -> ControlStateError {
+    pub fn control_error(self) -> ControlStateError {
         if self == Self::PauseExpired {
             ControlStateError::PauseExpired
         } else {
@@ -7079,7 +7066,7 @@ impl RollingTerminalCause {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RollingTerminalOutcome {
+pub enum RollingTerminalOutcome {
     Won(RollingTerminalCause),
     AlreadyTerminal(RollingTerminalCause),
 }
@@ -7090,7 +7077,7 @@ impl RollingTerminalOutcome {
         matches!(self, Self::Won(_))
     }
 
-    pub(crate) fn cause(&self) -> RollingTerminalCause {
+    pub fn cause(&self) -> RollingTerminalCause {
         match self {
             Self::Won(cause) | Self::AlreadyTerminal(cause) => *cause,
         }
@@ -7105,7 +7092,7 @@ impl RollingTerminalOutcome {
 /// single ordered snapshot instead of a collection of independently sampled
 /// atomics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RollingDeliverySnapshot {
+pub struct RollingDeliverySnapshot {
     pub producer_attempt: u64,
     /// Latest actor-accepted ffmpeg timeline coordinate for this exact
     /// attempt. Producer telemetry is deliberately distinct from publication:
@@ -7141,7 +7128,7 @@ pub(crate) struct RollingDeliverySnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RollingProducerExitSnapshot {
+pub struct RollingProducerExitSnapshot {
     pub success: bool,
     pub code: Option<i32>,
     pub signal: Option<i32>,
@@ -7302,7 +7289,7 @@ struct ProducerFlowIntention {
 
 /// The actor's answer to one intention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProducerFlowIntentionOutcome {
+pub enum ProducerFlowIntentionOutcome {
     /// The desire was accepted and no signal is outstanding, so the caller
     /// owns issuing exactly this one.
     Issue { revision: u64, hold: bool },
@@ -7330,7 +7317,7 @@ struct ProducerFlowApplied {
 /// Synchronous boundary shared by lease/producer cutoff and the sole process
 /// owner. A successful signal acknowledgement is written while the PID is
 /// still authorized, before the guard is released.
-pub(crate) struct RollingProducerTransitionFence {
+pub struct RollingProducerTransitionFence {
     lease_deadline: Instant,
     install_authorization: Option<ProducerInstallCoordinate>,
     producer_signal_authorized: bool,
@@ -7353,7 +7340,7 @@ impl RollingProducerTransitionFence {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RollingPublicationObservation {
+pub struct RollingPublicationObservation {
     pub producer_attempt: u64,
     /// True only when these exact boundaries are a candidate for the served
     /// snapshot. Delivery refreshes may repeat published frontiers without
@@ -7380,7 +7367,7 @@ pub(crate) struct RollingPublicationObservation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RollingResponseObject {
+pub enum RollingResponseObject {
     MasterPlaylist,
     VideoMediaPlaylist,
     SubtitleMediaPlaylist,
@@ -7395,7 +7382,7 @@ pub(crate) enum RollingResponseObject {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RollingResponsePublicationBinding {
+pub enum RollingResponsePublicationBinding {
     GenerationMetadata {
         presentation_contract_fingerprint: String,
     },
@@ -7419,13 +7406,13 @@ pub(crate) enum RollingResponsePublicationBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RollingResponsePublication {
+pub struct RollingResponsePublication {
     pub object: RollingResponseObject,
     pub binding: RollingResponsePublicationBinding,
 }
 
 impl RollingResponsePublication {
-    pub(crate) fn generation_metadata(
+    pub fn generation_metadata(
         object: RollingResponseObject,
         presentation_contract_fingerprint: String,
     ) -> Self {
@@ -7437,7 +7424,7 @@ impl RollingResponsePublication {
         }
     }
 
-    pub(crate) fn attempt_media(
+    pub fn attempt_media(
         object: RollingResponseObject,
         producer_attempt: u64,
         media_segment_index: Option<i64>,
@@ -7451,14 +7438,14 @@ impl RollingResponsePublication {
         }
     }
 
-    pub(crate) fn attempt_status(object: RollingResponseObject, producer_attempt: u64) -> Self {
+    pub fn attempt_status(object: RollingResponseObject, producer_attempt: u64) -> Self {
         Self {
             object,
             binding: RollingResponsePublicationBinding::AttemptStatus { producer_attempt },
         }
     }
 
-    pub(crate) fn protocol_only(object: RollingResponseObject, producer_attempt: u64) -> Self {
+    pub fn protocol_only(object: RollingResponseObject, producer_attempt: u64) -> Self {
         Self {
             object,
             binding: RollingResponsePublicationBinding::ProtocolOnly { producer_attempt },
@@ -7467,7 +7454,7 @@ impl RollingResponsePublication {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RollingResponseAuthorization {
+pub struct RollingResponseAuthorization {
     pub first_producer_media_publication: bool,
 }
 
@@ -7475,7 +7462,7 @@ pub(crate) struct RollingResponseAuthorization {
 /// while holding its transition fence because the operation is bounded to one
 /// atomic store plus a retained notification permit; no caller code executes
 /// and no actor re-entry is possible.
-pub(crate) struct RollingFirstMediaPublicationHandoff {
+pub struct RollingFirstMediaPublicationHandoff {
     state: Arc<RollingFirstMediaPublicationHandoffState>,
 }
 
@@ -7491,13 +7478,13 @@ struct RollingFirstMediaPublicationHandoffState {
     lifetime: std::sync::OnceLock<ActorPayloadLifetime>,
 }
 
-pub(crate) struct RollingFirstMediaPublicationWaiter {
+pub struct RollingFirstMediaPublicationWaiter {
     state: Arc<RollingFirstMediaPublicationHandoffState>,
 }
 
 impl RollingFirstMediaPublicationHandoff {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new() -> Self {
         Self {
             state: Arc::new(RollingFirstMediaPublicationHandoffState {
                 outcome: AtomicU8::new(0),
@@ -7509,7 +7496,7 @@ impl RollingFirstMediaPublicationHandoff {
         }
     }
 
-    pub(crate) fn with_prepublication_projection(
+    pub fn with_prepublication_projection(
         projection: Arc<AtomicBool>,
         settlement_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Self {
@@ -7524,7 +7511,7 @@ impl RollingFirstMediaPublicationHandoff {
         }
     }
 
-    pub(crate) fn waiter(&self) -> RollingFirstMediaPublicationWaiter {
+    pub fn waiter(&self) -> RollingFirstMediaPublicationWaiter {
         RollingFirstMediaPublicationWaiter {
             state: Arc::clone(&self.state),
         }
@@ -7538,8 +7525,8 @@ impl RollingFirstMediaPublicationHandoff {
         self.state.outcome.load(Ordering::Acquire) == 0
     }
 
-    #[cfg(test)]
-    pub(crate) fn settle_for_test(&self, accepted: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn settle_for_test(&self, accepted: bool) {
         self.settle(accepted);
     }
 }
@@ -7577,7 +7564,7 @@ impl RollingFirstMediaPublicationWaiter {
     /// Wait until the actor has settled this exact authorization. `true`
     /// transfers first-media ownership; `false` means the response was either
     /// rejected, was not first media, or its command owner disappeared.
-    pub(crate) async fn wait(&self) -> bool {
+    pub async fn wait(&self) -> bool {
         loop {
             match self.state.outcome.load(Ordering::Acquire) {
                 1 => return true,
@@ -7588,7 +7575,7 @@ impl RollingFirstMediaPublicationWaiter {
         }
     }
 
-    pub(crate) fn settled_outcome(&self) -> Option<bool> {
+    pub fn settled_outcome(&self) -> Option<bool> {
         match self.state.outcome.load(Ordering::Acquire) {
             1 => Some(true),
             2 => Some(false),
@@ -7611,7 +7598,7 @@ impl RollingFirstMediaPublicationWaiter {
 /// commit, compatibility projection, and flow wake are one synchronous
 /// operation even if the HTTP future or actor reply disappears immediately
 /// after acceptance.
-pub(crate) struct RollingMediaCommitHandoff {
+pub struct RollingMediaCommitHandoff {
     producer_attempt: u64,
     segment_index: i64,
     segment_end_ms: Option<i64>,
@@ -7658,7 +7645,7 @@ impl RollingMediaCommitHandoff {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResponsePublicationRejection {
+pub enum ResponsePublicationRejection {
     SessionEnded,
     ProducerNotAdmitted,
     StaleAttempt,
@@ -7669,7 +7656,7 @@ pub(crate) enum ResponsePublicationRejection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProducerAttemptRejection {
+pub enum ProducerAttemptRejection {
     SessionEnded,
     PlaylistPublished,
     StaleAttempt,
@@ -7699,20 +7686,20 @@ struct ProducerInstallCoordinate {
 /// callers cannot reconstruct authority from an attempt number.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "producer installation remains unauthorized until this token crosses the final fence"]
-pub(crate) struct ProducerInstallAuthorization {
+pub struct ProducerInstallAuthorization {
     coordinate: ProducerInstallCoordinate,
 }
 
 impl RollingLeaseSnapshot {
-    pub(crate) fn expired(&self) -> bool {
+    pub fn expired(&self) -> bool {
         !self.retired && self.remaining.is_zero()
     }
 
-    pub(crate) fn timeout_ms(&self) -> u32 {
+    pub fn timeout_ms(&self) -> u32 {
         self.mode.timeout_ms()
     }
 
-    pub(crate) fn expires_at_unix_ms(&self) -> i64 {
+    pub fn expires_at_unix_ms(&self) -> i64 {
         self.expires_at_unix_ms_at(rolling_now(), unix_ms())
     }
 
@@ -7724,7 +7711,7 @@ impl RollingLeaseSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RollingExpiryClaim {
+pub enum RollingExpiryClaim {
     Live,
     Claimed(RollingLeaseSnapshot),
     Retired(RollingLeaseSnapshot),
@@ -7737,7 +7724,7 @@ enum RollingRenewalSource {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RollingControlOutcome {
+pub struct RollingControlOutcome {
     pub disposition: ControlDisposition,
     pub accepted_sequence: u64,
     pub action: ControlAction,
@@ -7764,8 +7751,8 @@ pub(crate) struct RollingControlOutcome {
     /// from an intent has not since departed from it.
     pub selection: SelectionObservation,
     // Process-only role accounting; never a request/receipt capability.
-    pub(crate) allocation: Option<ActorPayloadAllocation>,
-    pub(crate) consumer_allocation: Option<ActorPayloadAllocation>,
+    pub allocation: Option<ActorPayloadAllocation>,
+    pub consumer_allocation: Option<ActorPayloadAllocation>,
 }
 
 impl RollingControlOutcome {
@@ -7793,7 +7780,7 @@ impl RollingControlOutcome {
 /// synchronously is the cancellation boundary: once `accepted` returns, the
 /// request future is only a waiter and no longer owns the Store mutation.
 #[derive(Clone, Debug)]
-pub(crate) struct PreparationControlOutcome {
+pub struct PreparationControlOutcome {
     pub disposition: ControlDisposition,
     pub accepted_sequence: u64,
     pub action: ControlAction,
@@ -7805,7 +7792,7 @@ pub(crate) struct PreparationControlOutcome {
     pub lease_state: &'static str,
     pub selection: SelectionObservation,
     // Process-only role accounting; never a request/receipt capability.
-    pub(crate) _allocation: Option<ActorPayloadAllocation>,
+    pub _allocation: Option<ActorPayloadAllocation>,
 }
 
 impl PreparationControlOutcome {
@@ -7847,7 +7834,7 @@ impl PreparationControlOutcome {
 }
 
 /// Session-independent owner of one accepted preparation settlement.
-pub(crate) trait PreparationSettlementAdmission: Send + Sync {
+pub trait PreparationSettlementAdmission: Send + Sync {
     fn accepted(&self, outcome: PreparationControlOutcome);
 }
 
@@ -7856,7 +7843,7 @@ pub(crate) trait PreparationSettlementAdmission: Send + Sync {
 /// actor attempts to answer the request waiter.  This is the terminal
 /// ownership boundary: losing the HTTP future or its oneshot reply cannot
 /// leave an accepted End without a cleanup and durable-ack owner.
-pub(crate) trait RollingTerminalAdmission: Send + Sync {
+pub trait RollingTerminalAdmission: Send + Sync {
     fn accepted(&self, outcome: RollingControlOutcome);
 }
 
@@ -8782,8 +8769,8 @@ impl RollingControlHooks for NoopRollingControlHooks {
 /// points, remember the last flow barrier, and hold one armed
 /// [`AsyncPause`](crate::seam_hooks::AsyncPause) per pausing point. Each pause
 /// is one-shot: the point that reaches it takes it.
-#[cfg(test)]
-pub(crate) struct RollingControlTestHooks {
+#[cfg(any(test, feature = "test-support"))]
+pub struct RollingControlTestHooks {
     actor: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     executor: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     actor_run_started: tokio::sync::Notify,
@@ -8797,9 +8784,9 @@ pub(crate) struct RollingControlTestHooks {
     command_settled: std::sync::Mutex<Option<Arc<crate::seam_hooks::AsyncPause>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl RollingControlTestHooks {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             actor: std::sync::Mutex::new(None),
             executor: std::sync::Mutex::new(None),
@@ -8868,7 +8855,7 @@ impl RollingControlTestHooks {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl RollingControlHooks for RollingControlTestHooks {
     fn actor_spawned(&self, actor: &tokio::task::JoinHandle<()>) {
         *self
@@ -8938,7 +8925,7 @@ impl RollingControlHooks for RollingControlTestHooks {
 }
 
 #[derive(Clone)]
-pub(crate) struct RollingControlHandle {
+pub struct RollingControlHandle {
     sender: tokio::sync::mpsc::Sender<RollingControlEnvelope>,
     retired: Arc<AtomicBool>,
     producer_attempt: Arc<AtomicU64>,
@@ -8958,10 +8945,10 @@ mod rolling_ingress;
 mod rolling_lifetime;
 use rolling_ingress::RollingProducerIngressBlocks;
 #[cfg(target_os = "linux")]
-pub(crate) use rolling_lifetime::RollingActorAccounting;
-#[cfg(any(target_os = "linux", test))]
-pub(crate) use rolling_lifetime::RollingControlActorJoin;
-pub(crate) use rolling_lifetime::{ActorPayloadAllocation, ActorPayloadLifetime};
+pub use rolling_lifetime::RollingActorAccounting;
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+pub use rolling_lifetime::RollingControlActorJoin;
+pub use rolling_lifetime::{ActorPayloadAllocation, ActorPayloadLifetime};
 
 struct OwnedLocalControlRequest {
     generation: String,
@@ -8977,8 +8964,8 @@ struct OwnedLocalControlRequest {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct PreparationRequirement {
-    pub(crate) needed: bool,
+pub struct PreparationRequirement {
+    pub needed: bool,
 }
 
 enum RollingControlCommand {
@@ -9007,7 +8994,7 @@ enum RollingControlCommand {
         fence: AcceptedControlFence,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Renew {
         kind: &'static str,
         source: RollingRenewalSource,
@@ -9020,11 +9007,11 @@ enum RollingControlCommand {
         preparation_admission: Option<Arc<dyn PreparationSettlementAdmission>>,
         reply: tokio::sync::oneshot::Sender<Result<RollingControlOutcome, ControlStateError>>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     BeginProducerAttempt {
         reply: tokio::sync::oneshot::Sender<Result<u64, ProducerAttemptRejection>>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     MarkStartupPresented {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -9090,7 +9077,7 @@ enum RollingControlCommand {
         expected_owner_epoch: i64,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     InstallProducerDecision {
         decision: ProducerDecision,
         reply: tokio::sync::oneshot::Sender<bool>,
@@ -9177,7 +9164,7 @@ enum RollingControlCommand {
         cause: RollingTerminalCause,
         reply: tokio::sync::oneshot::Sender<RollingTerminalOutcome>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     SetRenewalForTest {
         at: Instant,
         kind: &'static str,
@@ -9188,17 +9175,17 @@ enum RollingControlCommand {
 impl RollingControlCommand {
     fn metric_index(&self) -> Option<usize> {
         match self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Renew { .. }
             | Self::MarkStartupPresented { .. }
             | Self::SetRenewalForTest { .. } => None,
             Self::Control { .. } => Some(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::BeginProducerAttempt { .. } => Some(1),
             Self::RegisterProducerExecutor { .. } => Some(9),
             Self::BeginInitialProducerAttempt { .. } => Some(10),
             Self::PollProducerDecision { .. } => Some(2),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::InstallProducerDecision { .. } => None,
             Self::AuthorizeProducerInstall { .. } => Some(3),
             Self::BindResponsePublicationContract { .. } => Some(15),
@@ -9545,7 +9532,7 @@ impl RollingDecisionTransport {
 /// holds only a weak command transport, so an abandoned session handle still
 /// closes the actor. Registration is an explicit actor command and must win
 /// before the initial producer policy can arm a deadline.
-pub(crate) struct RollingProducerExecutorRegistration {
+pub struct RollingProducerExecutorRegistration {
     transport: Weak<RollingDecisionTransport>,
     terminal_projection: Arc<AtomicU8>,
     inbox: RollingSessionExecutorInbox,
@@ -9553,7 +9540,7 @@ pub(crate) struct RollingProducerExecutorRegistration {
 }
 
 impl RollingProducerExecutorRegistration {
-    pub(crate) async fn register(&mut self) -> Result<(), ProducerAttemptRejection> {
+    pub async fn register(&mut self) -> Result<(), ProducerAttemptRejection> {
         if self.registered {
             return Ok(());
         }
@@ -9566,7 +9553,7 @@ impl RollingProducerExecutorRegistration {
         Ok(())
     }
 
-    pub(crate) async fn next_decision(&mut self) -> RollingProducerExecutorPoll {
+    pub async fn next_decision(&mut self) -> RollingProducerExecutorPoll {
         if !self.registered {
             return RollingProducerExecutorPoll::Unavailable;
         }
@@ -9631,7 +9618,7 @@ impl RollingProducerExecutorRegistration {
     /// either successful completion or applied RetainPublished cleanup. The
     /// actor validates that terminal producer state before changing the shared
     /// receiver-close verdict from unexpected loss to expected settlement.
-    pub(crate) async fn settle_expected(&mut self) -> Result<(), ProducerAttemptRejection> {
+    pub async fn settle_expected(&mut self) -> Result<(), ProducerAttemptRejection> {
         if !self.registered {
             return Err(ProducerAttemptRejection::ExecutorNotRegistered);
         }
@@ -9645,7 +9632,7 @@ impl RollingProducerExecutorRegistration {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct DeferredProducerAttemptReply {
     reply: tokio::sync::oneshot::Sender<Result<u64, ProducerAttemptRejection>>,
     outcome: Result<u64, ProducerAttemptRejection>,
@@ -9819,17 +9806,17 @@ struct StartupPositionObservation {
 /// Reuse the existing pure D1 presentation observation without exposing a
 /// session authority or creating another startup timer. Rendering alone is
 /// insufficient: accepted same-timeline progress must cross the D1 threshold.
-pub(crate) struct PresentedFrameMilestone(RollingStartupState);
+pub struct PresentedFrameMilestone(RollingStartupState);
 impl Default for PresentedFrameMilestone {
     fn default() -> Self {
         Self(RollingStartupState::new())
     }
 }
 impl PresentedFrameMilestone {
-    pub(crate) fn activate_at(&mut self, now: Instant) {
+    pub fn activate_at(&mut self, now: Instant) {
         self.0.activate_at(now);
     }
-    pub(crate) fn observe_control(
+    pub fn observe_control(
         &mut self,
         now: Instant,
         generation: &str,
@@ -9847,7 +9834,7 @@ impl PresentedFrameMilestone {
             demand,
         );
     }
-    pub(crate) fn presented(&self) -> bool {
+    pub fn presented(&self) -> bool {
         matches!(self.0, RollingStartupState::Presented)
     }
 }
@@ -11076,7 +11063,7 @@ impl RollingControlActor {
         Ok(attempt)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn begin_producer_attempt_at(&mut self, now: Instant) -> Result<u64, ProducerAttemptRejection> {
         if self.prepublication.is_some() {
             return Err(ProducerAttemptRejection::InvalidPolicy);
@@ -11253,6 +11240,7 @@ impl RollingControlActor {
         // branch below.
         if let Some((fault, records, plan_digest, action_qualified)) = latched_fault.as_ref() {
             tracing::warn!(
+                target: "plurxd::playback_control",
                 producer_attempt = failed_attempt,
                 decision_sequence,
                 fault = fault.name(),
@@ -11306,6 +11294,7 @@ impl RollingControlActor {
             match withheld {
                 Some(withheld) => {
                     tracing::debug!(
+                        target: "plurxd::playback_control",
                         producer_attempt = failed_attempt,
                         decision_sequence,
                         observed_reason = ?reason,
@@ -11332,6 +11321,7 @@ impl RollingControlActor {
                 // successor is coming up.
                 if let Some(alternate) = decode_alternate {
                     tracing::warn!(
+                        target: "plurxd::playback_control",
                         producer_attempt = failed_attempt,
                         decision_sequence,
                         replaced_reason = ?reason,
@@ -11406,6 +11396,7 @@ impl RollingControlActor {
             if !producer_media_published && reason.yields_to_decode_evidence() {
                 if let Some((fault, records, plan_digest, _)) = qualified_fault {
                     tracing::warn!(
+                        target: "plurxd::playback_control",
                         producer_attempt = failed_attempt,
                         decision_sequence,
                         fault = fault.name(),
@@ -11599,7 +11590,7 @@ impl RollingControlActor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn install_producer_decision_for_test(
         &mut self,
         committed_at: Instant,
@@ -12130,6 +12121,7 @@ impl RollingControlActor {
             return false;
         }
         tracing::warn!(
+            target: "plurxd::playback_control",
             producer_attempt = observation.producer_attempt,
             fault = observation.fault.name(),
             input_video_stream = observation.input_video_stream,
@@ -13203,7 +13195,7 @@ impl RollingControlActor {
                 RollingControlCommand::PreparationRequirement { .. } => {
                     unreachable!("pure preparation probe returned before actor mutation")
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RollingControlCommand::Renew {
                     kind,
                     source,
@@ -13324,7 +13316,7 @@ impl RollingControlActor {
                         let _ = reply.send(outcome);
                     }
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RollingControlCommand::BeginProducerAttempt { reply } => {
                     // Installation holds this exact fence through synchronous
                     // child/registry publication. A newer attempt must not pass
@@ -13446,7 +13438,7 @@ impl RollingControlActor {
                         .settle_preparation_for_owner(&staged_incarnation_id, expected_owner_epoch);
                     let _ = reply.send(settled);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RollingControlCommand::InstallProducerDecision { decision, reply } => {
                     let installed = self.install_producer_decision_for_test(published_at, decision);
                     let _ = reply.send(installed);
@@ -13730,14 +13722,14 @@ impl RollingControlActor {
                     let outcome = self.terminate(cause);
                     let _ = reply.send(outcome);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RollingControlCommand::SetRenewalForTest { at, kind, reply } => {
                     self.last_renewal = at;
                     self.last_renewal_kind = kind;
                     transition.lease_deadline = self.deadline();
                     let _ = reply.send(());
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RollingControlCommand::MarkStartupPresented { reply } => {
                     self.startup = RollingStartupState::Presented;
                     let _ = reply.send(());
@@ -13936,7 +13928,7 @@ impl RollingControlActor {
 }
 
 impl RollingControlHandle {
-    pub(crate) fn reserve_context_payload(
+    pub fn reserve_context_payload(
         &self,
         bytes: Option<usize>,
     ) -> Result<(Option<ActorPayloadAllocation>, ActorPayloadLifetime), ControlStateError> {
@@ -13955,7 +13947,7 @@ impl RollingControlHandle {
         Ok((allocation, self.payload_lifetime()))
     }
 
-    pub(crate) fn payload_lifetime(&self) -> ActorPayloadLifetime {
+    pub fn payload_lifetime(&self) -> ActorPayloadLifetime {
         ActorPayloadLifetime::from_original(&self.original_actor)
     }
 
@@ -13981,7 +13973,7 @@ impl RollingControlHandle {
     /// Private allocation connection to the already admitted selected copy
     /// role. Legacy/VOD handles cannot manufacture a selected-copy partition.
     #[cfg(target_os = "linux")]
-    pub(crate) fn reserve_selected_payload(
+    pub fn reserve_selected_payload(
         &self,
         bytes: usize,
     ) -> Result<Option<ActorPayloadAllocation>, ControlStateError> {
@@ -13994,8 +13986,12 @@ impl RollingControlHandle {
 
     /// The selected role's client-state high-water mark: every charge its
     /// actor, inputs and replies actually filed, at their most simultaneous.
-    #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
-    pub(crate) fn selected_client_peak_bytes(&self) -> Option<usize> {
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        feature = "cluster-integration-tests"
+    ))]
+    pub fn selected_client_peak_bytes(&self) -> Option<usize> {
         self.reply_budget
             .as_ref()
             .map(|budget| budget.client_peak_bytes())
@@ -14244,7 +14240,7 @@ impl RollingControlHandle {
     /// Preserve the merged legacy action-passive behavior. Its internal
     /// observer registers synchronously before the actor can arm a legacy
     /// attempt, and it never acknowledges or executes a producer decision.
-    pub(crate) fn spawn(initial_kind: &'static str) -> Self {
+    pub fn spawn(initial_kind: &'static str) -> Self {
         Self::spawn_with_hooks(initial_kind, Arc::new(NoopRollingControlHooks))
     }
 
@@ -14273,12 +14269,12 @@ impl RollingControlHandle {
 
     /// [`Self::spawn`] with the test hooks, which a test arms after
     /// construction (pauses, abort handles, start and exit notifications).
-    #[cfg(test)]
-    pub(crate) fn spawn_for_test(initial_kind: &'static str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_for_test(initial_kind: &'static str) -> Self {
         Self::spawn_with_hooks(initial_kind, RollingControlTestHooks::new())
     }
 
-    pub(crate) fn spawn_prepublication_producer(
+    pub fn spawn_prepublication_producer(
         initial_kind: &'static str,
     ) -> (Self, RollingProducerExecutorRegistration) {
         Self::spawn_prepublication_producer_with_hooks(
@@ -14287,27 +14283,27 @@ impl RollingControlHandle {
         )
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn original_actor_join(&self) -> RollingControlActorJoin {
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn original_actor_join(&self) -> RollingControlActorJoin {
         rolling_lifetime::OriginalRollingActorTask::select(&self.original_actor)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn original_actor_frame_bytes() -> Option<usize> {
+    pub fn original_actor_frame_bytes() -> Option<usize> {
         rolling_lifetime::original_actor_frame_bytes()
     }
 
     /// [`Self::spawn_prepublication_producer`] with the test hooks.
-    #[cfg(test)]
-    pub(crate) fn spawn_prepublication_producer_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_prepublication_producer_for_test(
         initial_kind: &'static str,
     ) -> (Self, RollingProducerExecutorRegistration) {
         Self::spawn_prepublication_producer_with_hooks(initial_kind, RollingControlTestHooks::new())
     }
 
     /// [`Self::spawn_prepublication_transcode`] with the test hooks.
-    #[cfg(test)]
-    pub(crate) fn spawn_prepublication_transcode_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_prepublication_transcode_for_test(
         initial_kind: &'static str,
     ) -> (Self, RollingProducerExecutorRegistration) {
         Self::spawn_prepublication_producer_for_test(initial_kind)
@@ -14327,7 +14323,7 @@ impl RollingControlHandle {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn spawn_prepublication_producer_with_application(
+    pub fn spawn_prepublication_producer_with_application(
         initial_kind: &'static str,
         application: rolling_lifetime::ActorApplication,
         accounting: RollingActorAccounting,
@@ -14363,14 +14359,14 @@ impl RollingControlHandle {
         (handle, registration)
     }
 
-    pub(crate) fn spawn_prepublication_transcode(
+    pub fn spawn_prepublication_transcode(
         initial_kind: &'static str,
     ) -> (Self, RollingProducerExecutorRegistration) {
         Self::spawn_prepublication_producer(initial_kind)
     }
 
-    #[cfg(test)]
-    pub(crate) fn unavailable_for_test() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unavailable_for_test() -> Self {
         let (sender, receiver) = tokio::sync::mpsc::channel(ROLLING_ACTOR_MAILBOX_CAPACITY);
         drop(receiver);
         let now = rolling_now();
@@ -14401,7 +14397,7 @@ impl RollingControlHandle {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn renew(&self, kind: &'static str, source: RollingRenewalSource) -> bool {
         let response = match self
             .request_command(|reply| RollingControlCommand::Renew {
@@ -14419,19 +14415,19 @@ impl RollingControlHandle {
         response.await.unwrap_or(false)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn renew_media(&self, kind: &'static str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn renew_media(&self, kind: &'static str) -> bool {
         self.renew(kind, RollingRenewalSource::Media).await
     }
 
-    pub(crate) fn current_producer_attempt(&self) -> u64 {
+    pub fn current_producer_attempt(&self) -> u64 {
         self.producer_attempt.load(Ordering::Acquire)
     }
 
     /// Publish the latest ffmpeg telemetry without awaiting actor mailbox
     /// capacity. The coalescer retains the newest fact for this attempt and
     /// refuses a late predecessor observation to evict successor telemetry.
-    pub(crate) fn observe_producer_progress(
+    pub fn observe_producer_progress(
         &self,
         producer_attempt: u64,
         out_time_ms: Option<i64>,
@@ -14456,7 +14452,7 @@ impl RollingControlHandle {
     /// travels in its own sticky slot so the progress batch — which collapses
     /// to a single observation at drain — cannot swallow it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn observe_producer_decode_fault(
+    pub fn observe_producer_decode_fault(
         &self,
         producer_attempt: u64,
         plan_digest: String,
@@ -14495,7 +14491,7 @@ impl RollingControlHandle {
     /// Separate from exit because §7.4 keeps the two apart: a process can exit
     /// long before its stderr reaches EOF, and "the process finished" is not
     /// "we saw everything it said".
-    pub(crate) fn observe_producer_diagnostics_complete(
+    pub fn observe_producer_diagnostics_complete(
         &self,
         producer_attempt: u64,
         receipt: plurx_core::transcode::health::ProducerHealthReceipt,
@@ -14522,7 +14518,7 @@ impl RollingControlHandle {
     /// Publish one exact-attempt terminal process fact without making a
     /// recovery decision. The actor rejects stale attempts and preserves the
     /// first terminal observation for the current one.
-    pub(crate) fn observe_producer_exit(
+    pub fn observe_producer_exit(
         &self,
         producer_attempt: u64,
         success: bool,
@@ -14555,8 +14551,8 @@ impl RollingControlHandle {
             });
     }
 
-    #[cfg(test)]
-    pub(crate) async fn begin_producer_attempt(&self) -> Result<u64, ProducerAttemptRejection> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn begin_producer_attempt(&self) -> Result<u64, ProducerAttemptRejection> {
         let response = self
             .request_command(|reply| RollingControlCommand::BeginProducerAttempt { reply })
             .await
@@ -14566,7 +14562,7 @@ impl RollingControlHandle {
             .unwrap_or(Err(ProducerAttemptRejection::ControlUnavailable))
     }
 
-    pub(crate) async fn begin_initial_producer_attempt(
+    pub async fn begin_initial_producer_attempt(
         &self,
         policy: InitialProducerPolicy,
     ) -> Result<u64, ProducerAttemptRejection> {
@@ -14587,7 +14583,7 @@ impl RollingControlHandle {
     /// use both facts; actor-owned prepublication generations take their
     /// presentation identity from the matching initial policy and use this
     /// binding only to order `Session::fail` with response authorization.
-    pub(crate) async fn bind_response_publication_contract(
+    pub async fn bind_response_publication_contract(
         &self,
         presentation_contract_fingerprint: String,
         failure_fence: Arc<AtomicBool>,
@@ -14607,7 +14603,7 @@ impl RollingControlHandle {
             .unwrap_or(Err(ResponsePublicationRejection::ControlUnavailable))
     }
 
-    pub(crate) async fn authorize_response_publication(
+    pub async fn authorize_response_publication(
         &self,
         publication: RollingResponsePublication,
         handoff: Option<RollingFirstMediaPublicationHandoff>,
@@ -14635,7 +14631,7 @@ impl RollingControlHandle {
             .unwrap_or(Err(ResponsePublicationRejection::ControlUnavailable))
     }
 
-    pub(crate) async fn admit_producer_retry(
+    pub async fn admit_producer_retry(
         &self,
         decision_sequence: u64,
         recipe_fingerprint: &str,
@@ -14653,7 +14649,7 @@ impl RollingControlHandle {
             .unwrap_or(Err(ProducerAttemptRejection::ControlUnavailable))
     }
 
-    pub(crate) async fn decision_applied(
+    pub async fn decision_applied(
         &self,
         decision_sequence: u64,
         installed_attempt: Option<u64>,
@@ -14682,7 +14678,7 @@ impl RollingControlHandle {
     /// signal were forever in flight, and every later desire would coalesce
     /// behind a signal that no longer exists. Returns whether the desire still
     /// diverges from the applied state.
-    pub(crate) async fn settle_producer_flow_signal_before(
+    pub async fn settle_producer_flow_signal_before(
         &self,
         producer_attempt: u64,
         deadline: Instant,
@@ -14716,7 +14712,7 @@ impl RollingControlHandle {
     /// earlier signal is still outstanding and this desire will be applied
     /// after its acknowledgement; `Settled` means the desire already matches
     /// the applied state. Neither is a licence to call the supervisor.
-    pub(crate) async fn request_producer_flow_before(
+    pub async fn request_producer_flow_before(
         &self,
         producer_attempt: u64,
         desired_hold: bool,
@@ -14745,7 +14741,7 @@ impl RollingControlHandle {
             .unwrap_or(ProducerFlowIntentionOutcome::Rejected)
     }
 
-    pub(crate) async fn classify_producer_exit_before(
+    pub async fn classify_producer_exit_before(
         &self,
         evidence: RollingProducerCompletionEvidence,
         deadline: Instant,
@@ -14771,7 +14767,7 @@ impl RollingControlHandle {
     /// Publish one copy-reader result through the bounded actor mailbox. The
     /// command is sealed with preceding process facts and names the exact
     /// attempt, so a detached predecessor cannot classify its successor.
-    pub(crate) async fn classify_copy_producer_exit_before(
+    pub async fn classify_copy_producer_exit_before(
         &self,
         producer_attempt: u64,
         classification: CopyProducerExitClassification,
@@ -14798,8 +14794,8 @@ impl RollingControlHandle {
 
     /// Poll the immutable actor decision after an executor-owned sequence.
     /// Polling is a read and never clears or acknowledges the one-slot value.
-    #[cfg(test)]
-    pub(crate) async fn poll_producer_decision(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn poll_producer_decision(
         &self,
         after_sequence: u64,
     ) -> Result<ProducerDecisionPoll, ()> {
@@ -14809,11 +14805,8 @@ impl RollingControlHandle {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn install_producer_decision_for_test(
-        &self,
-        decision: ProducerDecision,
-    ) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn install_producer_decision_for_test(&self, decision: ProducerDecision) -> bool {
         let response = match self
             .request_command(|reply| RollingControlCommand::InstallProducerDecision {
                 decision,
@@ -14829,8 +14822,8 @@ impl RollingControlHandle {
         response.await.unwrap_or(false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn executor_observation_for_test(&self) -> (String, u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn executor_observation_for_test(&self) -> (String, u64) {
         (
             self.decision_transport
                 .executor_observation
@@ -14845,41 +14838,35 @@ impl RollingControlHandle {
 
     /// The test hooks this handle was built with. Panics for a handle built
     /// by a production constructor, which installs the no-op hooks.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn test_hooks(&self) -> &RollingControlTestHooks {
         RollingControlTestHooks::of(self.decision_transport.hooks.as_ref())
             .expect("this handle has production hooks; build it with a `_for_test` constructor")
     }
 
-    #[cfg(test)]
-    pub(crate) fn pause_executor_poll_for_test(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_executor_poll_for_test(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
         RollingControlTestHooks::arm(&self.test_hooks().executor_poll, pause);
     }
 
-    #[cfg(test)]
-    pub(crate) fn pause_executor_observation_for_test(
-        &self,
-        pause: Arc<crate::seam_hooks::AsyncPause>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_executor_observation_for_test(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
         RollingControlTestHooks::arm(&self.test_hooks().executor_observation, pause);
     }
 
-    #[cfg(test)]
-    pub(crate) fn pause_producer_attempt_reply(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_producer_attempt_reply(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
         RollingControlTestHooks::arm(&self.test_hooks().producer_attempt_reply, pause);
     }
 
     /// Hold the actor at `after_command_settled` once the next command it
     /// applies has settled, whichever command that is.
-    #[cfg(test)]
-    pub(crate) fn pause_after_command_settled_for_test(
-        &self,
-        pause: Arc<crate::seam_hooks::AsyncPause>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_after_command_settled_for_test(&self, pause: Arc<crate::seam_hooks::AsyncPause>) {
         RollingControlTestHooks::arm(&self.test_hooks().command_settled, pause);
     }
 
-    pub(crate) async fn authorize_producer_install(
+    pub async fn authorize_producer_install(
         &self,
         producer_attempt: u64,
     ) -> Result<ProducerInstallAuthorization, ProducerAttemptRejection> {
@@ -14904,7 +14891,7 @@ impl RollingControlHandle {
     /// ownership publication. Callers renew through
     /// [`Self::authorize_producer_install`] first, then acquire this guard
     /// immediately before assigning a child or inserting its session.
-    pub(crate) fn lock_authorized_producer_install(
+    pub fn lock_authorized_producer_install(
         &self,
         authorization: ProducerInstallAuthorization,
     ) -> Result<std::sync::MutexGuard<'_, RollingProducerTransitionFence>, ProducerAttemptRejection>
@@ -14938,10 +14925,7 @@ impl RollingControlHandle {
         Ok(transition)
     }
 
-    pub(crate) async fn observe_publication(
-        &self,
-        observation: RollingPublicationObservation,
-    ) -> bool {
+    pub async fn observe_publication(&self, observation: RollingPublicationObservation) -> bool {
         let response = match self
             .request_command(|reply| RollingControlCommand::ObservePublication {
                 observation,
@@ -14963,7 +14947,7 @@ impl RollingControlHandle {
     /// refresh above, a queued HTTP observation is fail-closed when its reply
     /// receiver disappears or its deadline has elapsed, so cancelling the
     /// request cannot mutate actor publication state later.
-    pub(crate) async fn observe_publication_before(
+    pub async fn observe_publication_before(
         &self,
         observation: RollingPublicationObservation,
         deadline: Instant,
@@ -14991,7 +14975,7 @@ impl RollingControlHandle {
             .unwrap_or(false)
     }
 
-    pub(crate) async fn commit_media(
+    pub async fn commit_media(
         &self,
         kind: &'static str,
         producer_attempt: u64,
@@ -15027,7 +15011,7 @@ impl RollingControlHandle {
             .unwrap_or(false)
     }
 
-    pub(crate) async fn commit_generation_metadata(
+    pub async fn commit_generation_metadata(
         &self,
         presentation_contract_fingerprint: &str,
         kind: &'static str,
@@ -15057,16 +15041,16 @@ impl RollingControlHandle {
             .unwrap_or(false)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn control(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn control(
         &self,
         request: LocalControlRequest<'_>,
     ) -> Result<RollingControlOutcome, ControlStateError> {
         self.control_before(request, i64::MAX, None, None).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn control_before(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn control_before(
         &self,
         request: LocalControlRequest<'_>,
         deadline_unix_ms: i64,
@@ -15087,7 +15071,7 @@ impl RollingControlHandle {
     /// partition and mailbox permit precede every snapshot/Box/oneshot clone.
     /// The result grants no adoption authority; real Control recomputes it.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn preparation_requirement_before(
+    pub async fn preparation_requirement_before(
         &self,
         generation: &str,
         owner_epoch: u64,
@@ -15129,7 +15113,7 @@ impl RollingControlHandle {
         .map_err(|_| ControlStateError::Unavailable)?
     }
 
-    pub(crate) async fn control_before_with_consumer(
+    pub async fn control_before_with_consumer(
         &self,
         request: LocalControlRequest<'_>,
         deadline_unix_ms: i64,
@@ -15167,7 +15151,7 @@ impl RollingControlHandle {
     }
 
     /// The durable desired row now names this ask.
-    pub(crate) async fn record_desired_persisted(&self, digest: &str) {
+    pub async fn record_desired_persisted(&self, digest: &str) {
         let _ = self
             .enqueue_command_factory(|| {
                 (
@@ -15184,8 +15168,8 @@ impl RollingControlHandle {
     /// exists. `false` when the slot is occupied or the playback is terminal —
     /// in both cases the caller must abort the row it just created, because
     /// nothing else knows about it.
-    #[cfg(test)]
-    pub(crate) async fn stage_preparation(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn stage_preparation(
         &self,
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -15202,7 +15186,7 @@ impl RollingControlHandle {
         .await
     }
 
-    pub(crate) async fn stage_preparation_for_owner(
+    pub async fn stage_preparation_for_owner(
         &self,
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -15232,13 +15216,13 @@ impl RollingControlHandle {
     /// Whether this exact successor may still be committed. Asked immediately
     /// before the durable CAS and re-checked after it, because the gate and
     /// the call cannot be one transaction.
-    #[cfg(test)]
-    pub(crate) async fn may_commit_preparation(&self, staged_incarnation_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn may_commit_preparation(&self, staged_incarnation_id: &str) -> bool {
         self.may_commit_preparation_for_owner(staged_incarnation_id, 1)
             .await
     }
 
-    pub(crate) async fn may_commit_preparation_for_owner(
+    pub async fn may_commit_preparation_for_owner(
         &self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -15259,7 +15243,7 @@ impl RollingControlHandle {
         response.await.unwrap_or(false)
     }
 
-    pub(crate) async fn begin_abort_preparation_for_owner(
+    pub async fn begin_abort_preparation_for_owner(
         &self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -15280,7 +15264,7 @@ impl RollingControlHandle {
         response.await.unwrap_or(false)
     }
 
-    pub(crate) async fn reject_preparation_commit_for_owner(
+    pub async fn reject_preparation_commit_for_owner(
         &self,
         staged_incarnation_id: &str,
         expected_owner_epoch: i64,
@@ -15328,17 +15312,13 @@ impl RollingControlHandle {
     /// A retired actor cannot be told, and that is not a failure: its
     /// `terminate` already moved the slot to aborting, which is the same
     /// conclusion this call would reach.
-    #[cfg(test)]
-    pub(crate) async fn settle_preparation(
-        &self,
-        staged_incarnation_id: &str,
-        committed: bool,
-    ) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn settle_preparation(&self, staged_incarnation_id: &str, committed: bool) -> bool {
         self.settle_preparation_for_owner(staged_incarnation_id, committed, 1)
             .await
     }
 
-    pub(crate) async fn settle_preparation_for_owner(
+    pub async fn settle_preparation_for_owner(
         &self,
         staged_incarnation_id: &str,
         committed: bool,
@@ -15361,7 +15341,7 @@ impl RollingControlHandle {
         response.await.unwrap_or(false)
     }
 
-    pub(crate) async fn snapshot(&self) -> Option<RollingLeaseSnapshot> {
+    pub async fn snapshot(&self) -> Option<RollingLeaseSnapshot> {
         let response = self
             .request_command(|reply| RollingControlCommand::Snapshot { reply })
             .await
@@ -15369,7 +15349,7 @@ impl RollingControlHandle {
         response.await.ok()
     }
 
-    pub(crate) async fn claim_expiry(&self) -> Result<RollingExpiryClaim, ControlStateError> {
+    pub async fn claim_expiry(&self) -> Result<RollingExpiryClaim, ControlStateError> {
         let response = self
             .request_command(|reply| RollingControlCommand::ClaimExpiry { reply })
             .await
@@ -15416,11 +15396,11 @@ impl RollingControlHandle {
             .map_err(|_| RollingTerminalRequestError::ControlUnavailable)
     }
 
-    pub(crate) async fn end(&self) -> Result<RollingTerminalOutcome, ControlStateError> {
+    pub async fn end(&self) -> Result<RollingTerminalOutcome, ControlStateError> {
         self.terminate(RollingTerminalCause::End).await
     }
 
-    pub(crate) async fn end_before(
+    pub async fn end_before(
         &self,
         deadline: Instant,
     ) -> Result<RollingTerminalOutcome, RollingTerminalRequestError> {
@@ -15428,17 +15408,15 @@ impl RollingControlHandle {
             .await
     }
 
-    pub(crate) async fn authority_fence(
-        &self,
-    ) -> Result<RollingTerminalOutcome, ControlStateError> {
+    pub async fn authority_fence(&self) -> Result<RollingTerminalOutcome, ControlStateError> {
         self.terminate(RollingTerminalCause::AuthorityFence).await
     }
 
-    pub(crate) fn is_retired(&self) -> bool {
+    pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
     }
 
-    pub(crate) fn lock_producer_transition(
+    pub fn lock_producer_transition(
         &self,
     ) -> std::sync::MutexGuard<'_, RollingProducerTransitionFence> {
         self.producer_transition
@@ -15446,8 +15424,8 @@ impl RollingControlHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(test)]
-    pub(crate) fn producer_transition_guard_is_held_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn producer_transition_guard_is_held_for_test(&self) -> bool {
         match self.producer_transition.try_lock() {
             Ok(_guard) => false,
             Err(std::sync::TryLockError::WouldBlock) => true,
@@ -15457,8 +15435,8 @@ impl RollingControlHandle {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn producer_flow_applied_for_test(&self) -> Option<(u64, bool)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn producer_flow_applied_for_test(&self) -> Option<(u64, bool)> {
         self.test_hooks()
             .last_flow_applied
             .lock()
@@ -15471,13 +15449,13 @@ impl RollingControlHandle {
             })
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserve_producer_flow_capacity_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reserve_producer_flow_capacity_for_test(&self) -> bool {
         self.producer_events.reserve_flow_barrier()
     }
 
-    #[cfg(test)]
-    pub(crate) fn release_producer_flow_capacity_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn release_producer_flow_capacity_for_test(&self) {
         self.producer_events.finish_reserved_flow_barrier(
             RollingProducerFlowObservation {
                 producer_attempt: self.current_producer_attempt(),
@@ -15487,16 +15465,16 @@ impl RollingControlHandle {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_producer_flow_deferral_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_producer_flow_deferral_for_test(&self) {
         self.test_hooks()
             .flow_capacity_wait_started
             .notified()
             .await;
     }
 
-    #[cfg(test)]
-    pub(crate) fn abort_actor_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn abort_actor_for_test(&self) {
         self.test_hooks()
             .actor
             .lock()
@@ -15506,8 +15484,8 @@ impl RollingControlHandle {
             .abort();
     }
 
-    #[cfg(test)]
-    pub(crate) fn abort_executor_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn abort_executor_for_test(&self) {
         self.test_hooks()
             .executor
             .lock()
@@ -15517,13 +15495,13 @@ impl RollingControlHandle {
             .abort();
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_actor_start_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_actor_start_for_test(&self) {
         self.test_hooks().actor_run_started.notified().await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_actor_exit_fence_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_actor_exit_fence_for_test(&self) {
         self.test_hooks().actor_exit_fence_started.notified().await;
     }
 
@@ -15533,7 +15511,7 @@ impl RollingControlHandle {
     /// signal that acquires it before the deadline linearizes before expiry;
     /// one that acquires it at or after the deadline is denied even if the
     /// async timer task has not yet published the retired fence.
-    pub(crate) fn producer_transition_is_live(
+    pub fn producer_transition_is_live(
         &self,
         guard: &std::sync::MutexGuard<'_, RollingProducerTransitionFence>,
     ) -> bool {
@@ -15543,7 +15521,7 @@ impl RollingControlHandle {
     /// Reserve one of the fixed flow-barrier slots before the process syscall.
     /// A full slot set defers the physical transition rather than applying a
     /// state change whose acknowledgement the actor could not retain.
-    pub(crate) fn reserve_producer_flow_applied(
+    pub fn reserve_producer_flow_applied(
         &self,
         guard: &std::sync::MutexGuard<'_, RollingProducerTransitionFence>,
         producer_attempt: u64,
@@ -15561,7 +15539,7 @@ impl RollingControlHandle {
     /// Settle a reserved physical transition before releasing the exact PID
     /// authorization fence. Success seals and preserves preceding progress as
     /// a sequenced barrier; failure only releases the reservation.
-    pub(crate) fn finish_producer_flow_applied(
+    pub fn finish_producer_flow_applied(
         &self,
         _guard: &std::sync::MutexGuard<'_, RollingProducerTransitionFence>,
         producer_attempt: u64,
@@ -15585,7 +15563,7 @@ impl RollingControlHandle {
     /// attempt transition fence. The child owner rechecks that fence after
     /// waking, so replacement or retirement always wins over the deferred
     /// signal.
-    pub(crate) async fn wait_for_producer_flow_capacity(&self) -> bool {
+    pub async fn wait_for_producer_flow_capacity(&self) -> bool {
         let available = self
             .producer_events
             .wait_for_flow_barrier_capacity(&self.retired, &self.sender)
@@ -15612,7 +15590,7 @@ impl RollingControlHandle {
     /// [`Self::fence_unavailable`]; only the typed cause differs. The first
     /// handle-side retirement wins: if the bit is already set (a serving
     /// fence, a deadline, or the actor's own terminal), its cause stands.
-    pub(crate) fn release_unavailable(&self, cause: RollingTerminalCause) {
+    pub fn release_unavailable(&self, cause: RollingTerminalCause) {
         debug_assert!(matches!(
             cause,
             RollingTerminalCause::Released | RollingTerminalCause::Stopped
@@ -15630,7 +15608,7 @@ impl RollingControlHandle {
 
     /// The release cause this handle published as its first retirement, if
     /// a release or operator stop retired it.
-    pub(crate) fn projected_release(&self) -> Option<RollingTerminalCause> {
+    pub fn projected_release(&self) -> Option<RollingTerminalCause> {
         self.producer_transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -15639,7 +15617,7 @@ impl RollingControlHandle {
 
     /// A closed mailbox cannot accept another renewal. The repair loop uses
     /// this fail-closed fence before removing the orphaned session.
-    pub(crate) fn fence_unavailable(&self) {
+    pub fn fence_unavailable(&self) {
         let _transition = self
             .producer_transition
             .lock()
@@ -15654,7 +15632,7 @@ impl RollingControlHandle {
     /// state and settling the handoff, so an already-accepted transfer wins
     /// intact; otherwise rejection and retirement linearize before the queued
     /// command can claim first media later.
-    pub(crate) fn settle_first_media_at_deadline(
+    pub fn settle_first_media_at_deadline(
         &self,
         waiter: &RollingFirstMediaPublicationWaiter,
     ) -> bool {
@@ -15672,7 +15650,7 @@ impl RollingControlHandle {
         false
     }
 
-    pub(crate) fn media_commit_handoff(
+    pub fn media_commit_handoff(
         &self,
         producer_attempt: u64,
         segment_index: i64,
@@ -15693,24 +15671,24 @@ impl RollingControlHandle {
         }
     }
 
-    pub(crate) fn request_flow(&self) -> u64 {
+    pub fn request_flow(&self) -> u64 {
         self.flow_sync.request()
     }
 
-    pub(crate) async fn next_flow_request(&self, handled: u64) -> u64 {
+    pub async fn next_flow_request(&self, handled: u64) -> u64 {
         self.flow_sync.next(handled).await
     }
 
-    pub(crate) fn complete_flow(&self, ticket: u64) {
+    pub fn complete_flow(&self, ticket: u64) {
         self.flow_sync.complete(ticket);
     }
 
-    pub(crate) async fn wait_for_flow(&self, ticket: u64) {
+    pub async fn wait_for_flow(&self, ticket: u64) {
         self.flow_sync.wait_for(ticket).await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn set_renewal_for_test(&self, at: Instant, kind: &'static str) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_renewal_for_test(&self, at: Instant, kind: &'static str) {
         let response = self
             .request_command(|reply| RollingControlCommand::SetRenewalForTest { at, kind, reply })
             .await
@@ -15718,8 +15696,8 @@ impl RollingControlHandle {
         response.await.expect("rolling actor reply");
     }
 
-    #[cfg(test)]
-    pub(crate) async fn mark_startup_presented_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn mark_startup_presented_for_test(&self) {
         let response = self
             .request_command(|reply| RollingControlCommand::MarkStartupPresented { reply })
             .await
@@ -15728,13 +15706,13 @@ impl RollingControlHandle {
     }
 }
 
-pub(crate) fn node_hash(node_id: &str) -> String {
+pub fn node_hash(node_id: &str) -> String {
     let digest = Sha256::digest(node_id.as_bytes());
     format!("n-{}", hex::encode(&digest[..8]))
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum MetricOutcome {
+pub enum MetricOutcome {
     Accepted = 0,
     Replay = 1,
     Invalid = 2,
@@ -15866,24 +15844,24 @@ const RELAY_INVALID_RESPONSE: usize = 2;
 /// Records every outbound control relay even when `?` exits its caller. The
 /// default outcome is transport failure; callers promote it only after a
 /// bounded response has passed the protocol schema and tuple checks.
-pub(crate) struct RelayMetricGuard {
+pub struct RelayMetricGuard {
     started: Instant,
     outcome: usize,
 }
 
 impl RelayMetricGuard {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             started: Instant::now(),
             outcome: RELAY_TRANSPORT_ERROR,
         }
     }
 
-    pub(crate) fn invalid_response(&mut self) {
+    pub fn invalid_response(&mut self) {
         self.outcome = RELAY_INVALID_RESPONSE;
     }
 
-    pub(crate) fn valid_response(&mut self) {
+    pub fn valid_response(&mut self) {
         self.outcome = RELAY_VALID_RESPONSE;
     }
 }
@@ -15921,11 +15899,11 @@ impl Drop for RelayMetricGuard {
     }
 }
 
-pub(crate) fn record(outcome: MetricOutcome) {
+pub fn record(outcome: MetricOutcome) {
     CONTROL_EXCHANGES[outcome as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn record_platform(outcome: MetricOutcome, platform: ClientPlatform) {
+pub fn record_platform(outcome: MetricOutcome, platform: ClientPlatform) {
     let outcome_index = match outcome {
         MetricOutcome::Accepted => 0,
         MetricOutcome::Replay => 1,
@@ -15960,7 +15938,7 @@ fn platform_index(platform: ClientPlatform) -> usize {
 /// originally built to watch, which on this fleet is nearly nothing.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreparationSeam {
+pub enum PreparationSeam {
     InSession,
     Replacement,
 }
@@ -15973,7 +15951,7 @@ static PREPARATION_OBSERVATIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 
 
 /// Count one measured selection change against the seam it came in on.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_preparation_observation(seam: PreparationSeam) {
+pub fn record_preparation_observation(seam: PreparationSeam) {
     let index = match seam {
         PreparationSeam::InSession => 0,
         PreparationSeam::Replacement => 1,
@@ -15989,7 +15967,7 @@ pub(crate) fn record_preparation_observation(seam: PreparationSeam) {
 /// a seek, a different file — and counting it would put a bar labelled
 /// "nothing to do" beside four that mean something.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_preparation_decision(platform: ClientPlatform, decision: PreparationDecision) {
+pub fn record_preparation_decision(platform: ClientPlatform, decision: PreparationDecision) {
     if let Some((axis, outcome)) = preparation_indices(decision) {
         PREPARATION_DECISIONS[platform_index(platform)][axis][outcome]
             .fetch_add(1, Ordering::Relaxed);
@@ -16012,7 +15990,7 @@ pub(crate) fn record_preparation_decision(platform: ClientPlatform, decision: Pr
 static PREPARATIONS_STAGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_preparation_staged(staged: bool) {
+pub fn record_preparation_staged(staged: bool) {
     PREPARATIONS_STAGED[usize::from(staged)].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -16020,7 +15998,7 @@ pub(crate) fn record_preparation_staged(staged: bool) {
 /// an upgrade after the first frame). Index order is
 /// [`PROCESSED_UPGRADE_OUTCOMES`]; `other` keeps the sum equal to the number of
 /// first frames that scheduled one.
-pub(crate) const PROCESSED_UPGRADE_OUTCOMES: [&str; 9] = [
+pub const PROCESSED_UPGRADE_OUTCOMES: [&str; 9] = [
     "scheduled",
     "not_applicable",
     "declined",
@@ -16033,7 +16011,7 @@ pub(crate) const PROCESSED_UPGRADE_OUTCOMES: [&str; 9] = [
 ];
 static PROCESSED_UPGRADES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-pub(crate) fn record_processed_upgrade(outcome: &'static str) {
+pub fn record_processed_upgrade(outcome: &'static str) {
     let index = PROCESSED_UPGRADE_OUTCOMES
         .iter()
         .position(|known| *known == outcome)
@@ -16049,23 +16027,17 @@ static PROCESSED_RECOVERY_UNAVAILABLE: [[AtomicU64; RecoveryUnavailable::ALL.len
     [const { [const { AtomicU64::new(0) }; RecoveryUnavailable::ALL.len()] }; 2];
 const PROCESSED_RECOVERY_STAGES: [&str; 2] = ["before_trial", "after_trial"];
 
-pub(crate) fn record_processed_recovery_unavailable(
-    reason: RecoveryUnavailable,
-    after_trial: bool,
-) {
+pub fn record_processed_recovery_unavailable(reason: RecoveryUnavailable, after_trial: bool) {
     PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()]
         .fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(test)]
-pub(crate) fn processed_recovery_unavailable_count(
-    reason: RecoveryUnavailable,
-    after_trial: bool,
-) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn processed_recovery_unavailable_count(reason: RecoveryUnavailable, after_trial: bool) -> u64 {
     PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()].load(Ordering::Relaxed)
 }
 
-pub(crate) fn processed_upgrade_count(outcome: &str) -> u64 {
+pub fn processed_upgrade_count(outcome: &str) -> u64 {
     PROCESSED_UPGRADE_OUTCOMES
         .iter()
         .position(|known| *known == outcome)
@@ -16074,8 +16046,7 @@ pub(crate) fn processed_upgrade_count(outcome: &str) -> u64 {
 
 /// How a client's prepared switch ended at the seam, as that client reported
 /// it (`prepared_seam` beacons). Index order is [`PREPARED_SEAM_OUTCOMES`].
-pub(crate) const PREPARED_SEAM_OUTCOMES: [&str; 3] =
-    ["committed", "refused", "switched_without_a_frame"];
+pub const PREPARED_SEAM_OUTCOMES: [&str; 3] = ["committed", "refused", "switched_without_a_frame"];
 
 /// One reported seam: the outcome, whether the ±2 s frame window was fully
 /// sampled, whether audio continuity was independently observed, and whether
@@ -16083,16 +16054,16 @@ pub(crate) const PREPARED_SEAM_OUTCOMES: [&str; 3] =
 /// observed audio and no reopen counts toward the twenty the Developer tab
 /// asks for before the processed upgrade graduates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedSeamReport {
-    pub(crate) outcome: usize,
-    pub(crate) frames_complete: bool,
-    pub(crate) dropped_frames: Option<u64>,
-    pub(crate) audio_observed: bool,
-    pub(crate) reopened: bool,
+pub struct PreparedSeamReport {
+    pub outcome: usize,
+    pub frames_complete: bool,
+    pub dropped_frames: Option<u64>,
+    pub audio_observed: bool,
+    pub reopened: bool,
 }
 
 impl PreparedSeamReport {
-    pub(crate) fn qualifies(&self) -> bool {
+    pub fn qualifies(&self) -> bool {
         self.outcome == 0
             && self.frames_complete
             && self.dropped_frames == Some(0)
@@ -16110,11 +16081,7 @@ static PREPARED_SEAMS: [[[AtomicU64; 3]; 2]; CLIENT_PLATFORMS] =
 static PREPARED_SEAMS_QUALIFIED: [[AtomicU64; 2]; CLIENT_PLATFORMS] =
     [const { [const { AtomicU64::new(0) }; 2] }; CLIENT_PLATFORMS];
 
-pub(crate) fn record_prepared_seam(
-    platform: ClientPlatform,
-    processed: bool,
-    report: PreparedSeamReport,
-) {
+pub fn record_prepared_seam(platform: ClientPlatform, processed: bool, report: PreparedSeamReport) {
     let platform = platform_index(platform);
     let processed = usize::from(processed);
     if let Some(counter) = PREPARED_SEAMS[platform][processed].get(report.outcome) {
@@ -16127,7 +16094,7 @@ pub(crate) fn record_prepared_seam(
 
 /// (qualifying switches, all reported seams) for one platform on this node,
 /// for processed successors or for ordinary ones.
-pub(crate) fn prepared_seam_counts(platform: ClientPlatform, processed: bool) -> (u64, u64) {
+pub fn prepared_seam_counts(platform: ClientPlatform, processed: bool) -> (u64, u64) {
     let platform = platform_index(platform);
     let processed = usize::from(processed);
     (
@@ -16157,7 +16124,7 @@ static PREPARATIONS_CANCELLED: [AtomicU64; PREPARATION_CANCELLED_REASONS.len()] 
 /// `other` is last and is deliberately not removable: it is what keeps the sum
 /// of this counter equal to the number of settlements, so a reason nobody
 /// mapped shows up as an unexplained teardown instead of vanishing.
-pub(crate) const PREPARATION_CANCELLED_REASONS: [&str; 9] = [
+pub const PREPARATION_CANCELLED_REASONS: [&str; 9] = [
     "predecessor_superseded",
     "incumbent_released",
     "incumbent_waiting",
@@ -16175,7 +16142,7 @@ pub(crate) const PREPARATION_CANCELLED_REASONS: [&str; 9] = [
 /// The reason strings themselves are load-bearing for tracing filters and are
 /// deliberately not changed; this maps them, and an unmapped one is `other`
 /// rather than silently uncounted.
-pub(crate) fn preparation_cancelled_label(reason: &str) -> &'static str {
+pub fn preparation_cancelled_label(reason: &str) -> &'static str {
     match reason {
         "predecessor superseded by a new session" => "predecessor_superseded",
         "incumbent released before commit" => "incumbent_released",
@@ -16208,9 +16175,9 @@ pub(crate) fn preparation_cancelled_label(reason: &str) -> &'static str {
 static REPLACEMENTS_RECLAIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The label vocabulary for [`record_replacement_reclaimed`], in index order.
-pub(crate) const REPLACEMENT_RECLAIMED_REASONS: [&str; 2] = ["abandoned", "hold_ceiling"];
+pub const REPLACEMENT_RECLAIMED_REASONS: [&str; 2] = ["abandoned", "hold_ceiling"];
 
-pub(crate) fn record_replacement_reclaimed(reason: &str) {
+pub fn record_replacement_reclaimed(reason: &str) {
     if let Some(index) = REPLACEMENT_RECLAIMED_REASONS
         .iter()
         .position(|name| *name == reason)
@@ -16219,7 +16186,7 @@ pub(crate) fn record_replacement_reclaimed(reason: &str) {
     }
 }
 
-pub(crate) fn record_preparation_cancelled(reason: &str) {
+pub fn record_preparation_cancelled(reason: &str) {
     let label = preparation_cancelled_label(reason);
     if let Some(index) = PREPARATION_CANCELLED_REASONS
         .iter()
@@ -16235,10 +16202,7 @@ pub(crate) fn record_preparation_cancelled(reason: &str) {
 /// the two decisions are made from different inputs and a caller that recorded
 /// one without the other would be measuring half a question.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_preparation_counterfactual(
-    platform: ClientPlatform,
-    decision: PreparationDecision,
-) {
+pub fn record_preparation_counterfactual(platform: ClientPlatform, decision: PreparationDecision) {
     if let Some((axis, outcome)) = preparation_indices(decision) {
         PREPARATION_COUNTERFACTUAL[platform_index(platform)][axis][outcome]
             .fetch_add(1, Ordering::Relaxed);
@@ -16296,7 +16260,7 @@ fn preparation_indices(decision: PreparationDecision) -> Option<(usize, usize)> 
 /// of *what deserves to survive a restart* is the part worth testing — and
 /// because the call sites that hold a store are not the ones that resolve an
 /// action.
-pub(crate) fn durable_outcome(
+pub fn durable_outcome(
     action: &ControlAction,
     delivery: &DeliveryView,
     request: &ControlRequestV1,
@@ -16346,7 +16310,7 @@ pub(crate) fn durable_outcome(
 }
 
 /// Record what one accepted exchange's action was, and what it could not be.
-pub(crate) fn record_action(
+pub fn record_action(
     action: &ControlAction,
     delivery: &DeliveryView,
     request: &ControlRequestV1,
@@ -16399,7 +16363,7 @@ pub(crate) fn record_action(
 ///
 /// Process-local and reset by a restart, which the route says out loud rather
 /// than presenting a fresh process's zeroes as evidence of anything.
-pub(crate) struct ControlVocabularySnapshot {
+pub struct ControlVocabularySnapshot {
     /// Exchanges from clients declaring the whole passive vocabulary —
     /// `hold`, `terminal`, `retry_resource` — whatever else they declared,
     /// indexed web/apple/android/linux.
@@ -16416,7 +16380,7 @@ pub(crate) struct ControlVocabularySnapshot {
     pub passive_partial: [u64; CLIENT_PLATFORMS],
 }
 
-pub(crate) fn control_vocabulary_snapshot() -> ControlVocabularySnapshot {
+pub fn control_vocabulary_snapshot() -> ControlVocabularySnapshot {
     let read = |row: &[AtomicU64; CLIENT_PLATFORMS]| {
         std::array::from_fn(|platform| row[platform].load(Ordering::Relaxed))
     };
@@ -16426,12 +16390,12 @@ pub(crate) fn control_vocabulary_snapshot() -> ControlVocabularySnapshot {
     }
 }
 
-pub(crate) struct PreparationStagedSnapshot {
+pub struct PreparationStagedSnapshot {
     pub staged: u64,
     pub refused: u64,
 }
 
-pub(crate) fn preparation_staged_snapshot() -> PreparationStagedSnapshot {
+pub fn preparation_staged_snapshot() -> PreparationStagedSnapshot {
     PreparationStagedSnapshot {
         staged: PREPARATIONS_STAGED[1].load(Ordering::Relaxed),
         refused: PREPARATIONS_STAGED[0].load(Ordering::Relaxed),
@@ -16440,7 +16404,7 @@ pub(crate) fn preparation_staged_snapshot() -> PreparationStagedSnapshot {
 
 /// Exchanges from clients declaring `prepare_replacement`, indexed
 /// web/apple/android.
-pub(crate) fn prepare_capable_snapshot() -> [u64; CLIENT_PLATFORMS] {
+pub fn prepare_capable_snapshot() -> [u64; CLIENT_PLATFORMS] {
     std::array::from_fn(|platform| CONTROL_PREPARE_CAPABLE[platform].load(Ordering::Relaxed))
 }
 
@@ -16456,8 +16420,8 @@ pub(crate) fn prepare_capable_snapshot() -> [u64; CLIENT_PLATFORMS] {
 /// can only add to counters, never zero them, so the branch under test cannot
 /// be taken away. It is not a stub either: this is the counter production
 /// writes and the route reads.
-#[cfg(test)]
-pub(crate) fn record_partial_vocabulary_for_tests() {
+#[cfg(any(test, feature = "test-support"))]
+pub fn record_partial_vocabulary_for_tests() {
     CONTROL_VOCABULARY[0][0].fetch_add(1, Ordering::Relaxed);
     // The passive counter too, because that is the one the passive-reporter
     // prerequisite reads. Incrementing only the four-action counter drove
@@ -16467,15 +16431,15 @@ pub(crate) fn record_partial_vocabulary_for_tests() {
     CONTROL_PASSIVE_VOCABULARY[0][0].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn record_producer_hold(reason: AheadHoldReason) {
+pub fn record_producer_hold(reason: AheadHoldReason) {
     ROLLING_PRODUCER_HOLDS[hold_reason_index(reason)].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn record_producer_resume(reason: AheadHoldReason) {
+pub fn record_producer_resume(reason: AheadHoldReason) {
     ROLLING_PRODUCER_RESUMES[hold_reason_index(reason)].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn prometheus() -> String {
+pub fn prometheus() -> String {
     let mut output = String::from(
         "# HELP plurx_playback_control_exchanges_total Playback-control exchanges by bounded outcome.\n\
          # TYPE plurx_playback_control_exchanges_total counter\n",
@@ -16929,7 +16893,9 @@ pub(crate) fn prometheus() -> String {
     output
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 #[cfg(test)]
-mod fixtures;
-#[cfg(test)]
-pub(crate) mod tests;
+pub mod tests;
+#[cfg(all(feature = "test-support", not(test)))]
+pub use fixtures as tests;

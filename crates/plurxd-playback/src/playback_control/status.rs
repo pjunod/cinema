@@ -257,7 +257,7 @@ pub struct SessionPlacement {
 }
 
 impl SessionPlacement {
-    pub(crate) fn requested_heap_bytes(&self) -> usize {
+    pub fn requested_heap_bytes(&self) -> usize {
         self.placed_by_node_id.as_ref().map_or(0, String::capacity)
             + self
                 .taken_over_from
@@ -431,8 +431,8 @@ pub struct ProcessingActivity {
 }
 
 impl ProcessingActivity {
-    pub(crate) const MAX_TEXT: usize = 256;
-    pub(crate) fn bounded(&self) -> bool {
+    pub const MAX_TEXT: usize = 256;
+    pub fn bounded(&self) -> bool {
         [&self.delivered, &self.work, &self.reason]
             .iter()
             .all(|text| text.len() <= Self::MAX_TEXT)
@@ -449,7 +449,7 @@ pub struct DisplayTargetActivity {
 }
 
 impl VodActivityObservation {
-    pub(crate) fn bounded(&self) -> bool {
+    pub fn bounded(&self) -> bool {
         self.processing
             .as_ref()
             .is_none_or(ProcessingActivity::bounded)
@@ -470,7 +470,7 @@ impl VodActivityObservation {
             .iter()
             .all(|value| value.as_ref().is_none_or(|text| text.len() <= 32))
     }
-    pub(crate) fn demand(&self) -> Option<&'static str> {
+    pub fn demand(&self) -> Option<&'static str> {
         match self.control_demand.as_deref() {
             Some("active") => Some("active"),
             Some("hold") => Some("hold"),
@@ -478,7 +478,7 @@ impl VodActivityObservation {
             _ => None,
         }
     }
-    pub(crate) fn render(&self) -> Option<&'static str> {
+    pub fn render(&self) -> Option<&'static str> {
         match self.render_state.as_deref() {
             Some("starting") => Some("starting"),
             Some("rendering") => Some("rendering"),
@@ -490,7 +490,7 @@ impl VodActivityObservation {
             _ => None,
         }
     }
-    pub(crate) fn producer(&self) -> &'static str {
+    pub fn producer(&self) -> &'static str {
         match self.producer_state.as_deref() {
             Some("failed") => "failed",
             Some("held") => "held",

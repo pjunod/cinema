@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(crate) async fn activate_route(
+pub async fn activate_route(
     store: &plurx_core::store::SqliteStore,
     now_ms: i64,
     lease_expires_at_ms: i64,
@@ -14,7 +14,7 @@ pub(crate) async fn activate_route(
 /// take it over — and so which of the two owner-transition answers the
 /// authority check returns. `None` is the `{}` recipe every other test
 /// here uses, which no takeover can act on.
-pub(crate) async fn activate_route_with_recipe(
+pub async fn activate_route_with_recipe(
     store: &plurx_core::store::SqliteStore,
     now_ms: i64,
     lease_expires_at_ms: i64,
@@ -96,14 +96,14 @@ pub(super) fn sdr() -> GradeIntent {
     }
 }
 
-pub(crate) fn view(selection: &EffectiveSelection) -> RecipeView<'_> {
+pub fn view(selection: &EffectiveSelection) -> RecipeView<'_> {
     RecipeView {
         selection,
         grade: sdr(),
     }
 }
 
-pub(crate) fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
+pub fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
     DynamicCapabilities {
         presentation_target: None,
         decoder_caps: None,
@@ -116,14 +116,14 @@ pub(crate) fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities 
 }
 
 /// Representative advisory telemetry. Admission deliberately ignores it.
-pub(crate) fn roomy() -> PreparationConditions {
+pub fn roomy() -> PreparationConditions {
     PreparationConditions {
         observed_download_bps: Some(80_000_000),
         delivered_bps: Some(12_000_000),
     }
 }
 
-pub(crate) fn selection_at(quality: QualitySelection) -> ClientSelection {
+pub fn selection_at(quality: QualitySelection) -> ClientSelection {
     ClientSelection {
         quality,
         audio_track: Some(0),

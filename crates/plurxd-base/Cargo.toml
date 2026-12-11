@@ -15,6 +15,9 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 # job_lease and trakt read the cluster role, which plurx-core builds with its
 # replicated store, as plurxd does.

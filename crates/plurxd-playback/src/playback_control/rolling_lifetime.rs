@@ -12,7 +12,7 @@ pub(super) struct ActorApplication;
 /// An application allocation in the already admitted role's finite client
 /// partition. It grants no physical entry, closure, or durable refund.
 #[derive(Clone)]
-pub(crate) struct ActorPayloadAllocation {
+pub struct ActorPayloadAllocation {
     #[cfg(target_os = "linux")]
     slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
 }
@@ -31,16 +31,16 @@ impl PartialEq for ActorPayloadAllocation {
 impl Eq for ActorPayloadAllocation {}
 #[cfg(target_os = "linux")]
 impl ActorPayloadAllocation {
-    pub(crate) fn reserve_related(&self, bytes: usize) -> Result<Self, ()> {
+    pub fn reserve_related(&self, bytes: usize) -> Result<Self, ()> {
         Ok(Self {
             slot: self.slot.reserve_related(bytes).map_err(|_| ())?,
         })
     }
 
-    pub(crate) fn validate_actual(&self, bytes: usize) -> Result<(), ()> {
+    pub fn validate_actual(&self, bytes: usize) -> Result<(), ()> {
         self.slot.validate_actual(bytes).map_err(|_| ())
     }
-    pub(crate) fn into_slot(
+    pub fn into_slot(
         self,
     ) -> Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot> {
         self.slot
@@ -65,7 +65,10 @@ impl ActorReplyBudget {
         })
     }
     /// The most client-state bytes this actor's role has held at once.
-    #[cfg(all(test, feature = "cluster-integration-tests"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        feature = "cluster-integration-tests"
+    ))]
     pub(super) fn client_peak_bytes(&self) -> usize {
         self.client.peak_bytes()
     }
@@ -74,16 +77,16 @@ impl ActorReplyBudget {
 /// Original admitted partition and the reservation made BEFORE constructing
 /// the actor's two initial ControlState observation-token allocations.
 #[cfg(target_os = "linux")]
-pub(crate) struct RollingActorAccounting {
+pub struct RollingActorAccounting {
     pub(super) budget: Arc<ActorReplyBudget>,
     pub(super) initial_state: ActorPayloadAllocation,
 }
 #[cfg(target_os = "linux")]
 impl RollingActorAccounting {
-    pub(crate) fn owner_bytes() -> Option<usize> {
+    pub fn owner_bytes() -> Option<usize> {
         ActorReplyBudget::owner_bytes()
     }
-    pub(crate) fn new(
+    pub fn new(
         metadata: plurx_core::adaptive_resources::runtime::finite_vod::FiniteMetadataLease,
         client: plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientStateLease,
     ) -> Result<Self, ()> {
@@ -119,7 +122,7 @@ impl ActorApplicationOwner {
 /// survives a lost selector while the original run frame is still draining.
 /// No serialization/deserialization or public constructor can mint authority.
 #[derive(Clone, Default)]
-pub(crate) struct ActorPayloadLifetime {
+pub struct ActorPayloadLifetime {
     _original: Option<Arc<OriginalRollingActorTask>>,
     _application: Option<Arc<ActorApplicationOwner>>,
 }
@@ -154,7 +157,7 @@ impl Eq for ActorPayloadLifetime {}
 
 pub(super) struct OriginalRollingActorTask {
     #[cfg_attr(
-        all(not(target_os = "linux"), not(test)),
+        all(not(target_os = "linux"), not(any(test, feature = "test-support"))),
         expect(
             dead_code,
             reason = "retain original actor task and conservative join state on every platform; production native retirement selectors are Linux-only"
@@ -162,7 +165,7 @@ pub(super) struct OriginalRollingActorTask {
     )]
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg_attr(
-        all(not(target_os = "linux"), not(test)),
+        all(not(target_os = "linux"), not(any(test, feature = "test-support"))),
         expect(
             dead_code,
             reason = "retain original actor task and conservative join state on every platform; production native retirement selectors are Linux-only"
@@ -170,7 +173,7 @@ pub(super) struct OriginalRollingActorTask {
     )]
     registered: bool,
     #[cfg_attr(
-        all(not(target_os = "linux"), not(test)),
+        all(not(target_os = "linux"), not(any(test, feature = "test-support"))),
         expect(
             dead_code,
             reason = "retain original actor task and conservative join state on every platform; production native retirement selectors are Linux-only"
@@ -183,8 +186,8 @@ pub(super) struct OriginalRollingActorTask {
     _application: Option<Arc<ActorApplicationOwner>>,
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) struct RollingControlActorJoin {
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+pub struct RollingControlActorJoin {
     original: Arc<OriginalRollingActorTask>,
 }
 
@@ -205,7 +208,7 @@ impl OriginalRollingActorTask {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn unavailable() -> Arc<Self> {
         Arc::new(Self {
             task: tokio::sync::Mutex::new(None),
@@ -215,7 +218,7 @@ impl OriginalRollingActorTask {
         })
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     pub(super) fn select(original: &Arc<Self>) -> RollingControlActorJoin {
         RollingControlActorJoin {
             original: Arc::clone(original),
@@ -223,12 +226,12 @@ impl OriginalRollingActorTask {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
 impl RollingControlActorJoin {
     /// Join only the original registered actor. Timeout/cancellation leaves
     /// its handle in place; panic remains a permanent uncertain result. This
     /// is application-task completion, never native settlement authority.
-    pub(crate) async fn join(&mut self, deadline: Instant) -> Result<(), ()> {
+    pub async fn join(&mut self, deadline: Instant) -> Result<(), ()> {
         if !self.original.registered || self.original.failed.load(Ordering::Acquire) {
             return Err(());
         }

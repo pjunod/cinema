@@ -4018,6 +4018,7 @@ dependencies = [
  "plurx-worker-control",
  "plurxd-base",
  "plurxd-cluster",
+ "plurxd-playback",
  "plurxd-version",
  "proc-macro2",
  "qrcode",
@@ -4093,6 +4094,22 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plurxd-playback"
+version = "0.11.0"
+dependencies = [
+ "hex",
+ "plurx-core",
+ "plurxd-base",
+ "plurxd-cluster",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

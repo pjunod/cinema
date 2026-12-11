@@ -10,12 +10,11 @@
 
 /// The future a lifecycle hook returns. Boxed so each owner's hook set is one
 /// trait object in every build.
-pub(crate) type HookFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+pub type HookFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
 /// A zero-sized, already-ready future, so boxing it allocates nothing and
 /// awaiting it costs one poll. Every owner's no-op hooks return it.
-pub(crate) struct HookReady;
+pub struct HookReady;
 
 impl std::future::Future for HookReady {
     type Output = ();
@@ -35,14 +34,14 @@ impl std::future::Future for HookReady {
 /// load. The owners that use it are built by production constructors that
 /// tests call too, and are armed through the registry that holds them, so a
 /// construction-time choice would have to be threaded through every caller.
-pub(crate) struct HookSlot<T: ?Sized + 'static> {
+pub struct HookSlot<T: ?Sized + 'static> {
     installed: std::sync::OnceLock<Box<T>>,
     noop: &'static T,
 }
 
 impl<T: ?Sized + 'static> HookSlot<T> {
     /// An empty slot that reads `noop` until a test fills it.
-    pub(crate) const fn new(noop: &'static T) -> Self {
+    pub const fn new(noop: &'static T) -> Self {
         Self {
             installed: std::sync::OnceLock::new(),
             noop,
@@ -50,13 +49,13 @@ impl<T: ?Sized + 'static> HookSlot<T> {
     }
 
     /// The installed hooks, or the no-op.
-    pub(crate) fn get(&self) -> &T {
+    pub fn get(&self) -> &T {
         self.installed.get().map_or(self.noop, |hooks| &**hooks)
     }
 
     /// The installed hooks, installing `hooks()` first if the slot is empty.
-    #[cfg(test)]
-    pub(crate) fn get_or_install(&self, hooks: impl FnOnce() -> Box<T>) -> &T {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get_or_install(&self, hooks: impl FnOnce() -> Box<T>) -> &T {
         self.installed.get_or_init(hooks)
     }
 }
@@ -64,20 +63,20 @@ impl<T: ?Sized + 'static> HookSlot<T> {
 /// One armable pause point of a test hook set: [`PauseSlot::arm`] installs
 /// an [`AsyncPause`], and the next owner to reach the point takes it and
 /// holds there. Later arrivals pass until the point is armed again.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-pub(crate) struct PauseSlot(std::sync::Mutex<Option<std::sync::Arc<AsyncPause>>>);
+pub struct PauseSlot(std::sync::Mutex<Option<std::sync::Arc<AsyncPause>>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl PauseSlot {
     /// Arm the point with a new pause named `point`, and return it.
-    pub(crate) fn arm(&self, point: &'static str) -> std::sync::Arc<AsyncPause> {
+    pub fn arm(&self, point: &'static str) -> std::sync::Arc<AsyncPause> {
         self.arm_for(point, ASYNC_PAUSE_BOUND)
     }
 
     /// [`PauseSlot::arm`] with an explicit bound, for a test that must hold
     /// an owner past the default one.
-    pub(crate) fn arm_for(
+    pub fn arm_for(
         &self,
         point: &'static str,
         bound: std::time::Duration,
@@ -92,7 +91,7 @@ impl PauseSlot {
     }
 
     /// The owner's side: hold at the armed pause, if any.
-    pub(crate) fn hold(&self) -> HookFuture<'static> {
+    pub fn hold(&self) -> HookFuture<'static> {
         let pause = self
             .0
             .lock()
@@ -109,8 +108,8 @@ impl PauseSlot {
 /// How long either side of an [`AsyncPause`] waits for the other before
 /// giving up. Every race test meets its pause within milliseconds; the bound
 /// only decides how long a broken one takes to report.
-#[cfg(test)]
-pub(crate) const ASYNC_PAUSE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(any(test, feature = "test-support"))]
+pub const ASYNC_PAUSE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A one-shot rendezvous between a race test and an owner held at one of its
 /// asynchronous hook points.
@@ -128,8 +127,8 @@ pub(crate) const ASYNC_PAUSE_BOUND: std::time::Duration = std::time::Duration::f
 /// itself go after the bound in case the test never arrives. Once released, a
 /// pause passes every later arrival straight through, so releasing a pause
 /// the owner never reached disarms it.
-#[cfg(test)]
-pub(crate) struct AsyncPause {
+#[cfg(any(test, feature = "test-support"))]
+pub struct AsyncPause {
     point: &'static str,
     held_since: std::sync::OnceLock<std::time::Instant>,
     bound: std::time::Duration,
@@ -137,7 +136,7 @@ pub(crate) struct AsyncPause {
     released: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arrival {
     Waiting,
@@ -147,20 +146,17 @@ enum Arrival {
 
 /// The test's hold on an owner that reached its [`AsyncPause`]. The owner
 /// stays paused until this is released or dropped.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use = "dropping the hold releases the owner at once"]
-pub(crate) struct AsyncPauseHeld<'a>(&'a AsyncPause);
+pub struct AsyncPauseHeld<'a>(&'a AsyncPause);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl AsyncPause {
-    pub(crate) fn new(point: &'static str) -> std::sync::Arc<Self> {
+    pub fn new(point: &'static str) -> std::sync::Arc<Self> {
         Self::with_bound(point, ASYNC_PAUSE_BOUND)
     }
 
-    pub(crate) fn with_bound(
-        point: &'static str,
-        bound: std::time::Duration,
-    ) -> std::sync::Arc<Self> {
+    pub fn with_bound(point: &'static str, bound: std::time::Duration) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             point,
             bound,
@@ -172,7 +168,7 @@ impl AsyncPause {
 
     /// The owner's side: announce the point, then wait to be released. Returns
     /// whether the test released it, as opposed to the bound running out.
-    pub(crate) async fn hold(&self) -> bool {
+    pub async fn hold(&self) -> bool {
         self.held_since.get_or_init(std::time::Instant::now);
         self.arrival.send_replace(Arrival::Reached);
         let mut released = self.released.subscribe();
@@ -204,12 +200,12 @@ impl AsyncPause {
     }
 
     /// Whether the owner has reached the point.
-    pub(crate) fn was_reached(&self) -> bool {
+    pub fn was_reached(&self) -> bool {
         *self.arrival.borrow() == Arrival::Reached
     }
 
     /// Let the owner go, or, if it has not arrived, let it pass when it does.
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.released.send_replace(true);
     }
 
@@ -217,7 +213,7 @@ impl AsyncPause {
     /// there until the returned guard is released or dropped. Panics, so the
     /// test fails with the point's name, when the owner does not arrive
     /// within the bound.
-    pub(crate) async fn reached(&self) -> AsyncPauseHeld<'_> {
+    pub async fn reached(&self) -> AsyncPauseHeld<'_> {
         let mut arrival = self.arrival.subscribe();
         if *arrival.borrow_and_update() != Arrival::Reached {
             let timer = std::sync::Arc::clone(&self.arrival);
@@ -247,11 +243,11 @@ impl AsyncPause {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl AsyncPauseHeld<'_> {
     /// Observe the existing hold without releasing it. Expiry fails closed
     /// even if its auto-release helper thread has not run yet.
-    pub(crate) fn is_held(&self) -> bool {
+    pub fn is_held(&self) -> bool {
         self.0.was_reached()
             && !*self.0.released.borrow()
             && self
@@ -261,10 +257,10 @@ impl AsyncPauseHeld<'_> {
                 .is_some_and(|since| since.elapsed() < self.0.bound)
     }
     /// Let the owner go now.
-    pub(crate) fn release(self) {}
+    pub fn release(self) {}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for AsyncPauseHeld<'_> {
     fn drop(&mut self) {
         self.0.release();

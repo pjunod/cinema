@@ -33,9 +33,10 @@ doc = false
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = []
+cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 
 [dependencies]
+plurxd-playback = { path = "../plurxd-playback" }
 # Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
 plurxd-base = { path = "../plurxd-base" }
 # The cluster layer (serving fence, cluster feature visibility, offline WAL
@@ -138,6 +139,7 @@ wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "
 sha2 = { workspace = true }
 
 [dev-dependencies]
+plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
 # The cluster layer's cfg(test) helpers this crate's tests call
 # (ServingFence::validation_set_ready and friends). Dev-only.
 plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }

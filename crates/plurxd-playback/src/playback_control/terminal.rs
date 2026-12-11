@@ -13,7 +13,7 @@ pub enum Terminal {
 }
 
 impl Terminal {
-    pub(crate) const fn durable_reason(self) -> &'static str {
+    pub const fn durable_reason(self) -> &'static str {
         match self {
             Self::Deleted => "deleted",
             Self::Superseded => "superseded",
@@ -27,7 +27,7 @@ impl Terminal {
         }
     }
 
-    pub(crate) const fn control_reason(self) -> &'static str {
+    pub const fn control_reason(self) -> &'static str {
         match self {
             Self::Deleted => "released by client",
             Self::Superseded => "superseded by cluster session",
@@ -41,7 +41,7 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn from_durable_reason(reason: Option<&str>) -> Option<Self> {
+    pub fn from_durable_reason(reason: Option<&str>) -> Option<Self> {
         match reason {
             Some("deleted") => Some(Self::Deleted),
             Some("superseded") => Some(Self::Superseded),
@@ -56,7 +56,7 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn from_control_reason(reason: &str) -> Option<Self> {
+    pub fn from_control_reason(reason: &str) -> Option<Self> {
         [
             Self::Deleted,
             Self::Superseded,

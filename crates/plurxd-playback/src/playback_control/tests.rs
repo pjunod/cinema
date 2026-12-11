@@ -1,7 +1,5 @@
 use super::fixtures::sdr;
-pub(crate) use super::fixtures::{
-    activate_route, activate_route_with_recipe, can_prepare, roomy, selection_at, view,
-};
+use super::fixtures::{activate_route, can_prepare, roomy, selection_at, view};
 use super::*;
 
 #[test]
