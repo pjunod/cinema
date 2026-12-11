@@ -6,6 +6,7 @@
     scripts/plurxd-split test-count [--json]
     scripts/plurxd-split registries [--check] [--moved OLD=NEW ...]
     scripts/plurxd-split test-support [--src DIR] [--out DIR]
+    scripts/plurxd-split cargo-test-check -- <cargo test command> | --command '<shell command>'
 
 docs/ci/PLURXD-SPLIT-TOOLS.md says what each one measures and how a slice
 uses it.

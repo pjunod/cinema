@@ -36,6 +36,14 @@ def main(argv=None) -> int:
     r.add_argument("--baseline", help="registries.json whose stale references --check ignores")
     r.add_argument("--moved", action="append", metavar="OLD=NEW", help="list references a move must rewrite (repeatable)")
 
+    k = sub.add_parser(
+        "cargo-test-check",
+        help="warn (exit 1) when a single-process cargo test would run native Source tests",
+    )
+    k.add_argument("--repo", default=str(REPO))
+    k.add_argument("--command", dest="command_string", help="the shell command, as one string")
+    k.add_argument("command_args", nargs=argparse.REMAINDER, metavar="-- COMMAND", help="or the command's words, after --")
+
     s = sub.add_parser("test-support", help="cfg(test) helpers used across subsystems")
     s.add_argument("--src", default=str(SRC))
     s.add_argument("--out", help="write test-support.json and test-support.md here")
@@ -57,6 +65,13 @@ def main(argv=None) -> int:
         from . import registries
 
         return registries.run(args)
+    if args.command == "cargo-test-check":
+        from . import cargo_test_check
+
+        if args.command_args and args.command_args[0] == "--":
+            args.command_args = args.command_args[1:]
+        args.command = args.command_args
+        return cargo_test_check.run(args)
     if args.command == "test-support":
         from . import test_support
 
