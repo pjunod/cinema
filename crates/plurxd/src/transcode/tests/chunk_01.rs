@@ -2103,7 +2103,12 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         .await
         .contains(&session_id));
 
-    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop());
+    let reaper = tokio::spawn(
+        Arc::clone(&fixture.state.transcode).reap_loop(
+            #[cfg(target_os = "linux")]
+            fixture.state.source_start_compactor(),
+        ),
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let map_gone = !fixture

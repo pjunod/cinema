@@ -581,7 +581,6 @@ impl TranscodeManager {
     /// compact private core ticket perform typed resource settlement/refund.
     #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_source_direct_tasks(self: &Arc<Self>) {
-        self.source_http_starts.reconcile_direct_applications();
         enum Transition {
             None,
             ToSettling {
