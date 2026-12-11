@@ -18,6 +18,8 @@ use sha2::{Digest as _, Sha256};
 
 use self::recovery_unavailable::RecoveryUnavailable;
 
+pub(crate) mod quality_control;
+
 #[cfg(any(target_os = "linux", test))]
 #[path = "playback_control/finite_memory.rs"]
 mod finite_memory;

@@ -16,6 +16,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod decision_wire;
+pub(crate) mod direct_wire;
+pub(crate) mod receiver_presentation;
+#[allow(dead_code)]
+pub(crate) mod start_decode;
+
 #[derive(Clone, Serialize)]
 pub(crate) struct CertificateStatus {
     pub spki_sha256: String,
