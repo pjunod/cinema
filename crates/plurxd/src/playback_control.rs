@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::transcode::{HlsSessionInfo, SessionKind};
+use self::recovery_unavailable::RecoveryUnavailable;
 
 #[cfg(any(target_os = "linux", test))]
 #[path = "playback_control/finite_memory.rs"]
@@ -25,6 +25,19 @@ mod finite_memory;
 pub(crate) use finite_memory::arc_requested_layout;
 #[cfg(target_os = "linux")]
 use finite_memory::PreparedFiniteControl;
+
+mod quality_bounds;
+mod status;
+mod terminal;
+mod wall_clock;
+pub use quality_bounds::{snap_height, LADDER_HEIGHTS, MAX_HEIGHT, MIN_HEIGHT};
+pub use status::{
+    AheadHoldReason, DisplayTargetActivity, HlsSessionInfo, ProcessingActivity,
+    RefitPlaybackReport, SampleAspectRatio, SessionInfo, SessionPlacement, StreamFormat,
+    VodActivityObservation, VodSessionInfo,
+};
+pub use terminal::Terminal;
+pub(crate) use wall_clock::unix_ms;
 
 pub(crate) const PROTOCOL_V1: &str = "plurx-playback-control-v1";
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -481,7 +494,7 @@ impl ClientSelection {
             QualitySelection::Original => None,
         };
         if let Some(height) = named {
-            if !(crate::transcode::MIN_HEIGHT..=crate::transcode::MAX_HEIGHT).contains(&height) {
+            if !(MIN_HEIGHT..=MAX_HEIGHT).contains(&height) {
                 return Err("selection.quality.height");
             }
         }
@@ -803,8 +816,7 @@ pub(crate) const CLIENT_PLATFORM_LABELS: [&str; CLIENT_PLATFORMS] =
 
 impl DynamicCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
-        if !(crate::transcode::MIN_HEIGHT..=crate::transcode::MAX_HEIGHT).contains(&self.max_height)
-        {
+        if !(MIN_HEIGHT..=MAX_HEIGHT).contains(&self.max_height) {
             return Err("capabilities.max_height");
         }
         if self.codecs.is_empty()
@@ -1398,10 +1410,10 @@ impl DeliveryView {
                     .map(str::to_owned),
                 hold_reason: info.hold_reason.map(|reason| {
                     match reason {
-                        crate::transcode::AheadHoldReason::Demand => "demand",
-                        crate::transcode::AheadHoldReason::Time => "time",
-                        crate::transcode::AheadHoldReason::Bytes => "bytes",
-                        crate::transcode::AheadHoldReason::Global => "global",
+                        AheadHoldReason::Demand => "demand",
+                        AheadHoldReason::Time => "time",
+                        AheadHoldReason::Bytes => "bytes",
+                        AheadHoldReason::Global => "global",
                     }
                     .to_owned()
                 }),
@@ -1478,7 +1490,7 @@ pub(crate) struct EffectiveSelection {
 
 impl EffectiveSelection {
     fn is_valid(&self) -> bool {
-        (0..=crate::transcode::MAX_HEIGHT).contains(&self.height)
+        (0..=MAX_HEIGHT).contains(&self.height)
             && self
                 .audio_track
                 .is_none_or(|index| (0..=1_024).contains(&index))
@@ -1493,16 +1505,6 @@ impl EffectiveSelection {
                 .is_none_or(|value| matches!(value, "dolby_vision" | "hdr10" | "hlg" | "sdr"))
     }
 
-    pub(crate) fn from_recipe(
-        recipe: &crate::media_sessions::RemoteStartRequest,
-        delivered_height: i64,
-        dynamic_range: Option<String>,
-    ) -> Self {
-        let mut effective = Self::from_request(&recipe.request, delivered_height, dynamic_range);
-        effective.candidate_id = recipe.candidate_id;
-        effective
-    }
-
     /// Bind `audio_alternates` to the presentation this start actually
     /// served. A request may negotiate split audio and still be admitted as
     /// the muxed copy (too many soundtracks, a refused soundtrack); only a
@@ -1515,128 +1517,6 @@ impl EffectiveSelection {
         self.audio_alternates &= path.ends_with("/master.m3u8");
         self
     }
-
-    /// The same view, from the request alone.
-    ///
-    /// A *candidate* recipe has no `RemoteStartRequest` — that carries the
-    /// incarnation, the source stat and the playlist shape of a session that
-    /// exists. Everything this reads is on the request itself, so a recipe
-    /// that will never be built can have one too.
-    ///
-    /// `dynamic_range` is the delivered grade and belongs to a built session,
-    /// so a candidate passes `None`. That is safe now and was not before:
-    /// `decide_preparation` reads the grade axis off `GradeIntent` — the
-    /// request's own answers — precisely because the delivered grade is the
-    /// encoder's and a candidate has no encoder.
-    pub(crate) fn from_request(
-        request: &crate::transcode::SessionRequest,
-        delivered_height: i64,
-        dynamic_range: Option<String>,
-    ) -> Self {
-        let codec = match &request.kind {
-            SessionKind::Copy { .. } => "source",
-            SessionKind::Transcode { .. } => "server_selected",
-        };
-        Self {
-            candidate_id: request
-                .candidate_context
-                .as_ref()
-                .map(|context| context.candidate_id),
-            quality_auto: request.automatic,
-            height: delivered_height,
-            audio_track: request.audio_index,
-            audio_alternates: request.split_audio
-                && matches!(request.kind, SessionKind::Copy { .. })
-                && request.delivery_presentation() != crate::transcode::Presentation::Live,
-            subtitle_burn: request.subtitle_burn,
-            audio_offset_ms: request.audio_offset_ms,
-            codec: codec.to_owned(),
-            dynamic_range,
-        }
-    }
-}
-
-/// The recipe a client's selection asks for, from the one it is being served.
-///
-/// **An edit, not a construction.** Every field the selection does not name is
-/// carried through unchanged, and that is the whole reason the candidate is a
-/// `SessionRequest` rather than a `CreateSession`: a create body structurally
-/// cannot express `convert_dolby_vision` — `into_request` hardcodes it false,
-/// because a client cannot ask to be handed a Profile 7 → 8.1 conversion — so
-/// a candidate round-tripped through one would differ from a *converting*
-/// session on that field alone, and report a grade crossing on every exchange
-/// for a viewer who changed nothing.
-///
-/// `height` is resolved by the caller through
-/// [`crate::http::hls::resolve_height`], because it is the one part a
-/// selection cannot answer for itself: it needs the store, the ladder ceiling
-/// and the network prior. `source_height` is passed separately and is **not**
-/// interchangeable with it — see the third ruling.
-///
-/// Four rulings are baked in here, and each is a decision rather than a
-/// mapping:
-///
-/// * **The client's codec and dynamic-range *policies* are not the server's
-///   answers.** `hdr10`, `preserve_dolby_vision` and `convert_dolby_vision`
-///   come from the caps document through `review_client_plan`, which a
-///   selection does not carry, so this legacy edit helper carries them through
-///   untouched. Production preparation re-runs the ordinary planner from the
-///   retained create-time capability snapshot instead of using this helper.
-/// * **Only `SubtitleMode::Burn` is a burn.** Off, Native and Overlay are not
-///   video replacements at all (plan §5.2). Mapping a track into
-///   `subtitle_burn` for any of them would turn every native-subtitle change
-///   into a whole new encode recipe.
-/// * **A manual rung on a copy becomes a transcode, except at the source's own
-///   height.** A copy has no rung — asking for one is asking for something a
-///   copy cannot be. The source height is the exception because that *is* what
-///   a copy delivers: asking for it is asking for what you already have. The
-///   resulting `DeliveryMethod` crossing is visible to diagnostics while the
-///   client's declared preparation capability remains the admission signal.
-///
-///   The comparison is against `source_height`, **never** against the resolved
-///   `height`. A 1080 ask on a 2160 source resolves to 1080 — it is already a
-///   ladder rung, so the snap is the identity — and comparing the ask to the
-///   result would find them equal and leave a copy copying a rung it cannot
-///   serve.
-/// * **Auto never changes the delivery method.** It is a request to let the
-///   server choose, not a request to stop copying, and turning a direct play
-///   into a transcode because the viewer selected Auto would be a downgrade
-///   nobody asked for.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn candidate_request(
-    current: &crate::transcode::SessionRequest,
-    selection: &ClientSelection,
-    height: i64,
-    source_height: Option<i64>,
-) -> crate::transcode::SessionRequest {
-    let mut candidate = current.clone();
-    // Auto keeps the server's rung authority whether or not the client named a
-    // rung: an Auto ask with a height is "this one for now", not "this one for
-    // ever", and turning `quality_auto` off would make it the latter.
-    candidate.automatic = matches!(selection.quality, QualitySelection::Auto { .. });
-    candidate.audio_index = selection.audio_track;
-    candidate.audio_offset_ms = selection.audio_offset_ms;
-    candidate.subtitle_burn = match selection.subtitle.mode {
-        SubtitleMode::Burn => selection.subtitle.track,
-        SubtitleMode::Off | SubtitleMode::Native | SubtitleMode::Overlay => None,
-    };
-    match (&current.kind, selection.quality) {
-        // A transcode simply moves rung.
-        (SessionKind::Transcode { .. }, _) => {
-            candidate.kind = SessionKind::Transcode { height };
-        }
-        // Auto and Original leave a copy copying, and a source-height ask is a copy's own
-        // delivery asked for by name. Both leave `kind` exactly as it was,
-        // which is what carries `convert_dolby_vision` through.
-        (SessionKind::Copy { .. }, QualitySelection::Auto { .. }) => {}
-        (SessionKind::Copy { .. }, QualitySelection::Original) => {}
-        (SessionKind::Copy { .. }, QualitySelection::Manual { height: asked })
-            if Some(asked) == source_height => {}
-        (SessionKind::Copy { .. }, QualitySelection::Manual { .. }) => {
-            candidate.kind = SessionKind::Transcode { height };
-        }
-    }
-    candidate
 }
 
 /// Which axis of the *delivered* selection a proposed transition crosses.
@@ -1772,28 +1652,6 @@ pub(crate) struct GradeIntent {
     pub convert_dolby_vision: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-impl GradeIntent {
-    pub(crate) fn from_request(request: &crate::transcode::SessionRequest) -> Self {
-        let (preserve_dolby_vision, convert_dolby_vision) = match &request.kind {
-            SessionKind::Copy {
-                preserve_dolby_vision,
-                convert_dolby_vision,
-                ..
-            } => (*preserve_dolby_vision, *convert_dolby_vision),
-            // A transcode never carries RPUs through: the two questions only
-            // arise for a copy, and answering them `false` for a transcode is
-            // a statement about the output rather than a default.
-            SessionKind::Transcode { .. } => (false, false),
-        };
-        Self {
-            hdr10: request.hdr10,
-            preserve_dolby_vision,
-            convert_dolby_vision,
-        }
-    }
-}
-
 /// One side of a proposed transition: what is delivered, and what was asked
 /// for.
 ///
@@ -1911,14 +1769,6 @@ fn decide_preparation_given_client(
         };
     }
     PreparationDecision::Prepare { axis }
-}
-
-pub(crate) fn target_duration_ms(recipe: &crate::media_sessions::RemoteStartRequest) -> i64 {
-    let seconds = match &recipe.request.kind {
-        SessionKind::Copy { .. } => plurx_core::transcode::COPY_SEGMENT_MAX_SECS,
-        SessionKind::Transcode { .. } => plurx_core::transcode::SEGMENT_SECONDS,
-    };
-    i64::from(seconds) * 1_000
 }
 
 /// Why production is deliberately not advancing.
@@ -2505,8 +2355,7 @@ impl ControlErrorBody {
                 .as_deref()
                 .is_none_or(|value| uuid::Uuid::parse_str(value).is_ok())
             && self.terminal_reason.as_deref().is_none_or(|reason| {
-                status == 410
-                    && crate::vodserve::Terminal::from_durable_reason(Some(reason)).is_some()
+                status == 410 && Terminal::from_durable_reason(Some(reason)).is_some()
             })
             && self.control_epoch.is_none_or(|epoch| epoch > 0)
             && self.retry_after_ms.is_none_or(|delay| delay <= 60_000)
@@ -2582,72 +2431,6 @@ pub(crate) enum RollingTerminalRequestError {
 enum RollingCommandAdmissionError {
     Deadline,
     ControlUnavailable,
-}
-
-/// Re-read the committed owner tuple immediately at the local mutation gate.
-/// That read is the control operation's authority linearization point: a
-/// terminal transition committed before it is observed; one committed after
-/// it is ordered after this exchange and the local retirement gate prevents
-/// the two process-local mutations from crossing.
-pub(crate) async fn verify_authority(
-    store: &dyn plurx_core::store::Store,
-    session_id: &str,
-    generation: &str,
-    owner_node_id: &str,
-    owner_epoch: u64,
-) -> Result<(), ControlStateError> {
-    let route = tokio::time::timeout(
-        Duration::from_secs(2),
-        crate::media_sessions::read_media_session_route(
-            store,
-            crate::media_sessions::RouteReadSite::Control,
-            session_id,
-        ),
-    )
-    .await
-    .map_err(|_| ControlStateError::Unavailable)?
-    .map_err(|_| ControlStateError::Unavailable)?
-    .ok_or(ControlStateError::SessionEnded)?;
-    if route.incarnation_id != generation {
-        return Err(ControlStateError::StaleGeneration);
-    }
-    if route.owner_node_id != owner_node_id
-        || u64::try_from(route.owner_epoch).ok() != Some(owner_epoch)
-    {
-        return Err(ControlStateError::OwnerChanged);
-    }
-    if route.state != "active" {
-        return Err(ControlStateError::SessionEnded);
-    }
-    // Both producers of an owner transition go through one classification, so
-    // this plane cannot answer a route differently from the media plane —
-    // which folds the publication fence and the expired lease into the same
-    // `OwnerTransition` and then classifies both together.
-    //
-    // One reading of the clock decides the liveness test and the
-    // classification, so an exchange cannot land on the far side of the lease
-    // boundary between them.
-    let now_unix_ms = crate::media_sessions::unix_ms();
-    if route.publication_ready_at_ms != 0 || route.lease_expires_at_ms <= now_unix_ms {
-        // Answering "retry after 500 ms" forever, against an owner whose
-        // session nothing can take over, is the defect the media plane had —
-        // and the client believes this one, because all three reporters treat
-        // 425 as retryable.
-        return Err(classify_control_owner(&route, now_unix_ms));
-    }
-    Ok(())
-}
-
-/// The one rule every control gate uses, shared with the media plane so the
-/// two planes cannot answer the same route differently.
-pub(crate) fn classify_control_owner(
-    route: &plurx_core::domain::MediaSessionRoute,
-    now_unix_ms: i64,
-) -> ControlStateError {
-    match crate::media_sessions::classify_owner_loss(route, now_unix_ms) {
-        crate::media_sessions::OwnerLoss::Transitioning(_) => ControlStateError::OwnerTransition,
-        crate::media_sessions::OwnerLoss::Unrecoverable(_) => ControlStateError::OwnerLost,
-    }
 }
 
 #[derive(Clone)]
@@ -2815,7 +2598,7 @@ impl TerminalCommitExpiry {
         if previous != 0 {
             return;
         }
-        let remaining_ms = expires_at_unix_ms.saturating_sub(crate::media_sessions::unix_ms());
+        let remaining_ms = expires_at_unix_ms.saturating_sub(unix_ms());
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_millis(
                 u64::try_from(remaining_ms).unwrap_or(0),
@@ -3411,7 +3194,7 @@ impl TerminalControlCommitter for RecoveringTerminalCommitter {
         let handoff = result.terminal_handoff.clone();
         let retry_pause = self.retry_pause.clone();
         TerminalCommitReceipt::retryable_until(
-            crate::media_sessions::unix_ms().saturating_add(TERMINAL_ACK_REPLAY_TTL_MS),
+            unix_ms().saturating_add(TERMINAL_ACK_REPLAY_TTL_MS),
             move |attempt| {
                 if let Some(handoff) = &handoff {
                     handoff.restart();
@@ -4248,7 +4031,7 @@ impl ControlState {
             && self.preparation_quality_current()
             && matches!(&self.preparation, PreparationSlot::Staged { staged_incarnation_id, deadline_ms, desired_digest, .. }
                 if staged_incarnation_id == incarnation && *deadline_ms == deadline
-                    && *deadline_ms > crate::media_sessions::unix_ms()
+                    && *deadline_ms > unix_ms()
                     && desired_digest.as_deref() == Some(fence.identity.desired_digest.as_str()))
     }
     fn advance_observational_lifetime(&mut self) {
@@ -4371,13 +4154,13 @@ impl ControlState {
             now_unix_ms,
             request_fingerprint,
         } = acceptance;
-        let now_unix_ms = now_unix_ms.unwrap_or_else(crate::media_sessions::unix_ms);
+        let now_unix_ms = now_unix_ms.unwrap_or_else(unix_ms);
         let client_instance_id = uuid::Uuid::parse_str(client_instance_id)
             .map_err(|_| ControlStateError::StaleClient)?;
         match self.generation.as_deref() {
             None => self.generation = Some(generation.to_owned()),
             Some(existing) if existing != generation => {
-                return Err(ControlStateError::StaleGeneration)
+                return Err(ControlStateError::StaleGeneration);
             }
             Some(_) => {}
         }
@@ -4457,7 +4240,7 @@ impl ControlState {
                 self.client_platform = Some(platform);
             }
             Some(existing) if existing != client_instance_id => {
-                return Err(ControlStateError::StaleClient)
+                return Err(ControlStateError::StaleClient);
             }
             Some(_) => {}
         }
@@ -4575,7 +4358,7 @@ impl ControlState {
                 PreparedSuccessorObservation::Ready(_) => (ControlAction::None, false),
                 PreparedSuccessorObservation::Absent => (ControlAction::None, false),
                 PreparedSuccessorObservation::Unavailable => {
-                    return Err(ControlStateError::Unavailable)
+                    return Err(ControlStateError::Unavailable);
                 }
                 // Accepted, not refused: the read established authority and
                 // what it found is final. A slot this actor holds for that
@@ -7224,16 +7007,15 @@ impl RollingTerminalCause {
     /// lifecycle cause of their own; every other durable terminal (takeover,
     /// revocation, replacement, lease loss) withdraws this node's authority
     /// to serve the generation and stays an authority fence.
-    pub(crate) fn release_for(terminal: crate::vodserve::Terminal) -> Option<Self> {
+    pub(crate) fn release_for(terminal: Terminal) -> Option<Self> {
         match terminal {
-            crate::vodserve::Terminal::Deleted => Some(Self::Released),
-            crate::vodserve::Terminal::AdminStop => Some(Self::Stopped),
+            Terminal::Deleted => Some(Self::Released),
+            Terminal::AdminStop => Some(Self::Stopped),
             _ => None,
         }
     }
 
-    pub(crate) fn terminal_reason(self) -> crate::vodserve::Terminal {
-        use crate::vodserve::Terminal;
+    pub(crate) fn terminal_reason(self) -> Terminal {
         match self {
             Self::End => Terminal::Deleted,
             Self::AuthorityFence => Terminal::AuthorityFenced,
@@ -7928,7 +7710,7 @@ impl RollingLeaseSnapshot {
     }
 
     pub(crate) fn expires_at_unix_ms(&self) -> i64 {
-        self.expires_at_unix_ms_at(rolling_now(), crate::media_sessions::unix_ms())
+        self.expires_at_unix_ms_at(rolling_now(), unix_ms())
     }
 
     fn expires_at_unix_ms_at(&self, now: Instant, now_unix_ms: i64) -> i64 {
@@ -13332,7 +13114,7 @@ impl RollingControlActor {
                 reply,
             } => {
                 if !reply.is_closed() {
-                    let result = if crate::media_sessions::unix_ms() < deadline_unix_ms {
+                    let result = if unix_ms() < deadline_unix_ms {
                         self.preparation_requirement(published_at, &request)
                     } else {
                         Err(ControlStateError::Unavailable)
@@ -13446,7 +13228,7 @@ impl RollingControlActor {
                         // ordered barrier but must not mutate control state.
                     } else {
                         #[cfg(target_os = "linux")]
-                        let accounting = if crate::media_sessions::unix_ms() < deadline_unix_ms {
+                        let accounting = if unix_ms() < deadline_unix_ms {
                             self.prepare_finite_actor_accounting(
                                 published_at,
                                 &request,
@@ -13458,9 +13240,7 @@ impl RollingControlActor {
                         };
                         #[cfg(not(target_os = "linux"))]
                         let accounting: Result<Option<()>, ()> = Ok(None);
-                        let outcome = if accounting.is_err()
-                            || crate::media_sessions::unix_ms() >= deadline_unix_ms
-                        {
+                        let outcome = if accounting.is_err() || unix_ms() >= deadline_unix_ms {
                             #[cfg(target_os = "linux")]
                             {
                                 self.prepared_control.take();
@@ -15314,9 +15094,8 @@ impl RollingControlHandle {
         if self.reply_budget.is_none() {
             return Ok(None);
         }
-        let remaining =
-            inherited_exchange_budget(deadline_unix_ms, crate::media_sessions::unix_ms())
-                .ok_or(ControlStateError::Unavailable)?;
+        let remaining = inherited_exchange_budget(deadline_unix_ms, unix_ms())
+            .ok_or(ControlStateError::Unavailable)?;
         tokio::time::timeout(remaining, async {
             let response = self
                 .request_allocated_control(
@@ -16152,12 +15931,12 @@ pub(crate) fn record_platform(outcome: MetricOutcome, platform: ClientPlatform) 
     CONTROL_PLATFORMS[outcome_index][platform_index(platform)].fetch_add(1, Ordering::Relaxed);
 }
 
-fn hold_reason_index(reason: crate::transcode::AheadHoldReason) -> usize {
+fn hold_reason_index(reason: AheadHoldReason) -> usize {
     match reason {
-        crate::transcode::AheadHoldReason::Demand => 0,
-        crate::transcode::AheadHoldReason::Time => 1,
-        crate::transcode::AheadHoldReason::Bytes => 2,
-        crate::transcode::AheadHoldReason::Global => 3,
+        AheadHoldReason::Demand => 0,
+        AheadHoldReason::Time => 1,
+        AheadHoldReason::Bytes => 2,
+        AheadHoldReason::Global => 3,
     }
 }
 
@@ -16263,17 +16042,12 @@ pub(crate) fn record_processed_upgrade(outcome: &'static str) {
 /// admission stage (`[before_trial, after_trial]`) and
 /// [`RecoveryUnavailable::index`]. Only `after_trial` refuses an upgrade.
 ///
-/// [`RecoveryUnavailable::index`]: crate::http::hls::candidate_recovery::RecoveryUnavailable::index
-static PROCESSED_RECOVERY_UNAVAILABLE: [[AtomicU64;
-    crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL.len()];
-    2] = [const {
-    [const { AtomicU64::new(0) };
-        crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL.len()]
-}; 2];
+static PROCESSED_RECOVERY_UNAVAILABLE: [[AtomicU64; RecoveryUnavailable::ALL.len()]; 2] =
+    [const { [const { AtomicU64::new(0) }; RecoveryUnavailable::ALL.len()] }; 2];
 const PROCESSED_RECOVERY_STAGES: [&str; 2] = ["before_trial", "after_trial"];
 
 pub(crate) fn record_processed_recovery_unavailable(
-    reason: crate::http::hls::candidate_recovery::RecoveryUnavailable,
+    reason: RecoveryUnavailable,
     after_trial: bool,
 ) {
     PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()]
@@ -16282,7 +16056,7 @@ pub(crate) fn record_processed_recovery_unavailable(
 
 #[cfg(test)]
 pub(crate) fn processed_recovery_unavailable_count(
-    reason: crate::http::hls::candidate_recovery::RecoveryUnavailable,
+    reason: RecoveryUnavailable,
     after_trial: bool,
 ) -> u64 {
     PROCESSED_RECOVERY_UNAVAILABLE[usize::from(after_trial)][reason.index()].load(Ordering::Relaxed)
@@ -16690,11 +16464,11 @@ pub(crate) fn record_partial_vocabulary_for_tests() {
     CONTROL_PASSIVE_VOCABULARY[0][0].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn record_producer_hold(reason: crate::transcode::AheadHoldReason) {
+pub(crate) fn record_producer_hold(reason: AheadHoldReason) {
     ROLLING_PRODUCER_HOLDS[hold_reason_index(reason)].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn record_producer_resume(reason: crate::transcode::AheadHoldReason) {
+pub(crate) fn record_producer_resume(reason: AheadHoldReason) {
     ROLLING_PRODUCER_RESUMES[hold_reason_index(reason)].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -16840,7 +16614,7 @@ pub(crate) fn prometheus() -> String {
          # TYPE plurx_playback_preparation_processed_recovery_unavailable_total counter\n",
     );
     for (stage_index, stage) in PROCESSED_RECOVERY_STAGES.iter().enumerate() {
-        for reason in crate::http::hls::candidate_recovery::RecoveryUnavailable::ALL {
+        for reason in RecoveryUnavailable::ALL {
             output.push_str(&format!(
                 "plurx_playback_preparation_processed_recovery_unavailable_total{{stage=\"{stage}\",reason=\"{}\"}} {}\n",
                 reason.label(),
@@ -17153,4 +16927,4 @@ pub(crate) fn prometheus() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
