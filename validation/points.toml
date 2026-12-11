@@ -1151,6 +1151,7 @@ paths = [
   "crates/plurxd/src/{cachekeep,https,lib,logbuf,main,panics,state,storeprobe,telemetry}.rs",
   "crates/plurxd-base/src/{redact,schedule}.rs",
   "crates/plurxd/src/https/**",
+  "crates/plurxd/src/http/subtitle_models.rs",
   "crates/plurxd/src/subtitle_models/*.rs",
   "crates/plurxd/src/subtitle_models/admitted_work/**",
   "crates/plurxd/src/http/tests/subtitle_generation.rs",

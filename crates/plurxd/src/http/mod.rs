@@ -109,6 +109,7 @@ pub(crate) use sharing_start_decode::{
 };
 pub(crate) mod stream;
 pub(crate) mod subtitle_downloads;
+mod subtitle_models;
 pub(crate) mod system;
 mod trakt;
 pub(crate) mod transcode_copies;
@@ -2160,7 +2161,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/subtitle-transcription/jobs/{id}",
-            get(crate::subtitle_models::api::job),
+            get(subtitle_models::job),
         )
         .route("/settings", put(system::update_settings))
         .route("/maintenance/jobs/{job}/run", post(maintenance::run_now))
