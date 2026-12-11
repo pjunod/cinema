@@ -930,6 +930,38 @@ It is not an exemption. Unknown commits, checks, and points fail; duplicate
 claims fail; and a new corrective commit with neither a test nor a mapping
 fails the baseline.
 
+### A moved file keeps its history: `validation/moves.toml`
+
+The audit maps a corrective commit to points by the paths it touched, as the
+commit spelled them, with no rename detection. A move therefore took a fix's
+points away: before the move table, a slice of the plurxd crate split kept
+every moved file's former path in `points.toml` (and in
+`allow_unmatched_globs`) by hand, and a missed one went unseen unless a ledger
+row's points stopped intersecting.
+
+[`validation/moves.toml`](../validation/moves.toml) records where files went.
+The audit matches each path under its own spelling and under the one the table
+resolves it to (following chains and folder moves), and a test the commit
+added is still found in the file where it lives now. So `points.toml` names
+only current paths. The table is fail-closed: a path under its `watch` globs
+that a corrective commit touched and that the tree no longer has must be
+moved to a path the tree has, or retired with a reason; otherwise the audit
+fails, naming the path and the first commit that touched it. Paths already
+gone at the table's `since` commit are outside the rule. In pull request mode
+the gap is the change's own, so the move's pull request is what fails.
+
+After a move, let Git propose the rows instead of writing them:
+
+```bash
+python3 -m validation.history --record-moves --merge-target origin/main
+```
+
+It appends a row for each rename, commit by commit, since `since` (or the
+fork point, in a table without one), collapsing chains; a move that already
+landed without its rows is found too. Review the rows like any other diff: the
+audit judges the table, not the detection, and a file rewritten as it moved
+(which rename detection misses) still fails until its row is written by hand.
+
 ### One mapping, one file
 
 The mapping ledger is a directory, not a file. Each entry lives in its own
