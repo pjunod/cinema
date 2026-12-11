@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -345,28 +347,47 @@ fun <T> ChoicePicker(
     modifier: Modifier = Modifier,
     /** A second line under each option in the open list; null for none. */
     optionDetail: (T) -> String? = { null },
+    /**
+     * One chip reading "Label  Value" instead of a label over a full-width
+     * selector: toolbar size, for screens whose controls sit above content
+     * (UI design reference §4, "sort and filters are visible chips"). The
+     * remote key, the picker it opens and the choice it makes are the same.
+     */
+    compact: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
     val television = currentFormFactor() == FormFactor.Television
-    val selectorShape = MaterialTheme.shapes.small
+    val selectorShape = if (compact) CircleShape else MaterialTheme.shapes.small
     Column(modifier) {
-        Text(label, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
+        if (!compact) Text(label, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
         Box {
-            Text(
-                optionLabel(value),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // The focus transform must wrap the painted selector so the ring, surface,
-                    // outline, and label scale as one shape without side gaps.
-                    .tvFocusRing(selectorShape, focusedScale = 1.03f)
-                    .background(SurfaceHi, selectorShape)
-                    .border(1.dp, Outline, selectorShape)
-                    // `clickable` carries the focus target; see PosterCard.
-                    .remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
-                    .clickable { open = true }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            )
+            val selector = Modifier
+                // The focus transform must wrap the painted selector so the ring, surface,
+                // outline, and label scale as one shape without side gaps.
+                .tvFocusRing(selectorShape, focusedScale = if (compact) 1.05f else 1.03f)
+                .background(SurfaceHi, selectorShape)
+                .border(1.dp, Outline, selectorShape)
+                // `clickable` carries the focus target; see PosterCard.
+                .remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
+                .clickable { open = true }
+            if (compact) {
+                Row(
+                    selector.heightIn(min = 32.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(label, color = Muted, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    Text(optionLabel(value), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+            } else {
+                Text(
+                    optionLabel(value),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = selector
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                )
+            }
             if (open && television) {
                 RemoteChoiceDialog(label, options.mapIndexed { index, option ->
                     RemoteChoice(index.toString(), optionLabel(option), option == value, optionDetail(option)) { onSelect(option); RemoteOutcome.Applied }
