@@ -223,6 +223,14 @@ AC-3/E-AC-3 encoders stop at 5.1.
   master `CHANNELS` value). `preparation.rs` admits a successor across a
   splice only when that matches; otherwise the master is reissued. Rendering
   evidence (what the TV did) stays out of byte keys.
+- **Built (F-8, object contract).** Whether a delivery carries objects is
+  derived, not stored, like `object_audio()`: `AudioDelivery::carries_objects`
+  reads the delivered stream's probe facts (a copy keeps its stream's
+  objects, an encode has none, an unknown profile counts as none). The
+  prepared-successor check compares `presentation_identity_in` (codec,
+  channels, objects), so an Atmos copy no longer splices to a plain encode
+  with the same codec and bed. No wire or byte-identity change: the source
+  and action already determine the bytes.
 - **Diagnostics:** `delivered_audio` and each client's info panel show the
   delivered essence, the reason, and the device output; badges come from the
   probe.
