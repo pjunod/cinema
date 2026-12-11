@@ -136,6 +136,14 @@ pub(crate) fn known_client_label(label: &str) -> Option<&'static str> {
     .find(|known| *known == label)
 }
 
+pub(crate) fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
+}
+
 pub(crate) fn client_label_for(agent: &str) -> Option<&'static str> {
     let has = |needle: &str| agent.contains(needle);
     if has("AppleTV") || has("Apple TV") || has("tvOS") {

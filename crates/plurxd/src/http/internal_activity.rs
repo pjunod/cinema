@@ -724,14 +724,6 @@ pub struct DeliveryViewer {
     pub position_age_ms: Option<i64>,
 }
 
-pub(crate) fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
-}
-
 /// How one delivery crossed the cluster: the node the viewer talks to, the
 /// node that does the work, and why they differ. Every field is optional on
 /// the wire so mixed-version peers keep parsing each other's snapshots.
