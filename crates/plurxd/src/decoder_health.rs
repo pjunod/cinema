@@ -1331,12 +1331,12 @@ impl MeasuredBuild {
     }
 
     async fn run(bin: &str, args: &[&str]) -> Option<Vec<u8>> {
-        let output = crate::bounded_process::output(
+        let output = plurx_core::process::bounded::output(
             bin,
             args,
             Duration::from_secs(5),
             64 * 1024,
-            crate::process_control::ChildWork::background("ffmpeg build identity probe"),
+            plurx_core::process::ChildWork::background("ffmpeg build identity probe"),
         )
         .await
         .ok()?;
@@ -1877,7 +1877,7 @@ fn observe_line(
     // Without a grammar the line is still read, still bounded and still
     // logged; it is simply not evidence. `mark_grammar_unavailable` said so
     // once, before the first read.
-    log(&crate::scratch_put::redact(line));
+    log(&plurx_core::process::redact_loopback_capabilities(line));
 }
 
 #[cfg(test)]
