@@ -2766,6 +2766,61 @@ class PointLossGuardCase(MoveTableCase):
                       "0 audited commits", errors)
         self.assertEqual(self.losses(root, coverage, moves), [])
 
+    def test_a_landed_acknowledgement_of_an_unaudited_commit_stays_quiet(self):
+        # Fable's B4: the row lands with its pull request; once its commit is no
+        # longer audited, its prefix names nothing, and the next pull request
+        # must not be judged on it.
+        root, _, coverage, moves, _ = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        (root / OLD_READER).write_text("pub fn read() -> u8 { 3 }\n", encoding="utf-8")
+        mapped = self.commit(root, "chore(reader): tune the reader")
+        self.write_coverage(coverage, f"{mapped[:8]}-reader.toml", f"""
+            commits = ["{mapped[:8]}"]
+            points = ["reader"]
+            checks = ["baseline"]
+            reason = "a chore that changed behaviour"
+            """)
+        self.commit(root, "chore: map the tuning")
+        subprocess.run(["git", "checkout", "-q", "split"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--no-edit", "main", "-X", "ours"], cwd=root, check=True)
+        (coverage / f"{mapped[:8]}-reader.toml").unlink()
+        with moves.open("a", encoding="utf-8") as handle:
+            handle.write(f'\n[[moves]]\nfrom = "{OLD_READER}"\nto = "{NEW_READER}"\n'
+                         f'\n[[acknowledged_point_loss]]\npoint = "reader"\ncommits = ["{mapped[:8]}"]\n'
+                         'reason = "the tuning is no longer audited"\n')
+        self.commit(root, "chore: drop the tuning's mapping, acknowledged")
+        catalog = load_catalog(root / "points.toml")
+
+        def errors():
+            coverage.mkdir(exist_ok=True)  # git drops the folder once its last fragment goes
+            return audit_history(root, catalog, coverage, moves_path=moves, merge_target="main").errors
+
+        self.assertEqual(errors(), ())  # its own pull request
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--ff-only", "split"], cwd=root, check=True)
+        self.assertEqual(errors(), ())  # main itself, after it lands
+        subprocess.run(["git", "checkout", "-q", "-b", "next"], cwd=root, check=True)
+        (root / "src/feature.txt").write_text("unrelated\n", encoding="utf-8")
+        self.commit(root, "feat: an unrelated change")
+        self.assertEqual(errors(), ())  # the next, unrelated pull request
+
+    def test_a_shallow_repository_fails_the_guard_closed(self):
+        # Fable's N12: a cut graph would mark contained commits as behind.
+        from validation import history
+
+        root, catalog, coverage, moves, _ = self.split_repository()
+        real = history._git
+
+        def shallow(where, *args, **kwargs):
+            if args == ("rev-parse", "--is-shallow-repository"):
+                return "true\n"
+            return real(where, *args, **kwargs)
+
+        with mock.patch.object(history, "_git", side_effect=shallow):
+            report = audit_history(root, catalog, coverage, moves_path=moves, merge_target="main")
+        self.assertTrue(any(error.startswith("the point-loss guard could not run: the repository is shallow")
+                            for error in report.errors), report.errors)
+
     def test_malformed_acknowledgements_are_refused(self):
         from validation.history import load_moves
 

@@ -1596,10 +1596,18 @@ def audit_history(
                 issue.sha for issue in candidate_report.issues
             }
             contained: frozenset[str] = frozenset()
-            if absent:
+            shallow = _git(root, "rev-parse", "--is-shallow-repository").strip() == "true"
+            if absent and not shallow:
                 heads = (candidate,) if candidate is not None else _history_heads(root)
                 contained = frozenset(_git(root, "rev-list", *heads, "--").split()) & absent
-            own = own + _point_losses(candidate_report, target_report, merge_target, contained)
+            if shallow:
+                # A cut graph would mark contained commits as behind (Fable, N12).
+                own = own + (
+                    "the point-loss guard could not run: the repository is shallow, so which "
+                    f"of {merge_target}'s commits this change contains is unknown",
+                )
+            else:
+                own = own + _point_losses(candidate_report, target_report, merge_target, contained)
         else:
             own = own + (
                 f"the point-loss guard could not run: {merge_target} could not be audited "
@@ -1659,7 +1667,11 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
     it no longer audits at all has lost every point; one the candidate does
     not contain (it is behind its target) is not its to lose (Fable, B3).
     `contained` is the target commits missing from the candidate's audit
-    that its history does contain. A loss passes only when an
+    that its history does contain. (A candidate that diverged from its
+    target is judged only on what it contains: a glob it drops that only
+    target-side fixes use is caught when the merge itself is the candidate,
+    as `scripts/paperwork` and `scripts/land` audit it, not by a HEAD audit
+    against the target (Fable, N11).) A loss passes only when an
     `[[acknowledged_point_loss]]` row in validation/moves.toml, new in this
     change, names the point and the commit; a row naming no commits
     acknowledges a point the candidate catalog no longer has. Rows are read
@@ -1681,10 +1693,15 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
 
     known = _by_prefix(set(before) | set(after))
     landed: set[tuple[str, str | None]] = set()
+    # A row's spellings as the target carries them: judged when they landed,
+    # never again, even once their commit is no longer audited and the
+    # prefix names nothing (Fable, B4). Such a prefix admits nothing new.
+    landed_spellings: set[tuple[str, str]] = set()
     for ack in (target.moves.acknowledged if target.moves else ()):
         if not ack.commits:
             landed.add((ack.point, None))
         for prefix in ack.commits:
+            landed_spellings.add((ack.point, prefix))
             landed.update((ack.point, sha) for sha in _named(known, prefix))
     current_points = {point.id for point in candidate.catalog.points} if candidate.catalog else set()
     errors: list[str] = []
@@ -1703,6 +1720,8 @@ def _point_losses(candidate: HistoryReport, target: HistoryReport, merge_target:
                 pairs[(ack.point, None)] = "every commit"
             continue
         for prefix in ack.commits:
+            if (ack.point, prefix) in landed_spellings:
+                continue
             named = _named(known, prefix)
             if len(named) != 1:
                 errors.append(
