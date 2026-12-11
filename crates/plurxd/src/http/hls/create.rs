@@ -2597,20 +2597,6 @@ pub(crate) fn muxed_catalog_audio_claim(
     }
 }
 
-fn selected_copy_audio(
-    file: &MediaFile,
-    audio_index: Option<i64>,
-) -> Option<&plurx_core::domain::AudioStream> {
-    audio_index.map_or_else(
-        || file.audio_streams.first(),
-        |index| {
-            file.audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    )
-}
-
 /// One selected-track/offset resolver for catalog Copy identity and execution.
 fn selected_audio_delivery(
     file: &MediaFile,
@@ -2673,29 +2659,6 @@ pub(crate) fn reconcile_request_audio(
         *aac = delivery.transcodes();
         request.audio_delivery = Some(delivery);
     }
-}
-
-/// Whether a copy for caps that name no audio sinks converts its audio. With
-/// no claim for [`reconcile_request_audio`] to resolve, the client's `aac` ask
-/// stood alone; the caps' decoder list still bounds what the copy may pass
-/// through, as the plan derived from the same caps says, and the copy's MP4
-/// output must be able to carry the track at all. Either refusal converts.
-/// This only raises the conversion; a client may always ask for it. The
-/// quality catalog's copy contract and the built request both answer here, so
-/// the candidate a selection names is the recipe the copy runs.
-pub(crate) fn claimless_copy_converts_audio(
-    source: &MediaFile,
-    caps: &plurx_core::playback::DeviceProfile,
-    audio_index: Option<i64>,
-    asked: bool,
-) -> bool {
-    // The track the copy's `-map 0:a:N?` takes: the selected one, else the first.
-    let selected = selected_copy_audio(source, audio_index);
-    asked
-        || selected.is_some_and(|stream| {
-            !caps.allows_audio_stream(stream)
-                || !plurx_core::transcode::copy_mp4_carries_audio_codec(&stream.codec)
-        })
 }
 
 /// [`claimless_copy_converts_audio`] applied to a built Copy request that has
@@ -3257,72 +3220,6 @@ pub(super) fn ordinary_rendition_height(
     u32::try_from(height).ok().filter(|height| *height > 0)
 }
 
-/// The dynamic range this session puts on the wire, read off the session it
-/// actually built rather than the decision that suggested it — a burn or a
-/// forced rung produces a transcode `/decision` never promised, and the
-/// badge has to follow the session (MEDIA-BADGES-PLAN §3.2).
-///
-/// `None` only when the source row could not be loaded; there is nothing
-/// honest to say about a file we cannot see.
-pub(super) fn session_delivered_dynamic_range(
-    source: Option<&MediaFile>,
-    kind: &crate::transcode::SessionKind,
-    grade: plurx_core::transcode::OutputGrade,
-) -> Option<&'static str> {
-    let file = source?;
-    let (method, preserve, _) = session_delivery_shape(kind);
-    Some(plurx_core::playback::delivered_dynamic_range(
-        file, method, preserve, grade,
-    ))
-}
-
-/// The Dolby Vision profile this session's bytes carry, read off the session
-/// it actually built — same rule, same reason, as the range beside it.
-pub(super) fn session_delivered_dolby_vision_profile(
-    source: Option<&MediaFile>,
-    kind: &crate::transcode::SessionKind,
-) -> Option<u8> {
-    let file = source?;
-    let (method, preserve, convert) = session_delivery_shape(kind);
-    plurx_core::playback::delivered_dolby_vision_profile(file, method, preserve, convert)
-}
-
-/// The prepared processing result may author P81 while still physically
-/// re-encoding a PQ base. Only the owner-projected marker overrides the ordinary
-/// route; requests, source tags and saved processing preferences do not.
-pub(super) fn session_delivered_processing_shape(
-    source: Option<&MediaFile>,
-    kind: &crate::transcode::SessionKind,
-    grade: plurx_core::transcode::OutputGrade,
-    processed_dv_profile: Option<u8>,
-) -> (Option<&'static str>, Option<u8>) {
-    // The completed processing plan, not source tags or a request flag,
-    // authors the reconstructed Profile 8.1 output.
-    if processed_dv_profile == Some(8) && grade == plurx_core::transcode::OutputGrade::Hdr10 {
-        return (Some("dolby_vision"), Some(8));
-    }
-    (
-        session_delivered_dynamic_range(source, kind, grade),
-        session_delivered_dolby_vision_profile(source, kind),
-    )
-}
-
-/// Read the enhancement sidecar only for the exact authenticated staged
-/// response. Ordinary StartResponse replay deliberately discards it.
-pub(crate) fn deferred_fel_stage_enhancement(
-    response_json: &str,
-) -> Option<plurx_core::playback::enhancement::PlaybackEnhancement> {
-    #[derive(Deserialize)]
-    struct Enhancement {
-        deferred_fel_stage: bool,
-        enhancement: plurx_core::playback::enhancement::PlaybackEnhancement,
-    }
-    serde_json::from_str::<Enhancement>(response_json)
-        .ok()
-        .filter(|response| response.deferred_fel_stage)
-        .map(|response| response.enhancement)
-}
-
 /// The FEL / RPU / DYN indicator for what this session actually delivers.
 ///
 /// The route comes from the selected processing plan (`processed_fel`), not
@@ -3369,18 +3266,6 @@ pub(crate) async fn session_title_scan(
     session_title_scan_in(state.store.as_ref(), source).await
 }
 
-/// [`session_title_scan`] for an owner that holds the Store but not the
-/// application state, such as the adaptive staged Adopt that re-derives the
-/// staged response's indicator.
-pub(crate) async fn session_title_scan_in(
-    store: &dyn plurx_core::store::Store,
-    source: Option<&MediaFile>,
-) -> Option<plurx_core::playback::enhancement::TitleScanFacts> {
-    let file = source.filter(|file| file.dolby_vision.profile.is_some())?;
-    let probe = store.get_file_probe_json(file.id).await.ok().flatten();
-    Some(plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe.as_deref()))
-}
-
 /// The Playback info `HDR10+ metadata` row for a session, from the facts the
 /// session itself holds: what kind of delivery it is, its grade, and whether
 /// its encoding carries the metadata (`None` when this node cannot know).
@@ -3418,111 +3303,6 @@ pub(crate) fn session_hdr10plus_rows(
         delivery,
         display,
     )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is an independent fact of the session being described"
-)]
-pub(crate) fn session_enhancement_with_title(
-    source: Option<&MediaFile>,
-    kind: &crate::transcode::SessionKind,
-    grade: plurx_core::transcode::OutputGrade,
-    processed_dv_profile: Option<u8>,
-    processed_fel: Option<bool>,
-    effective: Option<&plurx_core::transcode::dv_processing::DvEffectiveProcessingReport>,
-    snapshot: Option<&plurx_core::store::PlaybackPlanningSnapshot>,
-    decline: Option<&str>,
-    title: Option<&plurx_core::playback::enhancement::TitleScanFacts>,
-) -> Option<plurx_core::playback::enhancement::PlaybackEnhancement> {
-    use plurx_core::playback::enhancement::{EnhancementFacts, EnhancementRoute};
-    let file = source?;
-    let profile = file
-        .dolby_vision
-        .profile
-        .and_then(|profile| u8::try_from(profile).ok());
-    let (delivered, _) =
-        session_delivered_processing_shape(source, kind, grade, processed_dv_profile);
-    let (_, preserve, convert) = session_delivery_shape(kind);
-    let route = if processed_dv_profile == Some(8) {
-        // FEL is claimed only from processing truth: the current served-window
-        // receipt when one is published, else the selected plan (which admits
-        // a reconstructed 8.1 only for a composed FEL picture). Never from the
-        // source's tags.
-        EnhancementRoute::ReconstructedProfile81 {
-            fel_contributed: effective
-                .filter(|report| report.profile81_reconstructed())
-                .map(|report| report.fel_contributed())
-                .or(processed_fel)
-                .unwrap_or(false),
-        }
-    } else {
-        match delivered {
-            Some("dolby_vision") if convert => EnhancementRoute::ConvertedProfile81,
-            Some("dolby_vision") if preserve || !convert => EnhancementRoute::NativeDolbyVision,
-            Some("hdr10") => match (effective, processed_fel) {
-                (Some(report), _) => EnhancementRoute::ProcessedHdr10 {
-                    fel_contributed: report.fel_contributed(),
-                    display_target: report.display_target_nits(),
-                    creative_trims: report.creative_trims(),
-                },
-                (None, Some(fel)) => EnhancementRoute::ProcessedHdr10 {
-                    fel_contributed: fel,
-                    display_target: None,
-                    creative_trims: plurx_core::playback::enhancement::CreativeTrims::None,
-                },
-                (None, None) => EnhancementRoute::Hdr10Base,
-            },
-            Some("sdr") => match effective.filter(|report| report.sdr_processed()) {
-                Some(report) => EnhancementRoute::ProcessedSdr {
-                    fel_contributed: report.fel_contributed(),
-                    display_target: report.display_target_nits(),
-                    creative_trims: report.creative_trims(),
-                },
-                None => EnhancementRoute::ToneMappedSdr,
-            },
-            _ => EnhancementRoute::Other,
-        }
-    };
-    let setting = |key: &str| {
-        snapshot.map(|snapshot| {
-            plurx_core::store::stored_switch(snapshot.settings.get(key).map(String::as_str), false)
-        })
-    };
-    plurx_core::playback::enhancement::playback_enhancement(&EnhancementFacts {
-        source_profile: profile,
-        source_el_present: file.dolby_vision.el_present,
-        el_kind: title.and_then(|title| title.el_kind),
-        route,
-        hdr_processing_enabled: setting(plurx_core::store::keys::DV_HDR_PROCESSING),
-        fel_reencode_enabled: setting(plurx_core::store::keys::DV_FEL_REENCODE),
-        decline_reason: decline,
-        levels: title.and_then(|title| title.levels.as_ref()),
-    })
-}
-
-/// What a session kind means to the two badge helpers.
-///
-/// One reading for both, so the range and the profile can never disagree
-/// about the same delivery — a session badged `dolby_vision` with no profile,
-/// or a profile on a stream whose range says HDR10, is a worse answer than
-/// either field alone.
-pub(super) fn session_delivery_shape(
-    kind: &crate::transcode::SessionKind,
-) -> (PlaybackMethod, bool, bool) {
-    use crate::transcode::SessionKind;
-    match kind {
-        SessionKind::Copy {
-            preserve_dolby_vision,
-            convert_dolby_vision,
-            ..
-        } => (
-            PlaybackMethod::Remux,
-            *preserve_dolby_vision,
-            *convert_dolby_vision,
-        ),
-        SessionKind::Transcode { .. } => (PlaybackMethod::Transcode, false, false),
-    }
 }
 
 /// POST /api/v1/files/:id/hls/sessions — create a stream, or recover the one
