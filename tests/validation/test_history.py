@@ -2702,6 +2702,10 @@ class PointLossGuardCase(MoveTableCase):
         catalog_path = root / "points.toml"
         text = catalog_path.read_text(encoding="utf-8")
         catalog_path.write_text(text[:text.index("[[points]]\nid = \"reader\"")], encoding="utf-8")
+        # Removing the point is never an implicit pass: with no row, it is a loss ...
+        self.commit(root, "chore: drop the reader point")
+        self.assert_lost(root, coverage, moves, fix)
+        # ... and only an explicit, reviewed row admits it.
         with moves.open("a", encoding="utf-8") as handle:
             handle.write('\n[[acknowledged_point_loss]]\npoint = "reader"\nreason = "the point was retired"\n')
         self.commit(root, "chore: retire the reader point")
