@@ -1646,9 +1646,14 @@ def command_verdict(args):
 
 def base_binary_ids(path):
     """Test binary ids the merge-base builds, from its `cargo nextest list --message-format json`."""
-    listing = read_json(path, limit=256 * 1024 * 1024)
+    try:
+        listing = read_json(path, limit=256 * 1024 * 1024)
+    except (OSError, ValueError) as error:
+        raise UnitsError(f"merge-base nextest listing is unreadable: {error}") from error
     require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
             "merge-base nextest listing must contain a rust-suites object")
+    # An empty listing would label every failure "new at head".
+    require(listing["rust-suites"], "merge-base nextest listing names no test binaries")
     return set(listing["rust-suites"])
 
 

@@ -1171,6 +1171,30 @@ class VerdictTests(unittest.TestCase):
                                           "--base-listing", str(listing)]), 0)
             self.assertEqual(out.getvalue(), "")
 
+    def test_merge_base_listing_must_be_readable_and_name_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            listing = Path(directory, "merge-base-listing.json")
+            for content, message in (("{not json", "unreadable"),
+                                     (json.dumps({"rust-suites": {}}), "names no test binaries"),
+                                     (json.dumps({"suites": {}}), "rust-suites object")):
+                with self.subTest(content=content):
+                    listing.write_text(content)
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                        self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                                  "--base-listing", str(listing)]), 1)
+                    self.assertIn(message, err.getvalue())
+                    self.assertEqual(out.getvalue(), "")
+
+    def test_the_merge_base_step_fails_when_the_filter_command_fails(self):
+        step = Path(".forgejo/workflows/rust-units.yml").read_text()
+        self.assertNotIn("mapfile -t filters < <(", step)
+        self.assertIn('> "$RUST_UNITS_TOOLS/merge-base-filters.txt"', step)
+        self.assertIn('if [ "${#args[@]}" -eq 0 ]; then', step)
+
     def test_classification_names_a_binary_new_at_head(self):
         with tempfile.TemporaryDirectory() as directory:
             failures = Path(directory, "failures.json")

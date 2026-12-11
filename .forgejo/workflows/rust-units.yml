@@ -633,8 +633,12 @@ jobs:
           else
             echo "merge-base nextest list exited $listed; filtering by head ids alone"
           fi
-          mapfile -t filters < <(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
-            baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json" "${base[@]}")
+          # A file, not process substitution, so a crash fails the step
+          # instead of reading as "nothing to run at the merge-base".
+          (cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
+            baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json" "${base[@]}") \
+            > "$RUST_UNITS_TOOLS/merge-base-filters.txt"
+          mapfile -t filters < "$RUST_UNITS_TOOLS/merge-base-filters.txt"
           # The container's /tmp is an overlay, which custody refuses as a
           # durable filesystem; run on the checkout's disk as the shards do
           # (validation.rust_units.use_checkout_test_tmp), or every custody
