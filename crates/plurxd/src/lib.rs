@@ -29,6 +29,7 @@ mod background_jobs;
 mod backup;
 mod cachekeep;
 mod channel_subjects;
+mod chapter_markers;
 mod clock_offset;
 mod cluster;
 mod cluster_features;

@@ -1,3 +1,18 @@
+//! Chapter markers: the skip regions (intro, credits, next-episode preview)
+//! a file's own chapters imply, the timeline annotation identity they are
+//! persisted under, and the bounded ffprobe chapter read. Nothing here needs
+//! AppState: the HTTP routes (`http::stream`) and the state layer both call it.
+
+use plurx_core::domain::MediaFile;
+use serde::Serialize;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::AsyncReadExt;
+
+use crate::ffmpeg::ffprobe_bin;
+
 /// A skippable region of the timeline (opening titles, end credits). Derived
 /// from a chapter title that names it when the file has one, otherwise inferred
 /// for end credits only (`chapter: false`) — from the file's final chapter
@@ -643,7 +658,9 @@ pub(crate) fn annotation_set_from_markers(
     }
 }
 
-fn markers_from_annotation_set(set: plurx_core::segplan::TimelineAnnotationSet) -> Vec<Marker> {
+pub(crate) fn markers_from_annotation_set(
+    set: plurx_core::segplan::TimelineAnnotationSet,
+) -> Vec<Marker> {
     use plurx_core::segplan::AnnotationProvenance;
 
     let generation = set.generation_id;
@@ -689,7 +706,7 @@ fn chapter_probe_fixtures(
 
 /// Pause one background chapter probe by its unique fixture path.
 #[cfg(test)]
-pub(super) fn pause_next_chapter_probe_for_test(
+pub(crate) fn pause_next_chapter_probe_for_test(
     path: &Path,
     timeout: Option<std::time::Duration>,
 ) -> std::sync::Arc<tokio::sync::Barrier> {
@@ -849,3 +866,6 @@ pub(crate) async fn probe_chapters_until(
     }
     Ok(chapters)
 }
+
+#[cfg(test)]
+mod tests;

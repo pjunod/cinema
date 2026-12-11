@@ -1,3 +1,5 @@
+use super::*;
+
 #[test]
 fn chapter_classification() {
     assert_eq!(classify_chapter("Intro").map(|m| m.0), Some("intro"));
