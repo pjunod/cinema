@@ -2458,6 +2458,7 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
             language: Some("eng".into()),
             default: true,
             channels: Some(2),
+            joc_complexity: None,
             codec: "mp4a.40.2".into(),
             budget: budget(128_000),
         }],

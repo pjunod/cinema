@@ -452,6 +452,9 @@ pub(super) fn native_split_presentation(
             language: stream.and_then(|stream| stream.language.clone()),
             default: true,
             channels: Some(ids.audio_channels),
+            // The native split projection refuses a JOC init, so its one
+            // rendition is always channel-based.
+            joc_complexity: None,
             codec: ids.audio_codec.to_owned(),
             budget: None,
         }],

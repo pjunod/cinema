@@ -631,6 +631,7 @@ impl VodSharedAudioRendition {
             facts: VodAudioSampleEntryFacts {
                 codec: "mlpa",
                 channels,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 40,
             },
@@ -1013,6 +1014,7 @@ impl VodPresentationFamily {
                     language: source.language.clone(),
                     default: true,
                     channels: Some(audio.facts.channels),
+                    joc_complexity: audio.facts.joc_complexity,
                     codec: audio.facts.codec.to_owned(),
                     budget: Some(budget.split_budget()),
                 }]
@@ -1292,6 +1294,7 @@ impl VodSplitCopyFamily {
                 language: track.language.clone(),
                 default: track.source_index == default_source_index,
                 channels: Some(track.audio.facts.channels),
+                joc_complexity: track.audio.facts.joc_complexity,
                 codec: track.audio.facts.codec.to_owned(),
                 budget: Some(budgets[track.audio.rendition_id.as_str()].split_budget()),
             })
@@ -1358,6 +1361,8 @@ impl AudioClock {
 pub struct VodAudioSampleEntryFacts {
     pub codec: &'static str,
     pub channels: u16,
+    /// A copied E-AC-3 JOC soundtrack's complexity index, proved by its init.
+    pub joc_complexity: Option<u8>,
     pub sample_rate: u32,
     pub samples_per_frame: u16,
 }
@@ -1631,19 +1636,16 @@ impl VodSharedAudioRecipe {
         init: &crate::fmp4::Init,
     ) -> Result<VodAudioSampleEntryFacts, crate::fmp4::Fmp4Error> {
         if let Some(source) = &self.source_copy {
-            let (codec, channels) = match source.codec {
+            // A copied JOC stream keeps its objects: the split master signals
+            // them as `CHANNELS="{complexity}/JOC"` from this proved fact.
+            let (codec, channels, joc_complexity) = match source.codec {
                 SourceAudioCodec::Aac => {
                     let facts = crate::fmp4::aac_lc_sample_entry_facts(init)?;
-                    (facts.codec, facts.channels)
+                    (facts.codec, facts.channels, None)
                 }
                 SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => {
                     let facts = crate::fmp4::dolby_audio_sample_entry_facts(init)?;
-                    if facts.joc {
-                        return Err(crate::fmp4::Fmp4Error::Unsupported(
-                            "copied E-AC-3 JOC requires HLS channel signaling".into(),
-                        ));
-                    }
-                    (facts.codec, facts.channels)
+                    (facts.codec, facts.channels, facts.joc_complexity)
                 }
             };
             let expected_codec = match source.codec {
@@ -1663,6 +1665,7 @@ impl VodSharedAudioRecipe {
             return Ok(VodAudioSampleEntryFacts {
                 codec,
                 channels,
+                joc_complexity,
                 sample_rate: VOD_AUDIO_RATE,
                 samples_per_frame: source.packet_ticks() as u16,
             });
@@ -1676,6 +1679,7 @@ impl VodSharedAudioRecipe {
         Ok(VodAudioSampleEntryFacts {
             codec: facts.codec,
             channels: facts.channels,
+            joc_complexity: None,
             sample_rate: facts.sample_rate,
             samples_per_frame: facts.samples_per_frame,
         })
@@ -2444,6 +2448,81 @@ pub fn vod_completed_reconstructed_pipe_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real ffmpeg E-AC-3 5.1 init, with the `dec3` JOC extension
+    /// (flag_ec3_extension_type_a, complexity_index_type_a) appended the way
+    /// an Atmos source carries it. Every ancestor box grows by those bytes.
+    fn eac3_init(joc_complexity: Option<u8>) -> crate::fmp4::Init {
+        use crate::testfixtures::{ffmpeg, require_ffmpeg, run};
+        require_ffmpeg();
+        let mut bytes = run(std::process::Command::new(ffmpeg()).args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=5.1",
+            "-t",
+            "0.2",
+            "-c:a",
+            "eac3",
+            // As the copy muxers write it: no encoder-priming edit list.
+            "-use_editlist",
+            "0",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]));
+        let tag = |bytes: &[u8], name: &[u8; 4]| {
+            let at = bytes.windows(4).position(|w| w == name).expect("box tag");
+            at - 4
+        };
+        if let Some(complexity) = joc_complexity {
+            let dec3 = tag(&bytes, b"dec3");
+            let size = u32::from_be_bytes(bytes[dec3..dec3 + 4].try_into().expect("size")) as usize;
+            bytes.splice(dec3 + size..dec3 + size, [1, complexity]);
+            for name in [
+                b"dec3", b"ec-3", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov",
+            ] {
+                let at = tag(&bytes, name);
+                let grown = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("size")) + 2;
+                bytes[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+            }
+        }
+        let mut reader = crate::fmp4::FragmentReader::new();
+        reader.push(&bytes);
+        match reader.next_unit().expect("JOC init parses") {
+            Some(crate::fmp4::Unit::Init(init)) => init,
+            other => panic!("expected an init, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_copied_joc_soundtrack_is_admitted_with_its_complexity_index() {
+        let recipe = VodSharedAudioRecipe {
+            audio_index: 1,
+            audio_offset_ms: 0,
+            audio_channels: 6,
+            audio_bitrate_kbps: 640,
+            alignment: None,
+            source_copy: VodSourceAudio::new("eac3", 6, 0, vec![([0; 32], 1_536)]),
+            digest: "d".repeat(64),
+        };
+        let joc = recipe
+            .verify_init(&eac3_init(Some(16)))
+            .expect("a copied E-AC-3 JOC soundtrack keeps its objects");
+        assert_eq!(
+            (joc.codec, joc.channels, joc.joc_complexity),
+            ("ec-3", 6, Some(16))
+        );
+        let plain = recipe
+            .verify_init(&eac3_init(None))
+            .expect("a channel-based E-AC-3 copy");
+        assert_eq!(plain.joc_complexity, None);
+    }
 
     #[test]
     fn split_soundtrack_uses_nearest_aac_frames_on_the_indexed_video_timeline() {
@@ -3736,6 +3815,7 @@ mod tests {
             facts: VodAudioSampleEntryFacts {
                 codec: "mp4a.40.2",
                 channels: 2,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 1_024,
             },
@@ -4079,6 +4159,7 @@ mod tests {
             facts: VodAudioSampleEntryFacts {
                 codec: "mp4a.40.2",
                 channels,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 1_024,
             },

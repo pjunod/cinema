@@ -72,7 +72,9 @@ that breaks one is refused, and the session serves muxed.
 6. **Codecs and channels.** CODECS is the video codec followed by the distinct
    audio codecs, and it and CHANNELS come from the verified inits. Only AAC
    init facts exist today, so a non-AAC audio rendition is refused, and S3 adds
-   AC-3 and E-AC-3 facts. Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
+   AC-3 and E-AC-3 facts. A copied E-AC-3 JOC rendition writes
+   `CHANNELS="{complexity}/JOC"` from its `dec3` complexity index instead of
+   the bed channel count (Apple HLS Authoring Specification). Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
    rewrites, pinned in the table test.
 7. **VIDEO-RANGE.** An absent VIDEO-RANGE means SDR, so the range is always
    written from a proved fact:
