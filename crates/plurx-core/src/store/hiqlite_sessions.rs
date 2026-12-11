@@ -3358,7 +3358,7 @@ async fn activate_with_authority(
                 && source_activation_answer_lost(activation) =>
         {
             Err(StoreError::Database(
-                crate::error::REPLICATED_STORE_TIMEOUT.to_owned(),
+                super::hiqlite::REPLICATED_STORE_TIMEOUT.to_owned(),
             ))
         }
         other => other,
