@@ -2300,6 +2300,17 @@ class MoveTableCase(RepositoryFixture):
 
         self.assertEqual(record_moves(root, moves), [(OLD_READER, "crates/plurxd-io/src/reader.rs")])
 
+    def test_recording_finds_a_move_already_on_the_merge_target(self):
+        # Rebasing #2421 onto S1b: the moves were in the merge base, and
+        # excluding it as well as `since` recorded nothing.
+        from validation.history import record_moves
+
+        root, _, _, moves, _ = self.split_repository()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+        subprocess.run(["git", "merge", "-q", "--ff-only", "split"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "rows"], cwd=root, check=True)
+        self.assertEqual(record_moves(root, moves, merge_target="main"), [(OLD_READER, NEW_READER)])
+
     def test_a_fix_mapped_by_the_ledger_keeps_the_point_it_claims(self):
         # The case that used to pass silently: a ledger row claims the
         # reader's point, the move empties the fix's points, and an empty

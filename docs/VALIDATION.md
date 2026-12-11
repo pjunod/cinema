@@ -956,8 +956,9 @@ After a move, let Git propose the rows instead of writing them:
 python3 -m validation.history --record-moves --merge-target origin/main
 ```
 
-It appends a row for each rename, commit by commit, since `since` and since
-the fork point, collapsing chains. Review the rows like any other diff: the
+It appends a row for each rename, commit by commit, since `since` (or the
+fork point, in a table without one), collapsing chains; a move that already
+landed without its rows is found too. Review the rows like any other diff: the
 audit judges the table, not the detection, and a file rewritten as it moved
 (which rename detection misses) still fails until its row is written by hand.
 

@@ -1984,7 +1984,8 @@ def record_moves(root: Path = REPO_ROOT, moves_path: Path | None = None,
 
     Git's rename detection proposes the moves, commit by commit (a file
     edited before it moved is still one commit's rename), over the commits
-    since `since` and, with a merge target, since HEAD's fork point with it.
+    since `since` (or, in a table without one, since HEAD's fork point with
+    the merge target).
     It only proposes: the rows are data the pull request shows and its review
     reads, and the audit judges the table, never the detection. A move
     detection does not see (a file rewritten as it moved) is still the
@@ -1995,10 +1996,15 @@ def record_moves(root: Path = REPO_ROOT, moves_path: Path | None = None,
     moves = load_moves(moves_path)
     if moves is None:
         raise HistoryError(f"{moves_path} does not exist: there is no table to record into")
-    bases = [moves.since] if moves.since else []
-    if merge_target is not None:
-        bases.append(_git(root, "merge-base", "HEAD", merge_target).strip())
-    if not bases:
+    # One range, the widest the table allows: `since..HEAD`, or the fork
+    # point with the merge target when the table has no `since`. Excluding
+    # both would drop every move already on the target, so a move landed
+    # without its rows could never be recorded afterwards.
+    if moves.since:
+        bases = [moves.since]
+    elif merge_target is not None:
+        bases = [_git(root, "merge-base", "HEAD", merge_target).strip()]
+    else:
         raise HistoryError("recording moves needs the table's since or a merge target")
     listing = _git(
         root, "-c", "core.quotePath=false", "-c", "diff.renameLimit=0", "-c", "diff.renames=true",
