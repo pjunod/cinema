@@ -359,7 +359,7 @@ async fn read_levels(
             source.object_version(),
         )
         .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?,
-        crate::http::stream::file_content_type(&file.path),
+        crate::source_input::file_range::file_content_type(&file.path),
         budget,
     )
     .await

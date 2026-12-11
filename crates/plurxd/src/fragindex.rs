@@ -1059,7 +1059,7 @@ fn held_filtered_packet_hash<'a>(
                 crate::source_input::SourceInput::open_background_held(
                     crate::fragment_index_cluster::SourceFence::clone_held(source, object_version)
                         .map_err(PacketIdentityError::Source)?,
-                    crate::http::stream::file_content_type(path),
+                    crate::source_input::file_range::file_content_type(path),
                     budget,
                 )
                 .await
@@ -3449,7 +3449,7 @@ async fn build_attested_pass(
             ) {
                 Ok(held) => match crate::source_input::SourceInput::open_background_held(
                     held,
-                    crate::http::stream::file_content_type(&file.path),
+                    crate::source_input::file_range::file_content_type(&file.path),
                     budget,
                 )
                 .await

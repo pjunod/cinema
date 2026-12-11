@@ -146,7 +146,8 @@ pub(crate) async fn drain_diagnostics(mut input: impl AsyncRead + Unpin) -> Stri
         tail.drain(..discard);
         tail.extend_from_slice(&chunk[..read]);
     }
-    let mut text = crate::scratch_put::redact(&String::from_utf8_lossy(&tail));
+    let mut text =
+        plurx_core::process::redact_loopback_capabilities(&String::from_utf8_lossy(&tail));
     if text.len() > LIMIT {
         let mut start = text.len() - LIMIT;
         while !text.is_char_boundary(start) {
@@ -1046,7 +1047,7 @@ async fn stamped_with_this_reporter(document: String) -> String {
         .and_then(|format| format.get_mut("filename"))
     {
         if let Some(value) = filename.as_str() {
-            let sanitized = crate::scratch_put::redact(value);
+            let sanitized = plurx_core::process::redact_loopback_capabilities(value);
             if sanitized != value {
                 *filename = serde_json::Value::String(sanitized);
             }
@@ -4250,8 +4251,10 @@ async fn bounded_command_capture_descriptors_cancellable(
                 output: stdout.and_then(|stdout| {
                     stderr.map(|stderr| BoundedOutput {
                         stdout,
-                        stderr: crate::scratch_put::redact(&String::from_utf8_lossy(&stderr))
-                            .into_bytes(),
+                        stderr: plurx_core::process::redact_loopback_capabilities(
+                            &String::from_utf8_lossy(&stderr),
+                        )
+                        .into_bytes(),
                     })
                 }),
             })
