@@ -138,7 +138,7 @@ impl JobManager {
             let target = nodes.first().expect("local node exists");
             let subtitles = self.subtitle_source_queue_enabled().await;
             let index_pipeline = crate::ffmpeg::fragment_index_engine_digest().await;
-            let subtitle_pipeline = if subtitles { super::subtitle_source_pipeline_version().await } else { String::new() };
+            let subtitle_pipeline = if subtitles { crate::subtitle_source::subtitle_source_pipeline_version().await } else { String::new() };
             let now = clock_ms();
             let mut requests = Vec::new();
             let mut desired_files = Vec::new();

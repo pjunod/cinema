@@ -96,7 +96,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::state::box_background_work;
+use crate::background_work::box_background_work;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()

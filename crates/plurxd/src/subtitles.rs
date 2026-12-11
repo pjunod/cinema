@@ -1176,7 +1176,7 @@ async fn cluster_vtt_into(
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
-        pipeline_version: crate::state::subtitle_source_pipeline_version().await,
+        pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
     };
     let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let mut request = match store
@@ -2119,7 +2119,7 @@ async fn cluster_wait_burn(
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
-        pipeline_version: crate::state::subtitle_source_pipeline_version().await,
+        pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
     };
     let rows = store
         .list_subtitle_source_publications(file.id, file.size, file.mtime)
