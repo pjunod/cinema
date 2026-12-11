@@ -1,4 +1,5 @@
 use super::*;
+use crate::m7_copy::read_muxer_head_bounded;
 
 /// Handoff §5's regenerate-and-verify: spawn the generation child at entry 0,
 /// read its pipe only to the muxer init, kill the child, and answer the

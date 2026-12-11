@@ -282,7 +282,7 @@ pub(super) fn compile(
         plan.clone(),
         start_entry,
         encoding.grid,
-        super::plan::shipped_policy(plan.timescale),
+        crate::m7_copy::shipped_policy(plan.timescale),
         memory,
         DIAGNOSTIC_BYTES,
         METADATA_BYTES,

@@ -1,5 +1,23 @@
 //! Copy policy, muxer-head validation and source landing probes.
 
+use crate::fragment_index_cluster::HeldSource as _;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use plurx_core::vod_generation::LandingClock;
+use plurx_core::{
+    domain::MediaFile,
+    fmp4::{CutPolicy, FragmentReader, Init, Unit},
+    segplan::SegmentPlan,
+    transcode::{
+        COPY_FIRST_SEGMENT_SECONDS, COPY_SEGMENT_MAX_BYTES, COPY_SEGMENT_MAX_SECS,
+        COPY_SEGMENT_SECONDS,
+    },
+    vod_generation::{sanitize_stale_dolby_brand, LandingTime},
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
+use std::{io, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
 /// How long a media-origin probe may take before the session gives up on it.
 ///
 /// This runs on the session-creation path, so it is in front of the viewer.
@@ -10,7 +28,7 @@
 pub(crate) const MEDIA_ORIGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The CutPolicy the plans were derived from and every generation cuts with.
-pub(super) fn shipped_policy(timescale: u32) -> CutPolicy {
+pub(crate) fn shipped_policy(timescale: u32) -> CutPolicy {
     CutPolicy::new(
         COPY_SEGMENT_SECONDS,
         COPY_FIRST_SEGMENT_SECONDS,
@@ -21,14 +39,14 @@ pub(super) fn shipped_policy(timescale: u32) -> CutPolicy {
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-pub(super) async fn read_muxer_init_bounded<R: AsyncRead + Unpin>(
+pub(crate) async fn read_muxer_init_bounded<R: AsyncRead + Unpin>(
     src: &mut R,
     max_bytes: usize,
 ) -> io::Result<(Vec<u8>, Init)> {
     read_muxer_head_bounded(src, max_bytes, None).await
 }
 
-async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
+pub(crate) async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
     src: &mut R,
     max_bytes: usize,
     copied: Option<(plurx_core::transcode::VodSourceAudio, SegmentPlan)>,
@@ -186,7 +204,7 @@ pub(crate) fn m7_copy_landing_clock(
     runtime_cache: PathBuf,
     timescale: u32,
     cancel: tokio_util::sync::CancellationToken,
-) -> Option<vodgen::LandingClock> {
+) -> Option<LandingClock> {
     let probe = copy_landing_probe(args)?;
     Some(Box::new(move || {
         Box::pin(async move {
@@ -207,7 +225,7 @@ pub(crate) fn m7_copy_landing_clock(
 /// Run a landing probe: the landing keyframe's PTS less the film's first video
 /// keyframe's (asked once and kept in `origin`), in index ticks, and the
 /// landing packet's duration as the tolerance.
-pub(super) async fn measure_landing(
+pub(crate) async fn measure_landing(
     program: &std::path::Path,
     probe: &LandingProbe,
     source: Option<(&crate::fragment_index_cluster::SourceFence, &MediaFile)>,
@@ -215,7 +233,7 @@ pub(super) async fn measure_landing(
     timescale: u32,
     runtime_cache: &std::path::Path,
     cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<vodgen::LandingTime, String> {
+) -> Result<LandingTime, String> {
     let landed = run_landing_probe(program, &probe.args, source, runtime_cache, cancel).await?;
     let origin = *origin
         .get_or_try_init(|| {
@@ -232,10 +250,9 @@ pub(super) async fn measure_landing(
     if delta < -i128::from(landed.duration) {
         return Err("the probe landed before the film's first keyframe".to_owned());
     }
-    vodgen::LandingTime::from_source_pts(delta, landed.duration, landed.time_base, timescale)
-        .ok_or_else(|| {
-            "the source landing time cannot be represented on the index clock".to_owned()
-        })
+    LandingTime::from_source_pts(delta, landed.duration, landed.time_base, timescale).ok_or_else(
+        || "the source landing time cannot be represented on the index clock".to_owned(),
+    )
 }
 
 async fn run_landing_probe(
@@ -257,7 +274,7 @@ async fn run_landing_probe(
     }
     let output = crate::ffmpeg::bounded_command_output_cancellable(
         command,
-        crate::transcode::MEDIA_ORIGIN_PROBE_TIMEOUT,
+        MEDIA_ORIGIN_PROBE_TIMEOUT,
         LANDING_PROBE_MAX_BYTES,
         "VOD landing probe",
         cancel,
