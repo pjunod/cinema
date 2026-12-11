@@ -44,9 +44,10 @@ unchanged) takes the `units` branch instead of running a command:
    `workspace` scope instead selects the whole unit workspace to match the
    lane's feature unification. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
-   target when it has space. On a smaller persistent disk it uses a 6 GiB
-   `sccache` for reusable Rust compiler outputs and links on workspace scratch.
-   Job logs show the cache mode and compiler hit statistics;
+   target when it has space. On a smaller persistent disk a targeted check uses
+   a 6 GiB `sccache` for reusable Rust compiler outputs and links on workspace
+   scratch. Workspace checks still build on scratch when the target cache lacks
+   space. Job logs show the cache mode and compiler hit statistics;
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
    with nothing adopted, narrowed to the matching tests, in one shard;
@@ -102,8 +103,8 @@ check, because its recorded dispatch has a command. A branch's own
 
 Still in the trust base, as for the lane's own receipts:
 
-- **The persistent target directory and compiler cache.** They live on the
-  compile slot's cache disk, which other jobs can write. A job
+- **The persistent target directory.** It lives on the compile slot's cache
+  disk, which other jobs can write. A job
   that plants a stale-fingerprinted artifact there can change what a later
   check runs. The lane's compile-pool archive build has the same exposure.
   Fresh crate sources narrow it. A cache seeded only by `main` and read-only to

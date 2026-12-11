@@ -159,7 +159,8 @@ jobs:
           echo "CARGO_BUILD_RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - name: Reuse cached Rust compiler outputs when the target is on scratch
         id: compiler-cache
-        if: ${{ steps.cargo-cache.outputs.compiler-cache-dir != '' }}
+        if: ${{ inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir != '' }}
+        # Keep adoptable workspace evidence on its existing cache policy.
         # A download or cache failure should still allow a cold build.
         continue-on-error: true
         env:

@@ -772,6 +772,10 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
 
+    def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
+        step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
+        self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
+
     def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
         published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
         self.assertEqual(sorted(published), self.keys.units)
