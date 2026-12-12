@@ -2173,6 +2173,8 @@ paths = [
   "crates/plurxd/src/http/shared_receiver_successor_tests.rs",
   "crates/plurxd/src/sharing_direct_client.rs",
   "crates/plurxd/src/transcode/source_direct.rs",
+  "crates/plurxd/src/transcode/start_response.rs",
+  "crates/plurxd/src/transcode/deps.rs",
   "crates/plurx-core/src/store/sharing.rs",
   "crates/plurx-core/src/store/sharing_schema.sql",
   "crates/plurx-core/src/store/hiqlite_sharing.rs",

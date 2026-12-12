@@ -8,7 +8,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct TranscodeDeps {
     pub(crate) store: Arc<dyn plurx_core::store::Store>,
-    pub(crate) sharing: Arc<crate::sharing::SharingManager>,
+    /// Immutable identity of the registry that accepted Source ingress.
+    pub(crate) ingress_registry_boot_id: uuid::Uuid,
+    pub(crate) sharing_key: Arc<plurx_core::secrets::CredentialKey>,
     pub(crate) cluster: crate::cluster::Cluster,
     #[cfg_attr(
         not(target_os = "linux"),

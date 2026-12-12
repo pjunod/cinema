@@ -1,5 +1,7 @@
 use plurx_core::playback::Decision;
+use plurx_core::sharing_resources::SharingResourceUnsupported;
 use serde::{Deserialize, Serialize};
+use uuid::{Uuid, Variant};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StartResponse {
@@ -350,4 +352,53 @@ pub struct DecisionResponse {
     /// otherwise have used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_segmented: Option<String>,
+}
+
+/// Exactly the audio/video media types Local direct play's content type
+/// table can name, plus its unknown-extension fallback.
+pub(crate) const DIRECT_MIMES: &[&str] = &[
+    "video/mp4",
+    "video/webm",
+    "video/x-matroska",
+    "video/mp2t",
+    "video/x-msvideo",
+    "audio/mp4",
+    "audio/aac",
+    "audio/mpeg",
+    "audio/flac",
+    "audio/ogg",
+    "audio/wav",
+    "audio/x-ms-wma",
+    "application/octet-stream",
+];
+
+pub(crate) fn is_direct_uuid(id: Uuid) -> bool {
+    !id.is_nil() && id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122
+}
+
+/// The Source's published direct session: its lineage and the represented
+/// file's length and media type. No control URL is advertised because no
+/// control exchange exists for direct play, Local or shared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceDirectStart {
+    pub session_id: String,
+    pub control_epoch: i64,
+    pub length: u64,
+    pub mime: String,
+}
+impl SourceDirectStart {
+    pub(crate) fn validate(&self) -> Result<(), SharingResourceUnsupported> {
+        const MAX_SAFE: i64 = 9_007_199_254_740_991;
+        let session = Uuid::parse_str(&self.session_id).map_err(|_| SharingResourceUnsupported)?;
+        if !is_direct_uuid(session)
+            || session.to_string() != self.session_id
+            || !(1..=MAX_SAFE).contains(&self.control_epoch)
+            || self.length > MAX_SAFE as u64
+            || !DIRECT_MIMES.contains(&self.mime.as_str())
+        {
+            return Err(SharingResourceUnsupported);
+        }
+        Ok(())
+    }
 }

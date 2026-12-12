@@ -728,7 +728,8 @@ struct SourceViewerState {
     bodies: usize,
     planned_session: Option<String>,
     /// A direct owner's published session, in place of `start`.
-    direct_start: Option<Result<crate::sharing::direct_wire::SourceDirectStart, SourceWorkerError>>,
+    direct_start:
+        Option<Result<crate::transcode::start_response::SourceDirectStart, SourceWorkerError>>,
     /// The last admitted direct byte open; status never moves it.
     direct_activity: Option<Instant>,
     processed_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -2052,9 +2053,9 @@ impl TranscodeManager {
             || !prepared.matches_assignment(&assignment)
             || !activation.assignment().same_identity(&assignment)
             || !ingress.assignment().same_identity(&assignment)
-            || ingress.registry_boot_id() != deps.sharing.accepted_drivers.boot_id()
+            || ingress.registry_boot_id() != deps.ingress_registry_boot_id
         {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_factory.identity", same_store = Arc::ptr_eq(&self.store, &deps.store), prepared_matches = prepared.matches_assignment(&assignment), activation_matches = activation.assignment().same_identity(&assignment), ingress_matches = ingress.assignment().same_identity(&assignment), registry_boot_matches = ingress.registry_boot_id() == deps.sharing.accepted_drivers.boot_id(), "Source factory admission refused");
+            tracing::warn!(target: "plurxd::transcode", stage = "source_factory.identity", same_store = Arc::ptr_eq(&self.store, &deps.store), prepared_matches = prepared.matches_assignment(&assignment), activation_matches = activation.assignment().same_identity(&assignment), ingress_matches = ingress.assignment().same_identity(&assignment), registry_boot_matches = ingress.registry_boot_id() == deps.ingress_registry_boot_id, "Source factory admission refused");
             return Err(SourceWorkerNoAdmission::refused(
                 &assignment,
                 SourceWorkerError::Conflict,
@@ -2077,7 +2078,7 @@ impl TranscodeManager {
         let restart_admission = deps.cluster.try_restart_admission().await.ok_or_else(|| {
             SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
         })?;
-        let registry_boot_id = deps.sharing.accepted_drivers.boot_id();
+        let registry_boot_id = deps.ingress_registry_boot_id;
         let mut registry = self.source_workers.entries.lock().expect("Source workers");
         if let Some(owner) = registry
             .iter()
@@ -2105,7 +2106,7 @@ impl TranscodeManager {
             gate: Arc::new(SourceProducerAuthority::new(
                 Arc::clone(&self.store),
                 deps.cluster.source_members(),
-                Arc::clone(&deps.sharing.key),
+                Arc::clone(&deps.sharing_key),
                 registry_boot_id,
                 ingress,
                 activation.preparation_scope(),

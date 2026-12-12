@@ -32,7 +32,8 @@ pub(crate) fn owned(state: AppState) -> Arc<TranscodeDeps> {
 fn with_app(state: &AppState, app: Arc<dyn TranscodeAppHooks>) -> TranscodeDeps {
     TranscodeDeps {
         store: Arc::clone(&state.store),
-        sharing: Arc::clone(&state.sharing),
+        ingress_registry_boot_id: state.sharing.accepted_drivers.boot_id(),
+        sharing_key: Arc::clone(&state.sharing.key),
         cluster: state.cluster.clone(),
         resource_runtime: state.resource_runtime.clone(),
         copy_analysis: Arc::clone(&state.copy_analysis),
