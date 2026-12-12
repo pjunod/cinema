@@ -75,8 +75,12 @@ pub(crate) const SOURCE_FIXTURE_SCHEMA: &str = concat!(
     include_str!("../../src/store/background_jobs_source_service.sql"),
 );
 
+// These two receipt triggers attach to a Source table but belong to the
+// command dispatch catalogue, which its own exact rewind checks separately.
 pub(crate) const SOURCE_TAIL_SHAPE: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT IN (
+ 'job_dispatch_source_lease_receipt_insert', 'job_dispatch_source_lease_receipt_update'
+ ) AND (
  name GLOB 'foreground_source_*' OR name GLOB 'background_source_*'
  OR name GLOB 'playback_analysis_*' OR name='analysis_source_checkpoints'
  OR name='source_io_occupancy' OR name GLOB 'dispatch_turn_*'

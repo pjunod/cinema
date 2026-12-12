@@ -175,9 +175,10 @@ pub(super) async fn apply<T: QueueSql>(
         return Ok(StorageDomainApply::NothingPending);
     }
     let waiting = waiting_sql(store).await?;
+    // The optional adaptive source schema adds its guard to this route when ready.
     let sql = format!(
         r#"
-INSERT INTO background_job_resources_commands(id, operation, request_json, result_json)
+INSERT INTO background_job_commands(id, operation, request_json, result_json)
 SELECT json_extract($1, '$.id'), 'storage_domains_apply', $1,
  json_object('revision', pending.revision, 'verdict', CASE
    WHEN pending.state != 'pending' THEN 'nothing'

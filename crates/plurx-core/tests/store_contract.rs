@@ -13199,12 +13199,18 @@ async fn drop_baseline_sharing_schema(client: &Client) {
             "populated sharing table {table} cannot be rewound"
         );
     }
+    let dispatch_drops = replicated_dispatch_drops(client).await;
     client
         .txn(
-            tables
+            dispatch_drops
                 .into_iter()
-                .rev()
-                .map(|table| (format!("DROP TABLE {table}"), hiqlite::params!()))
+                .chain(
+                    tables
+                        .into_iter()
+                        .rev()
+                        .map(|table| format!("DROP TABLE {table}")),
+                )
+                .map(|sql| (sql, hiqlite::params!()))
                 .collect::<Vec<_>>(),
         )
         .await
@@ -13439,10 +13445,14 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
     let catalog =
         "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dispatch_turn_*' ORDER BY name";
     let current = replicated_fixture_shape(&client, catalog).await;
-    // The deployed turn definitions preceded the lease overlays.
-    let lease_rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // Remove the empty dispatch extension before the lease tables it uses.
+    // The deployed turn definitions preceded both extensions.
+    let mut lease_rewind = replicated_dispatch_drops(&client).await;
+    lease_rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             lease_rewind
@@ -13544,10 +13554,13 @@ async fn replicated_managed_v4_upgrades_to_v6_and_a_restart_is_a_no_op() {
         queue_fixture::source_extensions_fixture::CUSTODY_RETENTION_FIXTURE_SHAPE_SQL;
     let custody_before = replicated_fixture_shape(&client, custody_shape).await;
     // Restore the pre-lease generation before selecting a historical managed
-    // generation; a contracted lease catalogue requires its live root overlay.
-    let rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // generation. Dispatch depends on the lease extension being rewound.
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             rewind
@@ -14471,6 +14484,13 @@ async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
         dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
     };
     let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
+    if !shape.iter().any(|(name, _)| {
+        name.starts_with("job_dispatch_")
+            || name.starts_with("background_job_") && name.ends_with("_commands")
+    }) {
+        // Another historical fixture step may already have removed dispatch.
+        return Vec::new();
+    }
     let drops = dispatch_fixture_rewind(&shape);
     for query in dispatch_fixture_empty_queries(&shape) {
         let rows: Vec<I64Value> = client
@@ -14503,8 +14523,9 @@ async fn replicated_strict_open_requires_voter_installed_dispatch() {
         .await
         .expect("bootstrap with dispatch");
     drop(store);
-    let statements = replicated_dispatch_drops(&client)
-        .await
+    let drops = replicated_dispatch_drops(&client).await;
+    assert!(!drops.is_empty(), "current bootstrap installs dispatch");
+    let statements = drops
         .into_iter()
         .map(|sql| (sql, hiqlite::params!()))
         .collect::<Vec<_>>();

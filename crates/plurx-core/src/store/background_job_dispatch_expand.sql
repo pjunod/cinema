@@ -1352,28 +1352,6 @@ BEGIN
     DELETE FROM background_job_copy_commands WHERE id=NEW.id;
 END;
 -- next statement
-CREATE TRIGGER job_dispatch_background_storage_domains_apply
-AFTER INSERT ON background_job_resources_commands WHEN NEW.operation = 'storage_domains_apply'
-BEGIN
-    DELETE FROM background_storage_domains
-    WHERE json_extract(NEW.result_json, '$.verdict') = 'applied';
-    INSERT INTO background_storage_domains(library_id, root_path, domain_id)
-    SELECT json_extract(wanted.value, '$.library_id'), json_extract(wanted.value, '$.root_path'),
-        json_extract(wanted.value, '$.domain_id')
-    FROM background_storage_domain_pending pending, json_each(pending.mappings_json) wanted
-    WHERE json_extract(NEW.result_json, '$.verdict') = 'applied'
-      AND EXISTS (SELECT 1 FROM libraries library,
-            json_each(CASE WHEN json_valid(library.paths) THEN library.paths ELSE '[]' END) root
-          WHERE library.id = json_extract(wanted.value, '$.library_id')
-            AND root.value = json_extract(wanted.value, '$.root_path'));
-    UPDATE background_storage_domain_pending
-    SET state = json_extract(NEW.result_json, '$.verdict'),
-        settled_at_ms = json_extract(NEW.request_json, '$.now_ms'),
-        settled_reason = json_extract(NEW.result_json, '$.reason')
-    WHERE state = 'pending' AND json_extract(NEW.result_json, '$.verdict') IN ('applied','superseded');
-    DELETE FROM background_job_resources_commands WHERE id = NEW.id;
-END;
--- next statement
 CREATE TRIGGER job_dispatch_background_dv_refit_publish_refused
 AFTER INSERT ON background_job_dv_refit_commands WHEN NEW.operation = 'publish_dv_refit'
  AND json_extract(NEW.result_json, '$.outcome') IS NOT 'published'
@@ -2133,15 +2111,6 @@ BEGIN
   WHERE f.id = background_dv_refit_outcomes.file_id AND f.size = background_dv_refit_outcomes.source_size
    AND f.mtime = background_dv_refit_outcomes.source_mtime);
  DELETE FROM background_job_dv_refit_commands WHERE id = NEW.id;
-END;
--- next statement
-CREATE TRIGGER job_dispatch_adaptive_source_scope_legacy_apply
-BEFORE INSERT ON background_job_resources_commands
-WHEN NEW.operation = 'storage_domains_apply'
-    AND json_extract(NEW.result_json, '$.verdict') = 'applied'
-    AND EXISTS (SELECT 1 FROM adaptive_source_scope_mapping_blockers)
-BEGIN
-    SELECT RAISE(ABORT, 'adaptive source storage-domain transition blocked');
 END;
 -- next statement
 CREATE TRIGGER job_dispatch_encoded_output_publications_record
