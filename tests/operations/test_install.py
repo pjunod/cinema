@@ -1142,7 +1142,6 @@ class InstallerCase(unittest.TestCase):
     # ---- the make targets and the docs --------------------------------------
 
     def test_make_targets_route_to_the_installer(self):
-        makefile = read("Makefile")
         expected = {
             "install": "auto",
             "install-linux": "linux",
@@ -1150,15 +1149,19 @@ class InstallerCase(unittest.TestCase):
             "install-windows": "windows",
             "install-docker": "docker",
             "install-binary": "binary",
+            "uninstall": "auto --uninstall",
+            "uninstall-docker": "docker --uninstall",
         }
-        for target, mode in expected.items():
-            self.assertRegex(
-                makefile,
-                re.compile(rf"^{re.escape(target)}: ## .*\n\t@deploy/install {mode} \$\(INSTALL_FLAGS\)\n", re.M),
-                f"`make {target}` must run `deploy/install {mode}`",
-            )
-        self.assertRegex(makefile, re.compile(r"^uninstall: ## .*\n\t@deploy/install auto --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
-        self.assertRegex(makefile, re.compile(r"^uninstall-docker: ## .*\n\t@deploy/install docker --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
+        for target, arguments in expected.items():
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-n", target, "INSTALL_FLAGS=--dry-run"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.strip(), f"deploy/install {arguments} --dry-run")
         self.assertTrue(os.access(INSTALL, os.X_OK), "deploy/install must be executable")
         subprocess.run(["bash", "-n", str(INSTALL)], check=True)
 
