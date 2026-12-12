@@ -380,25 +380,6 @@ impl SourceProbeHookOwner {
     }
 }
 
-/// Close the worker's final parent descriptor before publishing a settlement.
-/// Child and pipe joins have already completed; returned evidence is data only.
-pub(crate) fn close_source_before_settlement(
-    source: crate::fragment_index_cluster::SourceFence,
-    record: impl FnOnce(bool),
-) {
-    #[cfg(all(test, unix))]
-    let fd = {
-        use std::os::fd::AsRawFd;
-        source.handle.as_raw_fd()
-    };
-    drop(source);
-    #[cfg(all(test, unix))]
-    let closed = unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1;
-    #[cfg(not(all(test, unix)))]
-    let closed = true;
-    record(closed);
-}
-
 #[cfg(all(test, unix))]
 impl SourceProbeHookOwner {
     pub(crate) fn assert_closed_parent_settlements(&self) {
@@ -1074,7 +1055,9 @@ pub(crate) fn start_source_probe(
         )
         .await;
         *owned.result.lock().expect("Source probe result") = Some(result);
-        close_source_before_settlement(source, |closed| hooks.record_parent_closed(closed));
+        crate::fragment_index_cluster::close_source_before_settlement(source, |closed| {
+            hooks.record_parent_closed(closed);
+        });
         // Only confirmed child/job and pipe settlement lets this permit drop.
         drop(owned.permit.lock().expect("Source probe permit").take());
         owned.settled.store(true, Ordering::Release);
