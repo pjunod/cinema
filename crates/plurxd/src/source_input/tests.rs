@@ -1,6 +1,128 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[tokio::test]
+async fn source_socket_slots_follow_accepted_socket_lifetime() {
+    let mut listener = BoundedSourceListener::bind(2).expect("Source listener");
+    let address = listener.local_addr().expect("Source address");
+
+    let _first = TcpStream::connect(address).await.expect("first peer");
+    let (first, _) = listener.accept().await;
+    let _second = TcpStream::connect(address).await.expect("second peer");
+    let (second, _) = listener.accept().await;
+    let queued = TcpStream::connect(address).await.expect("queued peer");
+
+    assert_eq!(listener.sockets.available_permits(), 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "idle sockets retain their connection slots"
+    );
+
+    drop(first);
+    let (accepted, peer) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .expect("one released socket admits one queued peer");
+    assert_eq!(peer, queued.local_addr().expect("queued peer address"));
+    assert_eq!(listener.sockets.available_permits(), 0);
+    drop((second, accepted));
+    assert_eq!(listener.sockets.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn source_socket_saturation_resumes_a_range_and_joins_on_close() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn read_status(socket: &mut BufReader<TcpStream>) -> String {
+        let mut status = String::new();
+        socket
+            .read_line(&mut status)
+            .await
+            .expect("response status");
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.expect("header"), 0);
+            if line == "\r\n" {
+                return status;
+            }
+        }
+    }
+
+    let (source, _file, _) = input(b"source socket fixture", SOURCE_HTTP_CHUNK, None).await;
+    let url = reqwest::Url::parse(source.url()).expect("Source URL");
+    let host = url.authority();
+    let head = format!("HEAD {} HTTP/1.1\r\nHost: {host}\r\n\r\n", url.path());
+    let range = format!(
+        "GET {} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=0-0\r\n\r\n",
+        url.path()
+    );
+    let deadline = Duration::from_secs(5);
+    let mut peers = Vec::new();
+    tokio::time::timeout(deadline, async {
+        for _ in 0..SOURCE_HTTP_CONNECTIONS {
+            let socket = TcpStream::connect(host).await.expect("idle peer");
+            let mut peer = BufReader::new(socket);
+            peer.get_mut()
+                .write_all(head.as_bytes())
+                .await
+                .expect("HEAD");
+            assert!(read_status(&mut peer).await.starts_with("HTTP/1.1 200"));
+            peers.push(peer);
+        }
+    })
+    .await
+    .expect("accept all budgeted connections");
+
+    let mut queued = BufReader::new(TcpStream::connect(host).await.expect("queued peer"));
+    queued
+        .get_mut()
+        .write_all(range.as_bytes())
+        .await
+        .expect("range");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), queued.fill_buf())
+            .await
+            .is_err()
+    );
+    drop(peers.pop().expect("release one peer"));
+    tokio::time::timeout(deadline, async {
+        assert!(read_status(&mut queued).await.starts_with("HTTP/1.1 206"));
+        assert_eq!(queued.read_u8().await.expect("one source byte"), b's');
+    })
+    .await
+    .expect("range proceeds when one slot opens");
+
+    peers[0]
+        .get_mut()
+        .write_all(b"GET /")
+        .await
+        .expect("partial header");
+    let mut pending = BufReader::new(TcpStream::connect(host).await.expect("pending peer"));
+    pending
+        .get_mut()
+        .write_all(range.as_bytes())
+        .await
+        .expect("pending range");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), pending.fill_buf())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(deadline, source.close_and_wait())
+        .await
+        .expect("join listener with idle, partial and queued peers")
+        .expect("release held Source");
+    for mut peer in peers.into_iter().chain([queued, pending]) {
+        let closed = tokio::time::timeout(deadline, peer.read_u8())
+            .await
+            .expect("retired broker no longer holds peer");
+        assert!(closed.is_err());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct UnlimitedBudget(AtomicU64);
 impl SourceInputByteBudget for UnlimitedBudget {
@@ -94,7 +216,7 @@ async fn input_with_observer(
         read_gate,
     });
     (
-        SourceInput::launch(state).await.expect("input bridge"),
+        SourceInput::launch(state).expect("input bridge"),
         file,
         allocator,
     )
