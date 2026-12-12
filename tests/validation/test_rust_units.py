@@ -1434,7 +1434,6 @@ class RepositoryContractTests(unittest.TestCase):
             ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
             ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd"}),
             ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd"}),
-            ("tests/playback/decoder-health/diagnostic-contracts.toml", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:
@@ -1449,6 +1448,16 @@ class RepositoryContractTests(unittest.TestCase):
                     self.assertEqual(due - full, {"plurx-core", "plurxd-base"})
                 finally:
                     entries[path] = mode, oid
+
+    def test_decoder_contract_is_compiled_into_media_and_the_daemon(self):
+        path = "tests/playback/decoder-health/diagnostic-contracts.toml"
+        keys = self.keys
+        self.assertIn(path, keys.tree.entries)
+        self.assertEqual({name for name in keys.units if path in keys.inputs(name, False)},
+                         {"plurxd-media", "plurxd"})
+        self.assertIn(path, keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix",
+                      keys.dynamic_tests("plurx-core"))
 
     def test_tray_edit_keeps_both_daemon_cluster_checks(self):
         path = "crates/plurx-tray/src/core.rs"
