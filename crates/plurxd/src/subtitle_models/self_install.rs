@@ -16,7 +16,7 @@
 //! attempt backs off 15 min, then 1 h, then 6 h. The outcome is reported in
 //! the worker observation as [`Requirement`] rows, which the AI subtitles
 //! settings page reads cluster-wide.
-use super::{catalog, enqueue_model_operation, AppState, CatalogModel, ModelAction};
+use super::{catalog, enqueue_model_operation, CatalogModel, ModelAction, Runtime};
 use plurx_core::{
     error::StoreError,
     store::background_jobs::{
@@ -26,6 +26,15 @@ use plurx_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tokio::sync::RwLock;
+
+/// Local resources used to observe and schedule model installation.
+pub(super) struct InstallDeps<'a> {
+    pub(super) store: &'a dyn plurx_core::store::Store,
+    pub(super) subtitle_models: &'a Runtime,
+    pub(super) node_id: &'a str,
+    pub(super) authority:
+        std::sync::Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+}
 
 /// Dedupe-key suffix prefix of a self-install: `self-install:{boot}:{attempt}`.
 pub(crate) const KEY_PREFIX: &str = "self-install:";
@@ -119,14 +128,14 @@ pub(crate) struct Facts {
     pub may_execute_text: bool,
 }
 impl Facts {
-    async fn local(state: &AppState) -> Self {
+    async fn local(state: &InstallDeps<'_>) -> Self {
         let speech_engine = state
             .subtitle_models
             .local_observation()
             .await
             .and_then(|observation| observation.engine)
             .is_some_and(|engine| engine.status == "available");
-        let authority = state.jobs.execution_authority();
+        let authority = &state.authority;
         Self {
             speech_engine,
             text_engine: cfg!(unix),
@@ -192,8 +201,8 @@ impl Target<'_> {
 
 /// Decide and enqueue this node's self-installs from the saved settings, and
 /// publish the outcome in the local worker observation.
-pub(crate) async fn pass(state: &AppState) -> Result<(), StoreError> {
-    let settings = crate::ai_subtitles::settings::read_store(state.store.as_ref())
+pub(super) async fn pass(state: &InstallDeps<'_>) -> Result<(), StoreError> {
+    let settings = crate::ai_subtitles::settings::read_store(state.store)
         .await
         .map_err(|_| StoreError::Task("ai_subtitles_settings_unavailable".into()))?
         .settings;
@@ -202,8 +211,8 @@ pub(crate) async fn pass(state: &AppState) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(crate) async fn pass_with(
-    state: &AppState,
+pub(super) async fn pass_with(
+    state: &InstallDeps<'_>,
     settings: &crate::ai_subtitles::settings::Settings,
     facts: &Facts,
     now_ms: i64,
@@ -246,8 +255,8 @@ pub(crate) async fn pass_with(
 }
 
 /// Let an explicit quality override install the selected model on its worker.
-pub(crate) async fn ensure_speech(
-    state: &AppState,
+pub(super) async fn ensure_speech(
+    state: &InstallDeps<'_>,
     spec: &CatalogModel,
 ) -> Result<Requirement, StoreError> {
     let observation = state.subtitle_models.local_observation().await;
@@ -270,7 +279,7 @@ pub(crate) async fn ensure_speech(
 
 /// The text bundle's status from metadata and this boot's receipt, in the
 /// speech models' vocabulary. It never hashes the bundle.
-async fn text_status(state: &AppState) -> Result<(&'static str, Option<i64>), StoreError> {
+async fn text_status(state: &InstallDeps<'_>) -> Result<(&'static str, Option<i64>), StoreError> {
     use crate::subtitle_text_translation::{artifacts, ADAPTER_CONTRACT, MODEL_ID};
     let identity = if state.subtitle_models.root.is_absolute() {
         artifacts::bundle_identity(&state.subtitle_models.root).await
@@ -287,7 +296,7 @@ async fn text_status(state: &AppState) -> Result<(&'static str, Option<i64>), St
     let engine = crate::subtitle_text_translation::engine_identity()
         .await
         .ok();
-    let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+    let receipts = state.store.subtitle_model_receipts(state.node_id).await?;
     let tested = receipts
         .iter()
         .find(|receipt| {
@@ -309,7 +318,7 @@ async fn text_status(state: &AppState) -> Result<(&'static str, Option<i64>), St
 }
 
 async fn step(
-    state: &AppState,
+    state: &InstallDeps<'_>,
     target: Target<'_>,
     status: &str,
     tested_at_ms: Option<i64>,
@@ -410,9 +419,9 @@ async fn step(
     let outcome = match target {
         Target::Speech(spec) => {
             enqueue_model_operation(
-                state,
+                state.store,
                 spec,
-                &state.node_id,
+                state.node_id,
                 ModelAction::Install,
                 Some(&suffix),
             )
@@ -447,7 +456,7 @@ async fn step(
 /// The text bundle's self-install: the same text model operation an admin's
 /// Install enqueues, owned by the server (`admin_user_id` 0).
 async fn enqueue_text_install(
-    state: &AppState,
+    state: &InstallDeps<'_>,
     suffix: &str,
     now_ms: i64,
 ) -> Result<EnqueueOutcome, StoreError> {
@@ -460,7 +469,7 @@ async fn enqueue_text_install(
         catalog_revision: CATALOG_REVISION.into(),
         model_sha256: artifacts::expected_bundle_digest(),
         adapter_contract: ADAPTER_CONTRACT.into(),
-        target_node_id: state.node_id.clone(),
+        target_node_id: state.node_id.to_owned(),
         target_boot_id: state.subtitle_models.boot_id.clone(),
         admin_user_id: 0,
     };
@@ -480,7 +489,7 @@ async fn enqueue_text_install(
                 request_digest: digest.clone(),
                 consumer_kind: "subtitle_text_translation".into(),
                 consumer_ref: digest,
-                target_node_id: Some(state.node_id.clone()),
+                target_node_id: Some(state.node_id.to_owned()),
                 deadline_ms: None,
                 retain_identity: false,
             },

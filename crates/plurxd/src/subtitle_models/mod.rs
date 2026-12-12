@@ -313,10 +313,27 @@ pub(crate) async fn enqueue_explicit_operation(
     node_id: &str,
     action: ModelAction,
 ) -> Result<EnqueueOutcome, StoreError> {
-    enqueue_model_operation(state, model, node_id, action, None).await
+    enqueue_model_operation(state.store.as_ref(), model, node_id, action, None).await
 }
-pub(super) async fn enqueue_model_operation(
+
+fn install_deps(state: &AppState) -> self_install::InstallDeps<'_> {
+    self_install::InstallDeps {
+        store: state.store.as_ref(),
+        subtitle_models: &state.subtitle_models,
+        node_id: &state.node_id,
+        authority: state.jobs.execution_authority(),
+    }
+}
+
+pub(crate) async fn ensure_speech(
     state: &AppState,
+    spec: &CatalogModel,
+) -> Result<self_install::Requirement, StoreError> {
+    self_install::ensure_speech(&install_deps(state), spec).await
+}
+
+async fn enqueue_model_operation(
+    store: &dyn plurx_core::store::Store,
     model: &CatalogModel,
     node_id: &str,
     action: ModelAction,
@@ -335,8 +352,7 @@ pub(super) async fn enqueue_model_operation(
         serde_json::to_vec(&payload).map_err(|e| StoreError::Task(e.to_string()))?,
     ));
     let now = crate::clock::clock_ms();
-    state
-        .store
+    store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
             payload,
@@ -857,7 +873,7 @@ async fn schedule_automatic_verification(
         return Ok(true);
     }
     let outcome = enqueue_model_operation(
-        state,
+        state.store.as_ref(),
         spec,
         &state.node_id,
         ModelAction::Verify,
@@ -1066,7 +1082,7 @@ pub(crate) async fn worker_pass(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<(), StoreError> {
     refresh_local(state).await?;
-    if let Err(error) = self_install::pass(state).await {
+    if let Err(error) = self_install::pass(&install_deps(state)).await {
         tracing::debug!(%error, "AI subtitles self-install pass stopped");
     }
     use plurx_core::store::background_jobs::{ClaimJob, JobKind, JobSettlement};
@@ -1719,9 +1735,10 @@ mod tests {
             background_jobs_transcription::{PublishSubtitleModel, SubtitleModelReceipt},
         };
         let spec = &catalog().models[0];
-        let outcome = enqueue_model_operation(state, spec, &state.node_id, action, None)
-            .await
-            .expect("explicit operation");
+        let outcome =
+            enqueue_model_operation(state.store.as_ref(), spec, &state.node_id, action, None)
+                .await
+                .expect("explicit operation");
         let EnqueueOutcome::Accepted { job_id, .. } = outcome else {
             panic!("fresh explicit operation: {outcome:?}");
         };
@@ -2634,7 +2651,7 @@ mod tests {
             ));
         }
         let operation = enqueue_model_operation(
-            &state,
+            state.store.as_ref(),
             &catalog().models[0],
             &state.node_id,
             ModelAction::Install,
@@ -2880,15 +2897,17 @@ mod tests {
         let state = persistent_state(root.path(), &root.path().join("self-install.sqlite"));
         refresh_local(&state).await.expect("observe");
         let now = crate::clock::clock_ms();
-        let off = self_install::pass_with(&state, &ai_settings(false), &capable(), now)
-            .await
-            .expect("pass with the audio route off");
+        let off =
+            self_install::pass_with(&install_deps(&state), &ai_settings(false), &capable(), now)
+                .await
+                .expect("pass with the audio route off");
         assert!(off.is_empty());
         assert!(queued_model_operations(&state).await.is_empty());
 
-        let rows = self_install::pass_with(&state, &ai_settings(true), &capable(), now)
-            .await
-            .expect("first pass");
+        let rows =
+            self_install::pass_with(&install_deps(&state), &ai_settings(true), &capable(), now)
+                .await
+                .expect("first pass");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "small");
         assert_eq!(rows[0].state, "downloading");
@@ -2911,9 +2930,14 @@ mod tests {
                 boot_id: &state.subtitle_models.boot_id
             })
         );
-        let again = self_install::pass_with(&state, &ai_settings(true), &capable(), now + 1)
-            .await
-            .expect("second pass");
+        let again = self_install::pass_with(
+            &install_deps(&state),
+            &ai_settings(true),
+            &capable(),
+            now + 1,
+        )
+        .await
+        .expect("second pass");
         assert_eq!(again[0].state, "downloading");
         assert_eq!(queued_model_operations(&state).await.len(), 1);
         assert_eq!(
@@ -2931,16 +2955,17 @@ mod tests {
         refresh_local(&other).await.expect("observe");
         let mut tight = capable();
         tight.memory_bytes = Some(small().download_bytes);
-        let rows = self_install::pass_with(&other, &ai_settings(true), &tight, now)
+        let rows = self_install::pass_with(&install_deps(&other), &ai_settings(true), &tight, now)
             .await
             .expect("unsupported pass");
         assert_eq!(rows[0].state, "unsupported");
         assert_eq!(rows[0].reason.as_deref(), Some("insufficient_memory"));
         let mut no_engine = capable();
         no_engine.speech_engine = false;
-        let rows = self_install::pass_with(&other, &ai_settings(true), &no_engine, now)
-            .await
-            .expect("engine-less pass");
+        let rows =
+            self_install::pass_with(&install_deps(&other), &ai_settings(true), &no_engine, now)
+                .await
+                .expect("engine-less pass");
         assert_eq!(rows[0].reason.as_deref(), Some("engine_unavailable"));
         assert!(queued_model_operations(&other).await.is_empty());
         state.shutdown.cancel();
@@ -2994,7 +3019,7 @@ mod tests {
         let mut full_disk = capable();
         full_disk.free_disk_bytes = Some(0);
         let rows = self_install::pass_with(
-            &state,
+            &install_deps(&state),
             &ai_settings(true),
             &full_disk,
             crate::clock::clock_ms(),
@@ -3036,7 +3061,7 @@ mod tests {
         refresh_local(&state).await.expect("observe");
         let now = crate::clock::clock_ms();
         let settings = ai_settings(true);
-        self_install::pass_with(&state, &settings, &capable(), now)
+        self_install::pass_with(&install_deps(&state), &settings, &capable(), now)
             .await
             .expect("first attempt");
         let first = queued_model_operations(&state).await;
@@ -3049,16 +3074,21 @@ mod tests {
             })
             .await
             .expect("stop the attempt");
-        let rows = self_install::pass_with(&state, &settings, &capable(), now + 2)
+        let rows = self_install::pass_with(&install_deps(&state), &settings, &capable(), now + 2)
             .await
             .expect("backed-off pass");
         assert_eq!(rows[0].state, "failed");
         assert_eq!(rows[0].reason.as_deref(), Some("install_cancelled"));
         assert_eq!(rows[0].retry_at_ms, Some(now + 2 + 15 * 60_000));
         assert!(queued_model_operations(&state).await.is_empty());
-        let later = self_install::pass_with(&state, &settings, &capable(), now + 15 * 60_000 + 3)
-            .await
-            .expect("retry pass");
+        let later = self_install::pass_with(
+            &install_deps(&state),
+            &settings,
+            &capable(),
+            now + 15 * 60_000 + 3,
+        )
+        .await
+        .expect("retry pass");
         assert_eq!(later[0].state, "downloading");
         let retried = queued_model_operations(&state).await;
         assert_eq!(retried.len(), 1);

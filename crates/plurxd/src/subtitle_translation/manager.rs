@@ -850,7 +850,7 @@ pub(crate) async fn worker_pass(
         {
             if selected.model_id == "large-v3-q5_0" {
                 let spec = profile::model_spec_for(&selected)?;
-                crate::subtitle_models::self_install::ensure_speech(state, &spec).await?;
+                crate::subtitle_models::ensure_speech(state, &spec).await?;
             }
             continue;
         }
