@@ -1,0 +1,15 @@
+[[fixes]]
+id = "android.playback-info-producer-state"
+commits = ["7f0ad2dd4189b9d2a85033e2cf4c48a814ce2924"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "private fun serverProducerCompleted(details: PlaybackInfoDetails): Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun producerStateIsIndependentOfPlaybackAndCacheKind()"
+
+[[fixes]]
+id = "apple.playback-info-producer-state"
+commits = ["703088866c4a547daa34ef2d205127de859dd961"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'if raw == "complete" || raw == "vod"'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testServerJobReadsTheWireStateWhileTheMoviePlays()"
