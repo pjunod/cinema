@@ -757,6 +757,13 @@ pub(crate) fn select_active_finite_r(
     })
 }
 
+enum RetainedSImportMode {
+    Adoptable(Mutex<Option<BootstrapFold>>),
+    // No live fold can be taken from this mode. Only the recorded frozen
+    // inventory serves to match the actual directory descriptors.
+    IndexedQuarantine,
+}
+
 /// Only this private selector can construct a retained import claim. It
 /// replays the original producer fold, verifies the frozen reference and
 /// target's later head, and accepts only a dormant read-only S with no old
@@ -772,7 +779,7 @@ pub(crate) struct RetainedSImportClaim {
     inventory_sha256: String,
     plan: v2::scratch::bootstrap::ScratchPlanV3,
     full: FrozenScratchV3,
-    target: Mutex<Option<BootstrapFold>>,
+    mode: RetainedSImportMode,
     manifest: v2::Manifest,
     member_id: v2::Id,
     graph_id: Uuid,
@@ -830,10 +837,20 @@ impl RetainedSImportClaim {
     pub(crate) fn media_source_member_count(&self) -> usize {
         self.media_source_member_count
     }
+    pub(crate) fn is_indexed_quarantine(&self) -> bool {
+        matches!(self.mode, RetainedSImportMode::IndexedQuarantine)
+    }
+
     /// Move the replayed current target fold into the native adapter only
     /// after durable adoption. The source frozen fold is inventory evidence.
     pub(crate) fn take_target_for_runtime(&self) -> Result<BootstrapFold, CustodyError> {
-        let mut target = self.target.lock().map_err(|_| {
+        let RetainedSImportMode::Adoptable(target) = &self.mode else {
+            return Err(CustodyError::new(
+                ErrorKind::Conflict,
+                "quarantined indexed S cannot be adopted",
+            ));
+        };
+        let mut target = target.lock().map_err(|_| {
             CustodyError::new(ErrorKind::Conflict, "recovered S target fold unavailable")
         })?;
         let current = target
@@ -900,9 +917,14 @@ pub(crate) fn select_dormant_retained_s(
     let v2::RetainedAssetsDocument::V2(custody) = &asset.custody else {
         return Err(unavailable());
     };
-    // Indexed evidence does not authorize startup adoption. That profile
-    // still requires a fresh plan and descriptor-backed verification.
-    if custody.indexed_output.is_some() {
+    let indexed_quarantine = custody.indexed_output.is_some();
+    if indexed_quarantine
+        && recovered
+            .recovered_s_holders
+            .iter()
+            .any(|holder| holder.obligation_id == obligation_id)
+    {
+        // No current Holder can exist for the unopened indexed profile.
         return Err(unavailable());
     }
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
@@ -951,6 +973,7 @@ pub(crate) fn select_dormant_retained_s(
     if producer_manifest.graph_id != custody.producer_graph_id {
         return Err(unavailable());
     }
+    custody.validate_indexed_output_source(&producer_manifest)?;
     let mut task_associations =
         producer_manifest
             .members
@@ -963,17 +986,18 @@ pub(crate) fn select_dormant_retained_s(
             });
     let task_association = task_associations.next().ok_or_else(unavailable)?;
     if task_associations.next().is_some()
-        || task_association.recipe_source_binding != plan.rendition_id
+        || (!indexed_quarantine && task_association.recipe_source_binding != plan.rendition_id)
     {
         return Err(unavailable());
     }
+    let recipe_source_binding = &task_association.recipe_source_binding;
     let mut media_sources = Vec::new();
     let mut media_source_member_count = 0_usize;
     for member in &producer_manifest.members {
         let v2::MemberPlan::SourceV1 { source, .. } = member else {
             continue;
         };
-        if source.source_association.recipe_source_binding != plan.rendition_id {
+        if &source.source_association.recipe_source_binding != recipe_source_binding {
             continue;
         }
         if &source.source_association != task_association {
@@ -987,7 +1011,10 @@ pub(crate) fn select_dormant_retained_s(
             media_sources.push(source.source_association.clone());
         }
     }
-    if media_sources.len() != 1 || media_source_member_count == 0 {
+    if media_sources.len() != 1
+        || media_source_member_count == 0
+        || (indexed_quarantine && media_source_member_count != 1)
+    {
         return Err(unavailable());
     }
     let current_head = state.asset.head.clone().ok_or_else(unavailable)?;
@@ -1039,7 +1066,11 @@ pub(crate) fn select_dormant_retained_s(
         inventory_sha256: snapshot.inventory_sha256.clone(),
         plan: plan.clone(),
         full,
-        target: Mutex::new(Some(target)),
+        mode: if indexed_quarantine {
+            RetainedSImportMode::IndexedQuarantine
+        } else {
+            RetainedSImportMode::Adoptable(Mutex::new(Some(target)))
+        },
         manifest: manifest.clone(),
         member_id: slot.member_id,
         graph_id: record.graph_id,

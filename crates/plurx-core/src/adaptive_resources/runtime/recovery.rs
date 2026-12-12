@@ -595,7 +595,7 @@ impl NodeResourceRuntime {
         &self,
         deadline: Instant,
     ) -> Result<(), RuntimeOpenError> {
-        for (claim, exit) in self.journal.take_recovery_candidates() {
+        for (claim, exit) in self.journal.take_recovery_candidates(false) {
             let id = claim.obligation_id();
             let previous_owner_id = exit.owner_id();
             let proof = match self.install_dormant_retained_s(claim, &exit) {
@@ -623,6 +623,19 @@ impl NodeResourceRuntime {
             // installed before the first possible queue entry.
             let mut operation = operation.try_lock().map_err(|_| unavailable())?;
             let _ = operation.submit(&self.journal, deadline);
+        }
+        Ok(())
+    }
+
+    /// The caller must own checked retained shutdown before opting in.
+    /// Normal startup leaves these candidates untouched and still refuses
+    /// unresolved custody. The import never constructs an adoption proof.
+    pub(super) fn begin_indexed_retained_s_quarantine(&self) -> Result<(), RuntimeOpenError> {
+        for (claim, exit) in self.journal.take_recovery_candidates(true) {
+            if !claim.is_indexed_quarantine() {
+                return Err(unavailable());
+            }
+            self.hold_imported_retained_s(claim, &exit)?;
         }
         Ok(())
     }
@@ -704,6 +717,9 @@ impl NodeResourceRuntime {
             let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
             let owner = owners.get(id).ok_or_else(unavailable)?;
             let claim = &owner.claim;
+            if claim.is_indexed_quarantine() {
+                return Err(unavailable());
+            }
             // S covers its producer's planned range; a suffix starts later.
             let first_segment = claim.plan().outputs.first_segment;
             let [source] = claim.media_sources() else {
@@ -905,24 +921,39 @@ impl NodeResourceRuntime {
     /// Synchronous registration retains actual reopened owners before any
     /// adoption wait. Serialize repeated/concurrent imports of this runtime;
     /// this is a recovery-owner mutex, never the scheduler/ledger lock.
-    pub(crate) fn install_dormant_retained_s(
+    fn install_dormant_retained_s(
         &self,
         claim: RetainedSImportClaim,
         exit: &PositivePreviousOwnerExit,
     ) -> Result<NativeRetainedSImportProof, RuntimeOpenError> {
+        if claim.is_indexed_quarantine() {
+            return Err(unavailable());
+        }
+        let binding = *self
+            .recovered_bindings
+            .get(&claim.obligation_id())
+            .ok_or_else(unavailable)?;
+        let owner = self.hold_imported_retained_s(claim, exit)?;
+        Ok(NativeRetainedSImportProof {
+            owner,
+            current_owner_id: self.owner.owner_id,
+            binding,
+        })
+    }
+
+    fn hold_imported_retained_s(
+        &self,
+        claim: RetainedSImportClaim,
+        exit: &PositivePreviousOwnerExit,
+    ) -> Result<Arc<ImportedRetainedS>, RuntimeOpenError> {
         let id = claim.obligation_id();
         let mut owners = self.recovered_s.lock().map_err(|_| unavailable())?;
         if owners.contains_key(&id) {
             return Err(unavailable());
         }
-        let binding = *self.recovered_bindings.get(&id).ok_or_else(unavailable)?;
         let imported = Arc::new(self.import_dormant_retained_s(claim, exit)?);
         owners.insert(id, imported.clone());
-        Ok(NativeRetainedSImportProof {
-            owner: imported,
-            current_owner_id: self.owner.owner_id,
-            binding,
-        })
+        Ok(imported)
     }
 
     /// A complete native import still leaves the original S entry UnknownHeld.
