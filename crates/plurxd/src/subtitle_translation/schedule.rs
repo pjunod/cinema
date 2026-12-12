@@ -195,7 +195,7 @@ async fn sweep(state: &AppState, shutdown: &CancellationToken) -> Result<(), Sto
         return Ok(());
     }
     if settings.settings.from_audio {
-        super::manager::reconcile_peer_finishes(state).await?;
+        super::reconcile_peer_finishes(state).await?;
     }
     if !settings.settings.ahead_of_time {
         return Ok(());
