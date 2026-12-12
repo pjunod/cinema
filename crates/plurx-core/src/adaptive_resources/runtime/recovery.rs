@@ -23,6 +23,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub(crate) struct ImportedRetainedS {
     claim: RetainedSImportClaim,
     pub(super) directories: Mutex<Option<(File, File)>>,
+    verification_close_unknown: std::sync::atomic::AtomicBool,
 }
 
 impl ImportedRetainedS {
@@ -640,6 +641,180 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    /// The eventual caller must own the blocking operation through checked
+    /// shutdown. This synchronous primitive cannot be cancelled in a kernel
+    /// read. It returns no adoption, serving, or cleanup authority.
+    pub(super) fn verify_quarantined_indexed_s(
+        &self,
+        rendition_id: &str,
+        command: &super::finite_vod::SoftwareAvcCommand,
+        producer: &super::finite_vod::SoftwareAvcPumpPlan,
+        source: &super::finite_vod::FiniteSourceRequest,
+        deadline: Instant,
+    ) -> Result<(), RuntimeOpenError> {
+        use super::operations::bootstrap::{digest_exact_retained_file, RetainedFileDigestError};
+        use super::response_memory::FiniteResponseBuffer;
+        use std::sync::atomic::Ordering;
+        use v2::scratch::indexed_recovery::indexed_output_commitment;
+
+        const CHUNK_BYTES: usize = 4096;
+        let binding = command.indexed_binding().ok_or_else(unavailable)?;
+        if Instant::now() >= deadline
+            || !command.matches_producer(producer)
+            || !command.matches_source(source)
+        {
+            return Err(unavailable());
+        }
+        let owner = {
+            let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
+            let mut matching = owners
+                .values()
+                .filter(|owner| owner.claim.plan().rendition_id == rendition_id);
+            let owner = matching.next().cloned().ok_or_else(unavailable)?;
+            if matching.next().is_some() {
+                return Err(unavailable());
+            }
+            owner
+        };
+        let claim = owner.claim();
+        let evidence = claim.indexed_evidence().ok_or_else(unavailable)?;
+        let [media] = claim.media_sources() else {
+            return Err(unavailable());
+        };
+        if media.media_file_id != source.media_file_id
+            || media.object_version != source.object_version
+            || media.recipe_source_binding != hex::encode(binding)
+            || !evidence.matches_binding(binding)
+        {
+            return Err(unavailable());
+        }
+
+        // The same lock serializes the single verification slot and the
+        // existing Imported-without-Adopt close; the pair never moves here.
+        let directories = owner.directories.try_lock().map_err(|_| unavailable())?;
+        let (parent, child) = directories.as_ref().ok_or_else(unavailable)?;
+        if owner.verification_close_unknown.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        let recovered_binding = self
+            .recovered_bindings
+            .get(&claim.obligation_id())
+            .ok_or_else(unavailable)?;
+        let resources = {
+            let ledger = self.ledger.inner.lock().map_err(|_| unavailable())?;
+            let entry = ledger
+                .entries
+                .get(&recovered_binding.reservation)
+                .ok_or_else(unavailable)?;
+            if ledger.draining
+                || entry.binding != *recovered_binding
+                || entry.durable != Some(claim.obligation_id())
+                || entry.state != ReservationState::UnknownHeld
+                || entry.resources != claim.resources()
+            {
+                return Err(unavailable());
+            }
+            entry.resources
+        };
+        let plan = claim.plan();
+        let full = claim.full();
+        let (response_memory, _) = Self::recovered_retained_response_layout(claim, resources)
+            .map_err(|_| unavailable())?;
+        let read_memory = FiniteResponseBuffer::required_partition_bytes(CHUNK_BYTES, 1)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or_else(unavailable)?;
+        let needed_handles = full
+            .state
+            .asset
+            .totals
+            .handles_reserved
+            .checked_add(1)
+            .ok_or_else(unavailable)?;
+        if needed_handles > plan.limits.live_handles
+            || u64::from(needed_handles) > resources.handles
+            || plan.limits.reader_leases == 0
+            || CHUNK_BYTES as u64 > plan.limits.one_io_payload_bytes
+            || read_memory > response_memory
+        {
+            return Err(unavailable());
+        }
+        let source_is_current = || {
+            let Ok(metadata) = std::fs::symlink_metadata(&source.path) else {
+                return false;
+            };
+            metadata.is_file()
+                && crate::source_identity::SourceIdentity::from_metadata(&metadata).render_s1()
+                    == source.object_version
+                && command.engine_snapshot().checked_current() == Some(true)
+        };
+        let dir_is_current = || {
+            full.state
+                .bootstrap
+                .parent
+                .as_ref()
+                .is_some_and(|original| {
+                    native_matches(
+                        parent,
+                        &original.observed.native_object,
+                        &plan.filesystem_domain,
+                    )
+                })
+                && full.state.asset.directory.as_ref().is_some_and(|original| {
+                    native_matches(child, &original.native_object, &plan.filesystem_domain)
+                })
+        };
+        if !source_is_current() || !dir_is_current() {
+            return Err(unavailable());
+        }
+        let mut chunk = [0u8; CHUNK_BYTES];
+        let mut digest = |key| {
+            let observed = full
+                .files
+                .iter()
+                .find(|file| file.published == Some(key))
+                .ok_or_else(unavailable)?;
+            let name = filename(key);
+            if !regular_entry_matches(child, &name, observed, &plan.filesystem_domain) {
+                return Err(unavailable());
+            }
+            let basename = component(&name)?;
+            let facts = match digest_exact_retained_file(
+                child,
+                &basename,
+                observed,
+                plan.limits.one_file_logical_bytes,
+                &mut chunk,
+                deadline,
+            ) {
+                Ok(facts) => facts,
+                Err(RetainedFileDigestError::CloseUnknown) => {
+                    owner
+                        .verification_close_unknown
+                        .store(true, Ordering::Release);
+                    return Err(unavailable());
+                }
+                Err(RetainedFileDigestError::Refused) => return Err(unavailable()),
+            };
+            if !regular_entry_matches(child, &name, observed, &plan.filesystem_domain) {
+                return Err(unavailable());
+            }
+            Ok(facts)
+        };
+        let init = digest(OutputKey::Init)?;
+        let identity = digest(OutputKey::IdentityMetadata)?;
+        let media = digest(OutputKey::Segment { index: 0 })?;
+        if !evidence.matches_payload(
+            binding,
+            indexed_output_commitment(binding, init, identity, media),
+        ) || !source_is_current()
+            || !dir_is_current()
+            || Instant::now() >= deadline
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn reconcile_recovered_s_imports(
         &self,
         deadline: Instant,
@@ -1076,6 +1251,7 @@ impl NodeResourceRuntime {
         Ok(ImportedRetainedS {
             claim,
             directories: Mutex::new(Some((dir, child))),
+            verification_close_unknown: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

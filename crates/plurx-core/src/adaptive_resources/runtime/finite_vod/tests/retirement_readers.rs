@@ -402,6 +402,40 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
         .await
         .is_err());
 
+    let (command, producer, fresh_source) =
+        crate::adaptive_resources::runtime::finite_vod::cleanup_tests::fresh_indexed_verification_profile(root.path());
+    let verify = |cutoff| {
+        runtime.verify_quarantined_indexed_s(
+            "original-finite",
+            &command,
+            &producer,
+            &fresh_source,
+            cutoff,
+        )
+    };
+    assert!(verify(Instant::now()).is_err());
+    verify(deadline()).expect("actual indexed bytes match original durable evidence");
+
+    {
+        // A same-inode, same-length change passes the original metadata
+        // checks but cannot pass the stored aggregate commitment.
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(native_child.join(crate::fmp4::segment_name(0)))
+            .unwrap();
+        let offset = file.metadata().unwrap().len() - 1;
+        let mut original = [0u8];
+        assert_eq!(file.read_at(&mut original, offset).unwrap(), 1);
+        assert_eq!(file.write_at(&[original[0] ^ 1], offset).unwrap(), 1);
+        file.sync_data().unwrap();
+        assert!(verify(deadline()).is_err());
+        assert_eq!(file.write_at(&original, offset).unwrap(), 1);
+        file.sync_data().unwrap();
+    }
+    verify(deadline()).expect("checked verification can retry after a byte mismatch");
+
     let selection = select_indexed_s_for_exit(&runtime);
     let RetainedExitOriginal::Imported { owner } = &selection.original else {
         panic!("only the imported unadopted owner can close");

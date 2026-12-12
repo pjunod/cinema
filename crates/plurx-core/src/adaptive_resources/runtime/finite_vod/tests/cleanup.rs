@@ -238,54 +238,8 @@ fn original_request_with_producer(
             .args(["-t", "1", "-an", "-c:v", "copy"])
             .arg(&source),
     );
-    let source = std::fs::canonicalize(source).expect("actual source path");
-    let metadata = std::fs::metadata(&source).expect("actual source metadata");
-    let identity = crate::source_identity::SourceIdentity::from_metadata(&metadata);
-    let probe_bytes = crate::testfixtures::run(
-        std::process::Command::new(crate::testfixtures::ffprobe())
-            .args([
-                "-v",
-                "error",
-                "-show_streams",
-                "-show_format",
-                "-of",
-                "json",
-            ])
-            .arg(&source),
-    );
-    let document: serde_json::Value =
-        serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
-    let probe = crate::scan::probe::parse_probe_json(&document);
-    let file = MediaFile {
-        id: 1,
-        item_id: 1,
-        path: source.clone(),
-        size: i64::try_from(metadata.len()).expect("source size"),
-        mtime: identity.mtime,
-        duration_ms: probe.duration_ms,
-        container: probe.container,
-        video_codec: probe.video_codec,
-        video_codec_tag: probe.video_codec_tag,
-        field_order: probe.field_order,
-        video_profile: probe.video_profile,
-        width: probe.width,
-        height: probe.height,
-        bit_depth: probe.bit_depth,
-        hdr: probe.hdr,
-        hdr_format: probe.hdr_format,
-        max_cll: probe.max_cll,
-        max_fall: probe.max_fall,
-        mastering_max_luminance: probe.mastering_max_luminance,
-        luminance_source: probe.luminance_source,
-        dolby_vision: probe.dolby_vision,
-        bitrate: probe.bitrate,
-        audio_streams: probe.audio_streams,
-        subtitle_streams: probe.subtitle_streams,
-        downloaded_subtitles: Vec::new(),
-        scanned_at: 1,
-        audio_offset_ms: 0,
-        probed: true,
-    };
+    let (file, identity, document) = probe_fixture_media_source(&source);
+    let source = file.path.clone();
     let executable_path = executable_path(&crate::testfixtures::ffmpeg());
     let executable_metadata =
         std::fs::metadata(&executable_path).expect("actual executable metadata");
@@ -338,30 +292,7 @@ fn original_request_with_producer(
         .expect("actual execution");
     let grid = VodFrameGrid::new(24, 1).expect("original pump grid");
     let engine_objects = if native_root.is_some() {
-        let executable = &executable_path;
-        let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(executable));
-        let report = std::str::from_utf8(&report).expect("actual loader dependency output");
-        assert!(
-            !report.contains("not found"),
-            "actual loader closure: {report}"
-        );
-        let mut paths = vec![executable.clone()];
-        for line in report.lines() {
-            let path = if let Some((_, resolved)) = line.split_once("=>") {
-                resolved.split_whitespace().next()
-            } else {
-                line.split_whitespace().next()
-            };
-            if let Some(path) = path.filter(|path| path.starts_with('/')) {
-                paths.push(std::fs::canonicalize(path).expect("actual loader object"));
-            }
-        }
-        paths.sort_unstable();
-        paths.dedup();
-        paths
-            .into_iter()
-            .map(engine_object_version)
-            .collect::<Vec<_>>()
+        native_fixture_engine_objects(&executable_path)
     } else {
         vec![engine_object_version(executable_path.clone())]
     };
@@ -537,6 +468,119 @@ pub(in crate::adaptive_resources::runtime) fn original_indexed_native_request(
         Vec::new(),
         Some(delegated),
     )
+}
+
+fn probe_fixture_media_source(
+    source: &Path,
+) -> (
+    MediaFile,
+    crate::source_identity::SourceIdentity,
+    serde_json::Value,
+) {
+    let source = std::fs::canonicalize(source).expect("actual source path");
+    let metadata = std::fs::metadata(&source).expect("actual source metadata");
+    let identity = crate::source_identity::SourceIdentity::from_metadata(&metadata);
+    let probe_bytes = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(&source),
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
+    let probe = crate::scan::probe::parse_probe_json(&document);
+    let file = MediaFile {
+        id: 1,
+        item_id: 1,
+        path: source.clone(),
+        size: i64::try_from(metadata.len()).expect("source size"),
+        mtime: identity.mtime,
+        duration_ms: probe.duration_ms,
+        container: probe.container,
+        video_codec: probe.video_codec,
+        video_codec_tag: probe.video_codec_tag,
+        field_order: probe.field_order,
+        video_profile: probe.video_profile,
+        width: probe.width,
+        height: probe.height,
+        bit_depth: probe.bit_depth,
+        hdr: probe.hdr,
+        hdr_format: probe.hdr_format,
+        max_cll: probe.max_cll,
+        max_fall: probe.max_fall,
+        mastering_max_luminance: probe.mastering_max_luminance,
+        luminance_source: probe.luminance_source,
+        dolby_vision: probe.dolby_vision,
+        bitrate: probe.bitrate,
+        audio_streams: probe.audio_streams,
+        subtitle_streams: probe.subtitle_streams,
+        downloaded_subtitles: Vec::new(),
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+    };
+    (file, identity, document)
+}
+
+fn native_fixture_engine_objects(executable: &Path) -> Vec<(PathBuf, String)> {
+    let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(executable));
+    let report = std::str::from_utf8(&report).expect("actual loader dependency output");
+    assert!(
+        !report.contains("not found"),
+        "actual loader closure: {report}"
+    );
+    let mut paths = vec![executable.to_owned()];
+    for line in report.lines() {
+        let path = if let Some((_, resolved)) = line.split_once("=>") {
+            resolved.split_whitespace().next()
+        } else {
+            line.split_whitespace().next()
+        };
+        if let Some(path) = path.filter(|path| path.starts_with('/')) {
+            paths.push(std::fs::canonicalize(path).expect("actual loader object"));
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths.into_iter().map(engine_object_version).collect()
+}
+
+pub(in crate::adaptive_resources::runtime) fn fresh_indexed_verification_profile(
+    root: &Path,
+) -> (SoftwareAvcCommand, SoftwareAvcPumpPlan, FiniteSourceRequest) {
+    let (file, identity, _) = probe_fixture_media_source(&root.join("source.mkv"));
+    let path = executable_path(&crate::testfixtures::ffmpeg());
+    let executable_identity =
+        crate::source_identity::SourceIdentity::from_metadata(&std::fs::metadata(&path).unwrap());
+    let executable_digest = hex::encode(Sha256::digest(std::fs::read(&path).unwrap()));
+    let snapshot =
+        FiniteEngineSnapshot::from_captured(&native_fixture_engine_objects(&path), None).unwrap();
+    let executable =
+        SoftwareAvcExecutable::new(path.clone(), executable_identity, &executable_digest).unwrap();
+    let mut pump = indexed_fixture_pump(&file, identity, &path);
+    let source = FiniteSourceRequest {
+        path: file.path.clone(),
+        media_file_id: file.id.to_string(),
+        object_version: identity.render_s1(),
+        scanner_size: file.size,
+        scanner_mtime: file.mtime,
+    };
+    let command = SoftwareAvcCommand::compile_indexed(
+        file,
+        identity,
+        executable,
+        snapshot,
+        root.to_owned(),
+        &mut pump,
+    )
+    .unwrap();
+    (command, pump, source)
 }
 
 fn indexed_fixture_pump(

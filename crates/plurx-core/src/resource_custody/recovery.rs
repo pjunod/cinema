@@ -761,7 +761,7 @@ enum RetainedSImportMode {
     Adoptable(Mutex<Option<BootstrapFold>>),
     // No live fold can be taken from this mode. Only the recorded frozen
     // inventory serves to match the actual directory descriptors.
-    IndexedQuarantine,
+    IndexedQuarantine(v2::IndexedOutputEvidence),
 }
 
 /// Only this private selector can construct a retained import claim. It
@@ -838,7 +838,13 @@ impl RetainedSImportClaim {
         self.media_source_member_count
     }
     pub(crate) fn is_indexed_quarantine(&self) -> bool {
-        matches!(self.mode, RetainedSImportMode::IndexedQuarantine)
+        self.indexed_evidence().is_some()
+    }
+    pub(crate) fn indexed_evidence(&self) -> Option<&v2::IndexedOutputEvidence> {
+        match &self.mode {
+            RetainedSImportMode::IndexedQuarantine(evidence) => Some(evidence),
+            RetainedSImportMode::Adoptable(_) => None,
+        }
     }
 
     /// Move the replayed current target fold into the native adapter only
@@ -1066,8 +1072,8 @@ pub(crate) fn select_dormant_retained_s(
         inventory_sha256: snapshot.inventory_sha256.clone(),
         plan: plan.clone(),
         full,
-        mode: if indexed_quarantine {
-            RetainedSImportMode::IndexedQuarantine
+        mode: if let Some(evidence) = custody.indexed_output {
+            RetainedSImportMode::IndexedQuarantine(evidence)
         } else {
             RetainedSImportMode::Adoptable(Mutex::new(Some(target)))
         },

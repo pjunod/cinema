@@ -40,6 +40,18 @@ pub(crate) struct IndexedOutputEvidence {
     context_sha256: [u8; 32],
 }
 
+impl IndexedOutputEvidence {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_binding(&self, binding: [u8; 32]) -> bool {
+        self.command_binding == binding
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_payload(&self, binding: [u8; 32], output_sha256: [u8; 32]) -> bool {
+        self.matches_binding(binding) && self.output_sha256 == output_sha256
+    }
+}
+
 fn present_indexed_output<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<IndexedOutputEvidence>, D::Error> {
