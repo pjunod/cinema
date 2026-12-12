@@ -1574,6 +1574,26 @@ private fun PlayerContent(
     // the television panel lies over the picture and only moves captions.
     val pictureInsets = playbackInfoPictureInsets(infoOpen, infoSurface)
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
+    // A progressive remux describes what it sends at /stream/{id}/status, keyed
+    // to the id this player opened it with. Read while the panel or strip
+    // shows; the first description stands for the life of that remux.
+    val progressiveStreamId = controller.progressiveStreamId
+    var progressiveSent by remember { mutableStateOf<SentStream?>(null) }
+    LaunchedEffect(progressiveStreamId, infoOpen || stripPinned) {
+        if (progressiveSent?.forSession("progressive", progressiveStreamId) == null) progressiveSent = null
+        val id = progressiveStreamId ?: return@LaunchedEffect
+        while ((infoOpen || stripPinned) && progressiveSent == null) {
+            val answer = try {
+                vm.progressiveStreamStatus(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            progressiveSent = SentStream.fromJson(answer?.sent_stream)?.forSession("progressive", id)
+            if (progressiveSent == null) delay(2_000)
+        }
+    }
     val playbackInfo = if (infoOpen || stripPinned) {
         val startingMs = (android.os.SystemClock.elapsedRealtime() - playbackOpenedAtMs)
             .takeIf { controller.lastTimeToFirstFrameMs == null }
@@ -1592,6 +1612,7 @@ private fun PlayerContent(
             },
             startingElapsedMs = startingMs,
             waitingFor = progressFault?.detail?.takeIf { (startingMs ?: 0L) >= 10_000L },
+            progressiveSent = progressiveSent,
         )
     } else null
     Box(
@@ -2505,6 +2526,7 @@ private fun playerPlaybackInfo(
     phase: InfoPhase,
     startingElapsedMs: Long?,
     waitingFor: String?,
+    progressiveSent: SentStream? = null,
 ): PlaybackInfo {
     val player = controller.player
     // Diagnostics' Surface group.
@@ -2558,12 +2580,13 @@ private fun playerPlaybackInfo(
             SentStream.fromJson(plan.decisionSentStream)?.forSession("direct_file", plan.fileId.toString())
         sessionId != null ->
             SentStream.fromJson(controller.sessionStatus?.sent_stream)?.forSession("hls", sessionId)
-        else -> null
+        // Discarded unless it describes the remux open now (design §2.7, late).
+        else -> progressiveSent?.forSession("progressive", controller.progressiveStreamId)
     }
     val sentStreamGap = when {
         sentStream != null -> null
-        kind == SessionKind.DirectStream && sessionId == null ->
-            "This player does not poll the progressive copy's status, so what it sends is not described."
+        kind == SessionKind.DirectStream && sessionId == null && controller.progressiveStreamId == null ->
+            "This player has no stream id for the progressive copy, so what it sends is not described."
         else -> null
     }
     val sourceStreams = file?.audio_streams.orEmpty()
@@ -2581,7 +2604,6 @@ private fun playerPlaybackInfo(
         clientLoadedSeconds = ((player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1_000.0)
             .takeIf { phase != InfoPhase.Starting || player.bufferedPosition > 0 },
         presentationAgeMs = controller.presentationProgressAgeMs,
-        statusAgeMs = controller.sessionStatusAgeMs,
         frames = videoFramesSummary(player),
         sourceFile = file?.filename,
         source = file?.let {
@@ -2634,7 +2656,6 @@ private fun playerPlaybackInfo(
         build = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
         transport = if (sessionId != null) "Segmented HLS · Android Media3" else "Continuous file · range requests · Android Media3",
         sessionId = sessionId,
-        sessionStatus = controller.sessionStatus,
         sentStream = sentStream,
         sentStreamGap = sentStreamGap,
         control = sessionId?.let { "Client reporting active" },
@@ -2645,7 +2666,8 @@ private fun playerPlaybackInfo(
         surfaceHistory = surfaceHistoryLine(surfaceHistory),
         preparedSwitch = controller.preparedSwitchReading,
     )
-    return buildPlaybackInfo(details)
+    // The server status sample, its age and a failed last request (design §2.7).
+    return buildPlaybackInfo(details.withServerStatus(controller.serverStatus))
 }
 
 /**

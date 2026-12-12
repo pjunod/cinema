@@ -176,7 +176,10 @@ internal const val STATUS_STALE_MS = 6_000L
  */
 internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
     val status = details.sessionStatus
-    val stale = details.statusAgeMs?.takeIf { it > STATUS_STALE_MS }?.let { " · ${it / 1_000} s ago" }.orEmpty()
+    // After a failed request the earlier sample is drawn as stale at once,
+    // without waiting out the refresh interval (design §2.7, Failed).
+    val stale = details.statusAgeMs?.takeIf { details.statusFailed || it > STATUS_STALE_MS }
+        ?.let { " · ${it / 1_000} s ago" }.orEmpty()
     fun server(value: String?) = value?.let { it + stale }
     val sent = details.sentStream
     val activeSpeed = status?.active_encode_milli_realtime?.let { it / 1_000.0 }

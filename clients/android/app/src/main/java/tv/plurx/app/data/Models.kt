@@ -1263,6 +1263,15 @@ data class PlaybackSessionStatus(
 )
 
 /**
+ * `GET /stream/{id}/status`: a progressive remux's own registry entry. Only its
+ * description is read; it is keyed to the `stream=` id the player opened with.
+ */
+@Serializable
+data class ProgressiveStreamStatus(
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
+)
+
+/**
  * Why a session is being reopened — typed so the server can tell a stall
  * downgrade from an ordinary seek. See docs/streaming/ADAPTIVE-QUALITY.md §"Native
  * stall-reopen server boundary".

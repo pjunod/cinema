@@ -46,6 +46,22 @@ class SentStreamTest {
     }
 
     @Test
+    fun aProgressiveRemuxIsKeyedToTheStreamIdThePlayerOpenedWith() {
+        // GET /stream/{id}/status answers with the remux's registry entry; only
+        // a description of the stream open now is drawn.
+        val status = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }.decodeFromString(
+            ProgressiveStreamStatus.serializer(),
+            """{"file_id":9,"delivered_bytes":1,"readrate":1.0,
+                "sent_stream":{"session":{"kind":"progressive","id":"open-2"},"packaging":{"value":"progressive","basis":"planned"}}}""",
+        )
+        val sent = checkNotNull(SentStream.fromJson(status.sent_stream))
+        assertEquals(sent, sent.forSession("progressive", "open-2"))
+        assertNull("an earlier open's answer", sent.forSession("progressive", "open-1"))
+        assertNull("not an HLS description", sent.forSession("hls", "open-2"))
+        assertNull("no remux open", sent.forSession("progressive", null))
+    }
+
+    @Test
     fun malformedValuesDropAloneAndNeverFailTheDescription() {
         val sent = checkNotNull(
             parse(
