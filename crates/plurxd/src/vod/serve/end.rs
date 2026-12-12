@@ -867,22 +867,15 @@ impl VodServe {
                 return None;
             }
             let rendition = session.live_rendition().map(Arc::clone)?;
-            // A split presentation's soundtrack is its shared soundtrack
-            // child; otherwise the primary carries its own, unless it is a
+            // A split presentation's soundtrack is the one its master marks
+            // default; otherwise the primary carries its own, unless it is a
             // split's shared video.
-            let audio_rendition = session
-                .children
-                .iter()
-                .map(|child| &child.rendition)
-                .find(|child| {
-                    child
-                        .recipe
-                        .encoding
-                        .as_ref()
-                        .is_some_and(|encoding| encoding.shared_audio.is_some())
-                })
-                .map(Arc::clone)
-                .or_else(|| (!rendition.recipe.audio_excluded).then(|| Arc::clone(&rendition)));
+            let audio_rendition = stream_format::default_soundtrack(
+                session.children.iter().map(|child| &child.rendition),
+                session.requested_audio_index,
+            )
+            .map(Arc::clone)
+            .or_else(|| (!rendition.recipe.audio_excluded).then(|| Arc::clone(&rendition)));
             (
                 rendition,
                 audio_rendition,

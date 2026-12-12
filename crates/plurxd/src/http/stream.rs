@@ -4006,6 +4006,10 @@ async fn serve_stream_mp4(
         stream.describe(progressive_sent_stream(
             &sid,
             &file,
+            (
+                served.delivered_dynamic_range,
+                served.delivered_dolby_vision_profile,
+            ),
             audio_delivery,
             served.transcode_audio,
             audio,
@@ -5443,9 +5447,14 @@ const PROGRESSIVE_AAC_BITRATE_BPS: u64 = 256_000;
 /// What a progressive remux sends, decided by the same inputs as its ffmpeg
 /// arguments in [`remux`]: the video is always copied, and the audio follows
 /// the typed delivery when there is one, else the AAC fallback or a copy.
+///
+/// `video_signalling` is the decision's `delivered_dynamic_range` and
+/// `delivered_dolby_vision_profile`: the copy's bitstream filter keeps, strips
+/// or converts Dolby Vision on that decision, so the copy reports them.
 fn progressive_sent_stream(
     stream_id: &str,
     media: &MediaFile,
+    video_signalling: (&str, Option<u8>),
     audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
     transcode_audio: bool,
     audio_index: i64,
@@ -5464,7 +5473,7 @@ fn progressive_sent_stream(
         .video_codec
         .as_ref()
         .filter(|codec| !codec.is_empty())
-        .map(|_| SentVideo::action(Reading::planned(TrackAction::Copy)));
+        .map(|_| SentVideo::planned_copy(video_signalling.0, video_signalling.1));
     let language_of = |index: i64| {
         media
             .audio_streams
@@ -5472,7 +5481,16 @@ fn progressive_sent_stream(
             .find(|stream| stream.index == index)
             .and_then(|stream| stream.language.clone())
     };
-    sent.audio = if media.audio_streams.is_empty() {
+    // The remux maps `a:N?`: a stream the file does not have maps nothing,
+    // and ffmpeg sends no audio at all.
+    let mapped = audio_delivery
+        .and_then(|delivery| delivery.source_index)
+        .unwrap_or(audio_index);
+    sent.audio = if !media
+        .audio_streams
+        .iter()
+        .any(|stream| stream.index == mapped)
+    {
         None
     } else if let Some(delivery) = audio_delivery {
         SentAudio::planned_from_delivery(delivery, Some(audio_index), language_of)

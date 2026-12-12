@@ -2746,9 +2746,9 @@ column of Playback info from it and from nothing else. It is carried by:
 | Response | When present | `session.kind` / `session.id` |
 |---|---|---|
 | `GET /hls/{session}/status`, VOD arm (§9.3) | Every VOD session, encode or copy | `hls` / the session id |
-| `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id |
+| `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id (see below) |
 | `GET /live-tv/sessions/{capability}/status` (§17.4) | Once the delivery plan exists | `live_tv` / the session id |
-| `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` |
+| `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` as a decimal string |
 
 A remux or transcode decision carries none: its session does not exist yet,
 and the session's status describes it. The rolling live-recovery arm of the
@@ -2767,6 +2767,7 @@ HLS status does not carry it yet.
     "width":         {"value": 1920, "basis": "planned"},
     "height":        {"value": 1080, "basis": "planned"},
     "dynamic_range": {"value": "hdr10", "basis": "planned"},
+    "dolby_vision_profile": {"value": 8, "basis": "planned"},
     "bitrate_bps":   {"value": 8000000, "basis": "planned"},
     "frame_rate":    {"value": {"numerator": 24000, "denominator": 1001}, "basis": "planned"}
   },
@@ -2783,42 +2784,65 @@ HLS status does not carry it yet.
 
 Rules a reader can rely on:
 
-- **Keyed.** `session` is always present. A client discards a description
-  whose `session` (or, within an HLS session, `rendition`) is not the one it
-  is playing, so a late answer from a previous session is never drawn.
+- **Keyed.** `session` is always present, and `session.id` is always a JSON
+  string: a direct-play key is `"42"` while the decision's `file_id` is the
+  number `42`. A client discards a description whose `session` (or, within an
+  HLS session, `rendition`) is not the one it is playing, so a late answer
+  from a previous session is never drawn.
+- **The audio is the default soundtrack.** A split HLS presentation offers one
+  soundtrack per source track; `audio` describes the one the master marks
+  `DEFAULT=YES` (the requested track, otherwise the first). A player may
+  switch, so a client compares `audio.source_index` with the track it has
+  selected and drops `audio` when they differ.
+- **Progressive key.** A progressive remux is keyed by the client's
+  `?stream=` id, and a seek re-opens the remux under the same id, replacing
+  the description with the new remux's. A client that changes the audio track
+  or anything else about the remux opens it under a new id, or the status may
+  briefly describe the previous remux under the same key.
 - **Every value is optional and attributed.** Each value is
   `{value, basis}`; `basis` is `planned` (what the server decided to produce)
-  or `sampled` (what it observed in its own output). Draw "Planned" when only
-  planned values are present, "Sent" when sampled ones are.
+  or `sampled` (what it observed in its own output). **No producer sends a
+  sampled value today**, so every basis is `planned` and clients draw
+  "Planned"; `sampled` is reserved for output the server measures, and a
+  client draws "Sent" only when one appears.
 - **Unknown is absent.** A producer that does not know a value sends no key
   for it, and never sends the source's value in its place.
 - **A copy is a fact, not a copy of values.** `action: copy` means the track
-  is sent as the file has it: draw the source track ("Original track") and
-  expect no codec, size, range, rate or channel values for it, except ones the
-  server sampled from its own output. `packaging: file` (direct play) means
-  the whole file is sent unchanged; there are no `video` or `audio` objects.
+  is sent as the file has it: draw the source track ("Original track") for
+  every value the copy leaves unchanged, and expect no codec, size, rate or
+  channel values for it. A video copy can still change its signalling — strip
+  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD
+  and progressive copies carry the planned `dynamic_range` and, when Dolby
+  Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
+  `packaging: file` (direct play) means the whole file is sent unchanged;
+  there are no `video` or `audio` objects.
 - `source_index` and `language` identify the selected audio track, so they
   appear for either action.
 
 Vocabularies: `packaging` `file | progressive | hls`; `container`
 `fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
-`hevc`, `aac`, `eac3`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`;
-`bitrate_bps` is a target average in bits per second.
+`hevc`, `aac`, `eac3`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
+(HDR10+ reads `hdr10`, as in the decision); `dolby_vision_profile` is the
+profile number the sent bytes carry; `bitrate_bps` is a target average in bits
+per second, the encoder's target rather than a measurement (under QVBR or CRF
+too).
 
 What each producer fills today:
 
 | Producer | Values | Basis |
 |---|---|---|
-| VOD encode | video codec, profile, width, height, dynamic range, bitrate, frame rate; audio from the typed delivery | planned |
-| VOD copy | video `copy`; audio `copy`, or `encode` with codec `aac` | planned |
-| VOD growing copy (Source) | video `copy`, plus codec, width and height read from the committed init | width, height, codec sampled |
-| Progressive remux | video `copy`; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy` | planned |
-| Live TV | container; video codec, width, height, frame rate when encoded; audio codec when encoded | planned |
+| VOD encode | video codec, profile, width, height, dynamic range (the delivered grade: a Dolby Vision plan to SDR reads `sdr`, one to Profile 8.1 reads `dolby_vision` / 8), bitrate, frame rate; audio from the typed delivery | planned |
+| VOD copy | video `copy` with dynamic range and Dolby Vision profile; audio from the typed delivery, else `copy` or `encode` with codec `aac` | planned |
+| VOD split soundtrack | the default soundtrack's own recipe: `encode` AAC with channels and bitrate, or `copy` for a prepared source or TrueHD copy | planned |
+| Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
+| Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
 | Direct play | `packaging: file` | planned |
 
 Live TV omits an encoded track's channel count (the plan holds a ceiling the
-encoder may lower) and an encode's dynamic range. The older `stream_format`
-object on the VOD status stays unchanged for existing clients.
+encoder may lower), an encode's dynamic range, the frame rate (no filter fixes
+it) and an unscaled encode's frame size (the tuner's, only probed). The older
+`stream_format` object on the VOD status stays unchanged for existing
+clients.
 
 ---
 
