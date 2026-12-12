@@ -7770,7 +7770,9 @@ impl RollingControlOutcome {
     ) -> Result<Self, ()> {
         #[cfg(target_os = "linux")]
         if let Some(allocation) = allocation.as_ref() {
-            allocation.validate_actual(self.requested_clone_heap_bytes().ok_or(())?)?;
+            allocation
+                .validate_actual(self.requested_clone_heap_bytes().ok_or(())?)
+                .map_err(|_| ())?;
         }
         let mut cloned = self.clone();
         cloned.allocation = allocation;
@@ -7819,7 +7821,7 @@ impl PreparationControlOutcome {
                 .ok_or(())?
                 .checked_add(outcome.selection.requested_heap_bytes().ok_or(())?)
                 .ok_or(())?;
-            allocation.validate_actual(bytes)?;
+            allocation.validate_actual(bytes).map_err(|_| ())?;
         }
         Ok(Some(Self {
             _allocation: allocation,

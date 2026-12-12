@@ -31,14 +31,19 @@ impl PartialEq for ActorPayloadAllocation {
 impl Eq for ActorPayloadAllocation {}
 #[cfg(target_os = "linux")]
 impl ActorPayloadAllocation {
-    pub fn reserve_related(&self, bytes: usize) -> Result<Self, ()> {
+    pub fn reserve_related(&self, bytes: usize) -> Result<Self, ControlStateError> {
         Ok(Self {
-            slot: self.slot.reserve_related(bytes).map_err(|_| ())?,
+            slot: self
+                .slot
+                .reserve_related(bytes)
+                .map_err(|_| ControlStateError::Unavailable)?,
         })
     }
 
-    pub fn validate_actual(&self, bytes: usize) -> Result<(), ()> {
-        self.slot.validate_actual(bytes).map_err(|_| ())
+    pub fn validate_actual(&self, bytes: usize) -> Result<(), ControlStateError> {
+        self.slot
+            .validate_actual(bytes)
+            .map_err(|_| ControlStateError::Unavailable)
     }
     pub fn into_slot(
         self,
@@ -89,10 +94,13 @@ impl RollingActorAccounting {
     pub fn new(
         metadata: plurx_core::adaptive_resources::runtime::finite_vod::FiniteMetadataLease,
         client: plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientStateLease,
-    ) -> Result<Self, ()> {
-        let bytes = ControlState::initial_finite_heap_bytes().ok_or(())?;
+    ) -> Result<Self, ControlStateError> {
+        let bytes =
+            ControlState::initial_finite_heap_bytes().ok_or(ControlStateError::Unavailable)?;
         let initial_state = ActorPayloadAllocation {
-            slot: client.reserve(bytes).map_err(|_| ())?,
+            slot: client
+                .reserve(bytes)
+                .map_err(|_| ControlStateError::Unavailable)?,
         };
         Ok(Self {
             budget: Arc::new(ActorReplyBudget {
