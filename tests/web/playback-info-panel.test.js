@@ -37,6 +37,23 @@ function playbackInfo(extra = {}) {
 }
 
 const pi = playbackInfo();
+
+test("rolling and VOD jobs use the producer state even while the viewer is playing", () => {
+  const ctx = vm.createContext({ playbackInfoJob: pi.playbackInfoJob });
+  vm.runInContext(stats.slice(stats.indexOf("function playbackInfoServerJob("),
+    stats.indexOf("function playbackInfoPlayerReason(")), ctx);
+  for (const vod of [false, true]) {
+    const job = (producer_state, extra = {}) => ctx.playbackInfoServerJob({ vod }, { producer_state, ...extra });
+    assert.equal(job("failed", { suspended: true }).text, "Failed");
+    assert.equal(job("complete", { delivered_idle_ms: 21000 }).text, "Completed");
+    assert.equal(job("vod").text, "Completed");
+    assert.equal(job("held", { producer_hold: "ahead" }).text, "Paused · holding ahead of playback");
+    assert.equal(job("waiting").text, "Queued");
+    assert.equal(job("running").text, "Running");
+    assert.equal(job("unknown"), null);
+    assert.equal(job("exited"), null);
+  }
+});
 // Values made in the script's realm, compared as plain data.
 const plain = (value) => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
 const deepEqual = (actual, expected, ...message) => assert.deepEqual(plain(actual), plain(expected), ...message);
