@@ -732,10 +732,13 @@ pub(super) async fn spawn_copy_reader_owner(
             .expect("copy observation lock") = Some(Arc::clone(&measurement));
         let retained = session.rolling_collection.clone();
         let native_split = session.native_split.clone();
-        let epoch = session.takeover.as_ref().map(|takeover| copyseg::CopyWriterEpoch {
-            media_sequence: takeover.media_sequence,
-            owner_epoch: takeover.owner_epoch,
-        });
+        let epoch = session
+            .takeover
+            .as_ref()
+            .map(|takeover| copyseg::CopyWriterEpoch {
+                media_sequence: takeover.media_sequence,
+                owner_epoch: takeover.owner_epoch,
+            });
         let worker_measurement = Arc::clone(&measurement);
         let measurement_dir = dir.clone();
         // The completion barrier is installed *before* the worker is spawned
