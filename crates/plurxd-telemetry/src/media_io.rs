@@ -10,7 +10,7 @@ use std::time::Duration;
 /// Recent observations, never capacity certificates. No sample is unknown,
 /// and each fixed 30-second window expires without background probing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct MediaIoObservation {
+pub struct MediaIoObservation {
     pub storage_read_micros: Option<u64>,
     pub delivered_bytes_per_second: Option<u64>,
     pub peer_bytes_per_second: Option<u64>,
@@ -21,7 +21,7 @@ pub(crate) struct MediaIoObservation {
 /// The two waits inside the bounded ingress body pump. These observations
 /// describe local relay responses, never capacity of a worker or network link.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RelayIngressObservation {
+pub struct RelayIngressObservation {
     pub downstream_queue: RelayWaitObservation,
     pub upstream_body: RelayWaitObservation,
     pub body_bytes_handed_to_http: u64,
@@ -29,20 +29,20 @@ pub(crate) struct RelayIngressObservation {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RelayWaitObservation {
+pub struct RelayWaitObservation {
     pub waits: u64,
     pub waited_micros: u64,
     pub no_progress_deadlines: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum RelayIngressLeg {
+pub enum RelayIngressLeg {
     DownstreamQueue,
     UpstreamBody,
 }
 
 impl RelayIngressObservation {
-    pub(crate) fn record_wait(
+    pub fn record_wait(
         &mut self,
         leg: RelayIngressLeg,
         waited: Option<Duration>,
@@ -96,7 +96,7 @@ fn active_media_io_window() -> std::sync::MutexGuard<'static, IoWindow> {
     window
 }
 
-pub(crate) fn observe_relay_ingress_wait(
+pub fn observe_relay_ingress_wait(
     leg: RelayIngressLeg,
     waited: Option<Duration>,
     no_progress: bool,
@@ -108,7 +108,7 @@ pub(crate) fn observe_relay_ingress_wait(
     }
 }
 
-pub(crate) fn observe_relay_http_handoff(bytes: u64) {
+pub fn observe_relay_http_handoff(bytes: u64) {
     if bytes > 0 {
         let mut window = active_media_io_window();
         let observation = &mut window.relay_ingress;
@@ -117,7 +117,7 @@ pub(crate) fn observe_relay_http_handoff(bytes: u64) {
     }
 }
 
-pub(crate) fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<Duration>) {
+pub fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<Duration>) {
     let mut window = active_media_io_window();
     window.delivered = window.delivered.saturating_add(delivered);
     window.peer = window.peer.saturating_add(peer);
@@ -128,7 +128,7 @@ pub(crate) fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<D
             .saturating_add(elapsed.as_micros().min(u64::MAX as u128) as u64);
     }
 }
-pub(crate) fn media_io_observation() -> MediaIoObservation {
+pub fn media_io_observation() -> MediaIoObservation {
     let window = MEDIA_IO
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

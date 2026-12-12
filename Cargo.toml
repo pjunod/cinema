@@ -12,6 +12,7 @@ members = [
     "crates/plurxd-base",
     "crates/plurxd-cluster",
     "crates/plurxd-playback",
+    "crates/plurxd-telemetry",
     "crates/plurxd-version",
     "crates/plurx-notification-broker",
     "crates/plurx-support",

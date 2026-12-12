@@ -23,7 +23,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const PEER_PATH: &str = "/_internal/v1/diagnostic-snapshot";
+pub const PEER_PATH: &str = "/_internal/v1/diagnostic-snapshot";
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const JOB_BYTES: usize = 2 * 1024 * 1024;
 const JOB_TTL: Duration = Duration::from_secs(900);
@@ -66,7 +66,7 @@ struct Jobs {
 }
 
 /// Lives with the existing telemetry owner. Callbacks never await IO or locks.
-pub(crate) struct Recorder {
+pub struct Recorder {
     run: String,
     started: Instant,
     sequence: AtomicU64,
@@ -110,15 +110,15 @@ fn date(at: i64) -> String {
 }
 
 impl Recorder {
-    pub(crate) fn configure_publisher(&self, config: plurx_core::config::SupportConfig) {
+    pub fn configure_publisher(&self, config: plurx_core::config::SupportConfig) {
         let _ = self
             .publisher
             .set(crate::diagnostics_delivery::Publisher::new(config));
     }
-    pub(crate) fn publisher(&self) -> Option<&crate::diagnostics_delivery::Publisher> {
+    pub fn publisher(&self) -> Option<&crate::diagnostics_delivery::Publisher> {
         self.publisher.get()
     }
-    pub(crate) fn observe(&self, raw: &PlaybackEvent) {
+    pub fn observe(&self, raw: &PlaybackEvent) {
         let Some(user) = raw.user_id.filter(|id| *id > 0) else {
             return;
         };
@@ -221,7 +221,7 @@ impl Recorder {
             important,
         });
     }
-    pub(crate) fn route(&self, route: &MediaSessionRoute) {
+    pub fn route(&self, route: &MediaSessionRoute) {
         let Some(user) = route.principal.local_user_id() else {
             return;
         };
@@ -330,7 +330,7 @@ struct PeerScope {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Projection {
+pub struct Projection {
     version: String,
     state: String,
     events: Vec<Event>,
@@ -348,7 +348,7 @@ struct Request {
     correlation: Option<String>,
 }
 
-pub(crate) fn private(value: impl IntoResponse) -> Response {
+pub fn private(value: impl IntoResponse) -> Response {
     let mut r = value.into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -358,19 +358,19 @@ pub(crate) fn private(value: impl IntoResponse) -> Response {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait SnapshotTranscode: Send + Sync {
+pub trait SnapshotTranscode: Send + Sync {
     async fn usage(&self) -> ((usize, usize), usize);
 }
 
-pub(crate) struct SnapshotDeps {
-    pub(crate) store: Arc<dyn plurx_core::store::Store>,
-    pub(crate) cluster: plurxd_cluster::cluster::Cluster,
-    pub(crate) node_id: String,
-    pub(crate) shutdown: CancellationToken,
-    pub(crate) transcode: Arc<dyn SnapshotTranscode>,
+pub struct SnapshotDeps {
+    pub store: Arc<dyn plurx_core::store::Store>,
+    pub cluster: plurxd_cluster::cluster::Cluster,
+    pub node_id: String,
+    pub shutdown: CancellationToken,
+    pub transcode: Arc<dyn SnapshotTranscode>,
 }
 
-pub(crate) fn snapshot_capabilities(recorder: Arc<Recorder>) -> Response {
+pub fn snapshot_capabilities(recorder: Arc<Recorder>) -> Response {
     let support = recorder
         .publisher()
         .map(|p| p.capabilities())
@@ -379,7 +379,7 @@ pub(crate) fn snapshot_capabilities(recorder: Arc<Recorder>) -> Response {
         serde_json::json!({"version":VERSION,"snapshots":true,"server_time_ms":unix_ms(),"max_window_ms":600000,"support":support}),
     ))
 }
-pub(crate) fn create_snapshot(
+pub fn create_snapshot(
     user: User,
     state: SnapshotDeps,
     body: Bytes,
@@ -662,7 +662,7 @@ fn owned_job(recorder: &Recorder, user: &User, id: &str) -> Result<Arc<Job>, Sta
     }
     Ok(Arc::clone(job))
 }
-pub(crate) fn read_snapshot(
+pub fn read_snapshot(
     user: User,
     recorder: Arc<Recorder>,
     id: String,
@@ -679,7 +679,7 @@ pub(crate) fn read_snapshot(
         None => Json(serde_json::json!({"version":VERSION,"state":"pending"})),
     }))
 }
-pub(crate) fn erase_snapshot(
+pub fn erase_snapshot(
     user: User,
     recorder: Arc<Recorder>,
     id: String,
@@ -694,7 +694,7 @@ pub(crate) fn erase_snapshot(
         .remove(&id);
     Ok(private(StatusCode::NO_CONTENT))
 }
-pub(crate) async fn peer_snapshot(
+pub async fn peer_snapshot(
     store: Arc<dyn plurx_core::store::Store>,
     body: Bytes,
 ) -> Result<Vec<u8>, StatusCode> {
@@ -782,25 +782,25 @@ mod tests {
 
 /// Keep private recorder assertions with the state they inspect. The daemon
 /// fixture owns the HTTP requests, users, and SQLite-backed store.
-#[cfg(test)]
-pub(crate) mod snapshot_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod snapshot_support {
     use super::*;
 
-    pub(crate) const JOB_BYTES: usize = super::JOB_BYTES;
+    pub const JOB_BYTES: usize = super::JOB_BYTES;
 
-    pub(crate) fn unix_ms() -> i64 {
+    pub fn unix_ms() -> i64 {
         super::unix_ms()
     }
 
     // Keep the job alive across deletion, so Drop cannot satisfy the check.
-    pub(crate) struct RetainedJob(Arc<Job>);
+    pub struct RetainedJob(Arc<Job>);
     impl RetainedJob {
-        pub(crate) fn is_cancelled(&self) -> bool {
+        pub fn is_cancelled(&self) -> bool {
             self.0.cancel.is_cancelled()
         }
     }
 
-    pub(crate) fn assert_expiry(user: &User, other: &User) {
+    pub fn assert_expiry(user: &User, other: &User) {
         let expired = Arc::new(Job {
             user: user.id,
             generation: generation(user),
@@ -823,13 +823,13 @@ pub(crate) mod snapshot_support {
     }
 
     impl Recorder {
-        pub(crate) fn retain_job(&self, user: &User, id: &str) -> RetainedJob {
+        pub fn retain_job(&self, user: &User, id: &str) -> RetainedJob {
             RetainedJob(owned_job(self, user, id).expect("retained exact owner"))
         }
-        pub(crate) fn jobs_empty(&self) -> bool {
+        pub fn jobs_empty(&self) -> bool {
             self.jobs.lock().expect("jobs").entries.is_empty()
         }
-        pub(crate) fn snapshot_ids(&self) -> Vec<String> {
+        pub fn snapshot_ids(&self) -> Vec<String> {
             self.jobs
                 .lock()
                 .expect("jobs")
@@ -838,10 +838,10 @@ pub(crate) mod snapshot_support {
                 .cloned()
                 .collect()
         }
-        pub(crate) fn history_len(&self) -> usize {
+        pub fn history_len(&self) -> usize {
             self.history.lock().expect("history").rows.len()
         }
-        pub(crate) fn assert_receipt_isolation(
+        pub fn assert_receipt_isolation(
             &self,
             user: &User,
             other: &User,
@@ -862,7 +862,7 @@ pub(crate) mod snapshot_support {
             );
             assert!(self.receipt_nodes(other.id, Some(correlation)).is_err());
         }
-        pub(crate) fn assert_pressure_projection(&self, user: &User) {
+        pub fn assert_pressure_projection(&self, user: &User) {
             let scope = PeerScope {
                 user_id: user.id,
                 generation: generation(user),
@@ -893,7 +893,3 @@ pub(crate) mod snapshot_support {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "diagnostics_snapshot_tests.rs"]
-mod snapshot_lifecycle_tests;

@@ -5,7 +5,7 @@ pub(super) fn isolated_metrics() -> &'static QueueMetrics {
     Box::leak(Box::new(QueueMetrics::new()))
 }
 
-pub(crate) async fn exercise<F, Fut>(store: &Arc<dyn Store>, samples: F)
+pub async fn exercise<F, Fut>(store: &Arc<dyn Store>, samples: F)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Vec<u128>>,

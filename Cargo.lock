@@ -4019,6 +4019,7 @@ dependencies = [
  "plurxd-base",
  "plurxd-cluster",
  "plurxd-playback",
+ "plurxd-telemetry",
  "plurxd-version",
  "proc-macro2",
  "qrcode",
@@ -4115,6 +4116,28 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-telemetry"
+version = "0.11.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "plurx-core",
+ "plurxd-base",
+ "plurxd-cluster",
+ "plurxd-version",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]

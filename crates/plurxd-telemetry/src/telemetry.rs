@@ -24,7 +24,7 @@ const METHODS: [&str; 4] = ["direct_play", "remux", "transcode", "unknown"];
 /// onto. The classifier returns only these literals, and `other` is the last
 /// entry so [`label_index`] folds anything unexpected into it: the label can
 /// never carry a raw User-Agent.
-pub(crate) const CLIENT_CLASSES: [&str; 7] = [
+pub const CLIENT_CLASSES: [&str; 7] = [
     "chrome", "safari", "firefox", "edge", "apple", "android", "other",
 ];
 /// Seek command to first presented frame, in ms (C-08 M5 row 2).
@@ -261,7 +261,7 @@ static QUEUE_METRICS: QueueMetrics = QueueMetrics::new();
 /// Bounded labels for the subtitle cluster path. No file, title, node or
 /// source-derived value can enter a Prometheus label.
 #[allow(dead_code)]
-pub(crate) enum SubtitleSourceMetric {
+pub enum SubtitleSourceMetric {
     LookupHit,
     LookupHydrated,
     LookupMiss,
@@ -387,7 +387,7 @@ impl SubtitleSourceMetrics {
 static SUBTITLE_SOURCE_METRICS: SubtitleSourceMetrics = SubtitleSourceMetrics::new();
 
 #[allow(dead_code)]
-pub(crate) fn record_subtitle_source(event: SubtitleSourceMetric) {
+pub fn record_subtitle_source(event: SubtitleSourceMetric) {
     SUBTITLE_SOURCE_METRICS.record(event);
 }
 
@@ -860,7 +860,7 @@ fn render_seconds<const N: usize>(
 /// The pools `plurx_admission_wait_seconds` times. The discriminant is the
 /// index into [`ADMISSION_POOLS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionPool {
+pub enum AdmissionPool {
     /// A blocked VOD segment GET, from admission to the pool until its wait
     /// ends (`waitpool::RegisteredWait::wait`).
     VodBlockedGet = 0,
@@ -873,9 +873,9 @@ pub(crate) enum AdmissionPool {
 
 /// Record how long one admission waited. Called once per wait, whatever it
 /// ended in: a wait that timed out is still a wait, and is the long tail.
-pub(crate) fn record_admission_wait(pool: AdmissionPool, waited: Duration) {
+pub fn record_admission_wait(pool: AdmissionPool, waited: Duration) {
     METRICS.record_admission_wait(pool, waited);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     THREAD_ADMISSION_WAITS.with(|cells| cells.borrow_mut()[pool as usize] += 1);
 }
 
@@ -886,13 +886,13 @@ pub(crate) fn record_admission_wait(pool: AdmissionPool, waited: Duration) {
 /// player that seeks again aborts the GET it had parked). Those abandoned
 /// waits are the seek-storm tail row 6 exists to show; a recording placed
 /// after the `await` never runs for them.
-pub(crate) struct AdmissionWaitTimer {
+pub struct AdmissionWaitTimer {
     pool: AdmissionPool,
     started: Instant,
 }
 
 impl AdmissionWaitTimer {
-    pub(crate) fn start(pool: AdmissionPool) -> Self {
+    pub fn start(pool: AdmissionPool) -> Self {
         Self {
             pool,
             started: Instant::now(),
@@ -910,7 +910,7 @@ impl Drop for AdmissionWaitTimer {
 // what their own code path recorded while the rest of the suite runs in
 // parallel. A `#[tokio::test]` runs its handler, its response body and its
 // drops on its own thread, so these see that test's records and no other's.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static THREAD_DELIVERED: std::cell::RefCell<[u64; METHODS.len()]> =
         const { std::cell::RefCell::new([0; METHODS.len()]) };
@@ -920,29 +920,29 @@ thread_local! {
         const { std::cell::RefCell::new([0; ADMISSION_POOLS.len()]) };
 }
 
-#[cfg(test)]
-pub(crate) fn delivered_bytes_on_this_thread(method: &str) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn delivered_bytes_on_this_thread(method: &str) -> u64 {
     THREAD_DELIVERED.with(|cells| cells.borrow()[label_index(Some(method), &METHODS)])
 }
 
-#[cfg(test)]
-pub(crate) fn watched_ms_on_this_thread(method: &str) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn watched_ms_on_this_thread(method: &str) -> u64 {
     THREAD_WATCHED.with(|cells| cells.borrow()[label_index(Some(method), &METHODS)])
 }
 
-#[cfg(test)]
-pub(crate) fn admission_waits_on_this_thread(pool: AdmissionPool) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn admission_waits_on_this_thread(pool: AdmissionPool) -> u64 {
     THREAD_ADMISSION_WAITS.with(|cells| cells.borrow()[pool as usize])
 }
 
 /// Credit media bytes as they are handed to a viewer's connection.
 /// `method` is one of the playback vocabulary's values; anything else is
 /// `unknown`.
-pub(crate) fn record_delivered_bytes(method: &str, bytes: u64) {
+pub fn record_delivered_bytes(method: &str, bytes: u64) {
     crate::media_io::observe_media_io(bytes, 0, None);
     METRICS.delivered_bytes[label_index(Some(method), &METHODS)]
         .fetch_add(bytes, Ordering::Relaxed);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     THREAD_DELIVERED.with(|cells| cells.borrow_mut()[label_index(Some(method), &METHODS)] += bytes);
 }
 
@@ -968,7 +968,7 @@ pub(crate) fn record_delivered_bytes(method: &str, bytes: u64) {
 /// With only one node in play the row is this node's own write and the
 /// monotonic local baseline is used, which is exact.
 #[derive(Default)]
-pub(crate) struct WatchLedger {
+pub struct WatchLedger {
     beats: Mutex<HashMap<(i64, i64), LedgerBeat>>,
 }
 
@@ -1081,21 +1081,21 @@ fn watched_credit_ms(previous_ms: i64, elapsed: Duration, position_ms: i64) -> u
 
 /// Read one node-wide release-evidence cell. Tests elsewhere in the crate use
 /// these to prove their call site feeds the family, without parsing text.
-#[cfg(test)]
-pub(crate) fn delivered_bytes_for_test(method: &str) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn delivered_bytes_for_test(method: &str) -> u64 {
     METRICS.delivered_bytes[label_index(Some(method), &METHODS)].load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-pub(crate) fn admission_waits_for_test(pool: AdmissionPool) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn admission_waits_for_test(pool: AdmissionPool) -> u64 {
     METRICS.admission_wait[pool as usize]
         .iter()
         .map(|count| count.load(Ordering::Relaxed))
         .sum()
 }
 
-#[cfg(test)]
-pub(crate) fn watched_ms_for_test(method: &str) -> u64 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn watched_ms_for_test(method: &str) -> u64 {
     METRICS.watched_ms[label_index(Some(method), &METHODS)].load(Ordering::Relaxed)
 }
 
@@ -1105,7 +1105,7 @@ pub(crate) fn watched_ms_for_test(method: &str) -> u64 {
 ///
 /// `durable` is the viewer's progress row as the handler read it before
 /// writing this beat; see [`WatchLedger`] for why the credit needs it.
-pub(crate) fn record_progress_beat(
+pub fn record_progress_beat(
     ledger: &WatchLedger,
     user_id: i64,
     item_id: i64,
@@ -1131,9 +1131,9 @@ pub(crate) fn record_progress_beat(
             durable,
         },
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     THREAD_WATCHED.with(|cells| cells.borrow_mut()[label_index(method, &METHODS)] += credited);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let _ = credited;
 }
 
@@ -1222,13 +1222,13 @@ fn render_counters<const N: usize>(
 static METRICS: LazyLock<PlaybackMetrics> = LazyLock::new(PlaybackMetrics::new);
 
 /// C-08 M5 row 4: how each finite-playback start ended. The attempt itself is
-/// kept by [`crate::playstart::StartAttempts`], which resolves every attempt it
+/// kept by `plurxd::playstart::StartAttempts`, which resolves every attempt it
 /// opens exactly once; these cells are only where the resolutions land.
-pub(crate) const START_OUTCOMES: [&str; 4] = ["ok", "refused", "failed", "cancelled"];
+pub const START_OUTCOMES: [&str; 4] = ["ok", "refused", "failed", "cancelled"];
 /// The terminal client events that arrived with no attempt on this node to
-/// resolve (see [`crate::playstart::StartAttempts`]): a first frame, or a
+/// resolve (see `plurxd::playstart::StartAttempts`): a first frame, or a
 /// failure report, the ledger could not pair.
-pub(crate) const START_UNPAIRED: [&str; 2] = ["ok", "failed"];
+pub const START_UNPAIRED: [&str; 2] = ["ok", "failed"];
 
 struct StartOutcomeCounters {
     outcomes: [[AtomicU64; START_OUTCOMES.len()]; METHODS.len()],
@@ -1276,7 +1276,7 @@ static START_OUTCOME_COUNTERS: StartOutcomeCounters = StartOutcomeCounters::new(
 /// Count one resolved start attempt. `method` outside the playback vocabulary
 /// is `unknown`; `outcome` outside [`START_OUTCOMES`] is a programming error
 /// and is dropped rather than folded into a real outcome.
-pub(crate) fn record_start_outcome(method: &str, outcome: &str) {
+pub fn record_start_outcome(method: &str, outcome: &str) {
     let Some(outcome) = START_OUTCOMES.iter().position(|label| *label == outcome) else {
         return;
     };
@@ -1285,14 +1285,14 @@ pub(crate) fn record_start_outcome(method: &str, outcome: &str) {
 }
 
 /// Count one terminal client event the start ledger could not pair.
-pub(crate) fn record_start_unpaired(outcome: &str) {
+pub fn record_start_unpaired(outcome: &str) {
     if let Some(index) = START_UNPAIRED.iter().position(|label| *label == outcome) {
         START_OUTCOME_COUNTERS.unpaired[index].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// The pools a live start has been admitted over, in index order.
-pub(crate) const BACKGROUND_OVERRUN_POOLS: [&str; 2] = ["hardware", "software"];
+pub const BACKGROUND_OVERRUN_POOLS: [&str; 2] = ["hardware", "software"];
 
 static BACKGROUND_OVERRUNS: [AtomicU64; BACKGROUND_OVERRUN_POOLS.len()] =
     [const { AtomicU64::new(0) }; BACKGROUND_OVERRUN_POOLS.len()];
@@ -1301,7 +1301,7 @@ static BACKGROUND_OVERRUNS: [AtomicU64; BACKGROUND_OVERRUN_POOLS.len()] =
 /// inside the cooperative admission window. Zero is the design working; a
 /// rising count names a background worker holding a permit through a phase
 /// that never checks the pool.
-pub(crate) fn record_background_overrun(pool: &str) {
+pub fn record_background_overrun(pool: &str) {
     if let Some(index) = BACKGROUND_OVERRUN_POOLS
         .iter()
         .position(|label| *label == pool)
@@ -1311,14 +1311,14 @@ pub(crate) fn record_background_overrun(pool: &str) {
 }
 
 /// Orphaned shared-playback receiver recovery outcomes, in index order.
-pub(crate) const RECEIVER_ORPHAN_OUTCOMES: [&str; 3] = ["retired", "stranded", "lost"];
+pub const RECEIVER_ORPHAN_OUTCOMES: [&str; 3] = ["retired", "stranded", "lost"];
 
 static RECEIVER_ORPHANS: [AtomicU64; RECEIVER_ORPHAN_OUTCOMES.len()] =
     [const { AtomicU64::new(0) }; RECEIVER_ORPHAN_OUTCOMES.len()];
 
 /// Count one orphaned receiver route outcome: retired after a confirmed
 /// Source End, newly stranded (kept and reported), or lost to another owner.
-pub(crate) fn record_receiver_orphan(outcome: &str) {
+pub fn record_receiver_orphan(outcome: &str) {
     if let Some(index) = RECEIVER_ORPHAN_OUTCOMES
         .iter()
         .position(|label| *label == outcome)
@@ -1362,7 +1362,7 @@ static CREATE_SECONDS: Mutex<std::collections::BTreeMap<&'static str, CreateSeco
 /// `ok`, the typed refusal's code, or `none` for a refusal that carried none
 /// (the class this contract drives to zero). Timed-out and refused creates
 /// are recorded like any other answer.
-pub(crate) fn record_create_seconds(code: Option<&'static str>, elapsed: Duration) {
+pub fn record_create_seconds(code: Option<&'static str>, elapsed: Duration) {
     let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     let slot = CREATE_SECONDS_BUCKETS_MS
         .iter()
@@ -1417,13 +1417,13 @@ fn render_background_overruns(out: &mut String) {
 
 /// Queued output-preparation rows cancelled because `vod.output_preparation`
 /// no longer admits their kind, by kind.
-pub(crate) const OUTPUT_PREPARATION_DRAIN_KINDS: [&str; 2] =
+pub const OUTPUT_PREPARATION_DRAIN_KINDS: [&str; 2] =
     ["copy_output_prepare", "encoded_output_prepare"];
 
 static OUTPUT_PREPARATION_DRAINS: [AtomicU64; OUTPUT_PREPARATION_DRAIN_KINDS.len()] =
     [const { AtomicU64::new(0) }; OUTPUT_PREPARATION_DRAIN_KINDS.len()];
 
-pub(crate) fn record_output_preparation_drained(kind: plurx_core::store::background_jobs::JobKind) {
+pub fn record_output_preparation_drained(kind: plurx_core::store::background_jobs::JobKind) {
     use plurx_core::store::background_jobs::JobKind;
     let index = match kind {
         JobKind::CopyOutputPrepare => 0,
@@ -1437,7 +1437,7 @@ static OVERSIZED_COPY_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
 
 /// A queued copy preparation cancelled because its source is larger than the
 /// retained-output budget, so no claim could ever admit it.
-pub(crate) fn record_oversized_copy_preparation_drained() {
+pub fn record_oversized_copy_preparation_drained() {
     OVERSIZED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1445,7 +1445,7 @@ static SUPERSEDED_COPY_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
 
 /// A queued copy preparation cancelled because it asks for more than its
 /// footprint (the former twice-the-source cap); a playback requeues it.
-pub(crate) fn record_superseded_copy_preparation_drained() {
+pub fn record_superseded_copy_preparation_drained() {
     SUPERSEDED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1472,12 +1472,12 @@ fn render_output_preparation_drains(out: &mut String) {
 
 /// Why a rolling start skipped its retained-output lookup instead of failing
 /// Play, in index order. The lookup is optional: a miss starts a producer.
-pub(crate) const ROLLING_RETAINED_LOOKUP_SKIP_REASONS: [&str; 1] = ["plan_error"];
+pub const ROLLING_RETAINED_LOOKUP_SKIP_REASONS: [&str; 1] = ["plan_error"];
 
 static ROLLING_RETAINED_LOOKUP_SKIPS: [AtomicU64; ROLLING_RETAINED_LOOKUP_SKIP_REASONS.len()] =
     [const { AtomicU64::new(0) }; ROLLING_RETAINED_LOOKUP_SKIP_REASONS.len()];
 
-pub(crate) fn record_rolling_retained_lookup_skipped(reason: &str) {
+pub fn record_rolling_retained_lookup_skipped(reason: &str) {
     if let Some(index) = ROLLING_RETAINED_LOOKUP_SKIP_REASONS
         .iter()
         .position(|label| *label == reason)
@@ -1498,8 +1498,8 @@ fn render_rolling_retained_lookup_skips(out: &mut String) {
 }
 
 /// Why a started session's complete-output preparation was not handed to
-/// [`crate::transcode::TranscodeManager::output_enqueue_loop`], in index order.
-pub(crate) const OUTPUT_ENQUEUE_DROP_REASONS: [&str; 2] = ["queue_full", "worker_stopped"];
+/// `plurxd::transcode::TranscodeManager::output_enqueue_loop`, in index order.
+pub const OUTPUT_ENQUEUE_DROP_REASONS: [&str; 2] = ["queue_full", "worker_stopped"];
 
 static OUTPUT_ENQUEUE_DROPS: [AtomicU64; OUTPUT_ENQUEUE_DROP_REASONS.len()] =
     [const { AtomicU64::new(0) }; OUTPUT_ENQUEUE_DROP_REASONS.len()];
@@ -1508,7 +1508,7 @@ static OUTPUT_ENQUEUE_DROPS: [AtomicU64; OUTPUT_ENQUEUE_DROP_REASONS.len()] =
 /// title's next start offers the same deduplicated job again, so a drop costs
 /// time, not correctness; a rising count names a worker that is behind
 /// (`queue_full`) or gone (`worker_stopped`).
-pub(crate) fn record_output_enqueue_drop(reason: &str) {
+pub fn record_output_enqueue_drop(reason: &str) {
     if let Some(index) = OUTPUT_ENQUEUE_DROP_REASONS
         .iter()
         .position(|label| *label == reason)
@@ -1535,7 +1535,7 @@ fn render_start_outcomes_for_test(record: impl FnOnce(&StartOutcomeCounters)) ->
     counters.render()
 }
 
-pub(crate) fn record_tone_map_peak(source: plurx_core::transcode::ToneMapPeakSource) {
+pub fn record_tone_map_peak(source: plurx_core::transcode::ToneMapPeakSource) {
     let index = match source {
         plurx_core::transcode::ToneMapPeakSource::Cll => 0,
         plurx_core::transcode::ToneMapPeakSource::Mdcv => 1,
@@ -1545,14 +1545,14 @@ pub(crate) fn record_tone_map_peak(source: plurx_core::transcode::ToneMapPeakSou
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NetworkIdentity {
-    pub(crate) client_class: String,
-    pub(crate) network_fingerprint: String,
+pub struct NetworkIdentity {
+    pub client_class: String,
+    pub network_fingerprint: String,
     /// Credential-generation key used for prior storage lookups.
     /// Captured at authentication time and never exposed through APIs or logs.
-    pub(crate) credential_generation: Option<CredentialGeneration>,
+    pub credential_generation: Option<CredentialGeneration>,
     /// Non-lookup ownership metadata for cross-generation retention bounds.
-    pub(crate) user_id: Option<i64>,
+    pub user_id: Option<i64>,
 }
 
 /// What the bounded writer needs from durable storage.
@@ -1798,7 +1798,7 @@ fn new_sink(metrics: &'static QueueMetrics) -> Arc<TelemetrySink> {
 }
 
 /// Seed settings before the listener accepts the first telemetry producer.
-pub(crate) async fn initialize(store: Arc<dyn Store>) -> Result<(), StoreError> {
+pub async fn initialize(store: Arc<dyn Store>) -> Result<(), StoreError> {
     let sink = ensure_sink(Arc::clone(&store));
     sink.refresh_settings(&DurableWriterStore(store), true)
         .await
@@ -1811,7 +1811,7 @@ pub(crate) async fn initialize(store: Arc<dyn Store>) -> Result<(), StoreError> 
 /// same registration so `emit` takes the real path, but against a store that
 /// sleeps, fails or panics, and against counters no concurrently running test
 /// is also moving.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn install_test_sink(
     store: &Arc<dyn Store>,
     writer: Arc<dyn WriterStore>,
@@ -1910,7 +1910,7 @@ impl TelemetrySink {
     }
 }
 
-pub(crate) fn invalidate_settings(store: &Arc<dyn Store>) {
+pub fn invalidate_settings(store: &Arc<dyn Store>) {
     let key = store_key(store);
     if let Some(sink) = SINKS
         .lock()
@@ -2091,7 +2091,7 @@ fn coalesce_samples(batch: &mut Vec<Job>, metrics: &QueueMetrics) {
     *batch = retained;
 }
 
-pub(crate) async fn drain_for_shutdown(store: &Arc<dyn Store>) {
+pub async fn drain_for_shutdown(store: &Arc<dyn Store>) {
     let key = store_key(store);
     let sink = SINKS
         .lock()
@@ -2163,7 +2163,7 @@ pub fn emit(store: Arc<dyn Store>, event: PlaybackEvent) {
 /// network measurement into the matching prior. Keeping the two switches
 /// independent means an operator may retain only the aggregate prior without
 /// retaining raw playback events.
-pub(crate) fn emit_with_network(
+pub fn emit_with_network(
     store: Arc<dyn Store>,
     event: PlaybackEvent,
     network: Option<NetworkIdentity>,
@@ -2291,11 +2291,11 @@ pub fn prometheus() -> String {
 }
 
 /// Existing telemetry ownership also owns the node-local diagnostic projection.
-pub(crate) fn diagnostics(store: Arc<dyn Store>) -> Arc<crate::diagnostics::Recorder> {
+pub fn diagnostics(store: Arc<dyn Store>) -> Arc<crate::diagnostics::Recorder> {
     Arc::clone(&sink_for(store).diagnostics)
 }
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod writer_pressure;
+#[cfg(any(test, feature = "test-support"))]
+pub mod writer_pressure;
