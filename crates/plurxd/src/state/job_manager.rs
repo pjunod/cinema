@@ -439,7 +439,7 @@ pub struct JobManager {
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
     /// The peer activity inventory (shared with `AppState`'s client, so one
     /// fan-out serves both) that carries each worker's engine digest.
-    peer_activity: Option<crate::http::internal_activity::PeerActivityClient>,
+    peer_activity: Option<Arc<dyn crate::background_jobs::analysis_reconcile::PeerEngines>>,
     /// Where the retired-engine reconciler resumes, and when it last ran.
     analysis_reconcile_cursor: tokio::sync::Mutex<String>,
     last_analysis_reconcile_ms: AtomicI64,
@@ -2677,7 +2677,7 @@ impl JobManager {
 
     pub(super) fn with_peer_activity(
         mut self,
-        peers: crate::http::internal_activity::PeerActivityClient,
+        peers: Arc<dyn crate::background_jobs::analysis_reconcile::PeerEngines>,
     ) -> Self {
         self.peer_activity = Some(peers);
         self
@@ -2707,7 +2707,7 @@ impl JobManager {
             store: &*self.store,
             node_id: self.coordinator.node_id(),
             jobs: self.reconciliation.as_ref(),
-            peers: self.peer_activity.as_ref(),
+            peers: self.peer_activity.as_deref(),
         };
         let report = match crate::background_jobs::analysis_reconcile::reconcile_retired(
             ctx,

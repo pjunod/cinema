@@ -6,7 +6,7 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 
 use super::{error::ApiError, extract::AdminUser};
-use crate::background_jobs::analysis_reconcile::{candidate, engines};
+use crate::background_jobs::analysis_reconcile::{candidate_in, engines_in};
 use crate::state::AppState;
 
 const PAGE_SIZE: i64 = 100;
@@ -70,7 +70,7 @@ pub async fn reconcile(
             ));
         }
     }
-    let engines = engines(&state).await?;
+    let engines = engines_in(state.reconcile_context()).await?;
     if params.dry_run {
         let requests = state
             .store
@@ -83,7 +83,15 @@ pub async fn reconcile(
         };
         let mut rows = Vec::with_capacity(requests.len());
         for request in requests {
-            rows.push(candidate(&state, &request, &engines, params.reassign_unavailable).await?);
+            rows.push(
+                candidate_in(
+                    state.reconcile_context(),
+                    &request,
+                    &engines,
+                    params.reassign_unavailable,
+                )
+                .await?,
+            );
         }
         return Ok(Json(
             serde_json::json!({"dry_run":true,"candidates":rows,"next_cursor":next_cursor,
@@ -94,7 +102,13 @@ pub async fn reconcile(
     for selection in params.candidates {
         let mut status = "changed";
         if let Some(old) = state.store.analysis_request(&selection.request_id).await? {
-            let current = candidate(&state, &old, &engines, params.reassign_unavailable).await?;
+            let current = candidate_in(
+                state.reconcile_context(),
+                &old,
+                &engines,
+                params.reassign_unavailable,
+            )
+            .await?;
             if current.candidate_id == selection.candidate_id {
                 if let Some(replacement) = current.replacement {
                     if state
@@ -181,7 +195,7 @@ mod tests {
             (state.node_id.clone(), "a".repeat(64)),
             ("peer-node".into(), "b".repeat(64)),
         ]);
-        let preview = candidate(&state, &old, &versions, false)
+        let preview = candidate_in(state.reconcile_context(), &old, &versions, false)
             .await
             .expect("reconciliation fixture");
         assert!(preview.eligible);
@@ -195,7 +209,7 @@ mod tests {
         assert_eq!(replacement.video_identity, old.video_identity);
         assert!(replacement.request_id.len() <= 64);
         assert_eq!(
-            candidate(&state, &old, &versions, false)
+            candidate_in(state.reconcile_context(), &old, &versions, false)
                 .await
                 .expect("reconciliation fixture")
                 .candidate_id,
@@ -205,7 +219,7 @@ mod tests {
         let mut updated = old.clone();
         updated.updated_at_ms += 1;
         assert_ne!(
-            candidate(&state, &updated, &versions, false)
+            candidate_in(state.reconcile_context(), &updated, &versions, false)
                 .await
                 .expect("reconciliation fixture")
                 .candidate_id,
@@ -214,14 +228,14 @@ mod tests {
         );
         let unknown = BTreeMap::from([(state.node_id.clone(), "a".repeat(64))]);
         assert_eq!(
-            candidate(&state, &old, &unknown, false)
+            candidate_in(state.reconcile_context(), &old, &unknown, false)
                 .await
                 .expect("reconciliation fixture")
                 .reason,
             "worker_unknown"
         );
         assert_eq!(
-            candidate(&state, &old, &unknown, true)
+            candidate_in(state.reconcile_context(), &old, &unknown, true)
                 .await
                 .expect("reconciliation fixture")
                 .reason,
@@ -229,7 +243,7 @@ mod tests {
         );
         updated.state = "running".into();
         assert!(
-            !candidate(&state, &updated, &versions, true)
+            !candidate_in(state.reconcile_context(), &updated, &versions, true)
                 .await
                 .expect("reconciliation fixture")
                 .eligible
@@ -246,7 +260,7 @@ mod tests {
             .expect("reconciliation fixture")
             .expect("reconciliation fixture");
         assert_eq!(
-            candidate(&state, &current, &versions, false)
+            candidate_in(state.reconcile_context(), &current, &versions, false)
                 .await
                 .expect("reconciliation fixture")
                 .reason,
@@ -255,7 +269,7 @@ mod tests {
         let mut owned = current.clone();
         owned.requested_generation = "object-version-specific-generation".into();
         assert!(
-            !candidate(&state, &owned, &versions, false)
+            !candidate_in(state.reconcile_context(), &owned, &versions, false)
                 .await
                 .expect("reconciliation fixture")
                 .eligible,
@@ -264,7 +278,7 @@ mod tests {
         owned.pipeline_version = "obsolete-prediction-engine".into();
         owned.requested_generation = "predict:producer-owned".into();
         assert_eq!(
-            candidate(&state, &owned, &versions, true)
+            candidate_in(state.reconcile_context(), &owned, &versions, true)
                 .await
                 .expect("reconciliation fixture")
                 .reason,
@@ -278,9 +292,7 @@ mod tests {
 #[cfg(test)]
 mod background_pass_tests {
     use super::*;
-    use crate::background_jobs::analysis_reconcile::{
-        reconcile_retired_against, ReconcileContext, ReconcileReport,
-    };
+    use crate::background_jobs::analysis_reconcile::{reconcile_retired_against, ReconcileReport};
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
     use plurx_core::store::{AnalysisRequest, LiveAnalysisEngines, NewAnalysisRequest};
     use std::collections::{BTreeMap, BTreeSet};
@@ -419,7 +431,7 @@ mod background_pass_tests {
             &[(local.as_str(), live.as_str())],
             Some(&[local.as_str(), "silent-peer"]),
         );
-        let ctx = ReconcileContext::of_state(&state);
+        let ctx = state.reconcile_context();
         let mut cursor = String::new();
         let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
             .await
@@ -479,7 +491,7 @@ mod background_pass_tests {
         let row = queued(&state, "empty", &"b".repeat(64), &state.node_id.clone()).await;
         let mut cursor = String::new();
         let report = reconcile_retired_against(
-            ReconcileContext::of_state(&state),
+            state.reconcile_context(),
             &LiveAnalysisEngines::default(),
             &mut cursor,
             400,
@@ -519,15 +531,10 @@ mod background_pass_tests {
             Some(&[local.as_str(), "idle-peer"]),
         );
         let mut cursor = String::new();
-        let report = reconcile_retired_against(
-            ReconcileContext::of_state(&state),
-            &engines,
-            &mut cursor,
-            400,
-            false,
-        )
-        .await
-        .expect("pass");
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
         assert_eq!((report.retired, report.replaced), (0, 0));
         let after = state
             .store
@@ -562,7 +569,7 @@ mod background_pass_tests {
         let unknown = inventory(&[(local.as_str(), live.as_str())], None);
         let mut unknown_cursor = String::new();
         let unknown_report = reconcile_retired_against(
-            ReconcileContext::of_state(&state),
+            state.reconcile_context(),
             &unknown,
             &mut unknown_cursor,
             400,
@@ -595,15 +602,10 @@ mod background_pass_tests {
             Some(&[local.as_str(), "silent-member"]),
         );
         let mut cursor = String::new();
-        let report = reconcile_retired_against(
-            ReconcileContext::of_state(&state),
-            &engines,
-            &mut cursor,
-            400,
-            false,
-        )
-        .await
-        .expect("pass");
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
         assert_eq!(
             (
                 report.retired,

@@ -1042,6 +1042,35 @@ impl std::fmt::Display for PeerActivityStopError {
 
 impl std::error::Error for PeerActivityStopError {}
 
+#[async_trait::async_trait]
+impl crate::background_jobs::analysis_reconcile::PeerEngines for PeerActivityClient {
+    async fn extend_engines(
+        &self,
+        engines: &mut BTreeMap<String, String>,
+    ) -> Result<(), crate::api_error::ApiError> {
+        let peers = self.snapshots().await.map_err(|_| {
+            crate::api_error::ApiError::Conflict(
+                "Worker inventory is unavailable; try again.".into(),
+            )
+        })?;
+        let now = crate::clock::clock_ms();
+        for (id, outcome) in peers.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                if let Some(worker) = &snapshot.workers {
+                    if (-30_000..30_000).contains(&now.saturating_sub(worker.observed_at_ms)) {
+                        if let Some(engine) = &worker.analysis_engine {
+                            if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                engines.insert(id.clone(), engine.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(dead_code)]
 impl PeerActivityClient {
     #[must_use]
