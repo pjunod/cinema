@@ -1034,7 +1034,7 @@ The adaptations select source frames 1440–1679, remove audio, re-encode HEVC,
 and derive BT.709 SDR/H.264 versions using zscale/Hable tone mapping and
 resizing. They are throughput fixtures, not unmodified HDR masters. Exact
 source, attribution, changes, frame metadata and SHA-256 hashes are recorded in
-the [fixture manifest](crates/plurxd/src/transcoder_optimization/fixtures/manifest.json)
+the [fixture manifest](crates/plurxd-media-core/src/transcoder_optimization/fixtures/manifest.json)
 and the [preparation recipe](crates/plurxd/src/transcoder_optimization/fixtures/README.md).
 
 ---
