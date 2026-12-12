@@ -1393,6 +1393,11 @@ async fn qualify_owned(
     source_version: &Option<String>,
     progress: Option<&dyn AnalysisProgressSink>,
 ) {
+    let deps = super::fel_qualification::QualificationDeps {
+        store: state.store.as_ref(),
+        transcode: state.transcode.as_ref(),
+        runtime_cache: &state.runtime_cache_dir,
+    };
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
         state.transcode.as_ref(),
@@ -1412,7 +1417,7 @@ async fn qualify_owned(
         async {
             if demand.playback_requested {
                 super::fel_qualification::qualify_requested_if_due(
-                    state,
+                    deps,
                     file,
                     &demand.probe_json,
                     tools,
@@ -1436,7 +1441,7 @@ async fn qualify_owned(
                     MaintenanceRecipe::PendingOrNative
                 };
                 let verdict = super::fel_qualification::qualify_maintenance_if_due(
-                    state,
+                    deps,
                     file,
                     &demand.probe_json,
                     tools,
