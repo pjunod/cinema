@@ -3481,6 +3481,9 @@
   padding-bottom:env(safe-area-inset-bottom,0px)}
 .pi-panel button{font:inherit;color:inherit;background:none;border:0;margin:0;cursor:pointer;text-align:inherit}
 .pi-panel :focus-visible,.pi-strip :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+/* Flat sections: a control that carries a hairline (a topic row's rule, a
+   tab's underline) has square ends, focused or not; its ring is square too. */
+.pi-panel .pi-trow,.pi-panel .pi-tab,.pi-panel .pi-trow:focus-visible,.pi-panel .pi-tab:focus-visible{border-radius:0}
 .pi-glyph{width:1em;height:1em;flex:none;display:inline-block;vertical-align:-.14em}
 .pi-ok{color:var(--good)}.pi-warn{color:var(--warn)}.pi-info{color:var(--pi-info)}.pi-bad{color:var(--bad)}
 .pi-accent{color:var(--accent)}.pi-neutral{color:var(--muted)}.pi-strong{color:var(--text)}
@@ -3547,7 +3550,7 @@
 .pi-tbtn:hover{background:var(--panel2)!important}
 /* The strip: one opaque line pinned over the picture's top left. */
 .pi-strip{position:absolute;left:24px;top:72px;z-index:5;display:flex;align-items:center;gap:16px;max-width:calc(100% - 48px);
-  padding:8px 12px;background:var(--bg);color:var(--muted);border:1px solid var(--line);border-radius:8px;
+  padding:8px 12px;background:var(--bg);color:var(--muted);border:1px solid var(--line);border-radius:0;
   font:400 14px/1.43 var(--font,system-ui,sans-serif);font-variant-numeric:tabular-nums;white-space:nowrap}
 .pi-strip[hidden]{display:none}
 .pi-strip-items{display:flex;align-items:center;gap:16px;min-width:0;overflow:hidden}

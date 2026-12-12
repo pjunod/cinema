@@ -88,6 +88,16 @@ test("keyboard: Info opens the docked panel, arrows and Tab stay inside, Escape 
     assert.match(open.text,/Direct Play/);
     assert.match(open.text,/This browser plays the file as stored\./);
     assert.doesNotMatch(open.text,/Not reported|Unavailable/);
+    // Flat sections: the rules under the tabs and between topic rows have
+    // square ends, and the selected tab's own indicator is its underline.
+    const rules=await page.evaluate(()=>{const radius=el=>{const c=getComputedStyle(el);
+      return [c.borderTopLeftRadius,c.borderTopRightRadius,c.borderBottomRightRadius,c.borderBottomLeftRadius].join(" ");};
+      const tab=document.querySelector('#statsov [aria-selected="true"]'),row=document.querySelector("#statsov .pi-trow");
+      return {tab:radius(tab),row:radius(row),underline:getComputedStyle(tab).borderBottomWidth,rule:getComputedStyle(row).borderTopWidth,
+        focusedTab:(tab.focus(),radius(tab)),focusedRow:(row.focus(),radius(row))};});
+    assert.deepEqual(rules,{tab:"0px 0px 0px 0px",row:"0px 0px 0px 0px",underline:"2px",rule:"1px",
+      focusedTab:"0px 0px 0px 0px",focusedRow:"0px 0px 0px 0px"});
+    await page.evaluate(()=>document.querySelector('#statsov [aria-selected="true"]').focus());
     const docked=await geometry(page);
     assert.equal(docked.video.height,before.video.height,"docking keeps the picture's height, so Auto's ceiling is unchanged");
     assert.deepEqual(docked.player,before.player,"docking does not resize the player");
