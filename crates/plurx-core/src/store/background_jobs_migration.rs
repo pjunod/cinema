@@ -348,6 +348,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn admission_dedupe_seeks_active_key_and_preserves_legacy_fallback() {
+        let (_directory, _path, connection) = legacy_database();
+        connection
+            .execute_batch(
+                "INSERT INTO background_jobs
+                    (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                     not_before_ms, created_at_ms, updated_at_ms)
+                 VALUES
+                    ('active', 'fragment_index_build', 1, '{}', 'shared', 0, 'queued', 0, 1, 1),
+                    ('7', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 2, 2),
+                    ('mapped-a', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 3, 3),
+                    ('mapped-b', 'fragment_index_build', 1, '{}', 'shared', 0, 'cancelled', 0, 3, 3),
+                    ('wrong', 'fragment_index_build', 1, '{}', 'other', 0, 'failed', 0, 4, 4),
+                    ('pending', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 4, 4),
+                    ('wrong-kind', 'transcode_prepare', 1, '{}', 'shared', 0, 'failed', 0, 4, 4);
+                 INSERT INTO background_job_legacy (legacy_key, kind, snapshot_json, state, job_id)
+                 VALUES
+                    ('a', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-a'),
+                    ('a-duplicate', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-a'),
+                    ('b', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-b'),
+                    ('wrong', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'wrong'),
+                    ('pending', 'fragment_index_build', json_object('cache_key', 7), 'awaiting_import', 'pending'),
+                    ('wrong-kind', 'transcode_prepare', json_object('cache_key', 7), 'materialized', 'wrong-kind'),
+                    ('null', 'fragment_index_build', json_object('cache_key', 7), 'materialized', NULL);",
+            )
+            .expect("dedupe fixture");
+        let (snapshot, _) = ENQUEUE_SQL
+            .split_once("\n), active AS MATERIALIZED")
+            .expect("enqueue snapshot");
+        let sql = format!("{snapshot}\n) SELECT keyed_job FROM snapshot");
+        let mut statement = connection.prepare(&sql).expect("keyed job lookup");
+        let mut chosen = |body: &serde_json::Value| {
+            statement.reset_status(rusqlite::StatementStatus::VmStep);
+            let id: Option<String> = statement
+                .query_row([body.to_string()], |row| row.get(0))
+                .expect("chosen job");
+            (id, statement.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        let ordinary = json!({"id": 7, "dedupe_key": "shared", "payload": {"cache_key": 7}});
+        let explicit_null = json!({
+            "id": 7, "dedupe_key": "shared", "payload": {"cache_key": 7}, "legacy_key": null
+        });
+        let legacy = json!({
+            "id": "mapped-b", "dedupe_key": "shared", "payload": {"cache_key": 7}, "legacy_key": "old"
+        });
+        for body in [&ordinary, &explicit_null, &legacy] {
+            assert_eq!(chosen(body).0.as_deref(), Some("active"));
+        }
+        connection
+            .execute("DELETE FROM background_jobs WHERE id = 'active'", [])
+            .expect("remove active job");
+        let miss = chosen(&ordinary);
+        assert_eq!(miss.0, None);
+        let fallback = chosen(&legacy);
+        assert_eq!(fallback.0.as_deref(), Some("mapped-a"));
+        assert_eq!(chosen(&explicit_null).0.as_deref(), Some("mapped-a"));
+        let mut requested = explicit_null.clone();
+        requested["payload"]["cache_key"] = json!("7");
+        assert_eq!(chosen(&requested).0.as_deref(), Some("7"));
+        requested["id"] = json!(null);
+        assert_eq!(chosen(&requested).0, None);
+
+        let mut explain = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("dedupe plan");
+        let plan = explain
+            .query_map(["{}"], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("plan");
+        assert!(
+            plan.iter().any(|step| step
+                .contains("SEARCH background_jobs USING INDEX background_jobs_active_key")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                .contains("SEARCH background_jobs USING INDEX sqlite_autoindex_background_jobs_1")),
+            "{plan:?}"
+        );
+
+        connection
+            .execute_batch(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 1024)
+                 INSERT INTO background_jobs
+                    (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                     not_before_ms, created_at_ms, updated_at_ms)
+                 SELECT 'unrelated:' || n, 'fragment_index_build', 1, '{}', 'other', 0,
+                    'succeeded', 0, n, n FROM rows;",
+            )
+            .expect("unrelated terminal jobs");
+        assert_eq!(chosen(&ordinary), miss);
+        assert_eq!(chosen(&legacy), fallback);
+    }
+
     #[tokio::test]
     async fn migration_overflow_retains_all_accepted_work_until_capacity_frees() {
         let (_directory, path, connection) = legacy_database();

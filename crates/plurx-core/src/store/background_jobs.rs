@@ -547,12 +547,24 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     (SELECT state FROM background_job_waiters
       WHERE request_scope = json_extract(body, '$.request.scope')
         AND request_id = json_extract(body, '$.request.request_id')) AS prior_state,
-    (SELECT id FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    COALESCE(
+      (SELECT id FROM background_jobs
+        WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+          AND state IN ('queued','running','cancelling')),
+      CASE WHEN json_type(body, '$.legacy_key') IS NOT NULL THEN
+        (SELECT id FROM background_jobs
+          WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+            AND id IN (
+              SELECT CAST(json_extract(body, '$.id') AS TEXT)
+              UNION
+              SELECT mapped.job_id FROM background_job_legacy mapped
+               WHERE mapped.state = 'materialized'
+                 AND mapped.kind = 'fragment_index_build'
+                 AND json_extract(mapped.snapshot_json, '$.cache_key')
+                     = json_extract(body, '$.payload.cache_key')
+            )
+          ORDER BY created_at_ms DESC, id LIMIT 1)
+      END) AS keyed_job,
     "#,
     text_join_job!(),
     r#" AS text_job
