@@ -1681,6 +1681,8 @@ pub(crate) struct NativeSplitInventory {
     pub(crate) changed: tokio::sync::Notify,
     #[cfg(target_os = "linux")]
     fel_return: std::sync::Mutex<Option<PendingNativeFelReturn>>,
+    #[cfg(target_os = "linux")]
+    fel_tail_attempt: std::sync::Mutex<Option<u64>>,
     rendered_fel: std::sync::Mutex<std::collections::BTreeMap<u64, NativeSplitFelReport>>,
     hdr10_discontinuities: std::sync::Mutex<Hdr10Discontinuities>,
     #[cfg(target_os = "linux")]
@@ -1904,6 +1906,22 @@ pub(crate) struct NativeFelReturnStage<'a> {
     split: &'a NativeSplitInventory,
     attempt: u64,
     successor: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct NativeFelTail<'a> {
+    split: &'a NativeSplitInventory,
+    attempt: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativeFelTail<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.split.fel_tail_attempt.lock().expect("split FEL tail");
+        if *owner == Some(self.attempt) {
+            *owner = None;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2530,6 +2548,48 @@ impl NativeSplitInventory {
             .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
             .map(|(index, entry)| (*index, *entry))
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn arm_fel_tail(&self, attempt: u64) -> Option<NativeFelTail<'_>> {
+        let mut owner = self.fel_tail_attempt.lock().expect("split FEL tail");
+        if *owner == Some(attempt) {
+            return None;
+        }
+        *owner = Some(attempt);
+        Some(NativeFelTail {
+            split: self,
+            attempt,
+        })
+    }
+
+    /// Leave at most the last two unsealed cuts to the incumbent. Every cut
+    /// up to this frontier already has an exact-attempt enhanced object.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fel_tail_frontier(&self, attempt: u64, served: i64, last: i64) -> Option<i64> {
+        if *self.fel_tail_attempt.lock().expect("split FEL tail") != Some(attempt) {
+            return None;
+        }
+        let served = u64::try_from(served).ok()?;
+        let last = u64::try_from(last).ok()?;
+        if served >= last {
+            return None;
+        }
+        let enhanced = self.rendered_fel.lock().expect("split FEL inventory");
+        let mut next = served;
+        for (&index, entry) in enhanced.range(served..=last) {
+            if index != next
+                || entry.attempt != attempt
+                || !entry.report.profile81_reconstructed()
+                || !entry.report.fel_contributed()
+            {
+                break;
+            }
+            next = index + 1;
+        }
+        let frontier = next.checked_sub(1)?;
+        (frontier >= served && (1..=2).contains(&(last - frontier)))
+            .then(|| i64::try_from(frontier).expect("frontier within playlist index"))
     }
 
     #[cfg(target_os = "linux")]

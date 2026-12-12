@@ -2270,6 +2270,98 @@
         assert!(String::from_utf8_lossy(&served.raw).contains("#EXT-X-ENDLIST"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_fel_eof_waits_for_two_unpublished_cuts_then_finishes_or_falls_back() {
+        use crate::playback_control::{PlaybackDemand, RenderState};
+        use plurx_core::transcode::dv_processing::DvEffectiveProcessingReport;
+
+        let generation = "00000000-0000-4000-8000-000000000001";
+        let wire = serde_json::json!({
+            "generation": generation,
+            "hdr10_enhanced": false,
+            "profile81_reconstructed": true,
+            "fel_contributed": true,
+            "applied_operations": ["RpuColorConversion", "TargetMapping", "LinearNlqResidual"],
+        });
+        let report = DvEffectiveProcessingReport::from_owner_wire(
+            &serde_json::to_vec(&wire).expect("processing wire"),
+            generation,
+            Some("dolby_vision"),
+        ).expect("Profile 8.1 FEL report");
+
+        for finish in ["enhanced", "elapsed", "cancelled"] {
+            let directory = crate::test_tempdir().expect("native FEL EOF");
+            let mut session = test_session(directory.path().to_path_buf());
+            session.publication.lock().await.bind_startup_transport(Some("native"));
+            let split = Arc::new(crate::copyseg::NativeSplitInventory::default());
+            session.native_split = Some(Arc::clone(&split));
+            let attempt = session.control.current_producer_attempt();
+            let mut worker = split.arm_fel_tail(attempt);
+            let playlist = directory.path().join("index.m3u8");
+            accept_rolling_publication_demand(
+                &session, 1, 0, 1.0, PlaybackDemand::Active, RenderState::Rendering,
+            ).await;
+            tokio::fs::write(&playlist, rolling_playlist(&[8.0; 7], false))
+                .await.expect("initial ordinary inventory");
+            let now = Instant::now();
+            session.publication_cycle_at("native-fel-eof", now)
+                .await.expect("initial playable snapshot");
+            let served = session.publication.lock().await.served.as_ref()
+                .expect("initial publication").last_segment;
+            let seal = |index| {
+                assert!(split.commit_fel(
+                    index, attempt, "tail-fixture".to_owned(),
+                    crate::copyseg::PreparedNativeFelObject {
+                        object: format!("enhanced-{index}.m4s"),
+                        bytes: 1,
+                        report: report.clone(),
+                    },
+                    None,
+                ));
+            };
+            for index in u64::try_from(served).expect("nonnegative index")..=8 {
+                seal(index);
+            }
+            tokio::fs::write(&playlist, rolling_playlist(&[8.0; 11], true))
+                .await.expect("finished writer inventory");
+            session.publication_cycle_at("native-fel-eof", now)
+                .await.expect("publish enhanced prefix only");
+            {
+                let clock = session.publication.lock().await;
+                let prefix = clock.served.as_ref().expect("playable prefix");
+                assert!(prefix.last_segment <= 8);
+                assert!(!prefix.end_list);
+                assert!(!String::from_utf8_lossy(&prefix.raw).contains("#EXT-X-ENDLIST"));
+                assert_eq!(clock.staged_eof, Some((10, 88_000)));
+            }
+
+            let next = match finish {
+                "enhanced" => {
+                    seal(9);
+                    seal(10);
+                    now + Duration::from_secs(1)
+                }
+                "elapsed" => now + ROLLING_PUBLICATION_HARD,
+                "cancelled" => {
+                    drop(worker.take());
+                    now + Duration::from_secs(1)
+                }
+                _ => unreachable!(),
+            };
+            session.publication_cycle_at("native-fel-eof", next)
+                .await.expect("publish the complete playable tail");
+            let clock = session.publication.lock().await;
+            let finished = clock.served.as_ref().expect("terminal publication");
+            assert_eq!(finished.last_segment, 10);
+            assert!(finished.end_list);
+            assert_eq!(String::from_utf8_lossy(&finished.raw).matches("#EXT-X-ENDLIST").count(), 1);
+            for index in [9, 10] {
+                assert_eq!(split.fel_object(index, attempt).is_some(), finish == "enhanced");
+            }
+        }
+    }
+
     /// What one simulated rolling session did, sampled on the publication
     /// worker's own poll.
     #[derive(Debug, Default)]

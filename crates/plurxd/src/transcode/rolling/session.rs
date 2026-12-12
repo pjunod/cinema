@@ -1116,7 +1116,7 @@ impl Session {
         // A global scratch hold explicitly suspends production service. Its
         // retained speed sample cannot establish the short MPV envelope.
         let admission_producer_speed = producer_speed.filter(|_| !held_for_scratch);
-        let (publish, expired, insufficient, retention_first_segment, budget) = {
+        let (publish, expired, insufficient, retention_first_segment, budget, fel_tail_frontier) = {
             let mut clock = self.publication.lock().await;
             clock.reset_for_attempt(producer_attempt);
             clock.first_staged_at.get_or_insert_with(Instant::now);
@@ -1150,6 +1150,52 @@ impl Session {
                 budget.desired_end_ms =
                     clock.first_ready_end_ms(&budget, lease.as_ref(), admission_producer_speed);
             }
+            #[cfg(target_os = "linux")]
+            let fel_tail_frontier = if end_list {
+                clock.staged_eof = Some((last_segment, end_ms));
+                let tail = clock.served.as_ref().and_then(|served| {
+                    let guard = (ROLLING_PUBLICATION_GUARD_MS as f64 * playback_rate).ceil() as i64;
+                    let fresh_viewer = lease.as_ref().is_some_and(|lease| {
+                        lease.demand_observation_age.is_some_and(|age| {
+                            age <= Duration::from_millis(
+                                crate::playback_control::ROLLING_EXPLICIT_LEASE_TIMEOUT_MS as u64,
+                            )
+                        })
+                    }) && budget.demand_sequence.is_some();
+                    (served.producer_attempt == producer_attempt
+                        && !served.end_list
+                        && fresh_viewer
+                        && served.end_ms.saturating_sub(budget.consumed_end_ms) > guard)
+                        .then_some(served.last_segment)
+                        .and_then(|served| {
+                            let frontier = self.native_split.as_ref()?.fel_tail_frontier(
+                                producer_attempt,
+                                served,
+                                last_segment,
+                            )?;
+                            Some(
+                                index
+                                    .segs
+                                    .iter()
+                                    .rev()
+                                    .find(|segment| {
+                                        segment.index <= frontier
+                                            && segment.end_ms <= budget.allowed_end_ms
+                                    })
+                                    .map_or(served, |segment| segment.index.max(served)),
+                            )
+                        })
+                });
+                tail.filter(|_| {
+                    now < *clock
+                        .fel_eof_wait_until
+                        .get_or_insert(now + ROLLING_PUBLICATION_HARD)
+                })
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let fel_tail_frontier: Option<i64> = None;
             let publish = match clock.served.as_ref() {
                 None => {
                     let ordinary_ready = end_list || end_ms >= budget.desired_end_ms;
@@ -1165,7 +1211,7 @@ impl Session {
                 Some(served)
                     if end_list && (last_segment > served.last_segment || !served.end_list) =>
                 {
-                    true
+                    fel_tail_frontier.is_none_or(|frontier| frontier > served.last_segment)
                 }
                 Some(served) => {
                     (clock.startup_policy.uses_small_bootstrap()
@@ -1231,6 +1277,7 @@ impl Session {
                 insufficient,
                 clock.retention_first_segment,
                 budget,
+                fel_tail_frontier,
             )
         };
         if let Some(speed) = insufficient {
@@ -1261,7 +1308,7 @@ impl Session {
         let frozen_first_snapshot =
             previous_served.is_none() && initial_admission_policy.owns_bootstrap_position();
         let selected_last = if end_list {
-            last_segment
+            fel_tail_frontier.unwrap_or(last_segment)
         } else if budget.demand_sequence.is_none() && !frozen_first_snapshot {
             // A legacy viewer has no accepted playback position with which to
             // authorize a rounded-up segment.  Its fixed wall/download clock
@@ -1443,6 +1490,7 @@ impl Session {
             };
             selected.index
         };
+        let end_list = end_list && selected_last == last_segment;
         if previous_served.as_ref().is_some_and(|served| {
             selected_last <= served.last_segment && (served.end_list || !end_list)
         }) {

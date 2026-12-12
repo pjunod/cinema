@@ -7183,6 +7183,21 @@ pub struct RollingProducerOperationalSnapshot {
     pub(crate) terminal_prepublication_failure: Option<&'static str>,
 }
 
+#[cfg(target_os = "linux")]
+impl RollingProducerOperationalSnapshot {
+    pub(crate) fn verified_completion_matches(
+        &self,
+        attempt: u64,
+        last_segment: i64,
+        end_ms: i64,
+    ) -> bool {
+        self.completion == "complete_verified_duration"
+            && self.completion_attempt == Some(attempt)
+            && self.completion_final_segment == Some(last_segment)
+            && self.completion_final_end_ms == Some(end_ms)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RollingProducerProposalSnapshot {
     pub proposal_id: String,

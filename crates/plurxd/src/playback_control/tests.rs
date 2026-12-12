@@ -14052,6 +14052,13 @@ fn successful_exit_requires_attempt_fenced_completion_before_classification_dead
     assert_eq!(status.completion_attempt, Some(1));
     assert_eq!(status.completion_final_segment, Some(1));
     assert_eq!(status.completion_final_end_ms, Some(20_000));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(status.verified_completion_matches(1, 1, 20_000));
+        assert!(!status.verified_completion_matches(2, 1, 20_000));
+        assert!(!status.verified_completion_matches(1, 0, 20_000));
+        assert!(!status.verified_completion_matches(1, 1, 20_001));
+    }
     assert!(!status.producer_ended_with_proposal);
     assert_eq!(status.last_probe_outcome, "published");
     assert!(!actor.observe_publication_at(

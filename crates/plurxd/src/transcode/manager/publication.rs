@@ -10,6 +10,31 @@ pub(super) struct RollingHdr10PictureConstraints {
 }
 
 #[cfg(target_os = "linux")]
+async fn verified_native_fel_eof(session: &Session, attempt: u64, index: u64) -> bool {
+    let Ok(index) = i64::try_from(index) else {
+        return false;
+    };
+    let end_ms = {
+        let clock = session.publication.lock().await;
+        match clock.staged_eof {
+            Some((last, end_ms)) if clock.staged_attempt == Some(attempt) && last == index => {
+                end_ms
+            }
+            _ => return false,
+        }
+    };
+    // The actor only verifies duration after the exact child exited
+    // successfully and its copy reader flushed the complete playlist.
+    session.control.snapshot().await.is_some_and(|snapshot| {
+        snapshot.terminal.is_none()
+            && snapshot.delivery.producer_attempt == attempt
+            && snapshot
+                .producer_control
+                .verified_completion_matches(attempt, index, end_ms)
+    })
+}
+
+#[cfg(target_os = "linux")]
 async fn wait_for_native_fel_target_loss(
     session: &Session,
     split: &crate::copyseg::NativeSplitInventory,
@@ -2043,6 +2068,10 @@ impl TranscodeManager {
             .or(ordinary_init.as_ref())
             .ok_or("native splice has no committed initialization")?;
         let track = init.video().ok_or("native splice format has no video")?;
+        let profile81_tail = plan.destination() == DvDestination::Profile81;
+        let _tail = profile81_tail
+            .then(|| split.arm_fel_tail(attempt))
+            .flatten();
         let grants = || {
             crate::copyseg::WriteGrants::new(
                 Arc::clone(permit.ledger()),
@@ -2233,7 +2262,18 @@ impl TranscodeManager {
                             if return_ready() {
                                 return verify_return().await;
                             }
-                            changed.await;
+                            if profile81_tail
+                                && verified_native_fel_eof(&session, attempt, index).await
+                            {
+                                return Ok(());
+                            }
+                            // Actor completion can follow the last writer
+                            // notification. Recheck while this candidate
+                            // still has a publication and render budget.
+                            tokio::select! {
+                                () = changed => (),
+                                () = tokio::time::sleep(Duration::from_millis(100)), if profile81_tail => (),
+                            }
                         }
                     };
                     let target_lost = wait_for_native_fel_target_loss(
@@ -2401,12 +2441,14 @@ impl TranscodeManager {
                 rolling_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
             let eligible = !cancellation.is_cancelled()
                 && !candidate_expired
+                && !session.failed.load(Acquire)
                 && !session.replacing_child.load(Acquire)
                 && session.control.current_producer_attempt() == attempt
                 && !session.control.is_retired()
                 && runtime.source.unchanged_in_place()
                 && clock.served.as_ref().is_some_and(|snapshot| {
                     snapshot.producer_attempt == attempt
+                        && !snapshot.end_list
                         && u64::try_from(snapshot.last_segment).is_ok_and(|last| last < index)
                 });
             let installed = eligible
