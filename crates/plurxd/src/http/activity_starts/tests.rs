@@ -260,6 +260,7 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
     };
     let events = vec![
         record("slow", now - 90_000, Some("s-slow"), None),
+        record("reused", now - 70_000, Some("s-slow"), None),
         record("failed", now - 60_000, Some("s-failed"), None),
         record(
             "refused",
@@ -347,6 +348,16 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
     assert_eq!(by("slow").first_publication_media_ms, Some(51_000));
     assert_eq!(by("slow").first_publication_bytes, Some(60_000_000));
     assert_eq!(by("slow").producer_speed_milli, Some(6_400));
+    let reused = by("reused");
+    assert_eq!(reused.engine.as_deref(), Some("copy"));
+    assert_eq!(
+        reused.first_publication_ms, None,
+        "the playlist existed before this create"
+    );
+    assert_eq!(reused.startup_policy, None);
+    assert_eq!(reused.first_publication_media_ms, None);
+    assert_eq!(reused.first_publication_bytes, None);
+    assert_eq!(reused.producer_speed_milli, None);
     assert_eq!(
         by("silent").first_publication_ms,
         None,

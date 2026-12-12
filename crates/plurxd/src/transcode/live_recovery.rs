@@ -265,16 +265,15 @@ pub(crate) struct RollingFirstPublication {
     pub(crate) staged_ms: Option<i64>,
     /// Media the first playlist names.
     pub(crate) media_ms: i64,
-    /// Bytes of that media: with the row's time since the create, the rate
-    /// the source was read at.
+    /// Output bytes of the media the playlist names.
     pub(crate) bytes: i64,
     /// The producer's recent speed as a multiple of real time.
     pub(crate) speed: Option<f64>,
 }
 
 /// The moment a rolling session first had a playlist to serve, as a row
-/// beside its `session_start`. The row's own time less the create's is the
-/// server's share of the start; what the client took after it is the rest.
+/// beside its `session_start`. Its timestamp and the create's arrival
+/// bound the measured server interval.
 pub(crate) fn rolling_first_publication_event(
     session_id: &str,
     file_id: i64,

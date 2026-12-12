@@ -118,11 +118,11 @@ def summarize(rows):
 
 
 def server_share(rows):
-    """Rolling starts split into the server's time and the client's.
+    """Measure the server's interval and the rest of the reported start.
 
-    The server's share ends at the first playlist it could serve. The read
-    rate is that playlist's bytes over the share: the least the source was
-    read at, and the figure a slow disk shows up in.
+    The server interval runs from create to first playlist. The rest can
+    include time before create and network or client work. The output rate
+    divides the bytes in the published playlist by the server interval.
     """
     cells = {}
     for row in rows:
@@ -131,10 +131,12 @@ def server_share(rows):
     out = {}
     for policy, members in cells.items():
         server = [row["first_publication_ms"] for row in members]
-        client = [
+        outside_server = [
             row["ttff_ms"] - row["first_publication_ms"]
             for row in members
-            if row.get("outcome") == "presented" and isinstance(row.get("ttff_ms"), (int, float))
+            if row.get("outcome") == "presented"
+            and isinstance(row.get("ttff_ms"), (int, float))
+            and row["ttff_ms"] >= row["first_publication_ms"]
         ]
         rates = [
             row["first_publication_bytes"] / row["first_publication_ms"] * 1000
@@ -145,9 +147,9 @@ def server_share(rows):
             "starts": len(members),
             "server_p50_ms": percentile(server, 0.5),
             "server_p90_ms": percentile(server, 0.9),
-            "client_p50_ms": percentile(client, 0.5) if client else None,
-            "read_p50_bytes_per_s": percentile(rates, 0.5) if rates else None,
-            "read_p10_bytes_per_s": percentile(rates, 0.1) if rates else None,
+            "outside_server_p50_ms": percentile(outside_server, 0.5) if outside_server else None,
+            "output_p50_bytes_per_s": percentile(rates, 0.5) if rates else None,
+            "output_p10_bytes_per_s": percentile(rates, 0.1) if rates else None,
         }
     return out
 
@@ -256,17 +258,17 @@ def render(reading, previous=None):
     if shares:
         megabytes = lambda rate: "-" if rate is None else f"{rate / 1e6:.1f}"
         lines.append("")
-        lines.append("Rolling starts: server time to the first playlist, then the client")
+        lines.append("Rolling starts by server time to the first playlist")
         lines.append(
-            f"  {'startup window':16} {'starts':>6} {'server':>8} {'p90':>8} {'client':>8} "
-            f"{'read MB/s':>10} {'slowest 10%':>12}"
+            f"  {'startup window':16} {'starts':>6} {'server':>8} {'p90':>8} {'outside server':>14} "
+            f"{'output MB/s':>12} {'slowest 10%':>12}"
         )
         for policy, cell in sorted(shares.items()):
             lines.append(
                 f"  {policy:16} {cell['starts']:>6} {seconds(cell['server_p50_ms']):>8} "
-                f"{seconds(cell['server_p90_ms']):>8} {seconds(cell['client_p50_ms']):>8} "
-                f"{megabytes(cell['read_p50_bytes_per_s']):>10} "
-                f"{megabytes(cell['read_p10_bytes_per_s']):>12}"
+                f"{seconds(cell['server_p90_ms']):>8} {seconds(cell['outside_server_p50_ms']):>14} "
+                f"{megabytes(cell['output_p50_bytes_per_s']):>12} "
+                f"{megabytes(cell['output_p10_bytes_per_s']):>12}"
             )
     for title, name in (
         ("Why rolling starts were not served from the index", "rolling_reasons"),

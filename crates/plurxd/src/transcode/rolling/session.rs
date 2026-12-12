@@ -1643,19 +1643,16 @@ impl Session {
         // Its facts are taken here, under the locks this commit already
         // holds, and written once the publication clock is released.
         let mut first_publication =
-            clock
-                .served
-                .is_none()
-                .then(|| crate::transcode::RollingFirstPublication {
-                    policy: initial_admission_policy.label(),
-                    staged_ms: clock.first_staged_at.map(|at| {
-                        i64::try_from(available_at.saturating_duration_since(at).as_millis())
-                            .unwrap_or(i64::MAX)
-                    }),
-                    media_ms: served_duration_ms,
-                    bytes: 0,
-                    speed: producer_speed,
-                });
+            (!clock.has_published).then(|| crate::transcode::RollingFirstPublication {
+                policy: initial_admission_policy.label(),
+                staged_ms: clock.first_staged_at.map(|at| {
+                    i64::try_from(available_at.saturating_duration_since(at).as_millis())
+                        .unwrap_or(i64::MAX)
+                }),
+                media_ms: served_duration_ms,
+                bytes: 0,
+                speed: producer_speed,
+            });
         {
             let mut segments = self.segments.lock().await;
             if let Some(publication) = first_publication.as_mut() {
@@ -1695,6 +1692,7 @@ impl Session {
             }
         }
         clock.deferred_since = None;
+        clock.has_published = true;
         clock.served = Some(ServedPlaylistSnapshot {
             raw: Arc::from(served_raw),
             producer_attempt,

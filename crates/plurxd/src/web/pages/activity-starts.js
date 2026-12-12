@@ -96,7 +96,7 @@ function activityStartsFirstPlaylist(r){
   if(!Number.isFinite(r.first_publication_ms))return "—";
   const window={native:"native window",hlsjs:"web window",mpv:"mpv window"}[r.startup_policy]||r.startup_policy||"";
   const media=Number.isFinite(r.first_publication_media_ms)?`${Math.round(r.first_publication_media_ms/1000)} s of media`:"";
-  const rate=r.first_publication_bytes>0&&r.first_publication_ms>0?`${(r.first_publication_bytes/1e6/(r.first_publication_ms/1000)).toFixed(1)} MB/s`:"";
+  const rate=r.first_publication_bytes>0&&r.first_publication_ms>0?`${(r.first_publication_bytes/1e6/(r.first_publication_ms/1000)).toFixed(1)} MB/s output`:"";
   return [`${activityStartsMs(r.first_publication_ms)} after the request`,window,media,rate].filter(Boolean).join(" · ");
 }
 function activityStartsDetailHtml(e){

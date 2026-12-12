@@ -152,12 +152,13 @@ Ordered by measured cost.
    Production is burst, not paced: 50 s of media existed within 4-10 s of the create
    answering. So on a native client the server owns about 9 s, of which the wider window
    is about 4 s and the rest is common to both policies (a create of about 2 s, then the
-   first segments). The remaining 12 s of the Apple TV figure is spent after the playlist
-   exists and is not yet explained. A second start of the same title shortly after the first published in
-   about one second from retained output, so only first starts are counted here. Nine
-   starts is a small sample, so each rolling start row now carries the server's share
-   (`first_publication_ms`, the startup window, and the bytes and media the first
-   playlist held).
+   first segments). A separate matched sample of 55 cold rolling Apple TV starts had
+   a median of 17.2 s to first frame and 0.9 s in the create request. The 15.6 s median
+   paired difference spans work outside the create request, including the first
+   playlist and client startup. A second start from retained output published in
+   about one second. New rolling sessions record the interval to the first playlist
+   (`first_publication_ms`), the startup window, and the playlist's media duration
+   and output bytes. Paired start rows can quantify the time outside that interval.
 
    **A source read below 1.6 times its bitrate cannot start on a native client at all.**
    A sixth native start, a 69 Mbit/s 4K HDR title, failed: the producer had 15 s of media

@@ -102,8 +102,7 @@ pub(crate) struct StartRow {
     /// or `mpv`.
     #[serde(default)]
     pub startup_policy: Option<String>,
-    /// Media the first playlist named, and its bytes. Bytes over
-    /// `first_publication_ms` is the least the source was read at.
+    /// Media duration and output bytes named by the first playlist.
     #[serde(default)]
     pub first_publication_media_ms: Option<i64>,
     #[serde(default)]
@@ -159,7 +158,16 @@ fn row_from_attempt(
     let presented = settled.and_then(|s| s.presented_ms);
     let failure = settled.and_then(|s| s.failure.clone());
     let age_ms = now_ms.saturating_sub(event.at_unix_ms);
-    let publication = session.and_then(|s| s.first_publication.as_ref());
+    let elapsed_ms = number("elapsed_ms");
+    let first_publication = session
+        .and_then(|facts| facts.first_publication.as_ref())
+        .and_then(|publication| {
+            let create_ms = i64::try_from(elapsed_ms?).ok()?;
+            let arrived = event.at_unix_ms.saturating_sub(create_ms);
+            let publication_ms = publication.at_unix_ms.checked_sub(arrived)?;
+            (publication_ms >= 0).then_some((publication, publication_ms))
+        });
+    let publication = first_publication.map(|(publication, _)| publication);
     let outcome = if refusal.is_some() {
         "refused"
     } else if presented.is_some() {
@@ -193,7 +201,7 @@ fn row_from_attempt(
             .get("owner_node")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        elapsed_ms: number("elapsed_ms"),
+        elapsed_ms,
         authority_reads: number("authority_reads"),
         local_reads: number("local_reads"),
         mutations: number("mutations"),
@@ -206,13 +214,7 @@ fn row_from_attempt(
         rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
         rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
         start_kind: settled.and_then(|s| s.start_kind.clone()),
-        first_publication_ms: publication.map(|p| {
-            let create_ms = number("elapsed_ms")
-                .and_then(|ms| i64::try_from(ms).ok())
-                .unwrap_or(0);
-            let arrived = event.at_unix_ms.saturating_sub(create_ms);
-            p.at_unix_ms.saturating_sub(arrived).max(0)
-        }),
+        first_publication_ms: first_publication.map(|(_, ms)| ms),
         startup_policy: publication.and_then(|p| p.policy.clone()),
         first_publication_media_ms: publication.and_then(|p| p.media_ms),
         first_publication_bytes: publication.and_then(|p| p.bytes),
@@ -363,8 +365,8 @@ pub(crate) async fn local_page(
             });
             facts.encoder = facts.encoder.take().or(event.encoder);
         } else if event.event == crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT {
-            // The store answers newest first and each producer attempt
-            // publishes first once: the last row seen is the start's own.
+            // The store answers newest first. Keep the oldest publication
+            // when reading data from a build that logged producer restarts.
             let extra = event
                 .extra
                 .as_deref()

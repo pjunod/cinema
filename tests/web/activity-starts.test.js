@@ -238,7 +238,7 @@ test("an open start names its engine, why it missed the index, and its media", a
   assert.equal(h.run(`activityStartsMedia(${JSON.stringify(row({}))})`), "—");
   assert.equal(h.run(`activityStartsFirstPlaylist(${JSON.stringify(row({}))})`), "—");
   const published = row({first_publication_ms: 9000, startup_policy: "native", first_publication_media_ms: 51000, first_publication_bytes: 54000000});
-  assert.equal(h.run(`activityStartsFirstPlaylist(${JSON.stringify(published)})`), "9.0 s after the request · native window · 51 s of media · 6.0 MB/s");
+  assert.equal(h.run(`activityStartsFirstPlaylist(${JSON.stringify(published)})`), "9.0 s after the request · native window · 51 s of media · 6.0 MB/s output");
   h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: [rolling], nodes: []})}`);
   h.run("ACTIVITY_UI.open.add('start:claim-a')");
   assert.match(h.run("activityStartsTabHtml()"), /not from the index: vod_index_pending/);
