@@ -321,7 +321,10 @@ extension PlaybackComparison {
         let copy = video?.action?.value == "copy"
         func pick(_ own: String?, _ sourceValue: String?) -> String? { own ?? (copy ? sourceValue : nil) }
         let sentResolution = pick(PlaybackInfoFormat.resolution(video?.width?.value, video?.height?.value), sourceRows[0].1)
-        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value), sourceRange)
+        // A copy can still change the range (Dolby Vision stripped to its HDR10
+        // base, Profile 7 to 8.1): a sent range replaces the source's.
+        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value,
+                                                             dolbyVisionProfile: video?.dolbyVisionProfile?.value), sourceRange)
         let ownCodec = [PlaybackInfoFormat.codec(video?.codec?.value), PlaybackInfoFormat.profile(video?.profile?.value)]
             .compactMap { $0 }.joined(separator: " ")
         let sentCodec = pick(ownCodec.isEmpty ? nil : ownCodec, sourceRows[2].1)

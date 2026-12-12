@@ -190,6 +190,19 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(comparison?.provenance.line, "Sent: reported by the server for this session")
     }
 
+    func testACopyThatChangesTheRangeDrawsTheSentRange() throws {
+        let source = PlaybackSourceFacts(width: 3840, height: 2160, dynamicRange: "dolby_vision", dolbyVisionProfile: 7)
+        let wire = #"{"session":{"kind":"hls","id":"s"},"video":{"action":{"value":"copy","basis":"planned"},"dynamic_range":{"value":"dolby_vision","basis":"planned"},"dolby_vision_profile":{"value":8,"basis":"planned"}}}"#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let sent = try decoder.decode(SentStream.self, from: Data(wire.utf8))
+        let comparison = PlaybackComparison.picture(kind: .directStream, source: source, sent: sent)
+        XCTAssertEqual(comparison?.row("Range")?.source, "Dolby Vision 7")
+        XCTAssertEqual(comparison?.row("Range")?.sent, "Dolby Vision 8.1")
+        XCTAssertEqual(comparison?.row("Resolution")?.sent, "3840×2160")
+        XCTAssertEqual(comparison?.provenance, .planned)
+    }
+
     func testAFileWithNoTracksIsSentUnchanged() {
         let sent = SentStream(session: .init(kind: "direct_file", id: "7"), packaging: V(value: "file", basis: .planned))
         let comparison = PlaybackComparison.picture(kind: .directPlay,

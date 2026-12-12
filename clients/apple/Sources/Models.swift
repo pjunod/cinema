@@ -1713,19 +1713,23 @@ struct SentStream: Codable, Equatable {
         var width: Value<Int>?
         var height: Value<Int>?
         var dynamicRange: Value<String>?
+        /// The Dolby Vision profile the sent bytes carry. A copy can still
+        /// change it (Profile 7 to 8.1), so it replaces the source's.
+        var dolbyVisionProfile: Value<Int>?
         var bitrateBps: Value<Int>?
         var frameRate: Value<FrameRate>?
 
         init(action: Value<String>? = nil, codec: Value<String>? = nil, profile: Value<String>? = nil,
              width: Value<Int>? = nil, height: Value<Int>? = nil, dynamicRange: Value<String>? = nil,
-             bitrateBps: Value<Int>? = nil, frameRate: Value<FrameRate>? = nil) {
+             dolbyVisionProfile: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, frameRate: Value<FrameRate>? = nil) {
             self.action = action; self.codec = codec; self.profile = profile
             self.width = width; self.height = height; self.dynamicRange = dynamicRange
+            self.dolbyVisionProfile = dolbyVisionProfile
             self.bitrateBps = bitrateBps; self.frameRate = frameRate
         }
 
         private enum CodingKeys: String, CodingKey {
-            case action, codec, profile, width, height, dynamicRange, bitrateBps, frameRate
+            case action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, bitrateBps, frameRate
         }
 
         init(from decoder: Decoder) throws {
@@ -1736,6 +1740,7 @@ struct SentStream: Codable, Equatable {
             width = try? c.decodeIfPresent(Value<Int>.self, forKey: .width)
             height = try? c.decodeIfPresent(Value<Int>.self, forKey: .height)
             dynamicRange = try? c.decodeIfPresent(Value<String>.self, forKey: .dynamicRange)
+            dolbyVisionProfile = try? c.decodeIfPresent(Value<Int>.self, forKey: .dolbyVisionProfile)
             bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
             frameRate = try? c.decodeIfPresent(Value<FrameRate>.self, forKey: .frameRate)
         }
@@ -1802,7 +1807,7 @@ struct SentStream: Codable, Equatable {
     var hasSampledValue: Bool {
         let video: [Basis?] = [self.video?.action?.basis, self.video?.codec?.basis, self.video?.profile?.basis,
                                self.video?.width?.basis, self.video?.height?.basis, self.video?.dynamicRange?.basis,
-                               self.video?.bitrateBps?.basis, self.video?.frameRate?.basis]
+                               self.video?.dolbyVisionProfile?.basis, self.video?.bitrateBps?.basis, self.video?.frameRate?.basis]
         let audio: [Basis?] = [self.audio?.action?.basis, self.audio?.codec?.basis, self.audio?.channels?.basis,
                                self.audio?.bitrateBps?.basis, self.audio?.language?.basis]
         return ([packaging?.basis, container?.basis] + video + audio).contains(.sampled)
