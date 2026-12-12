@@ -25,7 +25,7 @@ a document to this folder.
 | [DESKTOP-TRAY-REVIEW.md](DESKTOP-TRAY-REVIEW.md) | Independent Astra plan review, R1–R8 dispositions and exact-candidate approval. | done |
 | [REMOTE-DIAGNOSTICS-IMPLEMENTATION.md](REMOTE-DIAGNOSTICS-IMPLEMENTATION.md) | Current archive-attachment contract and historical hosted-delivery design for web, Apple and Android diagnostic capture. | open |
 | [REMOTE-DIAGNOSTICS-STATUS.md](REMOTE-DIAGNOSTICS-STATUS.md) | Canonical ownership, archive qualification, deferred hosted delivery and promotion ledger for diagnostics. | open |
-| [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md) | How Cinema links a Plex account and imports owned and shared Plex servers as Shared Libraries: seam, adapter, playback, entitlement and build order. | open |
+| [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md) | How Cinema links a Plex account and imports owned and shared Plex servers as Shared Libraries: seam, adapter, playback, entitlement and build order. | built |
 | [PLEX-SOURCE-CONNECTOR-API.md](PLEX-SOURCE-CONNECTOR-API.md) | HTTP routes of the Plex source connector: linking a user's own Plex account, listing and importing Plex servers. | open |
 | [PLEX-SOURCE-CONNECTOR-PLAYBACK.md](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) | Plex playback implementation design (T3b): session store, decision, address rule, HLS relay, control, End. | open |
 | [PLEX-SOURCE-CONNECTOR-SHARED-SERVERS.md](PLEX-SOURCE-CONNECTOR-SHARED-SERVERS.md) | Shared Plex servers for linked viewers (T4c): one account rule for browse and play, the link marker, viewer-token budget and caches. | open |
