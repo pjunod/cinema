@@ -68,7 +68,7 @@ async fn infer(
         engine::translate_with_progress(bundle, cues, cancel.clone(), keepalive, progress.clone());
     tokio::pin!(inference);
     let capacity =
-        crate::subtitle_transcription::watch_speech_capacity(&state.transcode, &admission);
+        crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), &admission);
     tokio::pin!(capacity);
     let mut prior = 0;
     loop {
@@ -157,7 +157,7 @@ async fn execute(
             tokio::pin!(verification);
             tokio::select! {
                 result=&mut verification=>result.map_err(|why|failure(safe_reason(&why)))?,
-                ()=crate::subtitle_transcription::watch_speech_capacity(&state.transcode,&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
+                ()=crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(),&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
             }
             phase(fence, SubtitlePhase::Validating, 3, 3).await?;
             interrupted(cancel)?;

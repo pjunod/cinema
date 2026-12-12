@@ -12,6 +12,10 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
         TranscodeManager::fragment_worker_idle(self, admission)
     }
+
+    fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
+        TranscodeManager::speech_capacity_available(self, admission)
+    }
 }
 
 impl crate::background_jobs::BackgroundAdmission for TranscodeManager {

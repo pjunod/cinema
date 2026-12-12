@@ -17,6 +17,7 @@ pub(crate) const PRODUCER_POLL: Duration = Duration::from_millis(250);
 /// Recheck whether an existing admission may keep running as demand changes.
 pub(crate) trait FragmentWorker: Sync {
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
+    fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
 }
 
 pub(crate) struct FragmentAdmission {
