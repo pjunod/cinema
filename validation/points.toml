@@ -954,6 +954,7 @@ paths = [
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/fixtures/macos-processing/**",
   "crates/plurxd/src/macos_video.rs",
@@ -1082,6 +1083,7 @@ paths = [
   "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/fragment_index_cluster.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "security-boundaries"]
 depends_on = ["cluster.membership", "cluster.auth", "identity.access"]
@@ -2098,6 +2100,7 @@ paths = [
   "crates/plurxd/src/http/sharing_source_adapter_tests.rs",
   "crates/plurxd/src/transcode/source_resource.rs",
   "crates/plurxd/src/transcode/source_preparation.rs",
+  "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/transcode/source_subtitles.rs",
   "crates/plurxd/src/source_generation.rs",
   "crates/plurxd/src/transcode/tests/source_actor.rs",
