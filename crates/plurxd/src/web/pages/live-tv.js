@@ -560,7 +560,6 @@ function liveTvStatsTelemetry(){
     subtitles_note:!attached?null:selectedCaption?"Track selected; text appears when this broadcast supplies cues.":
       captions.length?"Caption track available in the Live TV selector.":"No caption track listed by this player yet.",
     client_loaded:buffer||"Not reported",live_edge:edge||"Not reported",frames,
-    stalls:"Not reported",stalls_note:"This live player does not expose an interruption counter.",
     observed_rate:LIVE_TV.hls?.bandwidthEstimate?fmtMbps(LIVE_TV.hls.bandwidthEstimate):null,
     stream_rate:level?.bitrate?fmtMbps(level.bitrate):null,
     status:status?.state||"Not reported",encoder:status?.encoder||null,

@@ -2296,6 +2296,26 @@ async function main() {
     assert.match(envelope, /max_channels:codec==="aac"\?aacChannels:8/);
     assert.doesNotMatch(envelope, /max_channels:codec==="aac"\?2:8/);
   });
+  await test("Live TV draws no interruption row without a measurement", () => {
+    const video={currentSrc:"blob:live",src:"",videoWidth:1280,videoHeight:720,paused:false,ended:false,
+      error:null,readyState:4,seekable:{length:0}};
+    const telemetry = new Function("document","LIVE_TV","LIVE_TV_LEASE","PlurxLiveTv","liveTvChannelById",
+      "liveTvNowSeconds","liveTvSourceProgrammeEnd","liveTvCaptionTracks","liveTvCaptionTrackLabel",
+      "bufferRunway","fmtMbps",`${shipped("liveTvStatsTelemetry")}; return liveTvStatsTelemetry();`)(
+      {getElementById:()=>video},{status:null,hls:null,selected:"one"},
+      {current:{session_id:"live-1",channel:{id:"one"}}},liveTv,()=>({id:"one"}),
+      ()=>1000,()=>null,()=>[],()=>"",()=>8,String);
+    const statsBlock=/\nconst STATS_ROWS=[^]*?\n\]\)\)\);/.exec(shell);
+    assert.ok(statsBlock,"missing shipped STATS_ROWS");
+    const fields=/\nconst PLAYBACK_INFO_FIELDS=[^\n]*/.exec(shell);
+    assert.ok(fields,"missing shipped PLAYBACK_INFO_FIELDS");
+    const rows = new Function(`${fields[0]}\n${statsBlock[0]}\n${shipped("playbackInfoRows")}; return playbackInfoRows;`)();
+    for (const mode of ["standard","details","debug"]) {
+      assert.deepEqual(rows(mode,telemetry).filter(row=>row.id==="stalls"),[],`${mode} draws no interruption row`);
+    }
+    assert.ok(rows("debug",telemetry).some(row=>row.id==="client_loaded"&&row.value==="8.0 s"),
+      "measured live readings still draw");
+  });
   // The complete web gate and the preflight journal both execute this family.
   // Await its child suite once; its source is part of this family's input witness.
   await require("./live-tv-stop-feedback.test.js")();
