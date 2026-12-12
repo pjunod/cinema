@@ -3437,7 +3437,7 @@ mod processed_selection_has_no_software_gates {
     fn entry_body() -> &'static str {
         let source = include_str!("transcode/manager/create.rs");
         source
-            .split_once("pub(crate) fn processed_upgrade_gates_with_ask(")
+            .split_once("fn processed_upgrade_gates_with_ask(")
             .expect("processed upgrade gates")
             .1
             .split_once("    /// Processed Dolby Vision / HDR10-E")

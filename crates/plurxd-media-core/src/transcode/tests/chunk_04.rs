@@ -1279,7 +1279,7 @@ fn a_processed_upgrade_request_declares_film_demand_only_under_control() {
 fn the_processed_upgrade_plans_from_its_declared_request() {
     let source = include_str!("../manager/create.rs");
     let body = source
-        .split_once("pub(crate) async fn prepare_processed_upgrade(")
+        .split_once("async fn prepare_processed_upgrade(")
         .expect("prepare_processed_upgrade")
         .1;
     let declared = body

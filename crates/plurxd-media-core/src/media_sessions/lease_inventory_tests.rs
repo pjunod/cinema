@@ -292,7 +292,7 @@ async fn an_exhausted_publication_phase_constructs_no_new_store_operations() {
 fn renewal_and_publication_work_share_the_existing_cycle_deadline_and_eligibility() {
     let source = include_str!("../media_sessions.rs");
     let loop_body = source
-        .split_once("pub(crate) async fn lease_loop(")
+        .split_once("async fn lease_loop(")
         .expect("the actual lease owner")
         .1
         .split_once("const TAKEOVER_SETTINGS_REFRESH:")
@@ -389,7 +389,7 @@ fn an_undispatched_renewal_keeps_renewable_leases_and_fails_the_rest_closed() {
 
     let source = include_str!("../media_sessions.rs");
     let loop_body = source
-        .split_once("pub(crate) async fn lease_loop(")
+        .split_once("async fn lease_loop(")
         .expect("the actual lease owner")
         .1
         .split_once("const TAKEOVER_SETTINGS_REFRESH:")
