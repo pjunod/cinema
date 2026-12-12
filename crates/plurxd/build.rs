@@ -23,19 +23,18 @@ fn main() {
 }
 
 /// `PLURX_M7_SOURCE_SHA256`, the M7 half of a settled title's M7 identity;
-/// see `build_support/m7_source.rs` for the file set. The sources are this
-/// workspace's own, so a missing one is a broken checkout and fails the build.
+/// see `build_support/m7_source.rs` for the file set and where it lives. The
+/// sources are this workspace's own, so a missing one is a broken checkout
+/// and fails the build.
 fn stamp_m7_source() {
     let crate_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("Cargo always sets CARGO_MANIFEST_DIR"),
     );
-    let workspace = crate_dir.join("../..");
-    let source = m7_source::m7_source_digest(&workspace)
+    let lines = m7_source::cargo_directives(&crate_dir)
         .unwrap_or_else(|err| panic!("hashing the M7 sources: {err}"));
-    for path in &source.watched {
-        println!("cargo:rerun-if-changed={}", path.display());
+    for line in lines {
+        println!("{line}");
     }
-    println!("cargo:rustc-env=PLURX_M7_SOURCE_SHA256={}", source.sha256);
 }
 
 fn embed_windows_manifest() {

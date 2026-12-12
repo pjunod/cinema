@@ -2,6 +2,18 @@
   "version": 1,
   "families": [
     {
+      "id_prefix": "validation:test_m7_build_inputs.",
+      "inputs": [
+        "crates/*/Cargo.toml",
+        "crates/*/build.rs",
+        "crates/*/src/**/*.rs"
+      ],
+      "pathsets": [
+        "**"
+      ],
+      "reason": "Reads crate manifests, build scripts and Rust sources for the M7 stamp and segment probe. Manifest-relative literals can name any workspace path, so bind path membership for existence checks."
+    },
+    {
       "id_prefix": "validation:test_history.",
       "inputs": [
         "validation/__init__.py",
