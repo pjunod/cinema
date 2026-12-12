@@ -377,6 +377,34 @@ impl SourceViewerActor {
     }
 }
 
+/// A growing copy's picture is the source's, so its plan is only the copy.
+/// Its frame size and codec are read from the init this session's writer
+/// committed, which makes them samples of the output, not source metadata.
+#[cfg(unix)]
+fn growing_copy_sent_stream(
+    session_id: &str,
+    facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
+) -> plurx_core::playback::sent_stream::SentStream {
+    use plurx_core::playback::sent_stream::{
+        Packaging, Reading, SentContainer, SentSessionKind, SentStream, SentVideo, TrackAction,
+    };
+    let mut sent = SentStream::new(SentSessionKind::Hls, session_id, Packaging::Hls);
+    sent.container = Some(Reading::planned(SentContainer::Fmp4));
+    sent.video = Some(SentVideo {
+        codec: Some(Reading::sampled(
+            match facts.codec {
+                plurx_core::fmp4::VideoCodec::H264 => "h264",
+                plurx_core::fmp4::VideoCodec::Hevc => "hevc",
+            }
+            .to_owned(),
+        )),
+        width: (facts.width > 0).then(|| Reading::sampled(u32::from(facts.width))),
+        height: (facts.height > 0).then(|| Reading::sampled(u32::from(facts.height))),
+        ..SentVideo::action(Reading::planned(TrackAction::Copy))
+    });
+    sent
+}
+
 #[cfg(unix)]
 impl SourceGrowingBacking {
     /// An advisory snapshot of committed range media, never a whole-title plan.
@@ -434,6 +462,7 @@ impl SourceGrowingBacking {
             dv_refit_digest: None,
             dv_refit_identity_reason: None,
             stream_format: None,
+            sent_stream: Some(growing_copy_sent_stream(&self.session_id, &facts)),
             active_encode_milli_realtime: None,
             active_encode_age_ms: None,
             active_encode_active_ms: None,

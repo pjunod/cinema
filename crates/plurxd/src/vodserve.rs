@@ -745,6 +745,10 @@ pub struct VodSessionInfo {
     /// Optional facts from this attached rendition's immutable recipe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_format: Option<StreamFormat>,
+    /// What this session sends, keyed to it; see
+    /// [`plurx_core::playback::sent_stream`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_encode_milli_realtime: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

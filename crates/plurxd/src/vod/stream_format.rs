@@ -111,6 +111,106 @@ impl StreamFormat {
     }
 }
 
+/// The shared description of what this session sends
+/// ([`plurx_core::playback::sent_stream`]), from the attached renditions'
+/// immutable recipes. Every value here is the plan; a copied track states the
+/// copy and repeats none of the source's values.
+///
+/// `audio` is the rendition that carries the session's soundtrack: the
+/// primary itself, or the shared soundtrack child of a split presentation.
+pub(super) fn sent_stream(
+    session_id: &str,
+    primary: &Rendition,
+    audio: Option<&Rendition>,
+) -> plurx_core::playback::sent_stream::SentStream {
+    use plurx_core::playback::sent_stream::{
+        Packaging, Reading, SentContainer, SentSessionKind, SentStream,
+    };
+    let mut sent = SentStream::new(SentSessionKind::Hls, session_id, Packaging::Hls);
+    sent.rendition = Some(primary.key.clone());
+    // Every VOD rendition is an fMP4 init plus fragments.
+    sent.container = Some(Reading::planned(SentContainer::Fmp4));
+    sent.video = sent_video(primary);
+    sent.audio = audio.and_then(sent_audio);
+    sent
+}
+
+fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream::SentVideo> {
+    use plurx_core::playback::sent_stream::{Reading, SentFrameRate, SentVideo, TrackAction};
+    let Some(encoding) = rendition.recipe.encoding.as_ref() else {
+        // A copy: the picture is the source's. Say so, and nothing more.
+        return rendition
+            .recipe
+            .file
+            .video_codec
+            .as_ref()
+            .filter(|codec| !codec.is_empty())
+            .map(|_| SentVideo::action(Reading::planned(TrackAction::Copy)));
+    };
+    // A shared soundtrack has no picture of its own.
+    if encoding.shared_audio.is_some() {
+        return None;
+    }
+    let contract = encoding.plan.output_contract();
+    Some(SentVideo {
+        codec: Some(Reading::planned(contract.output_codec().to_owned())),
+        profile: contract
+            .output_profile()
+            .filter(|profile| !profile.is_empty())
+            .map(|profile| Reading::planned(profile.to_owned())),
+        width: contract.effective_width().map(Reading::planned),
+        height: contract.effective_height().map(Reading::planned),
+        // The same answer `StreamFormat` and the native HLS master give.
+        dynamic_range: Some(Reading::planned(
+            if encoding.preserves_processed_dv() {
+                "dolby_vision"
+            } else {
+                contract.output_dynamic_range()
+            }
+            .to_owned(),
+        )),
+        bitrate_bps: (encoding.options.video_bitrate_kbps > 0)
+            .then(|| Reading::planned(u64::from(encoding.options.video_bitrate_kbps) * 1000)),
+        frame_rate: SentFrameRate::new(encoding.grid.numerator, encoding.grid.denominator)
+            .map(Reading::planned),
+        ..SentVideo::action(Reading::planned(TrackAction::Encode))
+    })
+}
+
+fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream::SentAudio> {
+    use plurx_core::playback::sent_stream::{Reading, SentAudio, TrackAction};
+    let recipe = &rendition.recipe;
+    if recipe.audio_excluded || recipe.file.audio_streams.is_empty() {
+        return None;
+    }
+    let language_of = |index: i64| {
+        recipe
+            .file
+            .audio_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .and_then(|stream| stream.language.clone())
+    };
+    if let Some(delivery) = recipe.audio_delivery.as_ref() {
+        return SentAudio::planned_from_delivery(delivery, recipe.audio_index, language_of);
+    }
+    // Without a typed delivery an encoded recipe does not say what it makes
+    // of the audio here; leave it out rather than guess.
+    if recipe.encoding.is_some() {
+        return None;
+    }
+    let mut audio = if recipe.aac {
+        SentAudio {
+            codec: Some(Reading::planned("aac".to_owned())),
+            ..SentAudio::action(Reading::planned(TrackAction::Encode))
+        }
+    } else {
+        SentAudio::action(Reading::planned(TrackAction::Copy))
+    };
+    audio.set_track(recipe.audio_index, language_of);
+    Some(audio)
+}
+
 /// Whether this rendition's picture is tone-mapped (HDR input, SDR output),
 /// on any pipeline. Copy renditions never are.
 pub(super) fn tone_mapped(rendition: &Rendition) -> bool {
