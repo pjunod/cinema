@@ -8,9 +8,13 @@ any help from timestamps or decoder side data. Each stream is one layer; the
 test pairs two of them access unit by access unit.
 
 Usage: make_real_streams.py NEW_OUTPUT_DIR
-Needs an ffmpeg with libx265 on PATH (or named by FFMPEG).
+       make_real_streams.py --probe
+Needs an ffmpeg whose libx265 encodes 10-bit pictures, on PATH or named by
+FFMPEG. --probe encodes nothing to disk: it exits 0 where the streams can be
+made, and prints what is missing and exits 3 where they cannot.
 """
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -39,28 +43,67 @@ STREAMS = {
 }
 
 
-def source_frames():
+UNSUPPORTED = 3
+
+
+def source_frames(count=FRAMES):
     chroma = struct.pack('<H', 512) * (WIDTH * HEIGHT // 4)
-    for n in range(FRAMES):
+    for n in range(count):
         yield struct.pack('<H', LUMA_BASE + LUMA_STEP * n) * (WIDTH * HEIGHT)
         yield chroma + chroma
+
+
+def encode(ffmpeg, source, params, target):
+    return [ffmpeg, '-nostdin', '-v', 'error', '-f', 'rawvideo', '-pix_fmt',
+            'yuv420p10le', '-s', f'{WIDTH}x{HEIGHT}', '-r', '25', '-i', source,
+            '-an', '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-threads', '1',
+            '-x265-params', f'{COMMON}:{params}', '-f', 'hevc', target]
+
+
+def missing():
+    """What this host lacks to make the streams, or None."""
+    name = os.environ.get('FFMPEG', 'ffmpeg')
+    ffmpeg = shutil.which(name)
+    if not ffmpeg:
+        return f'no {name} to encode with'
+    # An ffmpeg that is asked for a pixel format its encoder lacks may encode
+    # another one instead, so ask what the encoder supports.
+    described = subprocess.run([ffmpeg, '-hide_banner', '-h', 'encoder=libx265'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    formats = [line.split(':', 1)[1].split() for line in described.stdout.splitlines()
+               if line.strip().startswith('Supported pixel formats:')]
+    if described.returncode or not formats:
+        return f'{ffmpeg} has no libx265 encoder'
+    if 'yuv420p10le' not in formats[0]:
+        return f'the libx265 of {ffmpeg} does not encode 10-bit pictures'
+    pictures = b''.join(source_frames(4))
+    for stream, params in STREAMS.items():
+        tried = subprocess.run(encode(ffmpeg, 'pipe:0', params, 'pipe:1'), input=pictures,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if tried.returncode or not tried.stdout:
+            said = tried.stderr.decode(errors='replace').strip().splitlines()
+            return (f'the libx265 of {ffmpeg} does not encode {stream}'
+                    + (f': {said[-1]}' if said else ''))
+    return None
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
+    if sys.argv[1] == '--probe':
+        lacking = missing()
+        if lacking:
+            print(lacking)
+            sys.exit(UNSUPPORTED)
+        return
     out = Path(sys.argv[1])
     out.mkdir()
     raw = out / 'source.yuv'
     raw.write_bytes(b''.join(source_frames()))
     ffmpeg = os.environ.get('FFMPEG', 'ffmpeg')
     for name, params in STREAMS.items():
-        subprocess.run(
-            [ffmpeg, '-nostdin', '-v', 'error', '-f', 'rawvideo', '-pix_fmt',
-             'yuv420p10le', '-s', f'{WIDTH}x{HEIGHT}', '-r', '25', '-i', str(raw),
-             '-an', '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-threads', '1',
-             '-x265-params', f'{COMMON}:{params}', '-f', 'hevc', str(out / f'{name}.hevc')],
-            check=True)
+        subprocess.run(encode(ffmpeg, str(raw), params, str(out / f'{name}.hevc')),
+                       check=True)
     raw.unlink()
 
 

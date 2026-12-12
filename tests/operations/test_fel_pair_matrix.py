@@ -11,10 +11,12 @@ That rule lives in segment_decode_render.c, which needs decoders and a GPU to
 run, so the matrix carries a model of it; the second test fails when the
 helper's text stops matching the model.
 
-The matrix also models the decoders. Where an ffmpeg with libx265 and the
-libavcodec headers are installed, the last test encodes small real streams,
-runs the same methods against libavcodec's HEVC decoder configured as the
-helper configures it, and requires the model to predict every outcome.
+The matrix also models the decoders. Where an ffmpeg with a 10-bit libx265
+and a recent enough libavcodec are installed, a third test encodes small real
+streams, runs the same methods against libavcodec's HEVC decoder configured as
+the helper configures it, and requires the model to predict every outcome. A
+host without them skips that test and says what it lacks; with
+PLURX_FEL_PAIR_REAL_DECODERS=required it fails the test instead.
 """
 import json
 import os
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools/dv_processing"
@@ -39,16 +42,27 @@ REQUIRED_COVERAGE = {
 }
 
 
+# Set to "required" where the real-decoder test has to count: a host that
+# cannot run it then fails the test instead of skipping it.
+REAL_DECODERS = "PLURX_FEL_PAIR_REAL_DECODERS"
+REAL_DECODER_TEST = "test_real_decoders_behave_as_the_matrix_models_them"
+
+
+def build(source, binary, libraries=()):
+    """The command that builds one C test with the undefined-behaviour
+    sanitizer."""
+    return [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=undefined", "-fno-sanitize-recover=undefined", str(source),
+            *libraries, "-o", str(binary)]
+
+
 def run(source, libraries=(), prepare=None):
-    """Build one C test with the undefined-behaviour sanitizer, run it and
-    return the JSON lines it prints. Its own checks decide its exit status.
-    `prepare` makes the directory the test reads, named as its argument."""
+    """Build one C test, run it and return the JSON lines it prints. Its own
+    checks decide its exit status. `prepare` makes the directory the test
+    reads, named as its argument."""
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / source.stem
-        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
-                        "-Werror", "-fsanitize=undefined",
-                        "-fno-sanitize-recover=undefined", str(source),
-                        *libraries, "-o", str(binary)], check=True, timeout=60)
+        subprocess.run(build(source, binary, libraries), check=True, timeout=60)
         arguments = []
         if prepare:
             arguments.append(str(Path(directory) / "input"))
@@ -58,26 +72,45 @@ def run(source, libraries=(), prepare=None):
     return [json.loads(line) for line in output.splitlines()]
 
 
-def libavcodec():
-    """Compiler arguments for the installed libavcodec, or None. Its headers
-    are named as system headers: they are not this test's to warn about."""
+def decoder_support():
+    """Compiler arguments for a libavcodec the real-decoder test can use, then
+    None; or None, then what the installed one lacks. Its headers are named as
+    system headers: they are not this test's to warn about."""
     if not shutil.which("pkg-config"):
-        return None
+        return None, "there is no pkg-config to find libavcodec with"
     found = subprocess.run(["pkg-config", "--cflags-only-I", "--libs",
                             "libavcodec", "libavutil"],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if found.returncode:
+        return None, "pkg-config finds no libavcodec and libavutil"
+    libraries = [re.sub(r"^-I", "-isystem", argument) for argument in found.stdout.split()]
+    with tempfile.TemporaryDirectory() as directory:
+        probe = Path(directory) / "probe"
+        built = subprocess.run(build(MATRIX / "probe_libavcodec.c", probe, libraries),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=60)
+        if built.returncode:
+            said = [line for line in built.stdout.splitlines() if "error" in line]
+            return None, ("the installed libavcodec does not build the probe"
+                          + (f": {said[0].strip()}" if said else ""))
+        ran = subprocess.run([str(probe)], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=60)
+        if ran.returncode:
+            return None, (ran.stdout.strip().splitlines() or
+                          ["the libavcodec probe does not run"])[-1]
+    return libraries, None
+
+
+def encoder_support():
+    """None where make_real_streams.py can encode its streams, or what the
+    host lacks. A failure of the script itself is an error, not a reason."""
+    probed = subprocess.run([sys.executable, "-B", str(MATRIX / "make_real_streams.py"),
+                             "--probe"], stdout=subprocess.PIPE, text=True, timeout=120)
+    if probed.returncode == 0:
         return None
-    return [re.sub(r"^-I", "-isystem", argument) for argument in found.stdout.split()]
-
-
-def hevc_encoder():
-    ffmpeg = shutil.which(os.environ.get("FFMPEG", "ffmpeg"))
-    if not ffmpeg:
-        return False
-    listed = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    return listed.returncode == 0 and "libx265" in listed.stdout
+    if probed.returncode != 3 or not probed.stdout.strip():
+        raise subprocess.CalledProcessError(probed.returncode, probed.args, probed.stdout)
+    return probed.stdout.strip()
 
 
 @unittest.skipUnless(os.name == "posix", "the matrix builds with the host C compiler")
@@ -162,13 +195,18 @@ class FelPairMatrixTests(unittest.TestCase):
                          {row["scenario"] for row in rows})
         self.assertEqual(0, sum(row["prototype_wrong_pairs"] for row in rows))
 
-    @unittest.skipUnless(libavcodec() and hevc_encoder(),
-                         "needs an ffmpeg with libx265 and the libavcodec headers")
     def test_real_decoders_behave_as_the_matrix_models_them(self):
+        libraries, lacking = decoder_support()
+        lacking = lacking or encoder_support()
+        if lacking and os.environ.get(REAL_DECODERS) == "required":
+            self.fail(f"{REAL_DECODERS}=required, but {lacking}")
+        if lacking:
+            self.skipTest(lacking)
+
         def encode(directory):
             subprocess.run([sys.executable, "-B", str(MATRIX / "make_real_streams.py"),
                             directory], check=True, timeout=120)
-        rows = run(MATRIX / "test_real_decoders.c", libavcodec(), encode)
+        rows = run(MATRIX / "test_real_decoders.c", libraries, encode)
         covered = set()
         for row in rows:
             where = f'{row["case"]} / {row["workers"]} workers / {row["policy"]}'
@@ -184,6 +222,115 @@ class FelPairMatrixTests(unittest.TestCase):
         self.assertEqual({1, 4}, {row["workers"] for row in rows})
         self.assertGreater(sum(row["wrong_pairs"] for row in rows
                                if row["policy"] == "lenient_control"), 0)
+
+
+# libavcodec's public names as FFmpeg 5.1 has them, cut down to what
+# probe_libavcodec.c touches: no AV_CODEC_FLAG_COPY_OPAQUE, no
+# AV_FRAME_FLAG_KEY, and a frame's duration under its old name.
+OLD_AVCODEC_H = """
+typedef struct AVBufferRef AVBufferRef;
+typedef struct AVPacket { AVBufferRef *opaque_ref; } AVPacket;
+typedef struct AVCodecParserContext AVCodecParserContext;
+typedef struct AVCodec AVCodec;
+enum AVCodecID { AV_CODEC_ID_HEVC = 173 };
+AVPacket *av_packet_alloc(void);
+void av_packet_free(AVPacket **packet);
+AVCodecParserContext *av_parser_init(int codec_id);
+void av_parser_close(AVCodecParserContext *parser);
+const AVCodec *avcodec_find_decoder(enum AVCodecID id);
+"""
+OLD_FRAME_H = """
+typedef struct AVFrame { struct AVBufferRef *opaque_ref; long long pkt_duration; } AVFrame;
+AVFrame *av_frame_alloc(void);
+void av_frame_free(AVFrame **frame);
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the stand-in tools are shell scripts")
+class RealDecoderHostTests(unittest.TestCase):
+    """A host that cannot run the real-decoder test skips it and says why, or
+    fails it where the run is required. Each host here is a stand-in tool."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def tool(self, name, script):
+        path = self.directory / name
+        path.write_text("#!/bin/sh\n" + script)
+        path.chmod(0o755)
+        return path
+
+    def host(self, **environment):
+        """This host with the stand-in tools ahead of its own."""
+        return mock.patch.dict(os.environ, {
+            "PATH": f'{self.directory}{os.pathsep}{os.environ["PATH"]}', **environment})
+
+    def test_libavcodec_of_ffmpeg_5_1_is_a_reason_not_a_build_failure(self):
+        for header, text in (("libavcodec/avcodec.h", OLD_AVCODEC_H),
+                             ("libavutil/frame.h", OLD_FRAME_H)):
+            (self.directory / "include" / header).parent.mkdir(parents=True)
+            (self.directory / "include" / header).write_text(text)
+        self.tool("pkg-config", f'echo "-I{self.directory}/include"\n')
+        with self.host():
+            libraries, lacking = decoder_support()
+        self.assertIsNone(libraries)
+        self.assertIn("does not build the probe", lacking)
+        self.assertIn("AV_CODEC_FLAG_COPY_OPAQUE", lacking)
+
+    def test_absent_libavcodec_is_a_reason(self):
+        self.tool("pkg-config", "exit 1\n")
+        with self.host():
+            self.assertEqual((None, "pkg-config finds no libavcodec and libavutil"),
+                             decoder_support())
+
+    def test_encoder_without_10_bit_pictures_is_a_reason(self):
+        ffmpeg = self.tool("ffmpeg", 'echo "Encoder libx265 [libx265 H.265 / HEVC]:"\n'
+                           'echo "    Supported pixel formats: yuv420p yuvj420p yuv444p"\n')
+        with self.host(FFMPEG=str(ffmpeg)):
+            self.assertIn("does not encode 10-bit pictures", encoder_support())
+
+    def test_ffmpeg_without_libx265_is_a_reason(self):
+        ffmpeg = self.tool("ffmpeg", "echo \"Codec 'libx265' is not recognized by FFmpeg.\"\n")
+        with self.host(FFMPEG=str(ffmpeg)):
+            self.assertIn("has no libx265 encoder", encoder_support())
+        with self.host(FFMPEG=str(self.directory / "absent")):
+            self.assertIn("to encode with", encoder_support())
+
+    def test_encoder_that_rejects_a_stream_is_a_reason(self):
+        ffmpeg = self.tool("ffmpeg", 'case "$*" in *encoder=libx265*)\n'
+                           '  echo "    Supported pixel formats: yuv420p yuv420p10le";;\n'
+                           '*) cat >/dev/null; echo "unknown param radl" >&2; exit 1;; esac\n')
+        with self.host(FFMPEG=str(ffmpeg)):
+            lacking = encoder_support()
+        self.assertIn("does not encode closed_b3_k8", lacking)
+        self.assertIn("unknown param radl", lacking)
+
+    def outcome(self, required):
+        """The real-decoder test's result on a host without libavcodec."""
+        self.tool("pkg-config", "exit 1\n")
+        result = unittest.TestResult()
+        with self.host():
+            os.environ.pop(REAL_DECODERS, None)
+            if required:
+                os.environ[REAL_DECODERS] = "required"
+            FelPairMatrixTests(REAL_DECODER_TEST).run(result)
+        self.assertEqual((1, []), (result.testsRun, result.errors))
+        return result
+
+    def test_host_that_cannot_run_the_real_decoders_skips_and_says_why(self):
+        result = self.outcome(required=False)
+        self.assertEqual([], result.failures)
+        self.assertEqual(["pkg-config finds no libavcodec and libavutil"],
+                         [reason for _, reason in result.skipped])
+
+    def test_required_run_fails_where_it_would_have_skipped(self):
+        result = self.outcome(required=True)
+        self.assertEqual([], result.skipped)
+        self.assertEqual(1, len(result.failures))
+        self.assertIn(f"{REAL_DECODERS}=required, but pkg-config finds no libavcodec",
+                      result.failures[0][1])
 
 
 if __name__ == "__main__":

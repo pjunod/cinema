@@ -24,9 +24,15 @@ python3 -B -m unittest tests.operations.test_fel_pair_matrix -v
 skip without it:
 
 - `test_real_decoders_behave_as_the_matrix_models_them` needs an `ffmpeg`
-  with libx265 on `PATH` (or named by `FFMPEG`) and the libavcodec and
-  libavutil headers that `pkg-config` finds. Set `PKG_CONFIG_PATH` to test
-  another FFmpeg build, such as the helper's own dependency prefix.
+  whose libx265 encodes 10-bit pictures, on `PATH` or named by `FFMPEG`, and
+  a libavcodec that `pkg-config` finds, with an HEVC decoder and with
+  `AV_CODEC_FLAG_COPY_OPAQUE`, `AVFrame.duration` and `AV_FRAME_FLAG_KEY`
+  (FFmpeg 5.1 has none of the three). The test probes for each and names
+  what is missing when it skips. Set `PKG_CONFIG_PATH` to test another
+  FFmpeg build, such as the helper's own dependency prefix.
+
+  Where the run has to count, set `PLURX_FEL_PAIR_REAL_DECODERS=required`:
+  a host that would have skipped the test then fails it.
 - `test_prototype_and_identity_candidate_compare_as_recorded` needs
   `../fel_pairing/pairing.h`, the bounded pairing prototype of pull request
   #2455, and runs once that header is in the tree.
@@ -58,10 +64,11 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
 | `scenarios.h` | The twenty-one scenarios. |
 | `policies.h` | The methods: `strict`, `identity`, `identity_degrade`, `described_recovery`, `lenient_control`. |
 | `test_pair_matrix.c` | Runs every method over every scenario and checks each outcome against its table. |
-| `make_real_streams.py` | Encodes six small HEVC streams with libx265; each picture's luma level is its presentation index. |
+| `make_real_streams.py` | Encodes six small HEVC streams with libx265; each picture's luma level is its presentation index. `--probe` says whether this host can. |
+| `probe_libavcodec.c` | Builds and exits 0 only against a libavcodec the real-decoder test can use. |
 | `test_real_decoders.c` | Runs every method against libavcodec's HEVC decoder on those streams, and requires the decoder model to predict each outcome. |
 | `test_prototype_parity.c` | Runs the #2455 prototype over the same scenarios and compares it with `identity`. |
-| `tests/operations/test_fel_pair_matrix.py` | Builds and runs all three, and pins the `strict` model to the helper's source. |
+| `tests/operations/test_fel_pair_matrix.py` | Builds and runs all three, pins the `strict` model to the helper's source, and checks that a host without the encoder or decoder skips cleanly. |
 
 ## The model
 
