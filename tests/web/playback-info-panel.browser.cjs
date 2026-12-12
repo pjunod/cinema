@@ -73,6 +73,35 @@ const geometry=page=>page.evaluate(()=>{const v=document.getElementById("video")
     active:document.activeElement?.id||document.activeElement?.dataset?.piTab||document.activeElement?.dataset?.piAction||document.activeElement?.tagName};});
 const shot=async(page,name)=>{if(output)await page.screenshot({path:path.join(output,`${name}.png`)});};
 
+test("playback text meets 4.5 to 1 in every shipped palette and appearance",async()=>{
+  const {browser,page}=await openPlayer({width:1440,height:810});
+  try{
+    const failures=await page.evaluate(()=>{
+      const hex=rgb=>"#"+rgb.match(/\d+/g).slice(0,3).map(v=>Number(v).toString(16).padStart(2,"0")).join("");
+      const failures=[];
+      for(const theme of Object.keys(THEMES))for(const mode of ["dark","light"]){
+        if(!THEMES[theme][mode])continue;
+        localStorage.setItem("plurx_theme",theme);
+        localStorage.setItem("plurx_appearance",mode);
+        applyTheme();
+        for(const id of ["statsov","pistrip"]){
+          const host=document.getElementById(id),bg=hex(getComputedStyle(host).backgroundColor);
+          for(const role of ["strong","neutral","info","ok","warn","bad","accent"]){
+            const probe=document.createElement("span");
+            probe.className="pi-"+role;
+            host.append(probe);
+            const fg=hex(getComputedStyle(probe).color);
+            probe.remove();
+            if(themeContrast(fg,bg)<4.5)failures.push({theme,mode,id,role,fg,bg});
+          }
+        }
+      }
+      return failures;
+    });
+    assert.deepEqual(failures,[]);
+  }finally{await browser.close();}
+});
+
 test("keyboard: Info opens the docked panel, arrows and Tab stay inside, Escape returns to Info without pausing or seeking",async()=>{
   const {browser,page,errors,decisions}=await openPlayer({width:1440,height:810});
   try{
