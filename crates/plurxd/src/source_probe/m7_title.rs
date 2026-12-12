@@ -291,7 +291,7 @@ async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, String> {
         crate::analysis_progress::dv_title_stage::FINGERPRINTING,
     );
     let hash = super::run_source_admitted_probe(
-        &context.state.transcode,
+        context.state.transcode.as_ref(),
         context.admission,
         context.cancel,
         context.shutdown,
@@ -575,7 +575,7 @@ async fn measure_new_title(
         crate::analysis_progress::dv_title_stage::PLANNING,
     );
     let prepared = Box::pin(super::run_source_admitted_probe(
-        &context.state.transcode,
+        context.state.transcode.as_ref(),
         context.admission,
         context.cancel,
         context.shutdown,

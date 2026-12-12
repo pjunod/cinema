@@ -330,7 +330,7 @@ impl TranscodeManager {
         let executable = crate::ffmpeg::EncodedExecutable::capture()
             .await?
             .bind_linux_plan(&plan)?;
-        let decode = Self::processed_renderer_decode(
+        let decode = crate::dv_segment::RendererDecode::from_capabilities(
             Path::new(&plurx_core::transcode::vaapi_device()).exists(),
             crate::ffmpeg::has_hevc_main10_vaapi_decode().await,
         );

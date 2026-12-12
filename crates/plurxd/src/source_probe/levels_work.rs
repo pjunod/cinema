@@ -247,7 +247,7 @@ async fn run(
     let cancel = fence.loss_token().child_token();
     let file = &input.file;
     let read = super::run_source_admitted_probe(
-        &state.transcode,
+        state.transcode.as_ref(),
         &admission,
         &cancel,
         &shutdown,

@@ -1179,7 +1179,7 @@ pub(crate) struct Renderer<'a> {
     pub(crate) path: &'a Path,
     pub(crate) tools: Option<&'a crate::vodencode::dv_runtime::ToolSet>,
     pub(crate) env: Vec<(String, std::ffi::OsString)>,
-    /// Where this node's renderer decodes (`processed_renderer_decode`).
+    /// Where this node's renderer decodes (`RendererDecode::from_capabilities`).
     pub(crate) decode: RendererDecode,
 }
 
@@ -1311,7 +1311,7 @@ async fn qualify_due(
         path: &tools.renderer,
         tools: Some(tools),
         env: tools.renderer_env.clone(),
-        decode: crate::transcode::TranscodeManager::processed_renderer_decode(
+        decode: crate::dv_segment::RendererDecode::from_capabilities(
             Path::new(&plurx_core::transcode::vaapi_device()).exists(),
             crate::ffmpeg::has_hevc_main10_vaapi_decode().await,
         ),
@@ -2688,7 +2688,7 @@ mod tests {
         };
         let token = tokio_util::sync::CancellationToken::new();
         let outcome = super::super::run_admitted_probe(
-            &state.transcode,
+            state.transcode.as_ref(),
             &admission,
             &token,
             &tokio_util::sync::CancellationToken::new(),

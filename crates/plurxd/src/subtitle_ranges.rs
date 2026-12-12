@@ -214,7 +214,7 @@ async fn prefetch(
     let node_id = access.node_id().unwrap_or_default();
     let peers = tokio::time::timeout(
         Duration::from_secs(2),
-        directory.peers(crate::cluster::Purpose::MediaWorkers),
+        directory.peers(plurxd_cluster::cluster::Purpose::MediaWorkers),
     )
     .await
     .ok()

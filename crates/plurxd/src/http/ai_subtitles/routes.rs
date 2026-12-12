@@ -422,8 +422,7 @@ async fn start_audio(
                 node.to_owned()
             } else if profile.model_id == "large-v3-q5_0" {
                 let spec = crate::subtitle_translation::profile::model_spec_for(&profile)?;
-                let requirement =
-                    crate::subtitle_models::self_install::ensure_speech(state, &spec).await?;
+                let requirement = crate::subtitle_models::ensure_speech(state, &spec).await?;
                 if requirement.state == "unsupported" {
                     return Err(conflict(
                         "no_capable_node",

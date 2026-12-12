@@ -804,7 +804,7 @@ pub(crate) async fn verify_source(
             pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel(); operation.await
         },
-        () = crate::subtitle_transcription::watch_speech_capacity(&state.transcode, admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
             pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel();
             match operation.await {
@@ -1787,7 +1787,7 @@ pub(crate) async fn translate_range(
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
-        () = crate::subtitle_transcription::watch_speech_capacity(&state.transcode, admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
             cancel.cancel();
             operation.await
         }
@@ -1959,7 +1959,7 @@ pub(crate) async fn self_test_translation(
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
-        () = crate::subtitle_transcription::watch_speech_capacity(&state.transcode, admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
             cancel.cancel();
             operation.await
         }

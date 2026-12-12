@@ -1708,7 +1708,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
 #[cfg(test)]
 async fn await_claimed_inference<T>(
     operation: impl std::future::Future<Output = Result<T, StoreError>>,
-    transcode: &crate::transcode::TranscodeManager,
+    worker: &dyn crate::fragment_admission::FragmentWorker,
     admission: &crate::fragment_admission::FragmentAdmission,
     shutdown: &CancellationToken,
     cancel: &CancellationToken,
@@ -1722,21 +1722,21 @@ async fn await_claimed_inference<T>(
         result = &mut operation => result,
         () = shutdown.cancelled() => { cancel.cancel(); operation.await },
         () = pressure.cancelled() => { cancel.cancel(); operation.await },
-        () = watch_capacity(transcode, admission) => { cancel.cancel(); operation.await },
+        () = watch_capacity(worker, admission) => { cancel.cancel(); operation.await },
     }
 }
 #[cfg(test)]
 pub(crate) async fn watch_capacity(
-    transcode: &crate::transcode::TranscodeManager,
+    worker: &dyn crate::fragment_admission::FragmentWorker,
     admission: &crate::fragment_admission::FragmentAdmission,
 ) {
-    watch_capacity_until(|| transcode.fragment_worker_idle(admission)).await
+    watch_capacity_until(|| worker.fragment_worker_idle(admission)).await
 }
 pub(crate) async fn watch_speech_capacity(
-    transcode: &crate::transcode::TranscodeManager,
+    worker: &dyn crate::fragment_admission::FragmentWorker,
     admission: &crate::fragment_admission::FragmentAdmission,
 ) {
-    watch_capacity_until(|| transcode.speech_capacity_available(admission)).await
+    watch_capacity_until(|| worker.speech_capacity_available(admission)).await
 }
 async fn watch_capacity_until(available: impl Fn() -> bool) {
     loop {

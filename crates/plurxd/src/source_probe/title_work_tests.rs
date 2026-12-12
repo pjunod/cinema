@@ -485,7 +485,7 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
     let child_marker = marker.clone();
     let work = tokio::spawn(async move {
         let result = super::super::run_admitted_probe(
-            &held,
+            held.as_ref(),
             &admission,
             &stop,
             &CancellationToken::new(),
@@ -675,7 +675,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         );
         let token = CancellationToken::new();
         let outcome = super::super::run_admitted_probe(
-            &state.transcode,
+            state.transcode.as_ref(),
             &admission,
             &token,
             &CancellationToken::new(),

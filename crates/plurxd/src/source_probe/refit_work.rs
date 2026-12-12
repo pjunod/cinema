@@ -596,7 +596,7 @@ pub(super) async fn execute(
         .ok();
     let index = u8::try_from(source.video_index).unwrap_or(u8::MAX);
     let run = super::run_source_admitted_probe(
-        &state.transcode,
+        state.transcode.as_ref(),
         &admission,
         &cancel,
         &shutdown,

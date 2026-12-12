@@ -644,7 +644,7 @@ async fn execute(
                 tokio::pin!(detection);
                 Some(tokio::select! {
                     result = &mut detection => result?,
-                    () = crate::subtitle_transcription::watch_speech_capacity(&state.transcode, admission) => {
+                    () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
                         cancel.cancel();
                         let _ = detection.await;
                         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
@@ -683,7 +683,7 @@ async fn execute(
             let hash =
                 artifacts::open_model_cancellable(&state.subtitle_models.root, &spec, cancel);
             tokio::pin!(hash);
-            let model = tokio::select! {result=&mut hash=>result.map_err(StoreError::Task)?,()=crate::subtitle_transcription::watch_speech_capacity(&state.transcode,admission)=>{cancel.cancel();let _=hash.await;return Err(StoreError::Task("waiting_for_playback_capacity".into()));}};
+            let model = tokio::select! {result=&mut hash=>result.map_err(StoreError::Task)?,()=crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(),admission)=>{cancel.cancel();let _=hash.await;return Err(StoreError::Task("waiting_for_playback_capacity".into()));}};
             // The current receipt must match the exact model identity opened
             // AFTER admission; metadata observed before a claim is insufficient.
             if !super::workers_public(state)
@@ -850,7 +850,7 @@ pub(crate) async fn worker_pass(
         {
             if selected.model_id == "large-v3-q5_0" {
                 let spec = profile::model_spec_for(&selected)?;
-                crate::subtitle_models::self_install::ensure_speech(state, &spec).await?;
+                crate::subtitle_models::ensure_speech(state, &spec).await?;
             }
             continue;
         }

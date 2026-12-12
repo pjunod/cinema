@@ -14,6 +14,12 @@ use std::time::Duration;
 /// live start is willing to queue, and the poll itself costs nothing.
 pub(crate) const PRODUCER_POLL: Duration = Duration::from_millis(250);
 
+/// Recheck whether an existing admission may keep running as demand changes.
+pub(crate) trait FragmentWorker: Sync {
+    fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
+    fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
+}
+
 pub(crate) struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
     playback_qualification: bool,
@@ -35,7 +41,7 @@ pub(crate) struct FragmentAdmission {
     _permit: Option<crate::admission::TranscodePermit>,
     _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     // Last: release original physical permits before the admission barrier.
-    _restart_admission: crate::serving_fence::RestartAdmission,
+    _restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
 }
 
 impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
@@ -56,7 +62,7 @@ pub(crate) struct FragmentExtension {
 impl FragmentAdmission {
     /// A heavy-lane admission holding `permit` and `heavy`.
     pub(crate) fn admitted(
-        restart_admission: crate::serving_fence::RestartAdmission,
+        restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
         permit: crate::admission::TranscodePermit,
         heavy: tokio::sync::OwnedSemaphorePermit,
         threads: usize,
@@ -104,7 +110,9 @@ impl FragmentAdmission {
     /// on the heavy lane as before.
     // pub(crate): its one caller, the transcode manager (admit_targeted_probe),
     // is outside this leaf, which has no narrower ancestor to name.
-    pub(crate) fn probe_only(restart_admission: crate::serving_fence::RestartAdmission) -> Self {
+    pub(crate) fn probe_only(
+        restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
+    ) -> Self {
         Self {
             threads: 1,
             coexist: false,
@@ -192,13 +200,13 @@ impl FragmentAdmission {
 /// publication/cleanup, even while the caller waits on a Store outcome.
 pub(crate) struct EncodedPreparationAdmission {
     _heavy: tokio::sync::OwnedSemaphorePermit,
-    _restart_admission: crate::serving_fence::RestartAdmission,
+    _restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
 }
 
 impl EncodedPreparationAdmission {
     pub(crate) fn new(
         heavy: tokio::sync::OwnedSemaphorePermit,
-        restart_admission: crate::serving_fence::RestartAdmission,
+        restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
     ) -> Self {
         Self {
             _heavy: heavy,

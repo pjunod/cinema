@@ -2999,12 +2999,12 @@ fn a_gpu_decoded_fel_graph_fits_a_twelve_thread_worker() {
     // The renderer decodes on the GPU only with the device and a proved
     // VA-API HEVC Main10 decode; anything else keeps the software debit.
     assert_eq!(
-        TranscodeManager::processed_renderer_decode(true, true),
+        crate::dv_segment::RendererDecode::from_capabilities(true, true),
         RendererDecode::Gpu
     );
     for (device, proved) in [(false, true), (true, false), (false, false)] {
         assert_eq!(
-            TranscodeManager::processed_renderer_decode(device, proved),
+            crate::dv_segment::RendererDecode::from_capabilities(device, proved),
             RendererDecode::Software
         );
     }
@@ -3036,7 +3036,7 @@ fn a_gpu_decoded_fel_graph_fits_a_twelve_thread_worker() {
         Pipeline::Cpu,
     );
     let facts = rt.block_on(manager.live_reconstruction_facts());
-    let decode = TranscodeManager::processed_renderer_decode(
+    let decode = crate::dv_segment::RendererDecode::from_capabilities(
         facts.device_present,
         facts.main10_vaapi_decode,
     );
