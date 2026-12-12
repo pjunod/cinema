@@ -1204,6 +1204,23 @@ pub(crate) enum RendererDecode {
     Software,
 }
 
+#[cfg(target_os = "linux")]
+impl RendererDecode {
+    /// The renderer's decode placement, which sizes its CPU debit. It decodes
+    /// on the GPU when it is handed the VA-API render device (whenever the
+    /// device exists) and that device proved an HEVC Main10 decode
+    /// (`ffmpeg::has_hevc_main10_vaapi_decode`). The completed window remains
+    /// the authority: one that opened its decoders in software under a GPU
+    /// admission is refused.
+    pub(crate) fn from_capabilities(device_present: bool, main10_vaapi_decode: bool) -> Self {
+        if device_present && main10_vaapi_decode {
+            Self::Gpu
+        } else {
+            Self::Software
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test, plurx_dv_segment_probe))]
 pub(crate) fn streaming_helper_cpu_threads(
     mode: plurx_core::transcode::dv_processing::DvProcessingMode,

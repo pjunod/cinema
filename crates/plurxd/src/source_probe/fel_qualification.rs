@@ -1311,7 +1311,7 @@ async fn qualify_due(
         path: &tools.renderer,
         tools: Some(tools),
         env: tools.renderer_env.clone(),
-        decode: crate::transcode::TranscodeManager::processed_renderer_decode(
+        decode: crate::dv_segment::RendererDecode::from_capabilities(
             Path::new(&plurx_core::transcode::vaapi_device()).exists(),
             crate::ffmpeg::has_hevc_main10_vaapi_decode().await,
         ),

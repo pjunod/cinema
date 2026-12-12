@@ -2868,31 +2868,16 @@ impl TranscodeManager {
         })
     }
 
-    /// The renderer's decode placement, which sizes its CPU debit. It decodes
-    /// on the GPU when it is handed the VA-API render device (whenever the
-    /// device exists) and that device proved an HEVC Main10 decode
-    /// (`ffmpeg::has_hevc_main10_vaapi_decode`). The completed window remains
-    /// the authority: one that opened its decoders in software under a GPU
-    /// admission is refused.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn processed_renderer_decode(
-        device_present: bool,
-        main10_vaapi_decode: bool,
-    ) -> crate::dv_segment::RendererDecode {
-        if device_present && main10_vaapi_decode {
-            crate::dv_segment::RendererDecode::Gpu
-        } else {
-            crate::dv_segment::RendererDecode::Software
-        }
-    }
-
     /// What this node would spend on, and has free for, a live FEL
     /// reconstruction, read from the same inputs the preparation uses.
     #[cfg(target_os = "linux")]
     pub(crate) async fn live_reconstruction_facts(&self) -> LiveReconstructionFacts {
         let device_present = std::path::Path::new(&plurx_core::transcode::vaapi_device()).exists();
         let main10_vaapi_decode = crate::ffmpeg::has_hevc_main10_vaapi_decode().await;
-        let decode = Self::processed_renderer_decode(device_present, main10_vaapi_decode);
+        let decode = crate::dv_segment::RendererDecode::from_capabilities(
+            device_present,
+            main10_vaapi_decode,
+        );
         let renderer_threads = crate::dv_segment::streaming_helper_cpu_threads(
             plurx_core::transcode::dv_processing::DvProcessingMode::Fel,
             decode,
@@ -4889,7 +4874,7 @@ impl TranscodeManager {
                     // The renderer is handed the VA-API render device whenever it
                     // exists; it decodes there when the device decodes HEVC Main10,
                     // proved once per process. That decides the CPU debit.
-                    let renderer_decode = Self::processed_renderer_decode(
+                    let renderer_decode = crate::dv_segment::RendererDecode::from_capabilities(
                         std::path::Path::new(&plurx_core::transcode::vaapi_device()).exists(),
                         crate::ffmpeg::has_hevc_main10_vaapi_decode().await,
                     );
