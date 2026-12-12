@@ -1048,27 +1048,32 @@ impl crate::background_jobs::analysis_reconcile::PeerEngines for PeerActivityCli
         &self,
         engines: &mut BTreeMap<String, String>,
     ) -> Result<(), crate::api_error::ApiError> {
-        let peers = self.snapshots().await.map_err(|_| {
-            crate::api_error::ApiError::Conflict(
-                "Worker inventory is unavailable; try again.".into(),
-            )
-        })?;
-        let now = crate::clock::clock_ms();
-        for (id, outcome) in peers.iter() {
-            if let PeerActivityOutcome::Answered(snapshot) = outcome {
-                if let Some(worker) = &snapshot.workers {
-                    if (-30_000..30_000).contains(&now.saturating_sub(worker.observed_at_ms)) {
-                        if let Some(engine) = &worker.analysis_engine {
-                            if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                engines.insert(id.clone(), engine.clone());
-                            }
+        extend_peer_engines(engines, self.snapshots().await, crate::clock::clock_ms())
+    }
+}
+
+fn extend_peer_engines(
+    engines: &mut BTreeMap<String, String>,
+    replies: Result<SharedPeerActivity, ClusterError>,
+    now: i64,
+) -> Result<(), crate::api_error::ApiError> {
+    let peers = replies.map_err(|_| {
+        crate::api_error::ApiError::Conflict("Worker inventory is unavailable; try again.".into())
+    })?;
+    for (id, outcome) in peers.iter() {
+        if let PeerActivityOutcome::Answered(snapshot) = outcome {
+            if let Some(worker) = &snapshot.workers {
+                if (-30_000..30_000).contains(&now.saturating_sub(worker.observed_at_ms)) {
+                    if let Some(engine) = &worker.analysis_engine {
+                        if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            engines.insert(id.clone(), engine.clone());
                         }
                     }
                 }
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -2241,6 +2246,54 @@ mod tests {
         .fit();
         assert!(fitted.bounded(), "fit brings any family under its reserve");
         assert!(!fitted.scans.is_empty());
+    }
+
+    #[test]
+    fn failed_peer_inventory_refuses_reconciliation_without_changing_local_facts() {
+        let mut engines = BTreeMap::from([("local".to_owned(), "ab".repeat(32))]);
+        let original = engines.clone();
+        let result = extend_peer_engines(&mut engines, Err(ClusterError::for_test()), 100_000);
+        assert!(matches!(
+            result,
+            Err(crate::api_error::ApiError::Conflict(_))
+        ));
+        assert_eq!(engines, original);
+    }
+
+    #[tokio::test]
+    async fn peer_engine_inventory_requires_fresh_replies_and_exact_hex_digests() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let workers = local_workers(&state).await;
+        let digest = "aF".repeat(32);
+        let mut replies = Vec::new();
+        for (id, observed, engine) in [
+            ("fresh", 70_001, digest.clone()),
+            ("stale", 70_000, digest.clone()),
+            ("ahead", 130_000, digest.clone()),
+            ("too-far", 130_001, digest.clone()),
+            ("short", 100_000, "a".repeat(63)),
+            ("invalid", 100_000, "g".repeat(64)),
+        ] {
+            let mut snapshot = empty_snapshot(id.to_owned());
+            let mut observation = workers.clone();
+            observation.observed_at_ms = observed;
+            observation.analysis_engine = Some(engine);
+            snapshot.workers = Some(Box::new(observation));
+            replies.push((
+                id.to_owned(),
+                PeerActivityOutcome::Answered(Box::new(snapshot)),
+            ));
+        }
+        replies.push(("offline".to_owned(), PeerActivityOutcome::Unreachable));
+        let mut engines = BTreeMap::new();
+        extend_peer_engines(&mut engines, Ok(replies.into()), 100_000).unwrap();
+        assert_eq!(
+            engines,
+            BTreeMap::from([
+                ("fresh".to_owned(), digest.clone()),
+                ("ahead".to_owned(), digest)
+            ])
+        );
     }
 
     #[tokio::test]
