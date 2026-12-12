@@ -108,3 +108,23 @@ test("auth and subtitle-selection changes fence late Use responses",async()=>{
     const h=harness(),state=useState(h);let finish;h.ctx.respond=()=>new Promise(resolve=>finish=resolve);const use=h.ctx.textTranslationUse();await settle();h.ctx.PLAYER.fileId="42";finish(response(decision()));await use;assert.deepEqual(h.selected,[]);assert.equal(h.ctx.PLAYER.curSub,-1);assert.equal(state.using,false);
   }
 });
+
+test("only a completed producer retains its own final encode speed", () => {
+  const {ctx} = harness();
+  Object.assign(ctx, {pbTotalSec:()=>60, pbShownSec:()=>20, buildLabel:()=>"fixture",
+    playbackOwnsAttachedMedia:()=>false, playerEnhancementRow:()=>null});
+  const p = ctx.PLAYER;
+  p.sessionId = "first";
+  p.mediaAttachment = {};
+  p.health = {recent_speed:3.2, producer_state:"running"};
+  assert.equal(ctx.playbackStatsTelemetry().encode_speed, "3.20×");
+  p.health = {recent_speed:3.2, producer_state:"complete"};
+  assert.equal(ctx.playbackStatsTelemetry().encode_speed, "3.20× · final");
+  p.health = {producer_state:"complete"};
+  assert.equal(ctx.playbackStatsTelemetry().encode_speed, "3.20× · final");
+  p.sessionId = "next";
+  assert.equal(ctx.playbackStatsTelemetry().encode_speed, null);
+  p.sessionId = "first";
+  p.mediaAttachment = {};
+  assert.equal(ctx.playbackStatsTelemetry().encode_speed, null);
+});
