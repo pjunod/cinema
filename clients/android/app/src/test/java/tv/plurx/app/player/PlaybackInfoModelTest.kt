@@ -138,6 +138,28 @@ class PlaybackInfoModelTest {
         assertNotNull(audio.change)
     }
 
+    /**
+     * After an in-place quality switch the player's measured frame is the
+     * reading, and the session's initial target stays labelled as a plan
+     * until the server samples what it sends (android.measured-quality-after-switch).
+     */
+    @Test
+    fun aSwitchedFrameOverridesTheInitialSessionTarget() {
+        val switched = rich.copy(playerSize = "854×480")
+        val overview = checkNotNull(buildPlaybackInfo(switched).page(InfoPage.Overview)).groups.single().lines.filterIsInstance<InfoLine.Topic>()
+        assertEquals("854×480 · SDR", overview.first { it.page == InfoPage.Picture }.reading)
+        val planned = checkNotNull(pictureComparison(switched))
+        assertEquals(listOf("Source", "Planned"), planned.group.columns)
+        assertEquals("1920×1080", planned.group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Resolution" }.sent)
+
+        val sampled = switched.copy(
+            sentStream = encoded.copy(video = encoded.video?.copy(width = SentValue(854L, "sampled"), height = SentValue(480L, "sampled"))),
+        )
+        val sent = checkNotNull(pictureComparison(sampled))
+        assertEquals("Sent", sent.group.columns[1])
+        assertEquals("854×480", sent.group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Resolution" }.sent)
+    }
+
     @Test
     fun aCopyShowsTheSourceValueWhereTheCopyCarriesNone() {
         val copied = rich.copy(
