@@ -146,6 +146,11 @@ fn subsystem_of(file: Option<&str>) -> usize {
     if !normalised.starts_with("crates/") {
         return OTHER_SUBSYSTEM;
     }
+    let after_src = if normalised.starts_with("crates/plurxd-catalog-http/src/") {
+        "http"
+    } else {
+        after_src
+    };
     let component = after_src
         .split('/')
         .next()
@@ -239,6 +244,12 @@ mod tests {
 
     #[test]
     fn the_subsystem_label_is_from_the_allowlist() {
+        for path in [
+            "crates/plurxd-catalog-http/src/items.rs",
+            r"crates\plurxd-catalog-http\src\reading.rs",
+        ] {
+            assert_eq!(PANIC_SUBSYSTEMS[subsystem_of(Some(path))], "http");
+        }
         assert_eq!(
             PANIC_SUBSYSTEMS[subsystem_of(Some("crates/plurxd/src/http/mod.rs"))],
             "http"

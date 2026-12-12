@@ -1150,6 +1150,7 @@ fn plurxd_cluster_never_reads_the_applied_settings_view() {
         ("../plurxd-cluster/src", "serving_fence.rs"),
         ("../plurxd-playback/src", "playback_control.rs"),
         ("../plurxd-admission/src", "admission.rs"),
+        ("../plurxd-catalog-http/src", "lib.rs"),
         ("../plurxd-media/src", "decoder_health.rs"),
         ("../plurxd-telemetry/src", "telemetry.rs"),
     ] {
