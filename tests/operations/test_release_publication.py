@@ -1036,6 +1036,9 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn('sys.argv[1] not in json.load(sys.stdin)["source"]', extract)
         self.assertIn('mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch', extract)
         self.assertIn('hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch', extract)
+        self.assertIn('dovi_feature_flags_patch_sha256 0007-preserve-dovi-feature-flags.patch', extract)
+        self.assertIn('"ffmpeg_planning_elf_sha256" not in json.load(sys.stdin)', extract)
+        self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/ffmpeg-planning-elf.json"', extract)
         self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name"', extract)
         self.assertLess(publication.index(marker), publication.index("      - name: Compile and export the exact tagged binaries"))
         # Run the actual container preflight body against an ordinary runtime

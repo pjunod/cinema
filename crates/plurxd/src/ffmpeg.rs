@@ -3098,6 +3098,18 @@ impl EncodedEngine {
                     if expected.as_str() != Some(object.digest.as_str()) {
                         return Err("clock package local patch bytes differ".into());
                     }
+                    // The native muxer carries DV configuration bits through stream
+                    // copy. Only this exact metadata change is clock-neutral relative
+                    // to the sealed parser. Do not allow general libavformat edits.
+                    if name == "0007-preserve-dovi-feature-flags.patch" {
+                        if object.digest
+                            != "b643510a8299acc450c459170193e19e3ff7eebeb4fcb88be6f419a6ba980ceb"
+                        {
+                            return Err("unrecognized Dolby Vision configuration patch".into());
+                        }
+                        self.bind_clock_reporter(&object).await?;
+                        continue;
+                    }
                     let text =
                         std::str::from_utf8(&patch).map_err(|_| "clock patch is not text")?;
                     if text

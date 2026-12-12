@@ -10,7 +10,8 @@
     "0003-videotoolbox-caption-sei.patch": "8e9e7c5222a4ac497c88d802bfdaf38ee29e1c7c7c6b6b1f8f251d397bc7a8b4",
     "0004-prepare-and-composite-videotoolbox-subtitles.patch": "82a53d7eb735d88fe8fb1fe104931ef73fd5e549419bc7052912482d18b08833",
     "0005-match-metal-hable-reference-white.patch": "6a84e858d7b1651220a15ef3554455c23c635c2a9cc0242b6c60a7b47c35c514",
-    "0006-fix-static-vulkan-package-probe.patch": "c695600334571f32f086d5a3d4a4f017938c56ca03faecd317b9601508b8c0f9"
+    "0006-fix-static-vulkan-package-probe.patch": "c695600334571f32f086d5a3d4a4f017938c56ca03faecd317b9601508b8c0f9",
+    "0007-preserve-dovi-feature-flags.patch": "b643510a8299acc450c459170193e19e3ff7eebeb4fcb88be6f419a6ba980ceb"
   },
   "rows": [
     {
