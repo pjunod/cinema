@@ -1918,6 +1918,9 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
             );
         }
     }
+    // The family handlers depend on the encoded-output ledger that is
+    // removed below. Drop the exact, empty dispatch catalogue first.
+    source_extensions_fixture::rewind_dispatch_to_v159(connection);
     for (kind, name) in objects {
         connection
             .execute_batch(&format!("DROP {} \"{name}\";", kind.to_ascii_uppercase()))

@@ -1393,7 +1393,7 @@ pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String>
     statements
 }
 
-fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
+pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("dispatch ordinal");
