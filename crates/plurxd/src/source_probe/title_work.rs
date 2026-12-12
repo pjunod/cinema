@@ -1323,7 +1323,11 @@ async fn execute(
                 } else {
                     let context = super::m7_comparison::TitleContext {
                         renditions: &state,
-                        state: &state,
+                        store: state.store.as_ref(),
+                        transcode: state.transcode.as_ref(),
+                        runtime_cache: &state.runtime_cache_dir,
+                        experiment_dir: state.m7_experiment_dir.as_deref(),
+                        ffmpeg: &state.system.ffmpeg,
                         file: &file,
                         demand: &demand,
                         tools: &tools,

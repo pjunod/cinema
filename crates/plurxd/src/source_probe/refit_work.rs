@@ -120,9 +120,9 @@ pub(super) fn enqueue_request(source: &RefitSource, now: i64) -> EnqueueJob {
 }
 
 /// Whether any client platform's F+ switch is on: the demand runs only then.
-pub(crate) async fn enabled(state: &AppState) -> Result<bool, StoreError> {
+pub(crate) async fn enabled(store: &dyn plurx_core::store::Store) -> Result<bool, StoreError> {
     let keys = plurx_core::store::keys::DV_REFIT_PLATFORMS;
-    let settings = state.store.get_settings(&keys).await?;
+    let settings = store.get_settings(&keys).await?;
     Ok(keys
         .iter()
         .any(|key| plurx_core::store::stored_switch(settings.get(*key).map(String::as_str), false)))
@@ -234,7 +234,7 @@ impl RefitTask {
     ) -> Result<Option<Self>, StoreError> {
         let authority = state.jobs.execution_authority();
         let helper = tools.refit_helper_identity();
-        let include_all = enabled(state).await?;
+        let include_all = enabled(state.store.as_ref()).await?;
         let demands = if let Some(jobs) = prioritized {
             let mut demands = Vec::new();
             for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
@@ -415,7 +415,7 @@ impl RefitTask {
     }
 
     pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
-        if !enabled(state).await? {
+        if !enabled(state.store.as_ref()).await? {
             let disk_needs_fit =
                 state
                     .store

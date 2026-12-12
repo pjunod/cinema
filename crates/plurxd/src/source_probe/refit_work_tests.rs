@@ -624,13 +624,19 @@ async fn demand_selects_current_fel_titles_only() {
 async fn demand_runs_only_while_a_platform_switch_is_on() {
     let fx = fixture().await;
     let state = app(&fx);
-    assert!(!enabled(&state).await.expect("settings"), "default off");
+    assert!(
+        !enabled(state.store.as_ref()).await.expect("settings"),
+        "default off"
+    );
     for key in plurx_core::store::keys::DV_REFIT_PLATFORMS {
         fx.store.put_setting(key, "1").await.expect("on");
-        assert!(enabled(&state).await.expect("settings"), "{key}");
+        assert!(
+            enabled(state.store.as_ref()).await.expect("settings"),
+            "{key}"
+        );
         fx.store.put_setting(key, "0").await.expect("off");
     }
-    assert!(!enabled(&state).await.expect("settings"));
+    assert!(!enabled(state.store.as_ref()).await.expect("settings"));
     let mut after = 0;
     assert!(RefitTask::start(&state, "boot", &mut after)
         .await
