@@ -364,7 +364,7 @@ pub(crate) trait SnapshotTranscode: Send + Sync {
 
 pub(crate) struct SnapshotDeps {
     pub(crate) store: Arc<dyn plurx_core::store::Store>,
-    pub(crate) cluster: crate::cluster::Cluster,
+    pub(crate) cluster: plurxd_cluster::cluster::Cluster,
     pub(crate) node_id: String,
     pub(crate) shutdown: CancellationToken,
     pub(crate) transcode: Arc<dyn SnapshotTranscode>,
@@ -605,8 +605,8 @@ async fn collect(
         );
         facts.insert("hw_slots".into(), (slots as u64).min(604_800_000).into());
         facts.insert("hw_max".into(), (maximum as u64).min(604_800_000).into());
-        facts.insert("app_version".into(), crate::version::SEMVER.into());
-        facts.insert("build".into(), crate::version::BUILD.into());
+        facts.insert("app_version".into(), plurxd_version::version::SEMVER.into());
+        facts.insert("build".into(), plurxd_version::version::BUILD.into());
         facts.insert("phase".into(), "readiness".into());
         facts.insert("observed".into(), state.cluster.ready().into());
         result.events.push(Event {
