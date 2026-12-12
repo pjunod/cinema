@@ -51,11 +51,7 @@ mod decoder_health;
 pub(crate) use plurxd_base::delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;
-mod diagnostics {
-    pub(crate) use plurxd_telemetry::diagnostics::*;
-    #[cfg(test)]
-    mod snapshot_lifecycle_tests;
-}
+mod diagnostics;
 pub(crate) use plurxd_telemetry::diagnostics_delivery;
 #[path = "state/dirs.rs"]
 mod dirs;
@@ -156,11 +152,7 @@ mod subtitle_translation_app;
 mod subtitles;
 #[path = "state/system_info.rs"]
 mod system_info;
-mod telemetry {
-    pub(crate) use plurxd_telemetry::telemetry::*;
-    #[cfg(test)]
-    mod tests;
-}
+mod telemetry;
 pub(crate) use plurxd_base::titlestore;
 pub(crate) use plurxd_base::trakt;
 mod transcode;
