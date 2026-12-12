@@ -7,6 +7,7 @@ on its video thread. A pass history has no frame IDs or presentation timestamps.
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -96,7 +97,7 @@ def observations(props):
         "unmeasured": ["decoder_device", "renderer_device", "base_direct_import",
                        "enhancement_direct_import", "plane_layouts", "modifiers",
                        "composition_count", "flips", "missed_refreshes", "gpu_frame_time",
-                       "presented_frame_time", "power"],
+                       "presented_frame_time", "per_process_power"],
     }
 
 
@@ -125,6 +126,33 @@ def _drm_client(text):
             "engine_busy_ns": engines or None, "resident_bytes": resident or None}
 
 
+def _read_sysfs(path):
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def device_stats(clients, pci_root=Path("/sys/bus/pci/devices")):
+    """Power belongs to the whole device. Do not poll sleeping GPUs or sum sensors."""
+    devices = []
+    for address in sorted({c["pci"] for c in clients or () if c["pci"]}):
+        device = pci_root / address
+        state = _read_sysfs(device / "power/runtime_status")
+        sensors = {}
+        if state == "active":
+            for path in device.glob("hwmon/hwmon*/power*_*"):
+                if not re.fullmatch(r"power[0-9]+_(input|average)", path.name):
+                    continue
+                value = _read_sysfs(path)
+                if value and re.fullmatch(r"[0-9]+", value):
+                    sensors[f"{path.parent.name}/{path.name}"] = int(value)
+        devices.append({"pci": address, "runtime_status": _label(state),
+                        "driver_module_version": _label(_read_sysfs(device / "driver/module/version")),
+                        "device_power_uw": sensors or None})
+    return devices or None
+
+
 def process_stats(proc):
     """Linux DRM fdinfo is optional. Never sum clients, engines or shared regions."""
     result = {"rss_kib": None, "drm_clients": None}
@@ -151,10 +179,12 @@ def process_stats(proc):
     return result
 
 
-def _read_batch(stream):
-    pending = dict(enumerate(PROPERTIES, 1))
+def _read_properties(sock, stream, properties, start):
+    pending = dict(enumerate(properties, start))
+    sock.sendall(b"".join(
+        (json.dumps({"command": ["get_property", name], "request_id": i}) + "\n").encode()
+        for i, name in pending.items()))
     props = {}
-    before = None
     # Bound the response including interleaved events on a busy socket.
     remaining = 1024 * 1024
     while pending:
@@ -173,13 +203,20 @@ def _read_batch(stream):
         if index not in pending:
             raise ValueError("unexpected mpv reply")
         name = pending.pop(index)
-        value = reply.get("data") if reply.get("error") == "success" else None
-        if index == 1:
-            before = value
-        else:
-            props[name] = value
+        props[name] = reply.get("data") if reply.get("error") == "success" else None
+    return props
+
+
+def _sample(sock, stream, proc):
+    # Bracket Linux process and sensor reads as well as the mpv observations.
+    # If auto-hide fires during either, it is a mixed sample.
+    props = _read_properties(sock, stream, PROPERTIES[:-1], 1)
     result = observations(props)
-    after = props[CONTROLS]
+    result.update(process_stats(proc))
+    result["kernel_release"] = os.uname().release if proc else None
+    result["devices"] = device_stats(result.get("drm_clients"))
+    before = props[CONTROLS]
+    after = _read_properties(sock, stream, [CONTROLS], len(PROPERTIES))[CONTROLS]
     stable = (isinstance(before, dict) and isinstance(after, dict)
               and _uint(before.get("transition")) is not None
               and before["transition"] == _uint(after.get("transition"))
@@ -199,12 +236,8 @@ def snapshot(path):
             pid, _, _ = struct.unpack("iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             proc = Path("/proc") / str(pid)
         started = time.monotonic_ns()
-        sock.sendall(b"".join(
-            (json.dumps({"command": ["get_property", name], "request_id": i}) + "\n").encode()
-            for i, name in enumerate(PROPERTIES, 1)))
         with sock.makefile("rb") as stream:
-            result = _read_batch(stream)
-        result.update(process_stats(proc))
+            result = _sample(sock, stream, proc)
         result["sample_start_ns"] = started
         result["sample_duration_ns"] = time.monotonic_ns() - started
         return result

@@ -2,6 +2,8 @@
 
 import io
 import json
+import socket
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,18 +75,20 @@ class Presentation(unittest.TestCase):
         native.update(active=True, generation=True)
         self.assertIsNone(probe.observations(props)["el_composed"])
 
-    def test_one_read_only_batch_with_no_session_or_media_metadata(self):
+    def test_read_only_batch_with_no_session_or_media_metadata(self):
         state = {"shown": False, "transition": 2}
-        with mock.patch.object(probe.socket, "socket") as factory, mock.patch.object(probe, "process_stats",
-                                                                                     return_value={}):
-            sock = factory.return_value.__enter__.return_value
-            sock.getsockopt.return_value = bytes(12)
-            sock.makefile.return_value = replies(state, state)
-            result = probe.snapshot("test.sock")
+        sock = mock.Mock()
+        order = []
+        sock.sendall.side_effect = lambda data: order.append("batch")
+        with mock.patch.object(probe, "process_stats", side_effect=lambda _: order.append("proc") or {}):
+            result = probe._sample(sock, replies(state, state), None)
+        self.assertEqual(order, ["batch", "proc", "batch"])
         self.assertIs(result["controls_shown"], False)
         self.assertNotIn(support.TOKEN, json.dumps(result))
-        sock.sendall.assert_called_once()
-        commands = [json.loads(line)["command"] for line in sock.sendall.call_args.args[0].splitlines()]
+        batch, fence = sock.sendall.call_args_list
+        self.assertEqual(json.loads(fence.args[0])["command"], ["get_property", probe.CONTROLS])
+        commands = [json.loads(line)["command"] for call in (batch, fence)
+                    for line in call.args[0].splitlines()]
         self.assertEqual(commands, [["get_property", name] for name in probe.PROPERTIES])
         self.assertEqual(sum(name == "vo-passes" for _, name in commands), 1)
         self.assertFalse({"path", "filename", "http-header-fields", "user-data/cinema", "perf-info"}
@@ -93,11 +97,11 @@ class Presentation(unittest.TestCase):
     def test_transitions_and_interrupted_snapshots(self):
         state = {"shown": True, "transition": 1}
         for after in (None, {"shown": False, "transition": 2}, {"shown": True, "transition": 3}):
-            self.assertIsNone(probe._read_batch(replies(state, after))["controls_shown"])
+            self.assertIsNone(probe._sample(mock.Mock(), replies(state, after), None)["controls_shown"])
         for stream in (replies(event="end-file"), replies(event="seek"), io.BytesIO(b"{}"),
                        io.BytesIO(b'{"request_id": 999}\n')):
             with self.assertRaises(ValueError):
-                probe._read_batch(stream)
+                probe._sample(mock.Mock(), stream, None)
 
     def test_linux_client_identity_and_memory_units(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -120,3 +124,44 @@ class Presentation(unittest.TestCase):
             self.assertEqual(record["engine_busy_ns"], {"render": 6000, "video": 0})
             self.assertEqual(record["resident_bytes"], {"local": 4194304, "system": 8192, "vram": 19})
         self.assertNotIn(support.TOKEN, json.dumps(stats))
+
+    def test_device_power_is_optional_and_never_summed_per_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "0000:01:00.0"
+            sensors = device / "hwmon/hwmon4"
+            sensors.mkdir(parents=True)
+            (device / "power").mkdir()
+            (device / "driver/module").mkdir(parents=True)
+            (device / "driver/module/version").write_text("123.4\n")
+            (sensors / "power1_input").write_text("0\n")
+            (sensors / "power1_average").write_text("8734000\n")
+            (sensors / "power1_average_interval").write_text("3000\n")
+            (sensors / "power2_input").write_text("unavailable\n")
+            clients = [{"pci": device.name}, {"pci": device.name}, {"pci": None}]
+            status = device / "power/runtime_status"
+            self.assertIsNone(probe.device_stats(clients, root)[0]["device_power_uw"])
+            status.write_text("suspended\n")
+            self.assertIsNone(probe.device_stats(clients, root)[0]["device_power_uw"])
+            status.write_text("active\n")
+            record, = probe.device_stats(clients, root)
+        self.assertEqual(record["driver_module_version"], "123.4")
+        self.assertEqual(record["device_power_uw"], {"hwmon4/power1_input": 0,
+                                                      "hwmon4/power1_average": 8734000})
+
+    def test_linux_peer_credentials_observe_live_process_memory(self):
+        # Socket pair avoids a filesystem pathname limit on long build paths.
+        client, server = socket.socketpair()
+        with client, server, mock.patch.object(probe.socket, "socket") as factory:
+            connected = factory.return_value.__enter__.return_value
+            connected.getsockopt.side_effect = client.getsockopt
+            connected.makefile.side_effect = client.makefile
+            connected.sendall.side_effect = client.sendall
+            server.sendall(replies().getvalue())
+            result = probe.snapshot("connected")
+        if sys.platform.startswith("linux"):
+            self.assertGreater(result["rss_kib"], 0)
+            self.assertTrue(result["kernel_release"])
+        else:
+            self.assertIsNone(result["rss_kib"])
+        self.assertGreater(result["sample_duration_ns"], 0)

@@ -155,7 +155,8 @@ python3 -m plurx_player.presentation "$XDG_RUNTIME_DIR/plurx-player-XXXXXXXX/mpv
 ```
 
 Replace the example directory with the actual runtime directory. Each invocation
-reads one batch over a separate connection and prints one local JSON object.
+reads one batch plus a final visibility check on a separate connection and
+prints one local JSON object.
 It never starts a sampler in the playback loop or sends results to the server.
 VO queries can take video-thread time. Take spaced snapshots, once after the
 controls settle and once after auto-hide. The overlay publishes only visibility
@@ -178,11 +179,49 @@ absent. Sample start and duration use the monotonic clock in nanoseconds.
   come from the socket peer's procfs records when readable. Compare cumulative
   engine busy time only within the same device and client. Memory regions can
   be shared. A GPU with an open descriptor may have no work on the current frame.
+- For each identified PCI device, the snapshot includes the kernel module
+  version where available. When runtime power management reports it active,
+  the probe reads [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html)
+  power inputs and averages in microwatts. Each sensor covers its own hardware
+  domain. Keep readings separate, including instantaneous and averaged values.
+  Per-process power remains unknown.
 
-The `unmeasured` list identifies evidence that needs additional instrumentation.
-Hardware qualification still needs device roles, layer imports and modifiers,
-real flips, frame timings, composition counts and power with controls shown
-and hidden. These observations never trigger changes to display mode or quality.
+## Wayland presentation feedback
+
+For a **single client connection** with a private, complete
+`WAYLAND_DEBUG=client` trace, run this offline from the same directory.
+
+```bash
+python3 -m plurx_player.wayland_presentation < "$trace"
+```
+
+Raw logs may contain private text. Keep them local. The tool prints a numeric
+summary and never saves the input. Protocol logging adds overhead, so use
+these traces for diagnosis only. Normal playback and the snapshot command
+leave protocol logging alone.
+
+The reader matches [presentation feedback](https://wayland.app/protocols/presentation-time)
+to the next commit of its surface. Each row covers one surface lifetime.
+Identify the video surface before drawing conclusions. Missing feedback gives
+`surfaces: null`. Unanswered or invalid committed requests stay unresolved.
+Multiple requests for the same commit count once. Discarded updates are
+separate from presented updates and hardware-signalled completions.
+
+Only consecutive commits with hardware timestamps, hardware completion and
+matching sync output IDs contribute to p95/p99 intervals. Times come from
+the compositor's presentation events. They can include time spent paused or
+waiting for input. Retrace gaps alone cannot prove a missed deadline.
+
+`output_dmabufs` describes [DMA-BUF](https://wayland.app/protocols/linux-dmabuf-v1)
+layouts attached to presented commits. Plane order follows the plane index.
+Offsets and strides are bytes and opaque modifiers are hexadecimal strings.
+An implicit modifier is unknown. Zero-copy flags refer to the final surface.
+Decoded base and enhancement layer imports and composition counts require
+separate evidence from the renderer.
+
+Hardware qualification still needs device roles, actual layer imports,
+deadlines, composition counts, GPU frame timings and power with controls
+shown and hidden. Telemetry never changes display mode or quality.
 
 ## What it does, in order
 
