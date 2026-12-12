@@ -171,7 +171,11 @@ pushing and what reruns.
 A start-path change — anything under `crates/plurxd/src/http/hls/`,
 `transcode/`, `vod/`, `playstart.rs`, or the client players — cites in its
 pull request a before reading from `/metrics` and names the after reading it
-expects, so the next reader can compare the fleet against the claim.
+expects, so the next reader can compare the fleet against the claim. The
+reading by path is `scripts/start-matrix` (`--save` before, `--compare` after):
+it shows every engine, media kind and client at once, so a change that speeds
+one path up cannot slow another unseen
+([path map](docs/streaming/STREAMING-PATH-MAP.md)).
 
 ## Where the documents are
 
