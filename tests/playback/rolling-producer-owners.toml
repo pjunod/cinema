@@ -5335,7 +5335,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/sharing_playback_client.rs" = 11
 "crates/plurxd/src/source_custody.rs" = 6
 "crates/plurxd/src/source_input.rs" = 2
-"crates/plurxd/src/source_input/tests.rs" = 6
+# Source socket cap: +8 test-only timeouts bound the accept, queued-Range and
+# shutdown waits of the two socket-slot tests; no production timer is added.
+"crates/plurxd/src/source_input/tests.rs" = 14
 "crates/plurxd/src/source_probe.rs" = 17
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
