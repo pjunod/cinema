@@ -320,6 +320,7 @@ async fn indexed_original_r_collector_closes_after_alias_and_gate_release() {
     next.cancel_unbound().unwrap();
     drop((next, client));
     lifecycle.shutdown(deadline()).await.unwrap();
+    drop(lifecycle);
     assert_eq!(runtime.accounting().unwrap().used, empty);
     assert!(runtime
         .accounting()
