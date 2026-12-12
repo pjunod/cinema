@@ -24,7 +24,10 @@ python3 tools/dv_processing/diagnostics/source_evidence/probe.py \
   and reports frames with raw RPU side data separately. A verified sample
   needs at least two distinct packet positions, exactly one decoded frame per
   position, raw and parsed Dolby Vision data on each, and unanimous supported
-  RPU syntax and decoded base characteristics. Decode reordering is allowed.
+  RPU syntax and decoded base characteristics. Check level zero, 10-bit base
+  and enhancement, 12-bit VDR, and fixed-point denominator 0–23. Reported
+  stream and frame colour range, transfer and pixel format must agree.
+  Decode reordering is allowed.
   Reject an error diagnostic even on exit zero, including CRC failure.
   Each ffprobe call has a 20-second deadline and a 4 MiB output cap.
   Discovery uses an 8 MiB probe size and a three-second analysis interval.
@@ -37,7 +40,9 @@ python3 tools/dv_processing/diagnostics/source_evidence/probe.py \
   unverified. AV1 and encrypted tracks are outside this diagnostic.
 * For Matroska, start the packet index up to 30 seconds before the target.
   Use each track's rational time base to find its last keyframe at or before
-  the target. Require coverage on both tracks and increasing keyframe times.
+  the target. Require increasing keyframe times and coverage on both tracks.
+  The target must be inside each picture’s [PTS, PTS + duration) interval,
+  including the last picture. Missing or nonpositive duration proves no coverage.
   At 8,192 packets plus a sentinel require a later key on each track as well.
   Resolve both packet positions by walking up to 65,536 EBML headers, skipping
   payloads by size. Seek the open reader to the earlier physical Cluster.

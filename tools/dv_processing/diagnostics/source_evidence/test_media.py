@@ -74,6 +74,10 @@ class LocalMedia(unittest.TestCase):
             self.assertEqual(later["layers"][0]["pts"], 38000)
             self.assertEqual(later["layers"][1]["pts"], 37500)
             self.assertLess(later["offset"], later["layers"][0]["cluster"])
+            inside = dv.inspect(path, 0, 1, Fraction("39.99"), False)["seek"]
+            self.assertEqual(inside["layers"][0]["pts"], 38000)
+            with self.assertRaisesRegex(ValueError, "target past"):
+                dv.inspect(path, 0, 1, Fraction(40), False)
             data = path.read_bytes()
             header = data[:data.index(dv.CLUSTER.to_bytes(4, "big"))]
 

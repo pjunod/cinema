@@ -66,9 +66,14 @@ def profile(frame):
     if types.count("Dolby Vision RPU Data") != 1 or types.count("Dolby Vision Metadata") != 1:
         return None
     header = sides[types.index("Dolby Vision Metadata")]
+    # Match the pinned RpuDataHeader constraints. This diagnostic only
+    # verifies fixed-point coefficients with an explicit denominator.
+    denominator = header.get("coef_log2_denom")
     if (frame.get("pix_fmt") != "yuv420p10le" or header.get("rpu_type") != 2
             or header.get("rpu_format") != 18 or header.get("bl_bit_depth") != 10
-            or header.get("vdr_bit_depth") != 12):
+            or header.get("vdr_rpu_level") != 0 or header.get("el_bit_depth") != 10
+            or header.get("vdr_bit_depth") != 12 or header.get("coef_data_type") != 0
+            or type(denominator) is not int or not 0 <= denominator <= 23):
         return None
     syntax = tuple(header.get(key) for key in (
         "vdr_rpu_profile", "bl_video_full_range_flag",
@@ -85,20 +90,24 @@ def profile(frame):
     return None
 
 
-def sample_evidence(rows):
+def sample_evidence(rows, stream=None):
     packets = [row for row in rows if row["type"] == "packet"]
     frames = [row for row in rows if row["type"] == "frame"]
     require(max(len(packets), len(frames)) <= SAMPLE_PACKETS, "packet sample exceeded bound")
     positions = {int(row.get("pos", -1)) for row in packets}
     displayed = {int(row.get("pkt_pos", -1)) for row in frames}
     observed = [profile(frame) for frame in frames]
+    stream = stream or {}
+    consistent = all(len({item[field] for item in [stream, *frames]
+                          if item.get(field) not in (None, "unknown", "unspecified")}) <= 1
+                     for field in ("pix_fmt", "color_transfer", "color_range"))
     # Require a complete one-to-one sample even with decode reordering.
     # Never infer a compatibility id, track association or FEL from an RPU.
     verified = (len(packets) == len(frames) == len(positions) >= 2
                 and min(positions) >= 0 and positions == displayed
                 and all("flags" in row and not set("CD").intersection(row["flags"])
                         for row in packets)
-                and None not in observed and len(set(observed)) == 1)
+                and consistent and None not in observed and len(set(observed)) == 1)
     raw = sum(any(side.get("side_data_type") == "Dolby Vision RPU Data"
                   for side in frame.get("side_data_list", [])) for frame in frames)
     return {"packets": len(packets), "frames": len(frames), "frames_with_rpu": raw,
@@ -113,10 +122,11 @@ def metadata(path, stream, rebuilt):
         return {**result, "basis": "container" if declared else "unverified"}
     sample = probe(path, "packet=pos,flags:frame=pkt_pos,pix_fmt,color_transfer,color_range:"
                    "frame_side_data=side_data_type,rpu_type,rpu_format,vdr_rpu_profile,"
+                   "vdr_rpu_level,coef_data_type,coef_log2_denom,el_bit_depth,"
                    "bl_video_full_range_flag,bl_bit_depth,vdr_bit_depth,"
                    "el_spatial_resampling_filter_flag,disable_residual_flag",
                    str(stream["index"]), SAMPLE_PACKETS)
-    evidence = sample_evidence(sample.get("packets_and_frames", []))
+    evidence = sample_evidence(sample.get("packets_and_frames", []), stream)
     return {**result, "basis": "packet_sample" if evidence["verified_profile"] else "unverified",
             "sample": evidence}
 
@@ -173,7 +183,6 @@ def seek_layers(source, packets, clocks, target):
     for track, clock in clocks.items():
         layer = [row for row in packets if row["stream_index"] == track]
         require(layer and all("pts" in row for row in layer), "layer missing timestamps")
-        require(max(row["pts"] for row in layer) * clock >= target, "target past layer")
         # Packet order may differ from presentation order. Only keyframe
         # timestamps must advance. At the cap, bracket the target on both
         # tracks so the last observed key cannot be mistaken for the last needed.
@@ -182,6 +191,13 @@ def seek_layers(source, packets, clocks, target):
                 "ambiguous keyframe order")
         preceding = [row for row in keys if row["pts"] * clock <= target]
         require(preceding, "no preceding layer keyframe")
+        # A packet timestamp is the beginning of its presentation interval.
+        # Use presentation order even when the decoder reads B frames later.
+        tick = target / clock
+        current = max((row for row in layer if row["pts"] <= tick), key=lambda row: row["pts"])
+        duration = current.get("duration")
+        require(type(duration) is int and duration > 0 and tick < current["pts"] + duration,
+                "target past layer or missing picture coverage")
         require(len(packets) <= INDEX_PACKETS or len(keys) > len(preceding),
                 "index incomplete at packet limit")
         row = preceding[-1]
@@ -213,7 +229,7 @@ def inspect(path, base, enhancement, target, rebuilt):
         # A direct seek to target can omit the other track’s preceding
         # cluster. Build an independent two-track index before selecting.
         start = max(0, int(target) - PREROLL_SECONDS)
-        index = probe(path, "packet=stream_index,pts,pos,flags",
+        index = probe(path, "packet=stream_index,pts,duration,pos,flags",
                       packets=INDEX_PACKETS + 1, start=start)
         with path.open("rb") as source:
             report["seek"] = seek_layers(source, index["packets"], clocks, target)

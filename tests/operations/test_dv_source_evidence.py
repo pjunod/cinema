@@ -13,7 +13,9 @@ def frame(pos):
                 {"side_data_type": "Dolby Vision RPU Data"},
                 {"side_data_type": "Dolby Vision Metadata", "rpu_type": 2, "rpu_format": 18,
                  "vdr_rpu_profile": 1, "bl_video_full_range_flag": 0, "bl_bit_depth": 10,
-                 "vdr_bit_depth": 12, "el_spatial_resampling_filter_flag": 0,
+                 "vdr_rpu_level": 0, "el_bit_depth": 10, "coef_data_type": 0,
+                 "coef_log2_denom": 23, "vdr_bit_depth": 12,
+                 "el_spatial_resampling_filter_flag": 0,
                  "disable_residual_flag": 1}]}
 
 
@@ -36,6 +38,31 @@ class SourceEvidence(unittest.TestCase):
         self.assertIsNone(dv.sample_evidence(rows[:-1])["verified_profile"])
         with self.assertRaisesRegex(ValueError, "packet sample"):
             dv.sample_evidence(packets * (dv.SAMPLE_PACKETS + 1))
+
+    def test_invalid_or_missing_header_never_promotes_profile_seven(self):
+        packets = [{"type": "packet", "pos": i, "flags": "___"} for i in (0, 100)]
+        a, b = frame(0), frame(100)
+        for picture in (a, b):
+            picture["side_data_list"][1].update(el_spatial_resampling_filter_flag=1,
+                                                disable_residual_flag=0)
+        self.assertEqual(dv.sample_evidence([*packets, a, b])["verified_profile"], 7)
+        for key, bad in (("vdr_rpu_level", 1), ("el_bit_depth", 12), ("coef_data_type", 2),
+                         ("coef_log2_denom", 25), ("coef_log2_denom", -1),
+                         ("coef_log2_denom", "23")):
+            with self.subTest(key=key, value=bad):
+                header = b["side_data_list"][1].copy()
+                candidate = {**b, "side_data_list": [b["side_data_list"][0], header]}
+                del header[key]
+                self.assertIsNone(dv.profile(candidate))
+                header[key] = bad
+                sample = dv.sample_evidence([*packets, a, candidate])
+                self.assertIsNone(sample["verified_profile"])
+        # A common family is insufficient when base transfers disagree.
+        a, b = frame(0), frame(100)
+        stream = {"color_transfer": "arib-std-b67"}
+        self.assertIsNone(dv.sample_evidence([*packets, a, b], stream)["verified_profile"])
+        b["color_transfer"] = "arib-std-b67"
+        self.assertIsNone(dv.sample_evidence([*packets, a, b])["verified_profile"])
 
     def test_full_range_and_transfer_must_match_profile(self):
         self.assertIsNone(dv.profile({**frame(0), "color_range": "pc"}))
@@ -72,6 +99,8 @@ class SourceEvidence(unittest.TestCase):
             {"stream_index": 6, "pts": 180000, "flags": "_", "pos": 40},
             {"stream_index": 6, "pts": 270000, "flags": "K", "pos": 41},
         ]
+        for packet in packets:
+            packet["duration"] = 100
         result = dv.seek_layers(source, packets, clocks, Fraction(2))
         self.assertEqual((result["offset"], source.tell()), (18, 18))
         self.assertEqual(result["layers"][6]["cluster"], 31)
@@ -83,6 +112,24 @@ class SourceEvidence(unittest.TestCase):
             dv.seek_layers(source, packets, clocks, Fraction(5))
         with patch.object(dv, "INDEX_PACKETS", 4), self.assertRaisesRegex(ValueError, "incomplete"):
             dv.seek_layers(source, packets, clocks, Fraction(2))
+
+    def test_seek_includes_last_picture_and_excludes_its_end(self):
+        cluster = dv.CLUSTER.to_bytes(4, "big") + b"\x88abcdefgh"
+        source = io.BytesIO(dv.SEGMENT.to_bytes(4, "big") + b"\xff" + cluster)
+        clocks = {0: Fraction(1, 1000), 1: Fraction(1, 1000)}
+        rows = [{"stream_index": i, "pts": 1000, "duration": 100,
+                 "flags": "K", "pos": 11 + i} for i in clocks]
+        for target in ("1", "1.05", "1.099999"):
+            self.assertEqual(dv.seek_layers(source, rows, clocks, Fraction(target))["offset"], 5)
+        with self.assertRaisesRegex(ValueError, "target past"):
+            dv.seek_layers(source, rows, clocks, Fraction("1.1"))
+        for duration in (50, 0, -1, None):
+            rows[1]["duration"] = duration
+            with self.assertRaisesRegex(ValueError, "target past"):
+                dv.seek_layers(source, rows, clocks, Fraction("1.05"))
+        del rows[1]["duration"]
+        with self.assertRaisesRegex(ValueError, "target past"):
+            dv.seek_layers(source, rows, clocks, Fraction("1.05"))
 
     def test_invalid_cluster_is_never_used(self):
         for data in (b"", b"\x18\x53", bytes.fromhex("18538067ff1f43b675ff"),
