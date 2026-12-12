@@ -9,6 +9,7 @@
 
 pub mod admitted_work;
 pub mod cli_exit;
+pub mod delivery;
 pub mod dvpipe;
 pub mod job_lease;
 pub mod live_tv_delivery;
@@ -17,6 +18,7 @@ pub mod mkv_sparse;
 pub mod online_subtitles;
 pub mod prodexec;
 pub mod prodsched;
+pub mod produce;
 pub mod progress;
 pub mod reader_formats;
 pub mod redact;

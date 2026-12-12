@@ -49,7 +49,7 @@ mod copyrange;
 mod copyseg;
 mod decode_facts;
 mod decoder_health;
-mod delivery;
+pub(crate) use plurxd_base::delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;
 mod diagnostics;
@@ -107,7 +107,7 @@ mod process_control;
 pub(crate) use plurxd_base::prodexec;
 mod prodrun;
 pub(crate) use plurxd_base::prodsched;
-mod produce;
+pub(crate) use plurxd_base::produce;
 mod producer_spawn;
 pub(crate) use plurxd_base::progress;
 mod progressive;
