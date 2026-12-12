@@ -28,7 +28,7 @@ use plurx_core::transcode::CopyVideoOptions;
 use crate::copy_analysis::{CopyAnalysisRegistry, CopyIndexDefect, CopyIndexDefectKind};
 use futures_util::StreamExt;
 
-use crate::http::peer_transport::{PeerAuthMode, PeerTransport};
+use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
 
 pub(crate) const PEER_PATH_PREFIX: &str = "/internal/media/copy-index-v3/";
 const PEER_DEADLINE: Duration = plurx_core::cluster::timing::holders::COPY_INDEX_V3_PEER_DEADLINE;

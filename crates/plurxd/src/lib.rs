@@ -35,7 +35,10 @@ mod chapter_markers;
 #[path = "state/clock.rs"]
 mod clock;
 mod clock_offset;
-mod cluster;
+pub(crate) use plurxd_cluster::cluster;
+#[cfg(test)]
+#[path = "cluster/census.rs"]
+mod cluster_census;
 mod cluster_feature_facts;
 pub(crate) use plurxd_cluster::cluster_features;
 mod copy_analysis;
@@ -115,7 +118,7 @@ mod scratch_ledger;
 mod scratch_put;
 pub(crate) use plurxd_base::seam_hooks;
 pub(crate) use plurxd_cluster::serving_fence;
-mod settings_changes;
+pub(crate) use plurxd_cluster::settings_changes;
 mod shared_cache;
 mod sharing;
 mod sharing_client;

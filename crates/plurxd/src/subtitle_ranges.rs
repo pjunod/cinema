@@ -10,8 +10,8 @@ use plurx_core::domain::MediaFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::http::peer_transport::PeerAuthMode;
 use crate::subtitle_source::StoreAccess;
+use plurxd_cluster::cluster::calls::PeerAuthMode;
 
 pub(crate) const PATH: &str = "/internal/media/subtitle-range";
 pub(crate) const MAX_RESPONSE: usize = 16 * 1024 * 1024;

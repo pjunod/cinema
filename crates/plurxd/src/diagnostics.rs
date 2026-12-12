@@ -1,11 +1,5 @@
 //! Node-local incident projection: positive attribution, bounded memory, no control.
-use crate::{
-    http::{
-        extract::AuthUser,
-        peer_transport::{deadline_after, PeerAuthMode},
-    },
-    state::AppState,
-};
+use crate::{http::extract::AuthUser, state::AppState};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -19,6 +13,7 @@ use plurx_core::{
     diagnostics::{strict_json, Component, Event, VERSION},
     domain::{MediaSessionRoute, PlaybackEvent, User},
 };
+use plurxd_cluster::cluster::calls::{deadline_after, PeerAuthMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -744,9 +739,9 @@ async fn peer(
     if bytes.len() > 192 * 1024 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let auth = crate::http::peer_transport::exact_auth_from_headers(&headers)
+    let auth = plurxd_cluster::cluster::calls::exact_auth_from_headers(&headers)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let payload = crate::http::peer_transport::signed_response_payload(200, &bytes);
+    let payload = plurxd_cluster::cluster::calls::signed_response_payload(200, &bytes);
     let signature = state
         .cluster
         .authentication()
@@ -758,7 +753,7 @@ async fn peer(
         axum::http::HeaderValue::from_static("application/json"),
     );
     response.headers_mut().insert(
-        crate::http::peer_transport::RESPONSE_SIGNATURE_HEADER,
+        plurxd_cluster::cluster::calls::RESPONSE_SIGNATURE_HEADER,
         axum::http::HeaderValue::from_str(&signature)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );

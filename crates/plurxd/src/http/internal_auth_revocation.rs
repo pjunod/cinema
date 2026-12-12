@@ -823,11 +823,11 @@ mod tests {
             .expect("revocation peer directory end")
             .0;
         assert!(source.contains(".claim_roster(claim_id)"));
-        let facade = include_str!("../cluster.rs")
-            .split_once("pub(crate) async fn claim_roster(")
+        let facade = include_str!("../../../plurxd-cluster/src/cluster.rs")
+            .split_once("pub async fn claim_roster(")
             .expect("daemon revocation claim roster capability")
             .1
-            .split_once("pub(crate) async fn blockers(")
+            .split_once("pub async fn blockers(")
             .expect("daemon revocation claim roster capability end")
             .0;
         assert!(facade.contains("self.protocol.claim_roster(claim_id).await"));

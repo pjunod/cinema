@@ -101,7 +101,7 @@ pub(crate) const MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub(crate) const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
 pub(crate) const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
-pub(crate) const REMOTE_START_HDR10PLUS_HEADER: &str = "x-plurx-start-hdr10plus";
+pub(crate) use plurxd_cluster::cluster::calls::REMOTE_START_HDR10PLUS_HEADER;
 /// Durable marker carried by a prepared successor's persisted start response.
 ///
 /// The preparation ledger authorizes media before commit. Commit removes that

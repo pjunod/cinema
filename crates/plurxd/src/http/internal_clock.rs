@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PATH: &str = "/_internal/v1/clock";
+pub(crate) use plurxd_cluster::cluster::calls::INTERNAL_CLOCK_PATH as PATH;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
