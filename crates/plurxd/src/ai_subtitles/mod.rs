@@ -2,19 +2,12 @@
 //! route shares. The queue SQL enforces the same `who` rule at claim time.
 pub(crate) mod preferences;
 pub(crate) mod readiness;
-pub(crate) mod routes;
 pub(crate) mod selection;
 pub(crate) mod settings;
 pub(crate) mod timing;
 
-use crate::{
-    http::{
-        error::ApiError,
-        extract::{AdminUser, AuthUser},
-    },
-    state::AppState,
-};
-use axum::{extract::State, http::StatusCode, Json};
+use crate::api_error::ApiError;
+use axum::http::StatusCode;
 use plurx_core::{domain::User, store::Store};
 
 /// The speech models the audio route needs at a quality tier; every node
@@ -37,8 +30,8 @@ pub(crate) async fn allowed(store: &dyn Store, user: &User) -> Result<bool, ApiE
 }
 
 /// Refuse a start unless the user is an admin or Settings allows everyone.
-pub(crate) async fn may_start(state: &AppState, user: &User) -> Result<(), ApiError> {
-    if allowed(state.store.as_ref(), user).await? {
+pub(crate) async fn may_start(store: &dyn Store, user: &User) -> Result<(), ApiError> {
+    if allowed(store, user).await? {
         return Ok(());
     }
     Err(ApiError::typed(
@@ -52,16 +45,15 @@ pub(crate) async fn may_start(state: &AppState, user: &User) -> Result<(), ApiEr
 /// `joining` names a progressive operation the request would join rather than
 /// start, which is not counted against the user.
 pub(crate) async fn may_start_new(
-    state: &AppState,
+    store: &dyn Store,
     user: &User,
     joining: Option<&str>,
 ) -> Result<(), ApiError> {
-    may_start(state, user).await?;
+    may_start(store, user).await?;
     if user.is_admin {
         return Ok(());
     }
-    let active = state
-        .store
+    let active = store
         .ai_subtitle_active_work(
             user.id,
             joining.map(plurx_core::store::ai_subtitles::JoiningWork::Audio),
@@ -79,26 +71,4 @@ pub(crate) async fn may_start_new(
         ));
     }
     Ok(())
-}
-
-/// The settings document plus each node's `readiness` for it.
-pub(crate) async fn get_settings(
-    _user: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let snapshot = settings::read_store(state.store.as_ref()).await?;
-    let mut body = serde_json::to_value(&snapshot)
-        .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
-    body["readiness"] = readiness::cluster(&state).await?;
-    Ok(Json(body))
-}
-
-pub(crate) async fn put_settings(
-    _admin: AdminUser,
-    State(state): State<AppState>,
-    Json(input): Json<settings::UpdateRequest>,
-) -> Result<Json<settings::Snapshot>, ApiError> {
-    Ok(Json(
-        settings::save_store(state.store.as_ref(), input).await?,
-    ))
 }

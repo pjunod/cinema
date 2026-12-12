@@ -1602,7 +1602,7 @@ async fn non_admin_create_needs_who_everyone_and_is_bounded_to_two_active_operat
 #[tokio::test]
 async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
     use crate::{
-        ai_subtitles::routes,
+        http::ai_subtitles::routes,
         subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS},
     };
     enum Recovery {
@@ -1880,7 +1880,7 @@ async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receip
 
 #[tokio::test]
 async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
-    use crate::ai_subtitles::routes;
+    use crate::http::ai_subtitles::routes;
     use plurx_core::domain::DownloadedSubtitle;
 
     let f = fixture().await;
@@ -1953,7 +1953,7 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
 
 #[tokio::test]
 async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quota_joins() {
-    use crate::{ai_subtitles::routes, subtitle_text_translation::TEST_WORKER_OBSERVATIONS};
+    use crate::{http::ai_subtitles::routes, subtitle_text_translation::TEST_WORKER_OBSERVATIONS};
     use plurx_core::{domain::DownloadedSubtitle, store::ai_subtitles::IntentAccess};
     let f = fixture().await;
     f.state

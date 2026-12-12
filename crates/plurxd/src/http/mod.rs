@@ -35,6 +35,7 @@ pub(crate) mod file_grants;
 pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
+pub(crate) mod ai_subtitles;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
 mod fix_match;
@@ -2078,15 +2079,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/ai-subtitles/settings",
-            get(crate::ai_subtitles::get_settings).put(crate::ai_subtitles::put_settings),
+            get(ai_subtitles::get_settings).put(ai_subtitles::put_settings),
         )
         .route(
             "/ai-subtitles/preferences",
-            get(crate::ai_subtitles::preferences::get).put(crate::ai_subtitles::preferences::put),
+            get(ai_subtitles::preferences::get).put(ai_subtitles::preferences::put),
         )
         .route(
             "/files/{id}/subtitles/{index}/timing",
-            get(crate::ai_subtitles::timing::get).put(crate::ai_subtitles::timing::put),
+            get(ai_subtitles::timing::get).put(ai_subtitles::timing::put),
         )
         .route(
             "/subtitle-text-translation/jobs/{id}",
@@ -2098,28 +2099,27 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/files/{id}/ai-subtitles",
-            get(crate::ai_subtitles::routes::describe).post(crate::ai_subtitles::routes::start),
+            get(ai_subtitles::routes::describe).post(ai_subtitles::routes::start),
         )
         .route(
             "/ai-subtitles/operations/{id}",
-            get(crate::ai_subtitles::routes::status),
+            get(ai_subtitles::routes::status),
         )
         .route(
             "/ai-subtitles/operations/{id}/cues",
-            get(crate::ai_subtitles::routes::cues),
+            get(ai_subtitles::routes::cues),
         )
         .route(
             "/ai-subtitles/operations/{id}/viewer",
-            put(crate::ai_subtitles::routes::update_viewer)
-                .delete(crate::ai_subtitles::routes::release_viewer),
+            put(ai_subtitles::routes::update_viewer).delete(ai_subtitles::routes::release_viewer),
         )
         .route(
             "/ai-subtitles/operations/{id}/stop",
-            post(crate::ai_subtitles::routes::release_viewer),
+            post(ai_subtitles::routes::release_viewer),
         )
         .route(
             "/files/{id}/subtitles/{index}",
-            axum::routing::delete(crate::ai_subtitles::routes::delete_track),
+            axum::routing::delete(ai_subtitles::routes::delete_track),
         )
         .route(
             "/files/{id}/subtitle-translation/assets",

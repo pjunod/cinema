@@ -1,16 +1,7 @@
-use axum::{
-    extract::{Path, Query, State},
-    Json,
-};
-use plurx_core::domain::MediaFile;
+use crate::api_error::ApiError;
+use plurx_core::{domain::MediaFile, store::Store};
 use serde::{Deserialize, Serialize};
-
-use crate::{
-    http::{error::ApiError, extract::AuthUser},
-    state::AppState,
-};
-
-const LIMIT_MS: i64 = 15_000;
+pub(crate) const LIMIT_MS: i64 = 15_000;
 
 #[derive(Deserialize)]
 pub(crate) struct Track {
@@ -20,7 +11,7 @@ pub(crate) struct Track {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Timing {
-    offset_ms: i64,
+    pub(crate) offset_ms: i64,
 }
 
 fn track_id(file: &MediaFile, index: i64) -> Option<String> {
@@ -33,9 +24,13 @@ fn key(file: i64, track: &str) -> String {
     format!("subtitles.timing.{file}.{track}")
 }
 
-async fn validate(state: &AppState, id: i64, index: i64, track: Track) -> Result<String, ApiError> {
-    let file = state
-        .store
+pub(crate) async fn validate(
+    store: &dyn Store,
+    id: i64,
+    index: i64,
+    track: Track,
+) -> Result<String, ApiError> {
+    let file = store
         .get_file(id)
         .await?
         .ok_or(ApiError::NotFound("file"))?;
@@ -46,9 +41,8 @@ async fn validate(state: &AppState, id: i64, index: i64, track: Track) -> Result
     Ok(key(id, &current))
 }
 
-async fn read(state: &AppState, key: &str) -> Result<i64, ApiError> {
-    Ok(state
-        .store
+pub(crate) async fn read(store: &dyn Store, key: &str) -> Result<i64, ApiError> {
+    Ok(store
         .get_setting(key)
         .await?
         .and_then(|raw| raw.parse::<i64>().ok())
@@ -56,57 +50,24 @@ async fn read(state: &AppState, key: &str) -> Result<i64, ApiError> {
         .unwrap_or(0))
 }
 
-pub(crate) async fn get(
-    _user: AuthUser,
-    State(state): State<AppState>,
-    Path((id, index)): Path<(i64, i64)>,
-    Query(track): Query<Track>,
-) -> Result<Json<Timing>, ApiError> {
-    let key = validate(&state, id, index, track).await?;
-    Ok(Json(Timing {
-        offset_ms: read(&state, &key).await?,
-    }))
-}
-
-pub(crate) async fn put(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path((id, index)): Path<(i64, i64)>,
-    Query(track): Query<Track>,
-    Json(input): Json<Timing>,
-) -> Result<Json<Timing>, ApiError> {
-    super::may_start(&state, &user).await?;
-    if !(-LIMIT_MS..=LIMIT_MS).contains(&input.offset_ms) {
-        return Err(ApiError::BadRequest(
-            "Choose a subtitle shift within 15 seconds".into(),
-        ));
-    }
-    let key = validate(&state, id, index, track).await?;
-    state
-        .store
-        .put_setting(&key, &input.offset_ms.to_string())
-        .await?;
-    Ok(Json(input))
-}
-
-pub(super) async fn offset_for_track(
-    state: &AppState,
+pub(crate) async fn offset_for_track(
+    store: &dyn Store,
     file: &MediaFile,
     index: i64,
 ) -> Result<i64, ApiError> {
     match track_id(file, index) {
-        Some(track) => read(state, &key(file.id, &track)).await,
+        Some(track) => read(store, &key(file.id, &track)).await,
         None => Ok(0),
     }
 }
 
 pub(crate) async fn shifted(
-    state: &AppState,
+    store: &dyn Store,
     file: &MediaFile,
     index: i64,
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, ApiError> {
-    let offset = offset_for_track(state, file, index).await?;
+    let offset = offset_for_track(store, file, index).await?;
     if offset == 0 {
         return Ok(bytes);
     }

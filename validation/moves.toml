@@ -155,3 +155,7 @@ to = "crates/plurxd-cluster/src/cluster.rs"
 [[moves]]
 from = "crates/plurxd/src/settings_changes.rs"
 to = "crates/plurxd-cluster/src/settings_changes.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/routes.rs"
+to = "crates/plurxd/src/http/ai_subtitles/routes.rs"

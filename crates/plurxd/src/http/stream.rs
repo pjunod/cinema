@@ -1468,7 +1468,12 @@ async fn decision_for_file(
     // Select tracks before evaluating compatibility. The container's default
     // audio is only a fallback; the execution plan must describe the codec
     // selected by the same language policy exposed to the clients below.
-    let prefs = crate::ai_subtitles::preferences::playback(state, user).await;
+    let prefs = crate::ai_subtitles::preferences::playback(
+        &state.catalogue,
+        state.transcode.lang_prefs().await,
+        user,
+    )
+    .await;
     let prefer_original = prefers_original_audio(&file.audio_streams);
     let policy_audio = policy_audio_index(&file, &prefs);
     let selected_audio = effective_audio_selection(&file, q.audio, policy_audio)?;
@@ -2086,7 +2091,7 @@ pub async fn subtitles_vtt(
         let index = query
             .track_id
             .as_deref()
-            .and_then(|id| crate::ai_subtitles::routes::stored_track(&file, id))
+            .and_then(|id| crate::ai_subtitles::selection::stored_track(&file, id))
             .ok_or(ApiError::NotFound("subtitle track"))?;
         return subtitle_vtt_for_file_revision(&state, &file, index, None).await;
     }
@@ -2153,7 +2158,8 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         return Ok(match cached {
             Some((bytes, complete)) => {
                 let mut response = vtt_response(
-                    crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+                    crate::ai_subtitles::timing::shifted(state.store.as_ref(), file, index, bytes)
+                        .await?,
                 );
                 response.headers_mut().insert(
                     HeaderName::from_static("x-plurx-subtitle-complete"),
@@ -2184,7 +2190,7 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
         ApiError::Internal("subtitle extraction failed".into())
     })?;
     Ok(vtt_response(
-        crate::ai_subtitles::timing::shifted(state, file, index, bytes).await?,
+        crate::ai_subtitles::timing::shifted(state.store.as_ref(), file, index, bytes).await?,
     ))
 }
 

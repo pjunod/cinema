@@ -6,13 +6,7 @@
 //! node: `ready`, `downloading`, `failed` (with a reason), `unsupported`, or
 //! `unknown` when the node's observation is unavailable or predates
 //! self-install.
-use crate::{api_error::ApiError, state::AppState};
 use serde_json::{json, Value};
-
-/// Readiness of every node the existing worker observations cover.
-pub(crate) async fn cluster(state: &AppState) -> Result<Value, ApiError> {
-    Ok(build(&crate::subtitle_models::workers_public(state).await?))
-}
 
 fn rank(state: &str) -> u8 {
     match state {

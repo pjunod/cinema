@@ -771,7 +771,7 @@ pub async fn create(
     ApiPath(file_id): ApiPath<i64>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
-    crate::ai_subtitles::may_start(&state, &user).await?;
+    crate::ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     window(&input.playback_id, input.position_ms, input.playback_rate)?;
     let task = input.task.unwrap_or_else(|| {
@@ -861,7 +861,7 @@ pub async fn create(
         .first()
         .map(|existing| field(existing, "operation_id"))
         .transpose()?;
-    crate::ai_subtitles::may_start_new(&state, &user, joining).await?;
+    crate::ai_subtitles::may_start_new(state.store.as_ref(), &user, joining).await?;
     let target = if let Some(existing) = existing.first() {
         field(existing, "target_node_id")?.to_owned()
     } else {
@@ -901,7 +901,7 @@ pub async fn demand(
     ApiPath((operation_id, demand_id)): ApiPath<(String, String)>,
     Json(input): Json<DemandRequest>,
 ) -> Result<Response, ApiError> {
-    crate::ai_subtitles::may_start(&state, &user).await?;
+    crate::ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     id(&operation_id)?;
     id(&demand_id)?;
@@ -942,7 +942,7 @@ pub async fn release(
     ApiPath((operation_id, demand_id)): ApiPath<(String, String)>,
     Json(input): Json<ReleaseRequest>,
 ) -> Result<Response, ApiError> {
-    crate::ai_subtitles::may_start(&state, &user).await?;
+    crate::ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     id(&operation_id)?;
     id(&demand_id)?;
@@ -1007,7 +1007,7 @@ pub async fn retry(
     Json(input): Json<RetryRequest>,
 ) -> Result<Response, ApiError> {
     id(&operation_id)?;
-    crate::ai_subtitles::may_start_new(&state, &user, None).await?;
+    crate::ai_subtitles::may_start_new(state.store.as_ref(), &user, None).await?;
     let request_digest = config::request_digest(
         "POST",
         &format!("/subtitle-translation/operations/{operation_id}/retry"),

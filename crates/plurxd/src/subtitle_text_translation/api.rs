@@ -83,7 +83,7 @@ pub(crate) async fn create(
             "Choose English text translation with the supported model".into(),
         ));
     }
-    crate::ai_subtitles::may_start(state, user).await?;
+    crate::ai_subtitles::may_start(state.store.as_ref(), user).await?;
     if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
         .await?
         .settings
@@ -293,7 +293,7 @@ pub(crate) async fn retry(
             target_node_id,
             ..
         } => {
-            crate::ai_subtitles::may_start(state, user).await?;
+            crate::ai_subtitles::may_start(state.store.as_ref(), user).await?;
             if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
                 .await?
                 .settings
