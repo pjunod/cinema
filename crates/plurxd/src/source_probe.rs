@@ -599,6 +599,14 @@ async fn pass(
         return Ok(false); // Keep the incoming cursor on physical contention.
     };
 
+    let jobs = &state.jobs;
+    let deps = ProbePassDeps {
+        store: &state.store,
+        node_id: &state.node_id,
+        worker: state.transcode.as_ref(),
+        start_progress: &|token, file_id, bytes| jobs.start_probe_progress(token, file_id, bytes),
+    };
+
     #[cfg(target_os = "linux")]
     {
         let Some(original) = crate::fragment_admission::OriginalDisposableSourceRead::register(
@@ -609,7 +617,7 @@ async fn pass(
         let cancel = original.cancellation();
         let pass = original.run(plurx_core::process::bounded::cancellable(
             cancel.clone(),
-            run_admitted_probe_pass(state, boot, cursor, &cancel, authority, page, admission),
+            run_admitted_probe_pass(&deps, boot, cursor, &cancel, authority, page, admission),
         ));
         tokio::pin!(pass);
         tokio::select! {
@@ -622,11 +630,23 @@ async fn pass(
         }
     }
     #[cfg(not(target_os = "linux"))]
-    run_admitted_probe_pass(state, boot, cursor, shutdown, authority, page, admission).await
+    run_admitted_probe_pass(&deps, boot, cursor, shutdown, authority, page, admission).await
 }
 
-async fn run_admitted_probe_pass(
-    state: &AppState,
+type StartProbeProgress<'a, G> =
+    dyn Fn(&plurx_core::store::background_jobs::JobToken, i64, u64) -> G + Sync + 'a;
+
+/// Borrow only what the admitted pass needs. Each execution owns its progress
+/// guard through settlement, including cancellation and early returns.
+struct ProbePassDeps<'a, G> {
+    store: &'a Arc<dyn plurx_core::store::Store>,
+    node_id: &'a str,
+    worker: &'a dyn crate::fragment_admission::FragmentWorker,
+    start_progress: &'a StartProbeProgress<'a, G>,
+}
+
+async fn run_admitted_probe_pass<G: AnalysisProgressSink + Send>(
+    deps: &ProbePassDeps<'_, G>,
     boot: &str,
     cursor: &mut Option<CandidateCursor>,
     shutdown: &CancellationToken,
@@ -634,7 +654,7 @@ async fn run_admitted_probe_pass(
     page: CandidatePage,
     admission: Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<bool, StoreError> {
-    if shutdown.is_cancelled() || !state.transcode.fragment_worker_idle(&admission) {
+    if shutdown.is_cancelled() || !deps.worker.fragment_worker_idle(&admission) {
         return Ok(false);
     }
     // Reporter discovery may spawn a child, so it stays in the original read scope.
@@ -665,7 +685,7 @@ async fn run_admitted_probe_pass(
         if probe_digest != &pipeline {
             continue;
         }
-        let file = match state.store.get_file(file_id).await {
+        let file = match deps.store.get_file(file_id).await {
             Ok(Some(file)) => file,
             Ok(None) => continue,
             Err(error) => {
@@ -685,7 +705,7 @@ async fn run_admitted_probe_pass(
             continue;
         }
         if shutdown.is_cancelled()
-            || !state.transcode.fragment_worker_idle(&admission)
+            || !deps.worker.fragment_worker_idle(&admission)
             || !authority.may_execute_job(JobKind::MediaProbe).await
             || shutdown.is_cancelled()
         {
@@ -694,12 +714,12 @@ async fn run_admitted_probe_pass(
         }
         let now = now_ms();
         let claimed = crate::background_jobs::claim_with_resolution(
-            state.store.as_ref(),
+            deps.store.as_ref(),
             &candidate,
             ClaimJob {
                 job_id: candidate.id.clone(),
                 expected_revision: candidate.revision,
-                node_id: state.node_id.clone(),
+                node_id: deps.node_id.to_owned(),
                 boot_id: boot.into(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
                 kind: JobKind::MediaProbe,
@@ -723,7 +743,7 @@ async fn run_admitted_probe_pass(
             break;
         };
         let active = match crate::background_jobs::ActiveBackgroundJob::start(
-            Arc::clone(&state.store),
+            Arc::clone(deps.store),
             Arc::clone(&authority),
             token,
             deadline,
@@ -740,7 +760,7 @@ async fn run_admitted_probe_pass(
         };
         // Heartbeat starts immediately, even while a second claim is resolved.
         work.push(execute(
-            state,
+            deps,
             job,
             payload,
             file,
@@ -764,8 +784,8 @@ async fn run_admitted_probe_pass(
     Ok(had_work && !interrupted && results.into_iter().all(|published| published))
 }
 
-async fn execute(
-    state: &AppState,
+async fn execute<G: AnalysisProgressSink + Send>(
+    deps: &ProbePassDeps<'_, G>,
     job: plurx_core::store::background_jobs::BackgroundJob,
     payload: JobPayload,
     file: plurx_core::domain::MediaFile,
@@ -783,11 +803,10 @@ async fn execute(
     };
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let progress_guard = job.token.as_ref().map(|token| {
-        state
-            .jobs
-            .start_probe_progress(token, file.id, file.size.max(0) as u64)
-    });
+    let progress_guard = job
+        .token
+        .as_ref()
+        .map(|token| (deps.start_progress)(token, file.id, file.size.max(0) as u64));
     let progress = progress_guard
         .as_ref()
         .map(|guard| guard as &dyn AnalysisProgressSink);
@@ -803,7 +822,7 @@ async fn execute(
         _ => unreachable!(),
     };
     let work = run_source_admitted_probe(
-        state.transcode.as_ref(),
+        deps.worker,
         &admission,
         &cancel,
         shutdown,
