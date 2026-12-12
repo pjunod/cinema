@@ -241,6 +241,7 @@ impl NodeResourceRuntime {
         command: &mut copy_vod::CopyPipeCommand,
         engine: &planning_probe::FixedPlanningEngineAttestation,
     ) -> Option<(u64, u64)> {
+        command.native_engine = None;
         self.native_root.as_ref()?;
         let producer = engine.producer();
         let executable = command.executable();
