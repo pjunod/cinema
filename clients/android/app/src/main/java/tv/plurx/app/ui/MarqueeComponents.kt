@@ -9,8 +9,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -84,7 +84,7 @@ internal fun PlaybackMethodBadge(method: PlaybackMethod, reasons: List<String>, 
     val (icon, tone) = when (method) {
         PlaybackMethod.DirectPlay -> Icons.Filled.CheckCircle to colors.good
         PlaybackMethod.DirectStream -> Icons.Filled.SwapHoriz to colors.info
-        PlaybackMethod.Transcode -> Icons.Filled.Warning to colors.warning
+        PlaybackMethod.Transcode -> Icons.Filled.Info to colors.info
     }
     val label = playbackMethodLabel(method, reasons)
     Row(
@@ -96,7 +96,12 @@ internal fun PlaybackMethodBadge(method: PlaybackMethod, reasons: List<String>, 
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, contentDescription = null, tint = tone, modifier = Modifier.size(14.dp))
-        Text(label, color = colors.text, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(
+            label,
+            color = colors.text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
