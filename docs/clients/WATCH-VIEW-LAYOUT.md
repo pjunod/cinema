@@ -153,33 +153,39 @@ still a chapter map at one line of height.
 rail; the choice is stored per browser in `plurx_watch_folds` (`rail`,
 default open).
 
-**Where the pictures come from:** `GET /api/v1/files/{id}/chapters/{n}/thumb`
-(next section). The page loads them two at a time, in order, and only once
-playback has been accepted, so eight image requests never take the browser's
-connections to the origin while the stream is starting; a failed load is
-retried once after four seconds (a 503 means both of the node's extraction
-slots were busy). A thumbnail that cannot be had — the switch is off, the
-file has gone, ffmpeg failed — leaves the tile as the numbered tile it was
-before, so the rail degrades to what it used to be rather than to a broken
-image.
+**Loading and cancellation.** After playback is accepted, the rail loads at
+most two thumbnails at a time. In browsers with IntersectionObserver it
+keeps the visible strip plus half a strip on either side. A browser reporting
+2 GiB of device memory or less gets just the visible strip. Scrolling tiles
+out of that window releases their images and cancels pending work. Without
+the observer all tiles queue in order, still two at a time. Folding, replacing
+or closing the rail retires its entire queue.
+
+Each request has 30 seconds. A network failure, a pending Shared result
+(202), a timeout, a capacity refusal or a temporary server error gets one
+retry after four seconds. The wait frees its loading slot. A permanent error
+such as 404 or an undecodable image leaves the numbered tile in place.
 
 ## Chapter thumbnails (`/api/v1/files/{id}/chapters/{n}/thumb`)
 
-**What it is:** one 320 px-wide JPEG per chapter, made the first time a
+**What it is:** one JPEG up to 320 px wide per chapter, made the first time a
 watch page asks for it and kept under the runtime cache at
 `<runtime cache>/chapter-thumbs/<file id>-<size>-<mtime>/<n>.jpg`. The
-second request for the same chapter is a file read. The cache key names the
-file's identity, so a replaced file gets fresh thumbnails and the old ones
-become an orphan directory (there is no cap and no sweep; removing
-`chapter-thumbs` under the runtime cache reclaims everything). The URL the page
-uses carries `?v=<mtime>` for the same reason on the browser side, and the
-response carries an `ETag` and `private, max-age=604800`.
+next request can reuse the JPEG from disk or the browser. The cache key names the
+file's identity. The shared playback disk budget covers the thumbnail
+directory, including obsolete versions. Video details expose size but omit
+mtime, so the browser revalidates the local route on each load even within
+its private seven-day freshness window. The ETag includes id, size, mtime
+and chapter index. A 304 reuses the JPEG. A new mtime at the same size
+fetches the replacement. A change preserving all four values still collides.
+Shared chapter URLs use the revision-bound file locator without extra cache
+parameters. The receiver sends `no-store`.
 
 **How it is made:** one ffmpeg, `-ss <chapter start + 2 s, capped at the
-chapter midpoint> -i <source> -map 0:v:0 -frames:v 1 -vf scale=320:-2`, JPEG
+chapter midpoint> -i <source> -map 0:V:0 -frames:v 1`, scaled with Lanczos, JPEG
 quality 4, on the input side of the seek so the demuxer jumps to the nearest
 keyframe rather than decoding from the start. CPU only; no GPU is touched. At
-most two extractions run on a node at a time; the others wait up to 20 s for
+most two extractions run on a node at a time; the others wait up to 10 s for
 a slot and are told 503 after that; each extraction is bounded to 15 s and
 2 MiB. A request that queued behind the one that made a thumbnail finds it
 on disk when it gets its slot; two requests that hold both slots for the same
@@ -265,7 +271,7 @@ Each is easy to reverse; they are recorded so they can be looked over.
 
 1. **Extraction on request, not a queue component or a library sweep.** See
    the thumbnail section for why. The cost is that the first open of a film
-   makes its thumbnails while you watch (two at a time, a few seconds each);
+   makes requested thumbnails while you watch (two at a time, a few seconds each);
    the benefit is nothing ever runs for a film nobody opens.
 2. **The switch defaults on.** Matches how stored PGS tracks shipped and
    Paul's rule against gating features; its settings card (Developer until

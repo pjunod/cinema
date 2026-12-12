@@ -162,7 +162,7 @@ test("shipped preplay choices and every file resource caller retain A/B collisio
   assert.equal(h.requests[1].url,detail().file_base.slice(7)+"/hls/sessions");
   h.attach(shared);
   assert.equal(h.subtitle(0),detail().file_base+"/subs/0");
-  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb?v=123");
+  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb");
   const progressive=h.remux(shared,0,4);
   assert.ok(progressive.startsWith(detail().file_base+"/stream.mp4?"));
   assert.match(progressive,/start=4\.0/);assert.match(progressive,/stream=/);
