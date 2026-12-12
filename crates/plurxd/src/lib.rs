@@ -101,7 +101,7 @@ mod playback_cache;
 pub(crate) use plurxd_playback::playback_control;
 #[path = "state/playback_viewer_demand.rs"]
 mod playback_viewer_demand;
-mod playstart;
+pub(crate) use plurxd_telemetry::playstart;
 mod process_control;
 pub(crate) use plurxd_base::prodexec;
 mod prodrun;

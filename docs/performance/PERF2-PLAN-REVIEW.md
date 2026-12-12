@@ -209,7 +209,7 @@ Current `Recipe::hash` includes the database file id, size, and mtime
 useful invalidation boundary after a scanner updates the row. The play-start
 availability cache, however, stores only “present” for 60 seconds. It calls
 metadata but discards the live size and mtime
-([`playstart.rs`](../../crates/plurxd/src/playstart.rs):18-64). Session start then
+([`playstart.rs`](../../crates/plurxd-telemetry/src/playstart.rs):18-64). Session start then
 hashes the database values and opens the path without comparing the live file
 identity
 ([`transcode.rs`](../../crates/plurxd/src/transcode.rs):3505-3554).
