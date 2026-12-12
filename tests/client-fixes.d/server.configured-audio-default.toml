@@ -1,6 +1,6 @@
 [[fixes]]
 id = "server.configured-audio-default"
-commits = ["9fed16607d17a9775fb24c384a9fb66c4d897af7"]
+commits = ["9fed16607d17a9775fb24c384a9fb66c4d897af7", "37996635a88adeaa49460fc04b2f4be8b9c3e888"]
 source = "crates/plurx-core/src/tracks.rs"
 source_anchor = "pub fn select_tracks_with("
 test = "crates/plurx-core/src/tracks.rs"
