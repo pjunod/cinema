@@ -199,7 +199,22 @@ async fn native_copy_trial(trial: NativeCopyTrial) {
     }
     let before_close = runtime.accounting().unwrap();
     if publish {
-        assert_native_copy_output(&mut owner).await;
+        let terminal = owner
+            .wait_producer_result(deadline())
+            .await
+            .expect("original parser result");
+        assert!(terminal.completed && terminal.segments > 0, "{terminal:?}");
+        // New copy readers can enter while this original R is still active.
+        // Joining the producer keeps R held and fences further reader entry.
+        assert_native_copy_output(&owner, terminal.segments).await;
+        let joined = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))
+            .await
+            .expect("original producer join deadline")
+            .expect("original producer joined with its checked native close");
+        assert_eq!(
+            joined, terminal,
+            "the contained FFmpeg must also exit successfully"
+        );
         assert!(
             children().is_empty(),
             "joined native producer closes its leaf"
@@ -252,30 +267,16 @@ async fn bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close(
 }
 
 #[cfg(target_arch = "x86_64")]
-async fn assert_native_copy_output(owner: &mut CopyVodOwner) {
+async fn assert_native_copy_output(owner: &CopyVodOwner, expected_segments: u64) {
     use crate::adaptive_resources::runtime::copy_vod::CopyFile;
     use crate::fmp4::{FragmentReader, Unit, VideoCodec};
-
-    let terminal = owner
-        .wait_producer_result(deadline())
-        .await
-        .expect("original parser result");
-    assert!(terminal.completed && terminal.segments > 0, "{terminal:?}");
-    let joined = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))
-        .await
-        .expect("original producer join deadline")
-        .expect("original producer joined with its checked native close");
-    assert_eq!(
-        joined, terminal,
-        "the contained FFmpeg must also exit successfully"
-    );
 
     let output = owner.output();
     let segments = output
         .produced_segment_lengths()
         .await
         .expect("journaled segment inventory");
-    assert_eq!(segments.len() as u64, terminal.segments);
+    assert_eq!(segments.len() as u64, expected_segments);
     let (index, length) = segments[0];
     let init = output
         .read_all_bounded(CopyFile::Init, 64 * 1024, deadline())

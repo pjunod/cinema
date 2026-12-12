@@ -463,9 +463,15 @@ impl NodeResourceRuntime {
             if copy.permanent_hold.is_some() {
                 return Err(OperationError::State);
             }
-            if copy.entered && role.roots.is_empty() {
-                // The launcher may have forked before losing its handle. No
-                // absence witness, kill receipt or restart authority exists.
+            if copy.entered
+                && role.roots.is_empty()
+                && (copy.native_plan.is_none()
+                    || !role.armed.contains(&copy.root_member)
+                    || role.sealed.is_none())
+            {
+                // The legacy launcher may have forked before losing its
+                // handle. A native attempt with the original Arm and sealed
+                // graph can continue only through a checked preclone proof.
                 copy.permanent_hold = Some(CopyCleanupHoldReason::UncertainLaunch);
                 return Err(OperationError::State);
             }
