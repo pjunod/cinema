@@ -177,8 +177,11 @@ function attachPgsOverlay(v,me,index){
       return {object,bitmap:await createImageBitmap(blob)};
     }));
     try{
+      // The presented frame can enter a cue before currentTime catches up.
+      // update owns selection and clear aborts it on seek or cue change.
+      // The element clock can still expire a slow decode between frames.
       if(!current()||request!==activeRequest||activeRequest.signal.aborted||v.seeking
-        ||!pgsOverlaySupported(v)||pgsCueAt(manifest.cues,sourceClock(v.currentTime))!==cue)return;
+        ||!pgsOverlaySupported(v)||chosen!==cue||!(sourceClock(v.currentTime)<cue.end_ms))return;
       if(images.some(image=>image.status!=="fulfilled"))throw new Error("PGS object unavailable");
       canvas.width=cue.canvas_width;
       canvas.height=cue.canvas_height;

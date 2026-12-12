@@ -97,3 +97,47 @@ test("auth and subtitle-selection changes fence late Use responses",async()=>{
     const h=harness(),state=useState(h);let finish;h.ctx.respond=()=>new Promise(resolve=>finish=resolve);const use=h.ctx.textTranslationUse();await settle();h.ctx.PLAYER.fileId="42";finish(response(decision()));await use;assert.deepEqual(h.selected,[]);assert.equal(h.ctx.PLAYER.curSub,-1);assert.equal(state.using,false);
   }
 });
+
+test("PGS honors the presented frame when currentTime lags and discards expired images",async()=>{
+  const {ctx}=harness();
+  const video=ctx.document.getElementById("video"),host=element(),canvas=element();
+  const box=()=>({left:0,top:0,width:160,height:90});
+  Object.assign(video,{parentElement:host,videoWidth:160,videoHeight:90,readyState:4,currentTime:5.9,getBoundingClientRect:box});
+  host.getBoundingClientRect=box;
+  let frame,draws=0,closed=0,finish;
+  Object.assign(canvas,{style:{},remove(){},getContext:()=>({clearRect(){},drawImage(){draws++;}})});
+  ctx.document.createElement=()=>canvas;
+  const generation="a".repeat(64),image="overlay/"+generation+"/objects/"+"b".repeat(64)+".png";
+  const cue=start=>({start_ms:start,end_ms:start+1000,canvas_width:160,canvas_height:90,
+    objects:[{image,x:1,y:2,width:20,height:10}]});
+  const manifest={schema:1,kind:"pgs",timebase:"source_ms",track_index:2,file_id:Number(FILE),generation,cues:[cue(6000),cue(8000)]};
+  Object.assign(ctx,{
+    ResizeObserver:class{observe(){} disconnect(){}},
+    pgsOverlaySupported:()=>true,requestPlaybackVideoFrame:(_,callback)=>{frame=callback;return 1;},
+    cancelPlaybackVideoFrame(){},raisePlaybackSurface(){assert.fail("unexpected PGS failure");},
+    api:async url=>url.split("?")[0].endsWith(".json")?{status:200,json:async()=>manifest}:{blob:async()=>({})},
+    createImageBitmap:()=>new Promise(resolve=>{finish=()=>resolve({close(){closed++;}});}),
+  });
+  ctx.PLAYER.curSub=2;
+  ctx.attachPgsOverlay(video,ctx.PLAYER,2);
+  await settle();
+  video.currentTime=5.983;
+  frame(0,{mediaTime:6});
+  await settle();
+  finish();
+  await settle();
+  assert.equal(draws,1,"the presented 6 s frame owns the cue even before currentTime catches up");
+  assert.equal(canvas.hidden,false);
+  video.currentTime=7;
+  frame(0,{mediaTime:7});
+  assert.equal(canvas.hidden,true);
+  video.currentTime=8;
+  frame(0,{mediaTime:8});
+  await settle();
+  video.currentTime=9;
+  finish();
+  await settle();
+  assert.equal(draws,1,"a PNG decoded at the exclusive end must not paint");
+  assert.equal(closed,2);
+  ctx.PLAYER._pgsOverlayCleanup();
+});
