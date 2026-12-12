@@ -586,12 +586,23 @@ pub(crate) async fn settle_read_lease(
     }
 }
 
-tokio::task_local! { static SOURCE_BUDGET:Arc<SourceReadBudget>; }
+#[async_trait::async_trait]
+impl crate::source_budget::SourceBudget for SourceReadBudget {
+    async fn allowance(&self, want: usize) -> Result<usize, String> {
+        SourceReadBudget::allowance(self, want).await
+    }
+}
+
+tokio::task_local! { static SOURCE_BUDGET: Arc<SourceReadBudget>; }
 pub(crate) async fn budgeted<T>(
     budget: Arc<SourceReadBudget>,
     work: impl std::future::Future<Output = T>,
 ) -> T {
-    SOURCE_BUDGET.scope(budget, work).await
+    // The read-only view and concrete handle share one spend ledger.
+    let read_budget = Arc::clone(&budget);
+    SOURCE_BUDGET
+        .scope(budget, crate::source_budget::scope(read_budget, work))
+        .await
 }
 pub(crate) fn source_budget() -> Option<Arc<SourceReadBudget>> {
     SOURCE_BUDGET.try_with(Arc::clone).ok()
@@ -609,6 +620,32 @@ impl super::JobFence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ambient_read_allowance_uses_the_same_scoped_budget() {
+        let (_, _, active) = crate::background_jobs::tests::active().await;
+        let budget = active.fence().source_budget();
+        let port: Arc<dyn crate::source_budget::SourceBudget> = budget.clone();
+        assert!(source_budget().is_none());
+        assert!(crate::source_budget::current().is_none());
+
+        budgeted(Arc::clone(&budget), async {
+            assert!(Arc::ptr_eq(
+                &source_budget().expect("concrete budget"),
+                &budget
+            ));
+            assert!(Arc::ptr_eq(
+                &crate::source_budget::current().expect("read allowance"),
+                &port,
+            ));
+        })
+        .await;
+
+        assert!(source_budget().is_none());
+        assert!(crate::source_budget::current().is_none());
+        active.finish().await;
+    }
+
     #[cfg(target_os = "linux")]
     #[derive(Clone, Copy, Debug)]
     struct QuotaChildTiming {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
 use plurx_core::segplan::FragmentIndex;
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_pipeline_digest,
@@ -18,9 +19,21 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use futures_util::StreamExt;
 
-use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
+use plurxd_base::{admitted_work, store_result};
+use plurxd_cluster::cluster::{
+    calls::{race_holders, PeerAuthMode, PeerTransport},
+    Directory, Purpose,
+};
 
 mod source_digest;
+
+/// The durable claim operations needed to retain and reference a source checkpoint.
+#[async_trait::async_trait]
+pub(crate) trait CheckpointLease: Sync {
+    async fn checkpoint(&self, checkpoint: serde_json::Value) -> Result<bool, StoreError>;
+    async fn live(&self) -> bool;
+    async fn source_checkpoint_artifacts(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
+}
 
 pub(crate) const PEER_PATH_PREFIX: &str = "/internal/media/fragment-index/";
 const PEER_DEADLINE: Duration = plurx_core::cluster::timing::holders::FRAGMENT_INDEX_PEER_DEADLINE;
@@ -140,7 +153,7 @@ async fn sampled_source_digest(
             .unwrap_or(u32::MAX)
             .to_be_bytes(),
     );
-    let budget = crate::background_jobs::source_budget();
+    let budget = crate::source_budget::current();
     let mut buffer = vec![0_u8; HASH_CHUNK];
     let mut read_total = 0_u64;
     for (offset, len) in extents {
@@ -660,7 +673,7 @@ pub(crate) async fn open_source_fence_classified(
     // The open and its fstat reach the media server, so the admitted job
     // holds a media I/O slot for them (media_io; A-0A22BF6A).
     let media_slot = plurx_core::media_io::slot().await;
-    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+    let native_result = admitted_work::spawn_blocking(move || {
         let _media_slot = media_slot;
         // Unix legacy reopening intentionally follows links. Playback's
         // separate no-follow policy must not replace this existing policy.
@@ -823,7 +836,7 @@ pub(crate) async fn open_source_playback_fence_with_queue_deadline(
         }
         None => plurx_core::media_io::slot().await,
     };
-    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+    let native_result = admitted_work::spawn_blocking(move || {
         let _media_slot = media_slot;
         let source = opened(
             &path,
@@ -1331,7 +1344,7 @@ pub(crate) async fn attest_copy_source_persistent(
     memo: Option<&FragmentIndexSourceObservation>,
     progress: &(dyn Fn(u64) + Sync),
     checkpoint_root: Option<&Path>,
-    fence: &crate::background_jobs::JobFence,
+    lease: &dyn CheckpointLease,
 ) -> Result<AttestedSource, String> {
     let Some(checkpoint_root) = checkpoint_root else {
         return attest_source_mode(node_id, file, memo, progress, is_hevc(file), None).await;
@@ -1341,7 +1354,7 @@ pub(crate) async fn attest_copy_source_persistent(
     }
     let persistence = source_digest::CheckpointStorage::open(
         checkpoint_root,
-        source_digest::CheckpointOwner::Job(fence),
+        source_digest::CheckpointOwner::Job(lease),
     )
     .await?;
     attest_source_mode(node_id, file, memo, progress, true, Some(&persistence)).await
@@ -1581,7 +1594,7 @@ async fn full_source_digest(
             (digest, 0)
         }
     };
-    let budget = crate::background_jobs::source_budget();
+    let budget = crate::source_budget::current();
     let mut buffer = vec![0; HASH_CHUNK];
     let mut next_checkpoint = offset.saturating_add(FULL_DIGEST_CHECKPOINT_BYTES);
     while offset < size {
@@ -1914,7 +1927,7 @@ pub(crate) fn pipeline_digest(
         file,
         engine_sha256,
         video,
-        crate::fragindex::output_transform_identity(file, video),
+        output_transform_identity(file, video),
     )
 }
 
@@ -1962,7 +1975,7 @@ fn pipeline_digest_for_transform(
     if let Some(digest) = video.hdr10plus_generated() {
         args.push(format!(
             "{{plurx-output-transform:{}}}",
-            crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
+            HDR10PLUS_GENERATED_TRANSFORM_REVISION
         ));
         args.push(format!(
             "{{plurx-hdr10plus-generated:{}}}",
@@ -1973,10 +1986,39 @@ fn pipeline_digest_for_transform(
         .expect("the engine probe always returns a SHA-256 digest")
 }
 
+/// Revision of the output-affecting Rust transform behind a converting copy.
+///
+/// FFmpeg never sees this stage: [`crate::dvpipe::Converter`] rewrites the
+/// muxer's fragments after the child emits them.  The recipe identity must
+/// nevertheless move whenever that rewrite changes produced bytes, or a new
+/// binary could consume an index built for the previous transform.  Keep the
+/// token scoped to converting copies so ordinary stripped and preserved
+/// artifacts retain their existing identities.
+const DV_CONVERSION_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v1";
+
+const DV_REFIT_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v4";
+
+/// The post-muxer transform that writes generated HDR10+ into a stripped
+/// copy's samples. Bound into the identity with the scan's digest.
+pub(crate) const HDR10PLUS_GENERATED_TRANSFORM_REVISION: &str = "hdr10plus-generated-sei-v1";
+
+pub(crate) fn output_transform_identity(
+    file: &MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+) -> Option<&'static str> {
+    (video.converts_dolby_vision() && file.hdr.as_deref() == Some("dolby_vision")).then_some(
+        if video.dolby_vision_refit().is_some() {
+            DV_REFIT_TRANSFORM_REVISION
+        } else {
+            DV_CONVERSION_TRANSFORM_REVISION
+        },
+    )
+}
+
 pub(crate) async fn hydrate(
     store: &dyn Store,
     calls: Option<&PeerTransport>,
-    directory: Option<&crate::cluster::Directory>,
+    directory: Option<&Directory>,
     node_id: &str,
     root: &Path,
     artifact: &ClusterFragmentIndexArtifact,
@@ -1987,7 +2029,7 @@ pub(crate) async fn hydrate(
 pub(crate) async fn hydrate_for_job(
     store: &dyn Store,
     calls: Option<&PeerTransport>,
-    directory: Option<&crate::cluster::Directory>,
+    directory: Option<&Directory>,
     node_id: &str,
     root: &Path,
     artifact: &ClusterFragmentIndexArtifact,
@@ -1998,7 +2040,7 @@ pub(crate) async fn hydrate_for_job(
 async fn hydrate_inner(
     store: &dyn Store,
     calls: Option<&PeerTransport>,
-    directory: Option<&crate::cluster::Directory>,
+    directory: Option<&Directory>,
     node_id: &str,
     root: &Path,
     artifact: &ClusterFragmentIndexArtifact,
@@ -2028,9 +2070,9 @@ async fn hydrate_inner(
             }
             // Best-effort: deleting the corrupt blob already prevents reuse;
             // reconciliation can retire the stale catalogue location.
-            crate::store_result::observe(
-                crate::store_result::Operation::ForgetCorruptLocalIndex,
-                crate::store_result::Discard::BestEffort,
+            store_result::observe(
+                store_result::Operation::ForgetCorruptLocalIndex,
+                store_result::Discard::BestEffort,
                 store
                     .forget_cluster_fragment_index_location(&artifact.cache_key, node_id)
                     .await,
@@ -2041,7 +2083,7 @@ async fn hydrate_inner(
         return Ok(None);
     };
     let peers = directory
-        .peers(crate::cluster::Purpose::MediaWorkers)
+        .peers(Purpose::MediaWorkers)
         .await
         .map_err(|error| format!("listing fragment-index peers: {error}"))?
         .reachable()
@@ -2082,20 +2124,20 @@ async fn hydrate_inner(
                 .await;
             let Ok(response) = response else { return None };
             let forget = if response.status == reqwest::StatusCode::NOT_FOUND {
-                Some(crate::store_result::Operation::ForgetMissingPeerIndex)
+                Some(store_result::Operation::ForgetMissingPeerIndex)
             } else if response.status.is_success()
                 && validate_blob(&response.body, artifact).is_err()
             {
-                Some(crate::store_result::Operation::ForgetCorruptPeerIndex)
+                Some(store_result::Operation::ForgetCorruptPeerIndex)
             } else {
                 None
             };
             if let Some(operation) = forget {
                 // Cleanup belongs to this candidate's future: a slow Store
                 // cannot hold up a different, already valid holder.
-                crate::store_result::observe(
+                store_result::observe(
                     operation,
-                    crate::store_result::Discard::BestEffort,
+                    store_result::Discard::BestEffort,
                     store
                         .forget_cluster_fragment_index_location(
                             &artifact.cache_key,
@@ -2108,7 +2150,7 @@ async fn hydrate_inner(
             response.status.is_success().then_some(response.body)
         })
     });
-    let responses = crate::cluster::calls::race_holders(requests, deadline);
+    let responses = race_holders(requests, deadline);
     futures_util::pin_mut!(responses);
     while let Some(candidate) = responses.next().await {
         let Some(body) = candidate else { continue };
@@ -2518,6 +2560,46 @@ mod tests {
         (0..size)
             .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn source_hashes_use_the_ambient_allowance_without_a_job_lease() {
+        struct WithholdBytes;
+        #[async_trait::async_trait]
+        impl crate::source_budget::SourceBudget for WithholdBytes {
+            async fn allowance(&self, _: usize) -> Result<usize, String> {
+                Err("test allowance withheld".into())
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("source allowance fixture");
+        let path = directory.path().join("source.mkv");
+        std::fs::write(&path, b"source bytes").expect("source");
+        let file = sampled_file(path);
+        let key = full_key("ambient-allowance", &file);
+        let mut source = tokio::fs::File::open(&file.path)
+            .await
+            .expect("open source");
+
+        crate::source_budget::scope(std::sync::Arc::new(WithholdBytes), async {
+            let sampled = sampled_source_digest(&mut source, key.size, &file.path, &|_| {})
+                .await
+                .expect_err("sampled hash must consult the ambient allowance");
+            assert_eq!(sampled, "test allowance withheld");
+            let full = full_source_digest(&mut source, &key, &|_| {}, None)
+                .await
+                .expect_err("whole-file hash must consult the ambient allowance");
+            assert_eq!(full, "test allowance withheld");
+        })
+        .await;
+
+        assert!(crate::source_budget::current().is_none());
+        full_source_digest(&mut source, &key, &|_| {}, None)
+            .await
+            .expect("unscoped whole-file hash");
+        sampled_source_digest(&mut source, key.size, &file.path, &|_| {})
+            .await
+            .expect("unscoped sampled hash");
     }
 
     async fn digest_of(path: &Path) -> String {
