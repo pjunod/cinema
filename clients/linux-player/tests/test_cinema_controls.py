@@ -517,13 +517,45 @@ class CinemaControls(LauncherCase):
         self.advertise_next()
         self.server.origins = [60_000, 7_190_000]
         self.mpv.props(skip_restart_on=2)
+        self.clock.at(4, lambda: self.mpv.props(for_load=1, time_pos=12))
         self.intent_at(5, 'osc-film-seek', '7197')
         self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
         self.close_at(14)
         self.assertEqual(self.run_launcher(), 0)
         self.assertFalse(self.server.calls('POST', pattern=r'/self/next$'))
         self.assertTrue(self.chrome()[-1]['retryable'])
-        self.assertTrue(all(r['body']['position_ms'] <= 65_000 for r in self.server.calls('POST', pattern=r'/progress$')))
+        progress = self.server.calls('POST', pattern=r'/progress$')
+        self.assertEqual([r['body']['position_ms'] for r in progress], [72_000])
+
+    def test_successful_third_open_retires_failed_seek_error_only_at_restart(self):
+        self.server.origins = [60_000, 200_000, 440_000]
+        self.mpv.props(skip_restart_on=2)
+        self.intent_at(5, 'osc-film-seek', '201')
+        self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
+        self.clock.at(10, lambda: self.mpv.props(skip_restart_on=3))
+        self.intent_at(11, 'osc-film-seek', '442')
+        def restart():
+            self.assertTrue(self.chrome()[-1]['retryable'])
+            self.assertIn('Retry', self.chrome()[-1]['error'])
+            self.mpv.emit({'event': 'playback-restart'})
+        self.clock.at(14, restart)
+        self.close_at(18)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.server.sessions), 3)
+        self.assertFalse(self.chrome()[-1]['retryable'])
+        self.assertIsNone(self.chrome()[-1]['error'])
+        self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 442_000)
+
+    def test_successful_reopen_preserves_library_notice(self):
+        self.server.context_status = 503
+        self.mpv.props(skip_restart_on=2)
+        self.intent_at(5, 'osc-film-seek', '201')
+        self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
+        self.intent_at(11, 'osc-film-seek', '442')
+        self.close_at(16)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.chrome()[-1]['retryable'])
+        self.assertIn('library information', self.chrome()[-1]['error'])
 
     def test_early_live_eof_neither_marks_complete_nor_skips_episode(self):
         self.advertise_next()
