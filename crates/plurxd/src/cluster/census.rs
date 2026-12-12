@@ -290,10 +290,6 @@ fn manager_declared_fns(include_scoped: bool) -> Vec<String> {
 const EXEMPT: &[(&str, &str)] = &[
     ("cluster.rs", "the facade itself"),
     (
-        "serving_fence.rs",
-        "the serving fence is a wrapped mechanism the facade exposes",
-    ),
-    (
         "http/peer_transport.rs",
         "the signed peer transport `call` (A5/B5) will wrap",
     ),

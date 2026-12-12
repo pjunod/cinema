@@ -882,7 +882,8 @@ paths = [
   "crates/plurx-core/tests/fixtures/hiqlite-schema-v42.sql",
   "tests/validation/test_store_shard.py",
   "validation/store_shard.py",
-  "crates/plurxd/src/{cachekeep,cluster,lib,main,serving_fence,state,transcode}.rs",
+  "crates/plurxd/src/{cachekeep,cluster,lib,main,state,transcode}.rs",
+  "crates/plurxd-cluster/src/serving_fence.rs",
   "crates/plurxd-base/src/{job_lease,manifest_cache}.rs",
   "crates/plurxd/src/cluster/**",
   "crates/plurxd/src/media_sessions.rs",
@@ -986,8 +987,8 @@ paths = [
   "crates/plurxd/src/http/cluster_operations/tests.rs",
   "crates/plurxd/src/backup.rs",
   "crates/plurxd/src/http/cluster_operations.rs",
-  "crates/plurxd/src/wal_cli.rs",
-  "crates/plurxd/src/wal_offline_tests.rs",
+  "crates/plurxd-cluster/src/wal_cli.rs",
+  "crates/plurxd-cluster/src/wal_offline_tests.rs",
   "scripts/replicated-write-capture",
   "scripts/replicated-write-capture-sampler",
   "scripts/replicated-write-capture.fleet.example.json",
@@ -1001,8 +1002,9 @@ id = "cluster.feature-visibility"
 title = "Cluster feature outcomes, node admission, and the features endpoint"
 contract = "One process-wide recorder counts every outcome of the fixed cluster-feature registry in docs/cluster/CLUSTER-FEATURE-VISIBILITY.md under fixed labels, keeps one hour of windowed counts and a bounded ring of recent refusals whose details are code-written and name no title, path, user or session, and derives each cell's state on the server by the contract's rule. A node whose resource admission reports an Unknown ceiling publishes can_admit=false and is neither quoted nor offered adaptive work; a node that reports no admission is not judged on it. The admin endpoint answers for this node and asks each committed peer over a signed exact member read under one bounded deadline, accepts an answer only from the node asked, shows a silent peer as unreachable with no cells, and polls no one without peers. Local starts refused by admission are counted apart by path and dimension. The rollout warning for a refusing feature never blocks."
 paths = [
-  "crates/plurxd/src/cluster_features.rs",
-  "crates/plurxd/src/cluster_features_tests.rs",
+  "crates/plurxd-cluster/src/cluster_features.rs",
+  "crates/plurxd-cluster/src/cluster_features_tests.rs",
+  "crates/plurxd/src/cluster_feature_facts.rs",
   "crates/plurxd/src/http/cluster_features.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "operations-contract"]
@@ -1032,6 +1034,7 @@ paths = [
   "crates/plurxd/src/main.rs",
   "crates/plurxd/src/lib.rs",
   "crates/plurxd-base/src/lib.rs",
+  "crates/plurxd-cluster/src/lib.rs",
   "crates/plurxd/src/media_pool.rs",
   "crates/plurxd/src/media_pool/**",
   "crates/plurxd/src/playstart.rs",
@@ -1149,9 +1152,10 @@ paths = [
   "crates/plurxd/src/telemetry/tests.rs",
   "crates/plurxd/Cargo.toml",
   "crates/plurxd-base/Cargo.toml",
+  "crates/plurxd-cluster/Cargo.toml",
   "crates/plurxd/src/availability.rs",
   "crates/plurxd/src/{cachekeep,https,lib,logbuf,main,panics,state,storeprobe,telemetry}.rs",
-  "crates/plurxd-base/src/{redact,schedule}.rs",
+  "crates/plurxd-base/src/{cli_exit,redact,schedule}.rs",
   "crates/plurxd/src/https/**",
   "crates/plurxd/src/subtitle_models/*.rs",
   "crates/plurxd/src/subtitle_models/admitted_work/**",

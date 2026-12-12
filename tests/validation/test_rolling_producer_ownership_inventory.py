@@ -460,6 +460,7 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
             (
                 "crates/plurxd/src",
                 "crates/plurxd-base/src",
+                "crates/plurxd-cluster/src",
                 "crates/plurx-core/src/process",
                 "crates/plurx-core/src/scan",
             ),

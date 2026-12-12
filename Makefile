@@ -884,34 +884,34 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked -p plurxd --lib \
 	  http::cluster_operations::tests::abort_during_drain_cancels_the_guard_owned_local_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::restart_cancellation_cannot_clear_a_maintenance_owned_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::delayed_same_owner_cleanup_cannot_clear_a_successor_generation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::overlapping_cleanup_tokens_are_resolved_independently \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_release_resolves_latch_but_preserves_timed_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_current_restart_cancel_resolves_an_expired_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_maintenance_exit_resolves_an_expired_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_maintenance_exit_preserves_a_restart_owned_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --lib \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::stuck_restart_admission_cannot_outlive_the_exact_fence \
 	  -- --exact
 	$(CARGO) test --locked -p plurxd --lib \

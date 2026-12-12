@@ -3780,6 +3780,7 @@ dependencies = [
  "libc",
  "plurx-compat-plex",
  "plurx-core",
+ "plurxd-cluster",
  "reqwest 0.12.28",
  "rusqlite",
  "rustls",
@@ -4016,6 +4017,7 @@ dependencies = [
  "plurx-pgs",
  "plurx-worker-control",
  "plurxd-base",
+ "plurxd-cluster",
  "plurxd-version",
  "proc-macro2",
  "qrcode",
@@ -4056,6 +4058,7 @@ dependencies = [
 name = "plurxd-base"
 version = "0.11.0"
 dependencies = [
+ "anyhow",
  "axum",
  "dolby_vision",
  "plurx-core",
@@ -4068,6 +4071,28 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "plurxd-cluster"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "hex",
+ "hiqlite-wal",
+ "libc",
+ "plurx-core",
+ "plurxd-base",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

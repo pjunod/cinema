@@ -50,7 +50,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # rewords its comment; no web command changes.
 # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
 # library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
-MAKEFILE_SHA256 = '55676ce87f38a0877798978baad81d3ce06164568324b46d4bb15e55ea57a610'
+# The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+# cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
+MAKEFILE_SHA256 = '0e9863af24e4421b72f0332657fd4342dba31fbb1049fb8c9c37d0584cad36c5'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

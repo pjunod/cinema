@@ -16,9 +16,8 @@ use futures_util::{stream, StreamExt};
 use super::extract::CacheOnlyAdminUser;
 use super::peer_transport::{deadline_after, exact_auth_from_headers, PeerAuthMode};
 use crate::cluster::Purpose;
-use crate::cluster_features::{
-    assemble, local_features, ClusterFeatures, LocalClusterFeatures, NodeReport,
-};
+use crate::cluster_feature_facts::local_features;
+use crate::cluster_features::{assemble, ClusterFeatures, LocalClusterFeatures, NodeReport};
 use crate::state::AppState;
 
 pub(crate) const INTERNAL_PATH: &str = "/internal/v1/cluster/features/local";

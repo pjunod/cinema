@@ -102,6 +102,7 @@ reads = [
     "crates/plurx-core/src/**",
     "crates/plurxd/src/**",
     "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
     "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
     "crates/plurx-compat-plex/src/**",
@@ -132,7 +133,12 @@ reason = "Reads the workspace clippy.toml (an input of every crate already)."
 crate = "plurxd"
 file = "crates/plurxd/src/media_io_guard_tests.rs"
 function = "media_identity_reads_go_through_media_io"
-reads = ["crates/plurxd/src/**", "crates/plurxd-base/src/**", "crates/plurx-core/src/**"]
+reads = [
+    "crates/plurxd/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
+    "crates/plurx-core/src/**",
+]
 tests = ["media_io_guard_tests::media_identity_reads_go_through_media_io"]
 reason = "Walks the plurxd and plurx-core sources for direct std_file_identity calls on media descriptors."
 

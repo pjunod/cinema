@@ -10,6 +10,7 @@ members = [
     "crates/plurx-pgs",
     "crates/plurxd",
     "crates/plurxd-base",
+    "crates/plurxd-cluster",
     "crates/plurxd-version",
     "crates/plurx-notification-broker",
     "crates/plurx-support",

@@ -127,16 +127,16 @@ pub(super) fn event(kind: JobKind, event: Event) {
     // Jobs are claimed from the replicated queue by whichever node is free;
     // what this node finished or failed is its share of the distribution.
     let outcome = match event {
-        Event::Published => Some((crate::cluster_features::Reason::Done, "")),
+        Event::Published => Some((plurxd_cluster::cluster_features::Reason::Done, "")),
         Event::ChargedFailure => Some((
-            crate::cluster_features::Reason::Failed,
+            plurxd_cluster::cluster_features::Reason::Failed,
             "a claimed background job failed on this node",
         )),
         _ => None,
     };
     if let Some((reason, detail)) = outcome {
-        crate::cluster_features::record(
-            crate::cluster_features::Feature::JobDistribution,
+        plurxd_cluster::cluster_features::record(
+            plurxd_cluster::cluster_features::Feature::JobDistribution,
             reason,
             detail,
         );

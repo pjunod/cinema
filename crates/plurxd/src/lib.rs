@@ -35,7 +35,8 @@ mod chapter_markers;
 mod clock;
 mod clock_offset;
 mod cluster;
-mod cluster_features;
+mod cluster_feature_facts;
+pub(crate) use plurxd_cluster::cluster_features;
 mod copy_analysis;
 mod copy_index_v3;
 mod copy_normalization;
@@ -109,7 +110,7 @@ pub(crate) use plurxd_base::schedule;
 mod scratch_ledger;
 mod scratch_put;
 mod seam_hooks;
-mod serving_fence;
+pub(crate) use plurxd_cluster::serving_fence;
 mod settings_changes;
 mod shared_cache;
 mod sharing;
@@ -151,7 +152,7 @@ mod vodencode;
 mod vodgen;
 mod vodserve;
 mod waitpool;
-mod wal_cli;
+pub(crate) use plurxd_cluster::wal_cli;
 mod watched;
 #[cfg(windows)]
 mod windows_service;
@@ -667,27 +668,7 @@ enum ClusterCommand {
     },
 }
 
-#[derive(Debug)]
-struct CliExit {
-    code: i32,
-    message: String,
-}
-
-impl std::fmt::Display for CliExit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CliExit {}
-
-fn cli_exit(code: i32, message: impl Into<String>) -> anyhow::Error {
-    CliExit {
-        code,
-        message: message.into(),
-    }
-    .into()
-}
+use plurxd_base::cli_exit::{cli_exit, CliExit};
 
 /// The daemon's process entry point; `src/main.rs` only calls this.
 #[cfg(not(plurx_dv_segment_probe))]
@@ -4103,7 +4084,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(crate::cluster_features::background_loop(
+    tokio::spawn(crate::cluster_feature_facts::background_loop(
         state.clone(),
         background_shutdown.clone(),
     ));

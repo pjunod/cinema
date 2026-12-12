@@ -16,17 +16,17 @@ use std::sync::{LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 
 /// How far back `outcomes_window` reaches.
-pub(crate) const WINDOW_SECONDS: u64 = 3600;
+pub const WINDOW_SECONDS: u64 = 3600;
 const BUCKET_SECONDS: u64 = 60;
 const BUCKETS: usize = (WINDOW_SECONDS / BUCKET_SECONDS) as usize;
 /// Recent refusals kept per feature.
-pub(crate) const RING_ENTRIES: usize = 32;
+pub const RING_ENTRIES: usize = 32;
 const MAX_DETAIL_BYTES: usize = 160;
 const MAX_PEER_ID_BYTES: usize = 128;
 
 /// The registry. Order is the UI's row order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Feature {
+pub enum Feature {
     RemotePlacement,
     SessionTakeover,
     ControlRelay,
@@ -44,7 +44,7 @@ pub(crate) enum Feature {
 /// Every outcome reason any feature may report. Each feature accepts only
 /// the subset [`Feature::reasons`] lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Reason {
+pub enum Reason {
     Placed,
     AdmissionRefused,
     WorkerFailed,
@@ -67,7 +67,7 @@ pub(crate) enum Reason {
 
 /// What an outcome says about the feature's health.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReasonKind {
+pub enum ReasonKind {
     Success,
     Refusal,
     /// The work was done, by a slower path (a leader read instead of the
@@ -76,7 +76,7 @@ pub(crate) enum ReasonKind {
 }
 
 impl Feature {
-    pub(crate) const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12] = [
         Self::RemotePlacement,
         Self::SessionTakeover,
         Self::ControlRelay,
@@ -91,7 +91,7 @@ impl Feature {
         Self::ActivityAggregation,
     ];
 
-    pub(crate) const fn id(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
             Self::RemotePlacement => "remote_placement",
             Self::SessionTakeover => "session_takeover",
@@ -108,7 +108,7 @@ impl Feature {
         }
     }
 
-    pub(crate) const fn reasons(self) -> &'static [Reason] {
+    pub const fn reasons(self) -> &'static [Reason] {
         use Reason::*;
         match self {
             Self::RemotePlacement => &[
@@ -134,7 +134,7 @@ impl Feature {
 
     /// Whether this feature's work is subject to this node's resource
     /// admission, so an Unknown ceiling makes it not ready.
-    pub(crate) const fn admission_gated(self) -> bool {
+    pub const fn admission_gated(self) -> bool {
         matches!(self, Self::RemotePlacement | Self::SourceForward)
     }
 
@@ -154,7 +154,7 @@ impl Feature {
 }
 
 impl Reason {
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Placed => "placed",
             Self::AdmissionRefused => "admission_refused",
@@ -177,7 +177,7 @@ impl Reason {
         }
     }
 
-    pub(crate) const fn kind(self) -> ReasonKind {
+    pub const fn kind(self) -> ReasonKind {
         match self {
             Self::Placed
             | Self::TakenOver
@@ -228,7 +228,7 @@ impl Default for FeatureRing {
 
 /// The recorder. One process-wide instance backs [`record`]; tests build
 /// their own with an explicit clock.
-pub(crate) struct Recorder {
+pub struct Recorder {
     totals: [[AtomicU64; MAX_REASONS]; Feature::ALL.len()],
     last_success: [AtomicI64; Feature::ALL.len()],
     last_refusal: [AtomicI64; Feature::ALL.len()],
@@ -251,12 +251,12 @@ static RECORDER: LazyLock<Recorder> = LazyLock::new(Recorder::default);
 /// Record one outcome of `feature` on this node. `detail` is a short
 /// code-written sentence (never a title, path, user or session id); it is
 /// kept only for refusals. Cheap: callers may use it on any request path.
-pub(crate) fn record(feature: Feature, reason: Reason, detail: &str) {
+pub fn record(feature: Feature, reason: Reason, detail: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, None);
 }
 
 /// [`record`] for an outcome that names the peer node involved.
-pub(crate) fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_node_id: &str) {
+pub fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_node_id: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, Some(peer_node_id));
 }
 
@@ -321,12 +321,12 @@ impl SampledTotals {
 }
 
 /// Counter since process start; for tests and the developer evidence.
-pub(crate) fn count(feature: Feature, reason: Reason) -> u64 {
+pub fn count(feature: Feature, reason: Reason) -> u64 {
     RECORDER.total(feature, reason)
 }
 
 /// Windowed (last hour) count of one outcome on this node.
-pub(crate) fn count_window(feature: Feature, reason: Reason) -> u64 {
+pub fn count_window(feature: Feature, reason: Reason) -> u64 {
     RECORDER
         .cell(unix_now(), feature)
         .outcomes_window
@@ -355,7 +355,7 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Recorder {
-    pub(crate) fn record_at(
+    pub fn record_at(
         &self,
         now_unix: i64,
         feature: Feature,
@@ -368,7 +368,7 @@ impl Recorder {
 
     /// `count` outcomes at once, for a counter sampled from elsewhere: one
     /// ring entry stands for the batch.
-    pub(crate) fn record_many_at(
+    pub fn record_many_at(
         &self,
         now_unix: i64,
         feature: Feature,
@@ -426,7 +426,7 @@ impl Recorder {
     }
 
     /// This node's counters for one feature, before state derivation.
-    pub(crate) fn cell(&self, now_unix: i64, feature: Feature) -> FeatureCounters {
+    pub fn cell(&self, now_unix: i64, feature: Feature) -> FeatureCounters {
         let index = feature.index();
         let now_minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let oldest = now_minute.saturating_sub(BUCKETS as u64 - 1);
@@ -478,7 +478,7 @@ impl Recorder {
     }
 }
 
-pub(crate) struct FeatureCounters {
+pub struct FeatureCounters {
     pub outcomes: BTreeMap<String, u64>,
     pub outcomes_window: BTreeMap<String, u64>,
     pub last_success_unix: Option<i64>,
@@ -493,7 +493,7 @@ pub(crate) struct FeatureCounters {
 /// are counted apart from the registry; the per-node `admission` verdict is
 /// their UI surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionPath {
+pub enum AdmissionPath {
     LocalDirect,
     CopyVod,
     FiniteVod,
@@ -503,7 +503,7 @@ pub(crate) enum AdmissionPath {
 /// The admission dimension a refusal names. `Ledger` is a refusal that
 /// names no dimension (the ledger itself refused or was unavailable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionDimension {
+pub enum AdmissionDimension {
     Cpu,
     Memory,
     Handles,
@@ -544,7 +544,7 @@ impl AdmissionDimension {
         Self::Tuner,
         Self::Ledger,
     ];
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
             Self::Memory => "memory",
@@ -558,9 +558,7 @@ impl AdmissionDimension {
         }
     }
 
-    pub(crate) fn from_resource(
-        dimension: plurx_core::adaptive_resources::ResourceDimension,
-    ) -> Self {
+    pub fn from_resource(dimension: plurx_core::adaptive_resources::ResourceDimension) -> Self {
         use plurx_core::adaptive_resources::ResourceDimension as D;
         match dimension {
             D::Cpu => Self::Cpu,
@@ -594,11 +592,7 @@ fn admission_slot(path: AdmissionPath, dimension: AdmissionDimension, unknown: b
 /// Count one local start refused by admission. `unknown` is true when the
 /// node could not measure that dimension's ceiling (the #2186 shape), false
 /// when a known ceiling or the request's own size refused it.
-pub(crate) fn record_admission_refusal(
-    path: AdmissionPath,
-    dimension: AdmissionDimension,
-    unknown: bool,
-) {
+pub fn record_admission_refusal(path: AdmissionPath, dimension: AdmissionDimension, unknown: bool) {
     ADMISSION_REFUSALS[admission_slot(path, dimension, unknown)].fetch_add(1, Ordering::Relaxed);
     ADMISSION_WINDOW.record_at(unix_now());
 }
@@ -613,7 +607,7 @@ struct RefusalBucket {
     last_unix: i64,
 }
 
-pub(crate) struct AdmissionWindow {
+pub struct AdmissionWindow {
     buckets: Mutex<[RefusalBucket; BUCKETS]>,
 }
 
@@ -630,14 +624,14 @@ static ADMISSION_WINDOW: LazyLock<AdmissionWindow> = LazyLock::new(AdmissionWind
 /// Local admission refusals in the window: how many, and the first and
 /// last time one happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RefusalWindow {
+pub struct RefusalWindow {
     pub count: u64,
     pub first_unix: Option<i64>,
     pub last_unix: Option<i64>,
 }
 
 impl AdmissionWindow {
-    pub(crate) fn record_at(&self, now_unix: i64) {
+    pub fn record_at(&self, now_unix: i64) {
         let minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let Ok(mut buckets) = self.buckets.lock() else {
             return;
@@ -656,7 +650,7 @@ impl AdmissionWindow {
         bucket.last_unix = bucket.last_unix.max(now_unix);
     }
 
-    pub(crate) fn summary(&self, now_unix: i64) -> RefusalWindow {
+    pub fn summary(&self, now_unix: i64) -> RefusalWindow {
         let now_minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let oldest = now_minute.saturating_sub(BUCKETS as u64 - 1);
         let mut window = RefusalWindow {
@@ -686,7 +680,7 @@ impl AdmissionWindow {
     }
 }
 
-pub(crate) fn admission_refusal_count(
+pub fn admission_refusal_count(
     path: AdmissionPath,
     dimension: AdmissionDimension,
     unknown: bool,
@@ -699,7 +693,7 @@ pub(crate) fn admission_refusal_count(
 /// untyped) on a node with an Unknown ceiling is the first Unknown
 /// dimension; every other typed refusal (unavailable, full, stale, ...) is
 /// the ledger itself.
-pub(crate) fn classify_ledger_refusal(
+pub fn classify_ledger_refusal(
     refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     capacity: Option<&plurx_core::adaptive_resources::ResourceCapacity>,
 ) -> (AdmissionDimension, bool) {
@@ -744,7 +738,7 @@ fn prometheus_admission_refusals() -> String {
 }
 
 /// Both counters of this module in Prometheus text format.
-pub(crate) fn prometheus() -> String {
+pub fn prometheus() -> String {
     RECORDER.prometheus() + &prometheus_admission_refusals()
 }
 
@@ -754,7 +748,7 @@ pub(crate) fn prometheus() -> String {
 /// ceilings it could not read. Absent (`None`) where the resource ledger is
 /// unsupported by design (macOS): there is no admission to report.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct NodeAdmission {
+pub struct NodeAdmission {
     pub can_admit: bool,
     #[serde(default)]
     pub unknown_dimensions: Vec<String>,
@@ -773,7 +767,7 @@ pub(crate) struct NodeAdmission {
 
 /// A short code-written sentence naming why a node cannot admit, for a
 /// refusal's `detail`: `memory capacity unknown`, or the ledger.
-pub(crate) fn admission_detail(admission: &NodeAdmission) -> String {
+pub fn admission_detail(admission: &NodeAdmission) -> String {
     if admission.unknown_dimensions.is_empty() {
         "resource ledger unreadable".to_owned()
     } else {
@@ -786,7 +780,7 @@ pub(crate) fn admission_detail(admission: &NodeAdmission) -> String {
 
 impl NodeAdmission {
     /// This verdict with the node's windowed admission refusals attached.
-    pub(crate) fn with_refusals(mut self, window: RefusalWindow) -> Self {
+    pub fn with_refusals(mut self, window: RefusalWindow) -> Self {
         self.refusals_window = Some(window.count);
         self.first_refusal_unix = window.first_unix;
         self.last_refusal_unix = window.last_unix;
@@ -795,9 +789,7 @@ impl NodeAdmission {
 }
 
 impl NodeAdmission {
-    pub(crate) fn from_capacity(
-        capacity: &plurx_core::adaptive_resources::ResourceCapacity,
-    ) -> Self {
+    pub fn from_capacity(capacity: &plurx_core::adaptive_resources::ResourceCapacity) -> Self {
         let unknown_dimensions = capacity
             .unknown_measured()
             .into_iter()
@@ -832,69 +824,40 @@ const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
         scratch_bytes: 1,
     };
 
-/// This module's one background loop, every 15 s. It samples the
-/// `plurx-core` counters into the recorder, and it keeps the ledger's
-/// capacity sample fresh off every request path, so a stale Unknown reading
-/// does not latch the node out of placement and no reader waits on the
-/// observer: request paths read the cached sample. It holds no lease and
-/// waits on nothing but the shutdown token and its own refresh budget.
-pub(crate) async fn background_loop(
-    state: crate::state::AppState,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let mut totals = SampledTotals::default();
-    let mut tick = tokio::time::interval(ADMISSION_REFRESH_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = tick.tick() => {}
-        }
-        // The plurx-core counters (replica reads, the clock guard) cannot
-        // call this recorder: sample them, so their window counts carry the
-        // minute they happened in (to 15 s) whether or not anyone reads.
-        totals.sample(
-            &RECORDER,
-            unix_now(),
-            state.catalogue.bounded_read_counts(),
-            &state.cluster.clock().refusals_by_cause(),
-        );
-        if let Some(runtime) = state.resource_runtime.as_ref() {
-            let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
-            let _ = runtime.refresh_admission_capacity(deadline).await;
-        }
+/// Samples the `plurx-core` counters (replica reads, the clock guard) into
+/// the recorder: they cannot call it themselves, so the daemon's background
+/// loop (`cluster_feature_facts::background_loop` in plurxd, every 15 s)
+/// samples them, and their window counts carry the minute they happened in
+/// (to 15 s) whether or not anyone reads. It keeps the totals last seen, so
+/// each sample records only what happened since.
+#[derive(Default)]
+pub struct CounterSampler(SampledTotals);
+
+impl CounterSampler {
+    /// Record what the counters advanced by since the previous sample, at
+    /// `now_unix` (read with [`now_unix`] before the counters, as the loop
+    /// always has).
+    pub fn sample(
+        &mut self,
+        now_unix: i64,
+        replica: Option<(u64, u64)>,
+        clock: &[(&'static str, u64)],
+    ) {
+        self.0.sample(&RECORDER, now_unix, replica, clock);
     }
 }
 
-const ADMISSION_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+/// The recorder's clock: whole seconds since the epoch.
+pub fn now_unix() -> i64 {
+    unix_now()
+}
 
-/// This node's admission verdict from its resource ledger's cached sample
-/// (kept fresh by [`background_loop`], never on a request path).
+/// This node's admission verdict from its resource ledger's capacity, or
 /// `None` off Linux: the ledger opens there too, but it cannot measure
 /// handles, kernel tasks or scratch by design and remote adaptive placement
-/// does not run there, so there is no verdict to judge the node on.
-pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
-    local_admission_from(state.resource_runtime.as_ref())
-}
-
-/// [`local_admission`] from the resource runtime alone, for callers that
-/// hold the runtime handle rather than AppState.
-pub(crate) fn local_admission_from(
-    runtime: Option<&std::sync::Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
-) -> Option<NodeAdmission> {
-    let runtime = runtime?;
-    admission_verdict(
-        cfg!(target_os = "linux"),
-        runtime
-            .accounting()
-            .as_ref()
-            .map(|snapshot| &snapshot.capacity)
-            .map_err(|_| ()),
-    )
-}
-
-fn admission_verdict(
+/// does not run there, so there is no verdict to judge the node on. An
+/// unreadable ledger (`Err`) admits nothing.
+pub fn admission_verdict(
     linux: bool,
     capacity: Result<&plurx_core::adaptive_resources::ResourceCapacity, ()>,
 ) -> Option<NodeAdmission> {
@@ -911,7 +874,7 @@ fn admission_verdict(
 // --- Wire shape ---------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RecentRefusal {
+pub struct RecentRefusal {
     pub unix: i64,
     pub reason: String,
     #[serde(default)]
@@ -921,7 +884,7 @@ pub(crate) struct RecentRefusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureSetting {
+pub struct FeatureSetting {
     /// `toggle`, `policy`, `always` or `enforced`.
     pub kind: String,
     pub enabled: bool,
@@ -954,7 +917,7 @@ impl FeatureSetting {
 }
 
 /// `state` values of a feature cell.
-pub(crate) mod cell_state {
+pub mod cell_state {
     pub const CANNOT_ADMIT: &str = "cannot_admit";
     pub const WORKING: &str = "working";
     pub const IDLE: &str = "idle";
@@ -966,7 +929,7 @@ pub(crate) mod cell_state {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureCell {
+pub struct FeatureCell {
     pub node_id: String,
     pub state: String,
     pub ready: bool,
@@ -983,7 +946,7 @@ pub(crate) struct FeatureCell {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureNode {
+pub struct FeatureNode {
     pub node_id: String,
     pub name: String,
     pub reachable: bool,
@@ -992,7 +955,7 @@ pub(crate) struct FeatureNode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FeatureRow {
+pub struct FeatureRow {
     pub id: String,
     pub setting: FeatureSetting,
     pub nodes: Vec<FeatureCell>,
@@ -1000,7 +963,7 @@ pub(crate) struct FeatureRow {
 
 /// `GET /api/v1/cluster/features`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ClusterFeatures {
+pub struct ClusterFeatures {
     pub generated_unix: i64,
     pub window_seconds: u64,
     pub nodes: Vec<FeatureNode>,
@@ -1009,7 +972,7 @@ pub(crate) struct ClusterFeatures {
 
 /// One feature on the answering node, as a peer reports it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct LocalFeature {
+pub struct LocalFeature {
     pub id: String,
     pub setting: FeatureSetting,
     pub cell: FeatureCell,
@@ -1017,14 +980,14 @@ pub(crate) struct LocalFeature {
 
 /// `GET /internal/v1/cluster/features/local`: this node only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct LocalClusterFeatures {
+pub struct LocalClusterFeatures {
     pub node: FeatureNode,
     #[serde(default)]
     pub features: Vec<LocalFeature>,
 }
 
 /// The state rule of the contract, from one cell's windowed outcomes.
-pub(crate) fn derive_state(
+pub fn derive_state(
     feature: Feature,
     setting: &FeatureSetting,
     applicable: bool,
@@ -1079,82 +1042,56 @@ enum Observed {
     CannotAdmit,
 }
 
-/// The operator toggles this build has for registry features, read once per
-/// answer. A feature with no toggle is `always` (or `enforced`).
-struct FeatureToggles {
-    remote_placement: bool,
-    session_takeover: bool,
-    shared_subtitles: bool,
-    replica_reads: bool,
-    clock_enforced: bool,
+/// What the daemon read about this node for its own answer: the operator
+/// toggles this build has for registry features (a feature with no toggle is
+/// `always` or `enforced`), and where each feature applies. plurxd gathers
+/// these from its state once per answer
+/// (`cluster_feature_facts::local_features`).
+#[derive(Clone, Debug, Default)]
+pub struct LocalFeatureInputs {
+    pub remote_placement: bool,
+    pub session_takeover: bool,
+    pub shared_subtitles: bool,
+    pub replica_reads: bool,
+    pub clock_enforced: bool,
     /// Live TV: enabled, owned by this node, device proved. `None` when the
     /// settings could not be read.
-    live_tv: Option<(bool, bool, bool)>,
+    pub live_tv: Option<(bool, bool, bool)>,
+    /// This node runs the adaptive resource ledger.
+    pub resource_ledger: bool,
+    /// This node reads through a bounded local replica.
+    pub replica_reader: bool,
 }
 
-async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
-    let on = |key: &'static str| async move {
-        state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
-    };
-    let live_tv = state.live_tv.config().await.ok().map(|config| {
-        (
-            config.enabled,
-            config.owner_node_id == state.node_id,
-            state.live_tv.device_ready(),
-        )
-    });
-    FeatureToggles {
-        remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
-        session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
-        shared_subtitles: crate::subtitle_source::enabled(state.store.as_ref()).await,
-        replica_reads: plurx_core::store::stored_switch(
-            state
-                .applied
-                .setting(plurx_core::store::keys::BOUNDED_REPLICA_READS)
-                .await
-                .ok()
-                .flatten()
-                .as_deref(),
-            state.catalogue.bounded_reads_default(),
-        ),
-        clock_enforced: state.cluster.clock().is_enforced(),
-        live_tv,
-    }
-}
-
-fn feature_facts(
-    state: &crate::state::AppState,
-    toggles: &FeatureToggles,
-    feature: Feature,
-) -> FeatureFacts {
+fn feature_facts(inputs: &LocalFeatureInputs, feature: Feature) -> FeatureFacts {
     let setting = match feature {
-        Feature::RemotePlacement => FeatureSetting::toggle(toggles.remote_placement),
+        Feature::RemotePlacement => FeatureSetting::toggle(inputs.remote_placement),
         // Takeover moves a session onto a remote worker, so it needs both.
         Feature::SessionTakeover => {
-            FeatureSetting::toggle(toggles.session_takeover && toggles.remote_placement)
+            FeatureSetting::toggle(inputs.session_takeover && inputs.remote_placement)
         }
-        Feature::SharedSubtitles => FeatureSetting::toggle(toggles.shared_subtitles),
-        Feature::ReplicaReads => FeatureSetting::toggle(toggles.replica_reads),
+        Feature::SharedSubtitles => FeatureSetting::toggle(inputs.shared_subtitles),
+        Feature::ReplicaReads => FeatureSetting::toggle(inputs.replica_reads),
         Feature::ClockGuard => FeatureSetting {
-            enabled: toggles.clock_enforced,
+            enabled: inputs.clock_enforced,
             ..FeatureSetting::enforced()
         },
         Feature::LivetvOwnership => {
-            FeatureSetting::toggle(toggles.live_tv.is_some_and(|(enabled, _, _)| enabled))
+            FeatureSetting::toggle(inputs.live_tv.is_some_and(|(enabled, _, _)| enabled))
         }
         _ => FeatureSetting::always(),
     };
     let applicable = match feature {
         // Adaptive placement and its worker grants run only where the
         // resource ledger exists.
-        Feature::RemotePlacement => cfg!(target_os = "linux") && state.resource_runtime.is_some(),
+        Feature::RemotePlacement => cfg!(target_os = "linux") && inputs.resource_ledger,
         // Only a replicated reader has a local replica to read.
-        Feature::ReplicaReads => state.catalogue.bounded_read_counts().is_some(),
+        Feature::ReplicaReads => inputs.replica_reader,
         // One node owns the tuner; on the others there is nothing to show.
-        Feature::LivetvOwnership => toggles.live_tv.is_some_and(|(_, owner, _)| owner),
+        Feature::LivetvOwnership => inputs.live_tv.is_some_and(|(_, owner, _)| owner),
         _ => true,
     };
-    let observed = match (feature, toggles.live_tv) {
+    let observed = match (feature, inputs.live_tv) {
         (Feature::LivetvOwnership, Some((_, _, true))) => Some(Observed::Working),
         // The owner that has not proved its device cannot start a tuner.
         (Feature::LivetvOwnership, Some((_, _, false))) => Some(Observed::CannotAdmit),
@@ -1167,17 +1104,21 @@ fn feature_facts(
     }
 }
 
-/// This node's answer for itself.
-pub(crate) async fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
-    let now = unix_now();
-    let toggles = feature_toggles(state).await;
+/// This node's answer for itself at `now_unix`, from the daemon's reads.
+/// The admission verdict gets the node's windowed admission refusals at the
+/// same instant.
+pub fn local_features(
+    now_unix: i64,
+    node_id: String,
+    admission: Option<NodeAdmission>,
+    inputs: &LocalFeatureInputs,
+) -> LocalClusterFeatures {
     local_features_from(
         &RECORDER,
-        now,
-        state.node_id.clone(),
-        local_admission(state)
-            .map(|admission| admission.with_refusals(ADMISSION_WINDOW.summary(now))),
-        |feature| feature_facts(state, &toggles, feature),
+        now_unix,
+        node_id,
+        admission.map(|admission| admission.with_refusals(ADMISSION_WINDOW.summary(now_unix))),
+        |feature| feature_facts(inputs, feature),
     )
 }
 
@@ -1245,7 +1186,7 @@ fn local_features_from(
 
 /// Feature ids this node reports in `cannot_admit`, for the rollout
 /// verdict's `cluster_feature_refusing` warning.
-pub(crate) fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
+pub fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
     local
         .features
         .iter()
@@ -1255,7 +1196,7 @@ pub(crate) fn refusing_features(local: &LocalClusterFeatures) -> Vec<String> {
 }
 
 /// One node's answer, or that it did not answer.
-pub(crate) enum NodeReport {
+pub enum NodeReport {
     Answered(LocalClusterFeatures),
     Unreachable { node_id: String, name: String },
 }
@@ -1264,7 +1205,7 @@ pub(crate) enum NodeReport {
 /// then any id a newer peer reports that this build does not know; one cell
 /// per reachable node. A reachable node that does not report a feature gets
 /// a `not_reporting` cell; an unreachable node gets none.
-pub(crate) fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatures {
+pub fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatures {
     let mut nodes = Vec::with_capacity(reports.len());
     let mut rows: Vec<FeatureRow> = Feature::ALL
         .iter()

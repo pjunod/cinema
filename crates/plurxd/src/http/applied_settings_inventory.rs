@@ -40,7 +40,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_features.rs", "feature_toggles", 2, true),
+    ("cluster_feature_facts.rs", "feature_toggles", 2, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     (
@@ -193,9 +193,9 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "directory",
     ),
     (
-        "cluster_features.rs",
+        "cluster_feature_facts.rs",
         "feature_toggles",
-        "cluster_features.rs",
+        "cluster_feature_facts.rs",
         "local_features",
     ),
     (
@@ -355,7 +355,8 @@ const STAYS: &[&str] = &[
     "media_sessions/",
     "offline.rs",
     "playback_cache.rs",
-    "serving_fence.rs",
+    // serving_fence.rs moved to plurxd-cluster (slice C1): that crate holds no
+    // AppState; plurxd_cluster_never_reads_the_applied_settings_view guards it.
     "source_probe/",
     "state.rs",
     "state/job_manager.rs",
@@ -402,6 +403,11 @@ fn is_test_path(rel: &str) -> bool {
 
 /// Every production Rust file under `src/`, masked by [`production`].
 pub(super) fn sources() -> Vec<(String, String)> {
+    sources_under(&src_root())
+}
+
+/// Every production Rust file under `root`, masked by [`production`].
+fn sources_under(root: &Path) -> Vec<(String, String)> {
     fn walk(path: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(path).expect("read a source directory") {
             let path = entry.expect("a source entry").path();
@@ -412,15 +418,14 @@ pub(super) fn sources() -> Vec<(String, String)> {
             }
         }
     }
-    let root = src_root();
     let mut files = Vec::new();
-    walk(&root, &mut files);
+    walk(root, &mut files);
     files.sort();
     files
         .into_iter()
         .filter_map(|path| {
             let rel = path
-                .strip_prefix(&root)
+                .strip_prefix(root)
                 .expect("under src")
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -1136,6 +1141,23 @@ fn the_plan_slot_survives_cfg_gated_arguments() {
     assert_eq!(
         plan_argument("(hint(),)", parameter).expect("short call"),
         None
+    );
+}
+
+/// serving_fence.rs left `STAYS` when it moved to plurxd-cluster (slice C1):
+/// that crate holds no AppState, so it must never read the applied view.
+#[test]
+fn plurxd_cluster_never_reads_the_applied_settings_view() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plurxd-cluster/src");
+    let sources = sources_under(&root);
+    assert!(
+        sources.iter().any(|(path, _)| path == "serving_fence.rs"),
+        "the plurxd-cluster walk must see serving_fence.rs"
+    );
+    let reads = view_reads(&sources);
+    assert!(
+        reads.is_empty(),
+        "plurxd-cluster reads the applied settings view: {reads:?}"
     );
 }
 

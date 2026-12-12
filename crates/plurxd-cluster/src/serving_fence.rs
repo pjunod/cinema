@@ -20,23 +20,23 @@ use plurx_core::cluster::migration::status::{PassiveRaftMetrics, ServingProof};
 
 const SERVING_FENCE_POLL: Duration = plurx_core::cluster::timing::serving::SERVING_FENCE_POLL;
 
-pub(crate) const SERVING_FENCED_MESSAGE: &str = "this node has lost quorum serving authority";
-pub(crate) const SERVING_FENCED_JSON: &str =
+pub const SERVING_FENCED_MESSAGE: &str = "this node has lost quorum serving authority";
+pub const SERVING_FENCED_JSON: &str =
     r#"{"code":"serving_fenced","message":"this node has lost quorum serving authority"}"#;
-pub(crate) const RESTART_DRAIN_JSON: &str = r#"{"code":"restart_drain_active","message":"this node is preparing for restart and is not accepting new mutable media work"}"#;
+pub const RESTART_DRAIN_JSON: &str = r#"{"code":"restart_drain_active","message":"this node is preparing for restart and is not accepting new mutable media work"}"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RestartDrainStatus {
-    pub(crate) new_admissions_blocked: bool,
-    pub(crate) admissions_in_flight: u64,
-    pub(crate) expires_at_unix_ms: Option<u64>,
-    pub(crate) drained: bool,
+pub struct RestartDrainStatus {
+    pub new_admissions_blocked: bool,
+    pub admissions_in_flight: u64,
+    pub expires_at_unix_ms: Option<u64>,
+    pub drained: bool,
 }
 
 /// Original registered ownership, not utilization telemetry or close proof.
 /// Counts can overlap (an attempt may own P/M); every nonzero field blocks.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct OwnedWorkCounts {
+pub struct OwnedWorkCounts {
     pub registered_adaptive_attempts: usize,
     pub planning_metadata_roles: usize,
     pub native_producer_roles: usize,
@@ -50,7 +50,7 @@ pub(crate) struct OwnedWorkCounts {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum OwnedWorkUnknown {
+pub enum OwnedWorkUnknown {
     NotSampled,
     AdmissionsInFlight,
     InventoryBusy,
@@ -66,7 +66,7 @@ pub(crate) enum OwnedWorkUnknown {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum OwnedWorkInventory {
+pub enum OwnedWorkInventory {
     Known { counts: OwnedWorkCounts },
     Unknown { reason: OwnedWorkUnknown },
 }
@@ -78,13 +78,13 @@ impl Default for OwnedWorkInventory {
     }
 }
 impl OwnedWorkInventory {
-    pub(crate) fn is_empty(self) -> bool {
+    pub fn is_empty(self) -> bool {
         matches!(self, Self::Known { counts } if counts == OwnedWorkCounts::default())
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum PlannedOutageFenceOwner {
+pub enum PlannedOutageFenceOwner {
     Restart,
     Maintenance,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -92,13 +92,13 @@ pub(crate) enum PlannedOutageFenceOwner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct PlannedOutageFenceToken {
+pub struct PlannedOutageFenceToken {
     owner: PlannedOutageFenceOwner,
     generation: u64,
 }
 
 impl PlannedOutageFenceToken {
-    pub(crate) fn identity(self) -> String {
+    pub fn identity(self) -> String {
         let owner = match self.owner {
             PlannedOutageFenceOwner::Restart => "restart",
             PlannedOutageFenceOwner::Maintenance => "maintenance",
@@ -133,12 +133,12 @@ struct RestartDrain {
     changed: tokio::sync::Notify,
 }
 
-pub(crate) struct RestartAdmission {
+pub struct RestartAdmission {
     drain: Arc<RestartDrain>,
 }
 
 impl RestartAdmission {
-    pub(crate) fn retain_native_cleanup_uncertainty(
+    pub fn retain_native_cleanup_uncertainty(
         &self,
         reason: plurx_core::process::bounded::OriginalWorkUncertainty,
     ) {
@@ -184,16 +184,16 @@ impl Drop for RestartAdmission {
 /// within [`SERVING_FENCE_SESSION_GRACE`] (see [`SessionGrace`]), because
 /// nothing they hold is published while authority is lost.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ServingState {
-    pub(crate) ready: bool,
-    pub(crate) loss_generation: u64,
+pub struct ServingState {
+    pub ready: bool,
+    pub loss_generation: u64,
 }
 
 /// Cloneable, read-only view of the synchronous authority projection.
 /// Publication paths use this directly rather than waiting for the teardown
 /// watch consumer to mirror a loss into subsystem-local state.
 #[derive(Clone)]
-pub(crate) struct ServingAuthority {
+pub struct ServingAuthority {
     word: AuthorityWord,
     #[cfg(target_os = "linux")]
     trial_loss: Arc<tokio::sync::Notify>,
@@ -277,7 +277,7 @@ fn outage_baseline_of(word: AuthorityWordValue, pending: u64) -> Option<u64> {
 
 /// The exact serving generation held by an original distributed trial.
 #[cfg(target_os = "linux")]
-pub(crate) struct TrialServingGeneration {
+pub struct TrialServingGeneration {
     authority: ServingAuthority,
     generation: u64,
 }
@@ -293,11 +293,11 @@ impl std::fmt::Debug for TrialServingGeneration {
 
 #[cfg(target_os = "linux")]
 impl TrialServingGeneration {
-    pub(crate) fn is_current(&self) -> bool {
+    pub fn is_current(&self) -> bool {
         self.authority.is_current(self.generation)
     }
 
-    pub(crate) async fn lost(&self) {
+    pub async fn lost(&self) {
         loop {
             let changed = self.authority.trial_loss.notified();
             tokio::pin!(changed);
@@ -311,7 +311,7 @@ impl TrialServingGeneration {
 }
 
 impl ServingAuthority {
-    pub(crate) fn always_ready() -> Self {
+    pub fn always_ready() -> Self {
         Self {
             word: AuthorityWord::new(true),
             #[cfg(target_os = "linux")]
@@ -322,7 +322,7 @@ impl ServingAuthority {
         }
     }
 
-    pub(crate) async fn try_restart_admission(&self) -> Option<RestartAdmission> {
+    pub async fn try_restart_admission(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         if state.committed
@@ -342,7 +342,7 @@ impl ServingAuthority {
         })
     }
 
-    pub(crate) fn try_restart_admission_now(&self) -> Option<RestartAdmission> {
+    pub fn try_restart_admission_now(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.try_lock().ok()?;
         expire_restart_drain(&mut state);
         if state.committed
@@ -364,7 +364,7 @@ impl ServingAuthority {
 
     // Shared original outage ownership. No metrics/name/path clone is needed
     // to inspect the exact fence or retain its original operation mutex.
-    pub(crate) async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
+    pub async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         state.token.or_else(|| {
@@ -378,7 +378,7 @@ impl ServingAuthority {
         })
     }
 
-    pub(crate) async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
+    pub async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
         self.current_planned_outage().await == Some(token)
     }
 
@@ -386,13 +386,13 @@ impl ServingAuthority {
     /// original ready/pending loads and original outage. Native uncertainty
     /// holds the original work and restart drain, not unrelated placement.
     /// This does not acquire admission or substitute the generation loop.
-    pub(crate) async fn accepting_new_media(&self) -> bool {
+    pub async fn accepting_new_media(&self) -> bool {
         self.word.load().ready
             && self.loss_transitions_pending.load(Ordering::Acquire) == 0
             && self.current_planned_outage().await.is_none()
     }
 
-    pub(crate) fn try_planned_outage_operation_guard(
+    pub fn try_planned_outage_operation_guard(
         &self,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
         Arc::clone(&self.restart_drain.operation_gate)
@@ -400,7 +400,7 @@ impl ServingAuthority {
             .map_err(|_| "planned-outage operation already in progress")
     }
 
-    pub(crate) fn state(&self) -> ServingState {
+    pub fn state(&self) -> ServingState {
         let (word, pending) = self.observe();
         ServingState {
             ready: word.ready && pending == 0,
@@ -422,7 +422,7 @@ impl ServingAuthority {
         }
     }
 
-    pub(crate) fn admit(&self) -> Option<u64> {
+    pub fn admit(&self) -> Option<u64> {
         self.admit_or_outage_baseline().ok()
     }
 
@@ -430,7 +430,7 @@ impl ServingAuthority {
     /// the same observation, so a refusal always names the generation a
     /// waiter should wait after (a recovery between two separate reads
     /// would otherwise leave it with none).
-    pub(crate) fn admit_or_outage_baseline(&self) -> Result<u64, u64> {
+    pub fn admit_or_outage_baseline(&self) -> Result<u64, u64> {
         let (word, pending) = self.observe();
         match outage_baseline_of(word, pending) {
             None => Ok(word.loss_generation),
@@ -449,17 +449,17 @@ impl ServingAuthority {
     /// it by one: the two change in one atomic store, so no reader sees the
     /// loss without its generation. Reading it this way means a waiter never
     /// mistakes the previous outage's `Recovered` for this one's.
-    pub(crate) fn outage_baseline(&self) -> Option<u64> {
+    pub fn outage_baseline(&self) -> Option<u64> {
         let (word, pending) = self.observe();
         outage_baseline_of(word, pending)
     }
 
-    pub(crate) fn is_current(&self, admitted_generation: u64) -> bool {
+    pub fn is_current(&self, admitted_generation: u64) -> bool {
         !self.state().authority_lost_since(admitted_generation)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn trial_generation(&self, generation: u64) -> Option<TrialServingGeneration> {
+    pub fn trial_generation(&self, generation: u64) -> Option<TrialServingGeneration> {
         self.is_current(generation).then(|| TrialServingGeneration {
             authority: self.clone(),
             generation,
@@ -470,7 +470,7 @@ impl ServingAuthority {
     /// loss transition. The returned read guard must be held across the exact
     /// commit; a loss publisher takes the write side before changing either
     /// atomic, so no commit can straddle the authority boundary.
-    pub(crate) async fn commit_guard_before(
+    pub async fn commit_guard_before(
         &self,
         admitted_generation: u64,
         deadline: std::time::Instant,
@@ -483,7 +483,7 @@ impl ServingAuthority {
     /// [`Self::commit_guard_before`], saying why it refused: a response that
     /// is still only buffered may wait out an authority loss, never a passed
     /// deadline.
-    pub(crate) async fn commit_guard_or_refusal_before(
+    pub async fn commit_guard_or_refusal_before(
         &self,
         admitted_generation: u64,
         deadline: std::time::Instant,
@@ -504,7 +504,7 @@ impl ServingAuthority {
 
 /// Why [`ServingAuthority::commit_guard_before`] refused a commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CommitGuardRefusal {
+pub enum CommitGuardRefusal {
     /// Serving authority was lost since the admission (the generation moved,
     /// or the node is fenced now).
     AuthorityLost,
@@ -516,16 +516,16 @@ pub(crate) enum CommitGuardRefusal {
 /// `TranscodeManager::serving_fence_loop` publishes it. HTTP only reads this:
 /// it never spends or resets the outage budget itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OutageResolution {
+pub struct OutageResolution {
     /// The serving loss generation this resolution describes: the one the
     /// loss was observed at for `Pending`, and the one current when it ended
     /// for `Recovered` and `Expired`.
-    pub(crate) loss_generation: u64,
-    pub(crate) state: OutageState,
+    pub loss_generation: u64,
+    pub state: OutageState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutageState {
+pub enum OutageState {
     /// The owner is waiting, at most until `expires_at`, for authority.
     Pending { expires_at: tokio::time::Instant },
     /// Authority came back inside the grace; running work was kept.
@@ -536,7 +536,7 @@ pub(crate) enum OutageState {
 
 impl OutageResolution {
     /// Nothing has been lost yet.
-    pub(crate) fn initial() -> Self {
+    pub fn initial() -> Self {
         Self {
             loss_generation: 0,
             state: OutageState::Recovered,
@@ -546,7 +546,7 @@ impl OutageResolution {
 
 /// What a read-only waiter on an [`OutageResolution`] learned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutageWait {
+pub enum OutageWait {
     /// The outage after `baseline` was resolved with authority back.
     Recovered,
     /// It ended with the grace spent, or the owner is gone.
@@ -560,7 +560,7 @@ pub(crate) enum OutageWait {
 /// `expires_at`) passes. A resolution counts only when it is newer than
 /// `baseline` and no longer pending, so the previous outage's `Recovered`
 /// never answers for this one.
-pub(crate) async fn wait_for_outage_resolution(
+pub async fn wait_for_outage_resolution(
     resolutions: &mut tokio::sync::watch::Receiver<OutageResolution>,
     baseline: u64,
     deadline: tokio::time::Instant,
@@ -584,7 +584,7 @@ pub(crate) async fn wait_for_outage_resolution(
 }
 
 impl ServingState {
-    pub(crate) fn authority_lost_since(self, admitted_generation: u64) -> bool {
+    pub fn authority_lost_since(self, admitted_generation: u64) -> bool {
         !self.ready || self.loss_generation != admitted_generation
     }
 }
@@ -604,12 +604,12 @@ impl ServingState {
 /// generation exactly as before.
 // Real-media qualification exercises the same 2468 ms outage and five-second
 // boundary as production; an accelerated test-only budget would retire it.
-pub(crate) const SERVING_FENCE_SESSION_GRACE: Duration =
+pub const SERVING_FENCE_SESSION_GRACE: Duration =
     plurx_core::cluster::timing::serving::SERVING_FENCE_SESSION_GRACE;
 
 /// How one loss of serving authority ended for an owner of running work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LossOutcome {
+pub enum LossOutcome {
     /// Authority came back inside what was left of the grace. The owner keeps
     /// its work and adopts the generation that is current now.
     Recovered {
@@ -646,7 +646,7 @@ pub(crate) enum LossOutcome {
 /// looked, and nothing was published in between because every publication
 /// checks the fence itself.
 #[derive(Debug, Default)]
-pub(crate) struct SessionGrace {
+pub struct SessionGrace {
     outage_spent: Duration,
     last_recovered_at: Option<tokio::time::Instant>,
 }
@@ -660,7 +660,7 @@ impl SessionGrace {
     /// against anything that would drop the wait and then call it again for
     /// the same loss. Racing it against the owner's own cancellation, which
     /// ends the owner, is fine.
-    pub(crate) async fn resolve_loss(
+    pub async fn resolve_loss(
         &mut self,
         serving: &mut tokio::sync::watch::Receiver<ServingState>,
     ) -> LossOutcome {
@@ -673,7 +673,7 @@ impl SessionGrace {
     /// more after the last recovery starts a fresh budget. This is the bound
     /// [`Self::resolve_loss_from`] waits to, computed the same way, so an
     /// observer told this deadline is told the one the owner enforces.
-    pub(crate) fn deadline_for_loss(&self, lost_at: tokio::time::Instant) -> tokio::time::Instant {
+    pub fn deadline_for_loss(&self, lost_at: tokio::time::Instant) -> tokio::time::Instant {
         lost_at + SERVING_FENCE_SESSION_GRACE.saturating_sub(self.spent_at(lost_at))
     }
 
@@ -690,7 +690,7 @@ impl SessionGrace {
     /// [`Self::resolve_loss`] for a loss observed at `lost_at`, so an owner
     /// that publishes [`Self::deadline_for_loss`] first waits to exactly that
     /// deadline.
-    pub(crate) async fn resolve_loss_from(
+    pub async fn resolve_loss_from(
         &mut self,
         serving: &mut tokio::sync::watch::Receiver<ServingState>,
         lost_at: tokio::time::Instant,
@@ -728,7 +728,7 @@ impl SessionGrace {
     /// or `None` when the fence is gone. The span spends the same budget as
     /// a published loss, so flapping between the two kinds of outage is
     /// still one outage.
-    pub(crate) async fn resolve_from(
+    pub async fn resolve_from(
         &mut self,
         lost_at: tokio::time::Instant,
         recovery: impl std::future::Future<Output = Option<u64>>,
@@ -771,7 +771,7 @@ impl SessionGrace {
 
 /// How an owner's unknown proof resolved.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum SpanOutcome<T> {
+pub enum SpanOutcome<T> {
     /// A definite observation, read while this node held authority under one
     /// unchanged loss generation.
     Known(T),
@@ -789,7 +789,7 @@ pub(crate) enum SpanOutcome<T> {
 /// ends the span. Holding one span per owner shares the budget across every
 /// unknown and published outage that owner sees.
 #[derive(Debug, Default)]
-pub(crate) struct UnknownSpan {
+pub struct UnknownSpan {
     grace: SessionGrace,
 }
 
@@ -798,7 +798,7 @@ impl UnknownSpan {
     /// `unknown` rejects arrives while the fence is ready under one loss
     /// generation for the whole read, or the grace runs out. Not cancel-safe
     /// with respect to the budget, as [`SessionGrace::resolve_loss`].
-    pub(crate) async fn resolve<T, Look, Read>(
+    pub async fn resolve<T, Look, Read>(
         &mut self,
         serving: &mut tokio::sync::watch::Receiver<ServingState>,
         lost_at: tokio::time::Instant,
@@ -847,18 +847,18 @@ impl UnknownSpan {
 /// separate-process partition proof. A response here is final; `None` means
 /// the request may continue to its ordinary handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ServingHttpPolicy {
-    pub(crate) status: u16,
-    pub(crate) content_type: &'static str,
-    pub(crate) body: &'static str,
-    pub(crate) retry_after: bool,
+pub struct ServingHttpPolicy {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: &'static str,
+    pub retry_after: bool,
     /// The typed `code` in `body`, when it carries one.
-    pub(crate) code: Option<&'static str>,
+    pub code: Option<&'static str>,
 }
 
 /// Passive lateness of the existing serving monitor's sleep wake.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MonitorWakeObservation {
+pub struct MonitorWakeObservation {
     pub instance: u64,
     pub samples: u64,
     pub total: std::time::Duration,
@@ -882,7 +882,7 @@ impl MonitorWakeObservation {
 }
 
 #[derive(Clone)]
-pub(crate) struct ServingFence {
+pub struct ServingFence {
     monitor_wake: Arc<StdMutex<MonitorWakeObservation>>,
     metrics: PassiveRaftMetrics,
     quorum_managed: Arc<AtomicBool>,
@@ -904,7 +904,7 @@ pub(crate) struct ServingFence {
 }
 
 impl ServingFence {
-    pub(crate) fn new(metrics: PassiveRaftMetrics) -> Self {
+    pub fn new(metrics: PassiveRaftMetrics) -> Self {
         let quorum_managed = metrics.snapshot().watermark_source;
         let ready = !quorum_managed;
         let initial = ServingState {
@@ -928,22 +928,22 @@ impl ServingFence {
         }
     }
 
-    pub(crate) fn is_quorum_managed(&self) -> bool {
+    pub fn is_quorum_managed(&self) -> bool {
         self.quorum_managed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.word.load().ready && self.loss_transitions_pending.load(Ordering::Acquire) == 0
     }
 
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<ServingState> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ServingState> {
         self.state.subscribe()
     }
 
     /// The epoch an advisory answer is read under: the loss generation, which
     /// advances on every published loss, while the fence is ready with no
     /// loss pending; `None` otherwise, so nothing read then is kept.
-    pub(crate) fn advisory_epoch(&self) -> Option<u64> {
+    pub fn advisory_epoch(&self) -> Option<u64> {
         // The same coherent read the authority projection's `observe` makes.
         loop {
             let pending_before = self.loss_transitions_pending.load(Ordering::Acquire);
@@ -955,7 +955,7 @@ impl ServingFence {
         }
     }
 
-    pub(crate) fn authority(&self) -> ServingAuthority {
+    pub fn authority(&self) -> ServingAuthority {
         ServingAuthority {
             word: self.word.clone(),
             #[cfg(target_os = "linux")]
@@ -966,7 +966,7 @@ impl ServingFence {
         }
     }
 
-    pub(crate) fn requires_authority(path: &str) -> bool {
+    pub fn requires_authority(path: &str) -> bool {
         path.starts_with("/jellyfin")
             || path.contains("/files/")
             || path.contains("/hls/")
@@ -1008,7 +1008,7 @@ impl ServingFence {
     /// Routes whose successful handler may admit new process-local media
     /// work. Existing segment/control requests intentionally remain outside
     /// this set so a preparation drains rather than interrupts them.
-    pub(crate) fn starts_mutable_media(method: &str, path: &str) -> bool {
+    pub fn starts_mutable_media(method: &str, path: &str) -> bool {
         (method == "POST"
             && (path.ends_with("/hls/sessions")
                 // The continuous family create spawns the same session work
@@ -1033,7 +1033,7 @@ impl ServingFence {
     /// retain their existing read/control policy; only a desktop owner rejects
     /// all new ordinary HTTP work while preparing an exact process shutdown.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn try_desktop_http_admission(&self) -> Option<RestartAdmission> {
+    pub async fn try_desktop_http_admission(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         if state.committed
@@ -1057,7 +1057,7 @@ impl ServingFence {
     }
 
     /// Linearize one new admission against restart preparation.
-    pub(crate) async fn try_restart_admission(&self) -> Option<RestartAdmission> {
+    pub async fn try_restart_admission(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         if state.committed
@@ -1080,25 +1080,25 @@ impl ServingFence {
     /// The exact planned outage currently fencing new media, if its bounded
     /// owner is still live. Existing playback control uses this as relocation
     /// intent; it never treats a quorum-authority loss as a planned handoff.
-    pub(crate) async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
+    pub async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
         self.authority().current_planned_outage().await
     }
 
-    pub(crate) async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
+    pub async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
         self.authority().planned_outage_is_current(token).await
     }
 
     /// Read-only placement predicate. Unlike `try_restart_admission`, it does
     /// not hold an admission open; the eventual start/prime endpoint acquires
     /// that real guard again before allocating anything.
-    pub(crate) async fn accepting_new_media(&self) -> bool {
+    pub async fn accepting_new_media(&self) -> bool {
         self.authority().accepting_new_media().await
     }
 
     /// Admit one direct prepare/cancel handler without queuing request futures.
     /// Once accepted, its detached owner retains this guard until every
     /// replicated and local outcome is definitive.
-    pub(crate) fn try_planned_outage_operation_guard(
+    pub fn try_planned_outage_operation_guard(
         &self,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
         self.authority().try_planned_outage_operation_guard()
@@ -1107,7 +1107,7 @@ impl ServingFence {
     /// Cleanup created by an already-admitted owner may wait behind that one
     /// owner. External requests use the fail-fast acquire above, so this queue
     /// has at most the cleanup belonging to the accepted operation.
-    pub(crate) async fn planned_outage_cleanup_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn planned_outage_cleanup_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.restart_drain.operation_gate)
             .lock_owned()
             .await
@@ -1116,7 +1116,7 @@ impl ServingFence {
     /// Fence new local work only until the already-committed replicated lease
     /// expires. The returned generation is the only authority that may retain
     /// or cancel this exact local fence.
-    pub(crate) async fn begin_restart_preparation_until(
+    pub async fn begin_restart_preparation_until(
         &self,
         expires_at_unix_ms: u64,
     ) -> Option<PlannedOutageFenceToken> {
@@ -1128,7 +1128,7 @@ impl ServingFence {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn begin_desktop_preparation_until(
+    pub async fn begin_desktop_preparation_until(
         &self,
         expires_at_unix_ms: u64,
     ) -> Option<PlannedOutageFenceToken> {
@@ -1142,7 +1142,7 @@ impl ServingFence {
     /// The same mutex linearizes all admissions, expiry, cancellation and commit.
     /// A committed owner is deliberately not represented by a far-future timer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) async fn commit_desktop_shutdown(
+    pub async fn commit_desktop_shutdown(
         &self,
         token: PlannedOutageFenceToken,
         active_sessions: usize,
@@ -1171,7 +1171,7 @@ impl ServingFence {
         true
     }
 
-    pub(crate) async fn begin_maintenance_preparation_until(
+    pub async fn begin_maintenance_preparation_until(
         &self,
         expires_at_unix_ms: u64,
     ) -> Option<PlannedOutageFenceToken> {
@@ -1231,7 +1231,7 @@ impl ServingFence {
     /// definitive response. This synchronous latch is safe to set from a
     /// guard's `Drop` before its asynchronous cleanup task can be scheduled.
     /// Only a confirmed exact release clears it.
-    pub(crate) fn retain_planned_outage_preparation_until_cancelled(
+    pub fn retain_planned_outage_preparation_until_cancelled(
         &self,
         token: PlannedOutageFenceToken,
     ) {
@@ -1246,7 +1246,7 @@ impl ServingFence {
     /// Own the direct restart-cancellation request independently of the exact
     /// preparation it observed. The operation gate prevents a successor from
     /// beginning before this token is resolved.
-    pub(crate) fn retain_restart_cancellation(&self) -> PlannedOutageFenceToken {
+    pub fn retain_restart_cancellation(&self) -> PlannedOutageFenceToken {
         let generation = self
             .restart_drain
             .next_generation
@@ -1263,7 +1263,7 @@ impl ServingFence {
 
     /// A definitive replicated response ends only this attempt's ambiguity.
     /// The timed fence remains until its exact owner cancels it or it expires.
-    pub(crate) fn resolve_planned_outage_release(&self, token: PlannedOutageFenceToken) {
+    pub fn resolve_planned_outage_release(&self, token: PlannedOutageFenceToken) {
         self.restart_drain
             .unresolved_releases
             .lock()
@@ -1290,7 +1290,7 @@ impl ServingFence {
     /// either failed or published its owned-work lifetime. The wait cannot
     /// outlive that fence or process shutdown, so a stuck handler cannot own
     /// the serialized planned-outage lane forever.
-    pub(crate) async fn wait_for_restart_admissions_until(
+    pub async fn wait_for_restart_admissions_until(
         &self,
         token: PlannedOutageFenceToken,
         shutdown: &tokio_util::sync::CancellationToken,
@@ -1318,7 +1318,7 @@ impl ServingFence {
         }
     }
 
-    pub(crate) async fn cancel_planned_outage_preparation(
+    pub async fn cancel_planned_outage_preparation(
         &self,
         token: PlannedOutageFenceToken,
         active_sessions: usize,
@@ -1338,7 +1338,7 @@ impl ServingFence {
     /// only owner allowed to clear a non-exact restart generation, and callers
     /// hold `planned_outage_operation_guard` across the complete operation so
     /// a successor cannot appear between replicated deletion and this step.
-    pub(crate) async fn cancel_current_restart_preparation(
+    pub async fn cancel_current_restart_preparation(
         &self,
         cancellation: PlannedOutageFenceToken,
         active_sessions: usize,
@@ -1366,7 +1366,7 @@ impl ServingFence {
     /// Clear the durable maintenance row's local timed owner after the target
     /// has proved it is safe to resume. The caller holds the operation gate,
     /// so this cannot race a new local preparation.
-    pub(crate) async fn cancel_current_maintenance_preparation(
+    pub async fn cancel_current_maintenance_preparation(
         &self,
         active_sessions: usize,
     ) -> RestartDrainStatus {
@@ -1387,8 +1387,8 @@ impl ServingFence {
         restart_drain_status(&self.restart_drain, &state, active_sessions)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn restart_drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn restart_drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         restart_drain_status(&self.restart_drain, &state, active_sessions)
@@ -1398,7 +1398,7 @@ impl ServingFence {
     /// registries/ledger. The callback sends no actor requests and performs no
     /// Store I/O. Admission Drop is atomic and never needs this mutex. When an
     /// admission is in flight, do not await inventory under this lock.
-    pub(crate) async fn restart_drain_status_with_owned_work<F, Fut>(
+    pub async fn restart_drain_status_with_owned_work<F, Fut>(
         &self,
         observed_public_sessions: usize,
         snapshot: F,
@@ -1455,7 +1455,7 @@ impl ServingFence {
         (sessions, inventory, status)
     }
 
-    pub(crate) fn http_policy(&self, path: &str) -> Option<ServingHttpPolicy> {
+    pub fn http_policy(&self, path: &str) -> Option<ServingHttpPolicy> {
         match path {
             "/healthz" => Some(ServingHttpPolicy {
                 status: 200,
@@ -1675,7 +1675,7 @@ impl ServingFence {
         // Capture at the loss boundary, before media teardown can await. A later
         // sampler timeout joins by sequence and cannot renew this generation.
         if previous && !desired {
-            tracing::warn!(attempt = ?self.metrics.quorum_attempt(),
+            tracing::warn!(target: "plurxd::serving_fence", attempt = ?self.metrics.quorum_attempt(),
                 proof = ?self.metrics.snapshot(),
                 loss_generation = self.authority().state().loss_generation.saturating_add(1),
                 "serving authority expiring; in-flight quorum evidence");
@@ -1683,34 +1683,40 @@ impl ServingFence {
         self.publish(desired).await;
         if previous != desired {
             if desired {
-                tracing::info!("serving authority recovered from a fresh quorum watermark");
+                tracing::info!(
+                    target: "plurxd::serving_fence",
+                    "serving authority recovered from a fresh quorum watermark"
+                );
             } else {
-                tracing::warn!("serving authority expired; mutable media is self-fenced");
+                tracing::warn!(
+                    target: "plurxd::serving_fence",
+                    "serving authority expired; mutable media is self-fenced"
+                );
             }
         }
     }
 
     /// Hold the planned-outage state so every `accepting_new_media` read
     /// waits behind it: a deterministic slow admission read for tests.
-    #[cfg(test)]
-    pub(crate) async fn hold_planned_outage_reads_for_test(&self) -> impl Sized + '_ {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_planned_outage_reads_for_test(&self) -> impl Sized + '_ {
         self.restart_drain.state.lock().await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn validation_set_ready(&self, ready: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn validation_set_ready(&self, ready: bool) {
         self.quorum_managed.store(true, Ordering::Release);
         self.publish(ready).await;
     }
 
-    pub(crate) fn monitor_wake_observation(&self) -> MonitorWakeObservation {
+    pub fn monitor_wake_observation(&self) -> MonitorWakeObservation {
         self.monitor_wake
             .lock()
             .map(|value| value.clone())
             .unwrap_or_default()
     }
 
-    pub(crate) async fn monitor_loop(self, shutdown: tokio_util::sync::CancellationToken) {
+    pub async fn monitor_loop(self, shutdown: tokio_util::sync::CancellationToken) {
         loop {
             self.refresh().await;
             let sleep = tokio::time::sleep(SERVING_FENCE_POLL);
