@@ -255,10 +255,10 @@ mod tests {
             PANIC_SUBSYSTEMS[subsystem_of(Some("crates\\plurxd\\src\\http\\mod.rs"))],
             "http"
         );
-        // A real plurxd module nobody listed, a dependency, and no location at
+        // A real admission module nobody listed, a dependency, and no location at
         // all all report `other` rather than minting a series.
         assert_eq!(
-            PANIC_SUBSYSTEMS[subsystem_of(Some("crates/plurxd/src/waitpool.rs"))],
+            PANIC_SUBSYSTEMS[subsystem_of(Some("crates/plurxd-admission/src/waitpool.rs"))],
             "other"
         );
         assert_eq!(

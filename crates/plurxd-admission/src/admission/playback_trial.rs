@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 
 /// Capture authority supplied by the ranked local playback opportunity.
 #[async_trait::async_trait]
-pub(crate) trait LocalTrialAuthority: Send + Sync {
+pub trait LocalTrialAuthority: Send + Sync {
     async fn capture_exclusion_before(
         &self,
         deadline: Instant,
@@ -24,7 +24,7 @@ pub(crate) trait LocalTrialAuthority: Send + Sync {
 tokio::task_local! {
     // The origin considers a trial only in the actual ranked local opportunity.
     // The private finite permit and atomic affected-lane owner decide admission.
-    pub(crate) static CONSIDER_LOCAL_PLAYBACK_TRIAL: Option<Arc<dyn LocalTrialAuthority>>;
+    pub static CONSIDER_LOCAL_PLAYBACK_TRIAL: Option<Arc<dyn LocalTrialAuthority>>;
 }
 
 #[derive(Debug, Default)]
@@ -47,10 +47,10 @@ impl PlaybackTrialSignal {
 /// Single original driver waits on this signal. The shared allocation is
 /// prepaid in the finite application's own metadata projection.
 #[derive(Debug, Clone)]
-pub(crate) struct PlaybackTrialStop(Arc<PlaybackTrialSignal>);
+pub struct PlaybackTrialStop(Arc<PlaybackTrialSignal>);
 
 impl PlaybackTrialStop {
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
             || self.0.store_invalidation.moved()
             || self
@@ -60,11 +60,11 @@ impl PlaybackTrialStop {
                 .is_some_and(|serving| !serving.is_current())
     }
 
-    pub(crate) fn is_distributed(&self) -> bool {
+    pub fn is_distributed(&self) -> bool {
         self.0.serving.is_some()
     }
 
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         while !self.is_cancelled() {
             tokio::select! {
                 () = self.0.cancel.notified() => {},
@@ -137,17 +137,17 @@ impl PermitState {
 /// allocate hardware or software encoder slots. Shared transport keeps one
 /// token for its original owner, irrespective of reader count.
 #[derive(Debug)]
-pub(crate) struct ProtectedPlaybackLane {
+pub struct ProtectedPlaybackLane {
     permits: Arc<Mutex<PermitState>>,
     physical_possible: bool,
 }
 
 impl ProtectedPlaybackLane {
-    pub(crate) fn arm_physical(&mut self) {
+    pub fn arm_physical(&mut self) {
         self.physical_possible = true;
     }
 
-    pub(crate) fn known_finished(mut self) {
+    pub fn known_finished(mut self) {
         self.physical_possible = false;
     }
 }
@@ -165,19 +165,19 @@ impl Drop for ProtectedPlaybackLane {
 
 /// This local generation is captured before reading persisted capture
 /// obligations and consumed under the same admission lock as trial entry.
-pub(crate) struct CaptureTrialEpoch {
+pub struct CaptureTrialEpoch {
     permits: Arc<Mutex<PermitState>>,
     observed: u64,
 }
 
-pub(crate) struct CaptureTrialProof {
+pub struct CaptureTrialProof {
     epoch: CaptureTrialEpoch,
     exclusion: DvrTrialExclusion,
     serving: Option<TrialServingGeneration>,
 }
 
 impl CaptureTrialEpoch {
-    pub(crate) fn with_exclusion(
+    pub fn with_exclusion(
         self,
         exclusion: DvrTrialExclusion,
         serving: Option<TrialServingGeneration>,
@@ -191,7 +191,7 @@ impl CaptureTrialEpoch {
 }
 
 impl Admissions {
-    pub(crate) fn capture_trial_epoch(&self) -> Option<CaptureTrialEpoch> {
+    pub fn capture_trial_epoch(&self) -> Option<CaptureTrialEpoch> {
         let permits = self.permits.lock().ok()?;
         let observed = permits.playback_epoch.load(Ordering::Acquire);
         (observed != u64::MAX
@@ -206,13 +206,13 @@ impl Admissions {
     /// Saving a prospective rule does not await or promise a capture. Its
     /// original write still advances the same generation and blocks new
     /// speculation while actual materialization waits for protected entry.
-    pub(crate) fn begin_capture_intent_update(&self) -> Option<ProtectedPlaybackLane> {
+    pub fn begin_capture_intent_update(&self) -> Option<ProtectedPlaybackLane> {
         let mut permits = self.permits.lock().ok()?;
         let _ = permits.blocks_playback_trial(true);
         self.register_protected_lane(&mut permits).ok()
     }
 
-    pub(crate) fn try_acquire_protected_playback_lane(
+    pub fn try_acquire_protected_playback_lane(
         &self,
     ) -> Result<ProtectedPlaybackLane, &'static str> {
         let mut permits = self
@@ -240,7 +240,7 @@ impl Admissions {
         })
     }
 
-    pub(crate) async fn acquire_protected_playback_lane(
+    pub async fn acquire_protected_playback_lane(
         &self,
         deadline: Instant,
     ) -> Result<ProtectedPlaybackLane, &'static str> {
@@ -285,14 +285,14 @@ impl Admissions {
 /// actual original finite worker's compatibility reservation. The shared
 /// lane never authorizes a new native process by itself.
 #[derive(Debug)]
-pub(crate) struct PlaybackTrialLane {
+pub struct PlaybackTrialLane {
     permits: Arc<Mutex<PermitState>>,
     stop: PlaybackTrialStop,
     native_possible: bool,
 }
 
 impl SwPermit {
-    pub(crate) fn idle_qualification_window(
+    pub fn idle_qualification_window(
         &self,
     ) -> Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteQualificationWindow>
     {
@@ -304,7 +304,7 @@ impl SwPermit {
         })
     }
 
-    pub(crate) fn try_acquire_playback_trial_lane(
+    pub fn try_acquire_playback_trial_lane(
         &self,
         capture: CaptureTrialProof,
     ) -> Option<PlaybackTrialLane> {
@@ -342,17 +342,17 @@ impl SwPermit {
 }
 
 impl PlaybackTrialLane {
-    pub(crate) fn stop_token(&self) -> PlaybackTrialStop {
+    pub fn stop_token(&self) -> PlaybackTrialStop {
         self.stop.clone()
     }
 
-    pub(crate) fn requested_heap_bytes() -> Option<usize> {
+    pub fn requested_heap_bytes() -> Option<usize> {
         std::mem::size_of::<PlaybackTrialSignal>()
             .checked_add(2 * std::mem::size_of::<usize>())?
             .checked_add(DvrTrialInvalidation::requested_heap_bytes()?)
     }
 
-    pub(crate) fn begin_adoption(&self, claim: impl FnOnce() -> bool) -> bool {
+    pub fn begin_adoption(&self, claim: impl FnOnce() -> bool) -> bool {
         let Ok(permits) = self.permits.lock() else {
             return false;
         };
@@ -362,13 +362,13 @@ impl PlaybackTrialLane {
             && claim()
     }
 
-    pub(crate) fn arm_native(&mut self) {
+    pub fn arm_native(&mut self) {
         self.native_possible = true;
     }
 
     /// The same caller has either proved all original physical cleanup, or
     /// promoted the original surviving hard charge to an ordinary owner.
-    pub(crate) fn known_finished(mut self) {
+    pub fn known_finished(mut self) {
         self.native_possible = false;
     }
 

@@ -2463,6 +2463,7 @@ mod tests {
             "plurxd-base",
             "plurxd-cluster",
             "plurxd-playback",
+            "plurxd-admission",
             "plurxd-telemetry",
         ]
         .into_iter()

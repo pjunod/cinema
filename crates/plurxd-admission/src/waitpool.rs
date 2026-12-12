@@ -141,7 +141,7 @@ impl FiniteWaitFailure {
             reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
         )
     )]
-    pub(crate) const MESSAGE_BYTES: usize = 512;
+    pub const MESSAGE_BYTES: usize = 512;
     #[cfg_attr(
         not(target_os = "linux"),
         allow(
@@ -166,7 +166,7 @@ impl FiniteWaitFailure {
             reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
         )
     )]
-    pub(crate) fn required_payload_bytes() -> Option<usize> {
+    pub fn required_payload_bytes() -> Option<usize> {
         std::mem::size_of::<Self>()
             .checked_add(2 * std::mem::size_of::<usize>())?
             .checked_add(Self::MESSAGE_BYTES)?
@@ -182,7 +182,7 @@ impl FiniteWaitFailure {
         )
     )]
     #[cfg(unix)]
-    pub(crate) fn new(
+    pub fn new(
         kind: FiniteFailureKind,
         message: String,
         retry_after: Duration,
@@ -276,30 +276,30 @@ impl FiniteWaitFailure {
         }))
     }
 
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         &self.message
     }
-    pub(crate) fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self.kind {
             FiniteFailureKind::Capacity => "segment_pending",
             FiniteFailureKind::Producer => "producer_failed",
             FiniteFailureKind::Publication => "segment_publication_failed",
         }
     }
-    pub(crate) fn diagnostic_code(&self) -> &'static str {
+    pub fn diagnostic_code(&self) -> &'static str {
         if self.kind == FiniteFailureKind::Capacity {
             "transcode_capacity_pending"
         } else {
             self.code()
         }
     }
-    pub(crate) fn status(&self) -> axum::http::StatusCode {
+    pub fn status(&self) -> axum::http::StatusCode {
         match self.kind {
             FiniteFailureKind::Capacity => axum::http::StatusCode::SERVICE_UNAVAILABLE,
             _ => axum::http::StatusCode::BAD_GATEWAY,
         }
     }
-    pub(crate) fn body(self: &Arc<Self>) -> bytes::Bytes {
+    pub fn body(self: &Arc<Self>) -> bytes::Bytes {
         struct BodyOwner(Arc<FiniteWaitFailure>);
         impl AsRef<[u8]> for BodyOwner {
             fn as_ref(&self) -> &[u8] {
@@ -382,7 +382,7 @@ pub struct BlockedGetMetrics {
 
 /// Closed segment-answer labels, in exposition order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VodSegmentAnswer {
+pub enum VodSegmentAnswer {
     /// The bytes were materialized before the GET looked.
     Stored,
     /// The GET waited for a producer to publish them.
@@ -391,14 +391,14 @@ pub(crate) enum VodSegmentAnswer {
 
 /// Closed producer-generation labels, in exposition order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VodProducerKind {
+pub enum VodProducerKind {
     Copy,
     Encoded,
 }
 
 /// Closed producer-termination labels, in exposition order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VodProducerTermination {
+pub enum VodProducerTermination {
     Idle,
     IndefiniteHold,
     YieldToWaiter,
@@ -467,7 +467,7 @@ impl BlockedGetMetrics {
         out
     }
 
-    pub(crate) fn count_segment_answer(&self, answer: VodSegmentAnswer) {
+    pub fn count_segment_answer(&self, answer: VodSegmentAnswer) {
         let index = match answer {
             VodSegmentAnswer::Stored => 0,
             VodSegmentAnswer::Produced => 1,
@@ -475,7 +475,7 @@ impl BlockedGetMetrics {
         self.segment_answers[index].fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn count_producer_generation(&self, kind: VodProducerKind) {
+    pub fn count_producer_generation(&self, kind: VodProducerKind) {
         let index = match kind {
             VodProducerKind::Copy => 0,
             VodProducerKind::Encoded => 1,
@@ -483,7 +483,7 @@ impl BlockedGetMetrics {
         self.producer_generations[index].fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn count_producer_termination(&self, why: VodProducerTermination) {
+    pub fn count_producer_termination(&self, why: VodProducerTermination) {
         let index = match why {
             VodProducerTermination::Idle => 0,
             VodProducerTermination::IndefiniteHold => 1,
@@ -808,7 +808,7 @@ impl WaitPool {
     /// published by `BlockedGetMetrics`, beside the refusals it explains,
     /// rather than by an accessor on the pool that a scrape would have to take
     /// a request-path lock to reach.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn global_cap(&self) -> usize {
         self.global_cap.load(Relaxed)
     }
@@ -821,7 +821,7 @@ impl WaitPool {
     /// a refused wait touches no state. The wait future deregisters itself
     /// when dropped (client disconnect cancels the wait and releases both
     /// caps), and ends through exactly one of the four named outcomes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn wait(
         &self,
         key: WaitKey,
@@ -833,14 +833,14 @@ impl WaitPool {
         Ok(self.register(key, session)?.wait(deadline).await)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register(&self, key: WaitKey, session: &str) -> Result<RegisteredWait, WaitRefused> {
         self.register_reader(key, session, session)
     }
 
     /// Demand and retirement follow the exact private reader; all children
     /// spend the public parent's single admission and fairness allowance.
-    pub(crate) fn register_reader(
+    pub fn register_reader(
         &self,
         key: WaitKey,
         session: &str,

@@ -30,14 +30,14 @@
 //! session whose viewer already owns its slot. The two uses share a syscall and
 //! nothing else.)
 
-pub(crate) mod relay_lifetime;
+pub mod relay_lifetime;
 
 #[cfg(target_os = "linux")]
 mod playback_trial;
 #[cfg(target_os = "linux")]
 use playback_trial::PlaybackTrialRegistration;
 #[cfg(target_os = "linux")]
-pub(crate) use playback_trial::{
+pub use playback_trial::{
     CaptureTrialProof, LocalTrialAuthority, PlaybackTrialLane, PlaybackTrialStop,
     ProtectedPlaybackLane, CONSIDER_LOCAL_PLAYBACK_TRIAL,
 };
@@ -491,14 +491,14 @@ impl SwPool {
 
     /// Announce that a live session is waiting for CPU, so background work
     /// yields. Same guard the hardware queue uses; the pool shares its state.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait_for_capacity(&self) -> LiveWait {
         let mut waiting = self.queue_for_capacity();
         waiting.mark_capacity_blocked();
         waiting
     }
 
-    pub(crate) fn queue_for_capacity(&self) -> LiveWait {
+    pub fn queue_for_capacity(&self) -> LiveWait {
         let mut permits = self
             .permits
             .lock()
@@ -535,7 +535,7 @@ impl SwPool {
     /// of forced permits dragging every session below realtime. The
     /// empty-pool exception holds as it does in `try_take`: with no live
     /// usage at all, one over-budget session is the best the box can do.
-    pub(crate) fn take_over_background(&self, budget: usize, weight: usize) -> Option<SwPermit> {
+    pub fn take_over_background(&self, budget: usize, weight: usize) -> Option<SwPermit> {
         let mut permits = self
             .permits
             .lock()
@@ -657,12 +657,22 @@ pub struct TranscodePermit {
 }
 
 /// Owns one reversible pause of discretionary background work.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub(crate) struct BackgroundPause {
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    test,
+    feature = "test-support"
+))]
+pub struct BackgroundPause {
     permits: Arc<Mutex<PermitState>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    test,
+    feature = "test-support"
+))]
 impl Drop for BackgroundPause {
     fn drop(&mut self) {
         self.permits
@@ -674,32 +684,32 @@ impl Drop for BackgroundPause {
 
 /// A cooperatively interruptible read enrolled by its original owner.
 #[derive(Debug, Default)]
-pub(crate) struct DisposableBackground {
-    pub(crate) cancel: CancellationToken,
+pub struct DisposableBackground {
+    pub cancel: CancellationToken,
     cleanup_unknown: std::sync::atomic::AtomicBool,
 }
 
 impl DisposableBackground {
     /// Returns true once so the read's exact permit can be retained.
-    pub(crate) fn mark_cleanup_unknown(&self) -> bool {
+    pub fn mark_cleanup_unknown(&self) -> bool {
         !self.cleanup_unknown.swap(true, Ordering::AcqRel)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn cleanup_unknown(&self) -> bool {
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn cleanup_unknown(&self) -> bool {
         self.cleanup_unknown.load(Ordering::Acquire)
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) enum BackgroundYield {
+pub enum BackgroundYield {
     None,
     Requested,
     CleanupUnknown,
 }
 
 impl TranscodePermit {
-    pub(crate) fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
+    pub fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
         let software = self.software.as_ref()?;
         if software.owner == PermitOwner::Live {
             return None;
@@ -722,7 +732,7 @@ impl TranscodePermit {
     }
 
     /// Inspect this exact held bundle without acquiring or cloning capacity.
-    pub(crate) fn retained_resources(&self) -> RetainedTranscodePermit<'_> {
+    pub fn retained_resources(&self) -> RetainedTranscodePermit<'_> {
         RetainedTranscodePermit {
             hardware: self.hardware.as_ref(),
             software: self.software.as_ref(),
@@ -739,13 +749,13 @@ impl TranscodePermit {
 
 /// Existing immutable rendition credit, borrowed while its owner stays alive.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RetainedTranscodePermit<'a> {
-    pub(crate) hardware: Option<&'a HwSlot>,
-    pub(crate) software: Option<&'a SwPermit>,
+pub struct RetainedTranscodePermit<'a> {
+    pub hardware: Option<&'a HwSlot>,
+    pub software: Option<&'a SwPermit>,
 }
 
 impl RetainedTranscodePermit<'_> {
-    pub(crate) fn family_id(&self) -> Option<u64> {
+    pub fn family_id(&self) -> Option<u64> {
         self.hardware
             .and_then(HwSlot::family_id)
             .or_else(|| self.software.and_then(SwPermit::family_id))
@@ -773,7 +783,7 @@ pub struct LiveWait {
 impl LiveWait {
     /// Fair admission registration is not pressure until a resource attempt
     /// fails. Keep that distinction across retries and release it with this guard.
-    pub(crate) fn mark_capacity_blocked(&mut self) {
+    pub fn mark_capacity_blocked(&mut self) {
         if self.capacity_blocked {
             return;
         }
@@ -786,7 +796,7 @@ impl LiveWait {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn request_disposable_background_yield(&self) -> BackgroundYield {
+    pub fn request_disposable_background_yield(&self) -> BackgroundYield {
         let original = self
             .permits
             .lock()
@@ -873,7 +883,7 @@ impl Default for Admissions {
 }
 
 impl Admissions {
-    pub(crate) fn shares_pool(&self, other: &Self) -> bool {
+    pub fn shares_pool(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.permits, &other.permits)
     }
 
@@ -1087,7 +1097,7 @@ impl Admissions {
     /// An oversized family may exclusively own an idle pool, just as one
     /// oversized producer may. Its original ceiling and identity survive
     /// controlled-video releases through the retained audio/worker guards.
-    pub(crate) fn try_admit_family(
+    pub fn try_admit_family(
         &self,
         hardware_max: usize,
         software_budget: usize,
@@ -1305,7 +1315,7 @@ impl Admissions {
 
     /// Announce that a live start is queuing. Hold the guard for as long as the
     /// wait lasts; drop it the moment the start has a slot or has given up.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait_for_slot(&self) -> LiveWait {
         let mut waiting = self.queue_for_slot();
         waiting.mark_capacity_blocked();
@@ -1313,7 +1323,7 @@ impl Admissions {
     }
 
     /// Register fairness before the first attempt without claiming blocked capacity.
-    pub(crate) fn queue_for_slot(&self) -> LiveWait {
+    pub fn queue_for_slot(&self) -> LiveWait {
         let mut permits = self
             .permits
             .lock()
@@ -1343,7 +1353,7 @@ impl Admissions {
     }
 
     /// Only failed resource admission may preempt a prepared successor.
-    pub(crate) fn live_capacity_is_waiting(&self) -> bool {
+    pub fn live_capacity_is_waiting(&self) -> bool {
         self.permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1351,8 +1361,13 @@ impl Admissions {
             > 0
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
-    pub(crate) fn pause_background_for_upgrade(&self) -> BackgroundPause {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        test,
+        feature = "test-support"
+    ))]
+    pub fn pause_background_for_upgrade(&self) -> BackgroundPause {
         let read = {
             let mut permits = self
                 .permits
@@ -1369,7 +1384,7 @@ impl Admissions {
         }
     }
 
-    pub(crate) fn background_paused(&self) -> bool {
+    pub fn background_paused(&self) -> bool {
         self.permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1506,7 +1521,7 @@ impl Admissions {
     /// finish, it is a worker stuck in a phase that never looks at the pool;
     /// refusing the viewer on its behalf turns a background defect into a
     /// foreground outage, which is exactly backwards.
-    pub(crate) fn try_acquire_over_background(&self, max: usize) -> Option<HwSlot> {
+    pub fn try_acquire_over_background(&self, max: usize) -> Option<HwSlot> {
         let mut permits = self
             .permits
             .lock()
@@ -1536,7 +1551,7 @@ impl Admissions {
     /// answers `WaitingForBackground`. Software here means the caller takes
     /// the CPU through `SwPool::take_over_background`, which discounts the
     /// stuck background reservation and nothing else.
-    pub(crate) fn admit_over_background(&self, max: usize, work: Workload<'_>) -> Admission {
+    pub fn admit_over_background(&self, max: usize, work: Workload<'_>) -> Admission {
         if let Some(slot) = self.try_acquire_over_background(max) {
             return Admission::Hardware(slot);
         }
@@ -1616,7 +1631,7 @@ impl Admissions {
     }
 
     /// Decide what a live start that wanted hardware actually gets.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn admit(&self, max: usize, work: Workload<'_>) -> Admission {
         self.admit_with_priority(max, work, Priority::Live)
     }
@@ -1624,7 +1639,7 @@ impl Admissions {
     /// Decide what a start gets without changing the workload policy. A
     /// speculative caller uses the same measured fallback rules, but its
     /// capacity claim cannot queue ahead of foreground playback.
-    pub(crate) fn admit_with_priority(
+    pub fn admit_with_priority(
         &self,
         max: usize,
         work: Workload<'_>,
@@ -1668,7 +1683,7 @@ impl Admissions {
     }
 }
 
-pub(crate) fn benchmark_thread_budgets() -> [usize; 3] {
+pub fn benchmark_thread_budgets() -> [usize; 3] {
     [
         Workload {
             source_height: 1080,
@@ -1694,7 +1709,7 @@ pub(crate) fn benchmark_thread_budgets() -> [usize; 3] {
 
 /// Reserve the largest actual production workload's software budget while
 /// each case still uses its own matching production thread count.
-pub(crate) fn benchmark_threads() -> usize {
+pub fn benchmark_threads() -> usize {
     benchmark_thread_budgets().into_iter().max().unwrap_or(1)
 }
 
@@ -2478,64 +2493,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_admission_reuses_worker_capacity_and_expires_after_reap() {
-        let admissions = Admissions::new();
-        let before = admissions.snapshot();
-        let binding = crate::vodencode::RetainedEncodeAdmission::default();
-        let first = crate::vodencode::EncodePermit::from(
-            admissions
-                .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
-                .expect("first worker"),
-        );
-        let parent = binding.bind(first);
-        let worker = parent.clone().try_claim_worker().expect("exclusive worker");
-        let duplicate = crate::vodencode::EncodePermit::from(
-            admissions
-                .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
-                .expect("racing admission"),
-        );
-        assert_eq!(admissions.snapshot().hardware_used, 2);
-        let second_parent = binding.bind(duplicate);
-        assert_eq!(admissions.snapshot().hardware_used, 1);
-        assert_eq!(admissions.software_in_use(), 2);
-        assert!(second_parent.clone().try_claim_worker().is_none());
-        drop(worker);
-        let next_worker = binding
-            .current()
-            .expect("parents retain delivery entitlement")
-            .try_claim_worker()
-            .expect("cold restart uses the same credit");
-        drop(parent);
-        drop(second_parent);
-        assert_eq!(
-            admissions.snapshot().hardware_used,
-            1,
-            "unreaped worker owns capacity"
-        );
-        assert!(binding
-            .current()
-            .expect("worker credit is adoptable")
-            .try_claim_worker()
-            .is_none());
-        drop(next_worker);
-        assert!(
-            binding.current().is_none(),
-            "a warm cache owns no permanent capacity"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        let replacement = crate::vodencode::EncodePermit::from(
-            admissions
-                .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
-                .expect("later attachment"),
-        );
-        let replacement = binding.bind(replacement);
-        assert!(binding.current().is_some());
-        drop(replacement);
-        assert!(binding.current().is_none());
-        assert_eq!(admissions.snapshot(), before);
-    }
-
     fn cpu_role(cpu_threads: usize) -> TranscodeResourceEstimate {
         TranscodeResourceEstimate {
             hardware_slot: false,
@@ -2558,317 +2515,6 @@ mod tests {
         assert_eq!(permits.len(), 4);
         assert_eq!(admissions.software_in_use(), 12);
         drop(permits);
-        assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[test]
-    fn continuous_family_owns_idle_pi_budget_until_the_last_worker_is_reaped() {
-        let admissions = Admissions::new();
-        let before = admissions.snapshot();
-        let roles = [cpu_role(3), cpu_role(2), cpu_role(3)];
-        assert!(
-            admissions
-                .try_admit_bundles_claiming(2, 3, &roles, Priority::Live, None)
-                .is_none(),
-            "unrelated bounded producer groups still obey the budget"
-        );
-        let (owner, permits) = admissions
-            .try_admit_family(2, 3, &roles, &[None; 3], Priority::Live)
-            .expect("one 720p/480p/AAC family may own an idle Pi");
-        assert_eq!(
-            admissions.software_in_use(),
-            8,
-            "all pipeline cost remains visible"
-        );
-        let mut permits = permits
-            .into_iter()
-            .map(crate::vodencode::EncodePermit::from)
-            .collect::<Vec<_>>();
-        let audio = permits.pop().expect("shared AAC");
-        let worker = audio.clone().try_claim_worker().expect("AAC worker");
-        assert!(
-            audio.clone().try_claim_worker().is_none(),
-            "one process per role"
-        );
-        drop(permits);
-        assert_eq!(admissions.software_in_use(), 3);
-        assert_eq!(audio.family_id(), Some(owner));
-        assert!(
-            admissions
-                .try_admit_software(8, 1, Priority::Live)
-                .is_none(),
-            "a higher allowance does not dissolve an existing exclusive owner"
-        );
-        assert!(admissions.try_acquire(2, Priority::Live).is_none());
-        drop(audio);
-        assert_eq!(
-            admissions.software_in_use(),
-            3,
-            "an unreaped worker retains its owner"
-        );
-        assert!(admissions
-            .try_admit_software(8, 1, Priority::Live)
-            .is_none());
-        drop(worker);
-        assert_eq!(admissions.snapshot(), before);
-        assert!(admissions
-            .try_admit_software(3, 1, Priority::Live)
-            .is_some());
-    }
-
-    #[test]
-    fn continuous_family_renews_controlled_video_from_retained_audio_within_its_ceiling() {
-        let admissions = Admissions::new();
-        let roles = [cpu_role(3), cpu_role(2), cpu_role(3)];
-        let (owner, mut permits) = admissions
-            .try_admit_family(2, 3, &roles, &[None; 3], Priority::Live)
-            .expect("idle family");
-        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
-        drop(permits);
-        let renewal = [cpu_role(2), cpu_role(3)];
-        let retained = [None, Some(audio.retained_resources())];
-        let waiter = admissions.wait_for_slot();
-        assert!(
-            admissions
-                .try_admit_software(3, 1, Priority::Live)
-                .is_none(),
-            "the queued viewer cannot take an incumbent's exclusive allowance"
-        );
-        let (renewed_owner, video) = admissions
-            .try_admit_family(2, 3, &renewal, &retained, Priority::Speculative)
-            .expect("retained AAC lets the incumbent resume while another viewer waits");
-        assert_eq!(renewed_owner, owner);
-        assert_eq!(video.len(), 1);
-        assert_eq!(admissions.software_in_use(), 5);
-        let too_large = [cpu_role(4), cpu_role(3)];
-        let before = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 3, &too_large, &retained, Priority::Live)
-                .is_none(),
-            "retaining AAC cannot mint more than the original eight threads"
-        );
-        assert!(
-            admissions
-                .try_admit_family(2, 16, &too_large, &retained, Priority::Live)
-                .is_none(),
-            "raising policy cannot expand an existing exclusive exception's ceiling"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        drop(video);
-        assert!(
-            admissions
-                .try_admit_software(3, 1, Priority::Live)
-                .is_none(),
-            "the AAC owner still preserves the presentation's allowance"
-        );
-        drop(audio);
-        let next_viewer = admissions
-            .try_admit_software(3, 1, Priority::Live)
-            .expect("the waiting viewer progresses after the incumbent ends");
-        drop(waiter);
-        drop(next_viewer);
-        assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[test]
-    fn speculative_family_starts_and_nonexclusive_renewals_yield_to_live_waiters() {
-        let admissions = Admissions::new();
-        let roles = [cpu_role(1), cpu_role(1)];
-        let waiter = admissions.wait_for_slot();
-        let before = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 12, &roles, &[None; 2], Priority::Speculative)
-                .is_none(),
-            "a new speculative family cannot acquire ahead of a viewer"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        drop(waiter);
-        let (_, mut permits) = admissions
-            .try_admit_family(2, 12, &roles, &[None; 2], Priority::Live)
-            .expect("ordinary-size family");
-        let retained = crate::vodencode::EncodePermit::from(permits.pop().expect("retained role"));
-        drop(permits);
-        let waiter = admissions.wait_for_slot();
-        let before = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(
-                    2,
-                    12,
-                    &roles,
-                    &[None, Some(retained.retained_resources())],
-                    Priority::Speculative
-                )
-                .is_none(),
-            "only an existing exclusive allowance bypasses waiter priority"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        drop(waiter);
-        drop(retained);
-        assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[test]
-    fn continuous_family_adopts_real_retained_credit_but_refuses_unrelated_usage() {
-        let admissions = Admissions::new();
-        let audio = crate::vodencode::EncodePermit::from(
-            admissions
-                .try_admit_bundle(2, 8, &cpu_role(3), Priority::Live)
-                .expect("existing AAC"),
-        );
-        let unrelated = admissions
-            .try_admit_software(8, 1, Priority::Live)
-            .expect("other viewer");
-        let roles = [cpu_role(3), cpu_role(2), cpu_role(3)];
-        let retained = [None, None, Some(audio.retained_resources())];
-        let before = admissions.snapshot();
-        assert!(admissions
-            .try_admit_family(2, 3, &roles, &retained, Priority::Live)
-            .is_none());
-        assert_eq!(
-            audio.family_id(),
-            None,
-            "refusal does not adopt half a family"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        drop(unrelated);
-        let reservation =
-            admissions.reserve_for_handoff(&cpu_role(1), std::time::Duration::from_secs(60));
-        let before = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 3, &roles, &retained, Priority::Live)
-                .is_none(),
-            "another viewer's handoff claim remains real usage"
-        );
-        assert_eq!(admissions.snapshot(), before);
-        admissions.release_reservation(reservation);
-        let (owner, video) = admissions
-            .try_admit_family(2, 3, &roles, &retained, Priority::Live)
-            .expect("existing AAC is adopted atomically beside both video roles");
-        assert_eq!(audio.family_id(), Some(owner));
-        assert_eq!(admissions.software_in_use(), 8, "AAC was counted once");
-        drop(video);
-        drop(audio);
-        assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[test]
-    fn ordinary_presentations_share_aac_with_distinct_video_under_current_global_bounds() {
-        let admissions = Admissions::new();
-        let before = admissions.snapshot();
-        let (owner, mut first) = admissions
-            .try_admit_family(2, 16, &[mixed(3), cpu_role(3)], &[None; 2], Priority::Live)
-            .expect("first ordinary video and AAC");
-        let audio = crate::vodencode::EncodePermit::from(first.pop().expect("shared AAC"));
-        let second_roles = [mixed(2), cpu_role(3)];
-        let retained = [None, Some(audio.retained_resources())];
-        let unrelated = admissions
-            .try_admit_software(16, 9, Priority::Live)
-            .expect("another viewer fits beside the first presentation");
-        let full = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 16, &second_roles, &retained, Priority::Live)
-                .is_none(),
-            "distinct video is refused under real global CPU pressure"
-        );
-        assert_eq!(admissions.snapshot(), full);
-        drop(unrelated);
-        let full = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 7, &second_roles, &retained, Priority::Live)
-                .is_none(),
-            "shared AAC cannot convert ordinary growth into an exclusive overrun"
-        );
-        assert_eq!(admissions.snapshot(), full);
-        let (shared_owner, second) = admissions
-            .try_admit_family(2, 16, &second_roles, &retained, Priority::Live)
-            .expect("a different video recipe may share AAC when both pools have room");
-        assert_eq!(shared_owner, owner);
-        assert_eq!(second.len(), 1, "shared AAC is not reserved twice");
-        assert_eq!(admissions.software_in_use(), 8);
-        assert_eq!(admissions.in_use(), 2);
-        let full = admissions.snapshot();
-        assert!(
-            admissions
-                .try_admit_family(2, 16, &[mixed(1), cpu_role(3)], &retained, Priority::Live)
-                .is_none(),
-            "ordinary sharing still respects the global hardware cap"
-        );
-        assert_eq!(admissions.snapshot(), full);
-        let spare = admissions
-            .try_admit_software(16, 1, Priority::Live)
-            .expect("the expanded ordinary owner remains nonexclusive");
-        drop(spare);
-        drop(first);
-        assert_eq!(
-            admissions.software_in_use(),
-            5,
-            "second video and one AAC remain"
-        );
-        drop(second);
-        drop(audio);
-        assert_eq!(admissions.snapshot(), before);
-    }
-
-    #[test]
-    fn continuous_family_rejects_conflicting_owners_foreign_pools_and_aliased_roles() {
-        let admissions = Admissions::new();
-        let roles = [cpu_role(1), cpu_role(1)];
-        let (_, first) = admissions
-            .try_admit_family(2, 12, &roles, &[None; 2], Priority::Live)
-            .expect("first ordinary-size family");
-        let (_, second) = admissions
-            .try_admit_family(2, 12, &roles, &[None; 2], Priority::Live)
-            .expect("second ordinary-size family");
-        let first = first
-            .into_iter()
-            .map(crate::vodencode::EncodePermit::from)
-            .collect::<Vec<_>>();
-        let second = second
-            .into_iter()
-            .map(crate::vodencode::EncodePermit::from)
-            .collect::<Vec<_>>();
-        let before = admissions.snapshot();
-        assert!(admissions
-            .try_admit_family(
-                2,
-                12,
-                &roles,
-                &[
-                    Some(first[0].retained_resources()),
-                    Some(second[0].retained_resources())
-                ],
-                Priority::Live
-            )
-            .is_none());
-        assert!(admissions
-            .try_admit_family(
-                2,
-                12,
-                &roles,
-                &[Some(first[0].retained_resources()); 2],
-                Priority::Live
-            )
-            .is_none());
-        let foreign = Admissions::new();
-        assert!(foreign
-            .try_admit_family(
-                2,
-                12,
-                &roles,
-                &[Some(first[0].retained_resources()), None],
-                Priority::Live
-            )
-            .is_none());
-        assert_eq!(foreign.software_in_use(), 0);
-        assert_eq!(admissions.snapshot(), before);
-        drop(first);
-        drop(second);
         assert_eq!(admissions.software_in_use(), 0);
     }
 
@@ -2938,85 +2584,6 @@ mod tests {
         assert_eq!(admissions.software_in_use(), 8);
         drop(held);
         assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[test]
-    fn bounded_producer_groups_reserve_all_roles_or_nothing() {
-        let admissions = Admissions::new();
-        let audio = TranscodeResourceEstimate {
-            hardware_slot: false,
-            cpu_threads: 3,
-            decoder_threads: Some(1),
-        };
-        let group = [mixed(2), mixed(2), audio];
-        let before = admissions.snapshot();
-        assert!(admissions
-            .try_admit_bundles_claiming(1, 7, &group, Priority::Live, None)
-            .is_none());
-        assert_eq!(admissions.snapshot(), before, "GPU refusal reserves no CPU");
-        assert!(admissions
-            .try_admit_bundles_claiming(2, 6, &group, Priority::Live, None)
-            .is_none());
-        assert_eq!(
-            admissions.snapshot(),
-            before,
-            "a group has no idle-pool oversize exception"
-        );
-        let mut permits = admissions
-            .try_admit_bundles_claiming(2, 7, &group, Priority::Live, None)
-            .expect("two video roles and shared AAC fit together");
-        assert_eq!(permits.len(), 3);
-        assert_eq!(admissions.snapshot().hardware_used, 2);
-        assert_eq!(admissions.software_in_use(), 7);
-        assert!(admissions
-            .try_admit_bundle(2, 7, &audio, Priority::Speculative)
-            .is_none());
-        drop(permits.pop());
-        assert_eq!(admissions.software_in_use(), 4);
-        assert_eq!(admissions.snapshot().hardware_used, 2);
-        let parent = crate::vodencode::EncodePermit::from(permits.remove(0));
-        let retiring_worker = parent.clone().try_claim_worker().expect("first worker");
-        assert!(parent.clone().try_claim_worker().is_none());
-        assert_eq!(admissions.software_in_use(), 4);
-        drop(retiring_worker);
-        let retiring_worker = parent
-            .clone()
-            .try_claim_worker()
-            .expect("reaped predecessor");
-        assert!(parent.clone().try_claim_worker().is_none());
-        drop(parent);
-        drop(permits);
-        assert_eq!(
-            admissions.snapshot().hardware_used,
-            1,
-            "ending the parent must not release an unreaped worker's GPU"
-        );
-        assert_eq!(admissions.software_in_use(), 2);
-        drop(retiring_worker);
-        assert_eq!(admissions.snapshot(), before);
-        assert!(admissions
-            .try_admit_bundles_claiming(2, 7, &[], Priority::Live, None)
-            .is_none());
-        assert!(admissions
-            .try_admit_bundles_claiming(4, 100, &[audio; 4], Priority::Live, None)
-            .is_none());
-        let overflow = [
-            TranscodeResourceEstimate {
-                cpu_threads: usize::MAX,
-                ..audio
-            },
-            audio,
-        ];
-        assert!(admissions
-            .try_admit_bundles_claiming(2, usize::MAX, &overflow, Priority::Live, None)
-            .is_none());
-        assert_eq!(admissions.snapshot(), before);
-        let waiter = admissions.wait_for_slot();
-        assert!(admissions
-            .try_admit_bundles_claiming(2, 7, &group, Priority::Speculative, None)
-            .is_none());
-        drop(waiter);
-        assert_eq!(admissions.snapshot(), before);
     }
 
     /// The reason the bundle exists. Taking the hardware slot and then waiting
@@ -3393,60 +2960,6 @@ mod tests {
         );
         assert_eq!(admissions.in_use(), 0);
         assert_eq!(admissions.software_in_use(), 0);
-    }
-
-    #[tokio::test]
-    async fn foreground_preparation_waits_for_companion_reap_within_its_deadline() {
-        let admissions = Admissions::new();
-        let resources = TranscodeResourceEstimate {
-            hardware_slot: true,
-            cpu_threads: 2,
-            decoder_threads: None,
-        };
-        let _viewer = admissions
-            .try_admit_bundle(2, 4, &resources, Priority::Live)
-            .expect("current playback");
-        let companion = admissions
-            .try_admit_bundle(2, 4, &resources, Priority::Companion)
-            .expect("companion fills the remaining bounded capacity");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let foreground = tokio::spawn({
-            let admissions = admissions.clone();
-            async move {
-                crate::vodencode::admit_frozen_preparation(
-                    &admissions,
-                    2,
-                    4,
-                    &resources,
-                    Some(2),
-                    deadline,
-                )
-                .await
-            }
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while !admissions.live_is_waiting() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("foreground registers its capacity waiter");
-        assert!(!foreground.is_finished(), "the foreground waiter persists");
-        // This is the companion worker's cooperative checkpoint: it observes
-        // the real foreground waiter, then releases its actual pool permits.
-        assert!(admissions.live_is_waiting());
-        drop(companion);
-
-        let admitted = foreground.await.expect("foreground task completed");
-        assert!(
-            admitted.is_ok(),
-            "foreground receives the released capacity"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the original deadline remains in force"
-        );
     }
 
     /// A bundle that fits exactly fits. Every other test in this file uses

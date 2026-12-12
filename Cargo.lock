@@ -4016,6 +4016,7 @@ dependencies = [
  "plurx-notification-broker",
  "plurx-pgs",
  "plurx-worker-control",
+ "plurxd-admission",
  "plurxd-base",
  "plurxd-cluster",
  "plurxd-playback",
@@ -4054,6 +4055,25 @@ dependencies = [
  "x509-parser 0.18.1",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "plurxd-admission"
+version = "0.11.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures-util",
+ "http-body",
+ "plurx-core",
+ "plurxd-cluster",
+ "plurxd-telemetry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
