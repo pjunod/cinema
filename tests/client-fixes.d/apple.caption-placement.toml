@@ -21,3 +21,11 @@ source = "clients/apple/Sources/CaptionPlacement.swift"
 source_anchor = "if fit.height > safeArea.height {"
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {"
+
+[[fixes]]
+id = "apple.pgs-reused-image-position"
+commits = ["ff524a374b2fccbfc3fc0d7d9dbf4a59ade7c163"]
+source = "clients/apple/Sources/PGSAppearance.swift"
+source_anchor = "images[key, default: []].insert(cue.objects[0].image)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testReusedImagesAtTwoBaselinesKeepBothPositionsInEitherOrder() throws {"
