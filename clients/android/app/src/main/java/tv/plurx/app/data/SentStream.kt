@@ -61,6 +61,7 @@ internal data class SentStream(
                         width = video.numberValue("width")?.takeIf { it.value > 0 },
                         height = video.numberValue("height")?.takeIf { it.value > 0 },
                         dynamicRange = video.textValue("dynamic_range"),
+                        dolbyVisionProfile = video.numberValue("dolby_vision_profile")?.takeIf { it.value > 0 },
                         bitrateBps = video.numberValue("bitrate_bps")?.takeIf { it.value > 0 },
                         frameRate = video.frameRate("frame_rate"),
                     )
@@ -124,11 +125,13 @@ internal data class SentVideo(
     val width: SentValue<Long>? = null,
     val height: SentValue<Long>? = null,
     val dynamicRange: SentValue<String>? = null,
+    /** The Dolby Vision profile the sent bytes carry, when Dolby Vision is kept or converted. */
+    val dolbyVisionProfile: SentValue<Long>? = null,
     val bitrateBps: SentValue<Long>? = null,
     val frameRate: SentValue<SentFrameRate>? = null,
 ) {
     val copies: Boolean get() = action?.value == "copy"
-    val values: List<SentValue<*>> get() = listOfNotNull(action, codec, profile, width, height, dynamicRange, bitrateBps, frameRate)
+    val values: List<SentValue<*>> get() = listOfNotNull(action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, bitrateBps, frameRate)
 }
 
 internal data class SentAudio(

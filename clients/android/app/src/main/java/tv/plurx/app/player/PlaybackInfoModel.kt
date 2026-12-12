@@ -674,12 +674,15 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
         )
     }
     val video = sent?.video
-    // A copy carries the file's values except those it reports itself.
+    // A copy carries the file's values except those it reports itself; a video
+    // copy can still change its signalling (Dolby Vision stripped to its HDR10
+    // base, Profile 7 to 8.1), so its own planned range and profile win.
     val copy = video?.copies == true
+    val sentProfile = video?.dolbyVisionProfile?.value?.toInt()
     fun sentOrSource(own: String?, sourceValue: String?): String? = own ?: if (copy) sourceValue else null
     val sentCells: Map<String, String?> = if (sent == null) emptyMap() else mapOf(
         "Resolution" to sentOrSource(video?.let { resolution(it.width?.value, it.height?.value) }, sourceCells["Resolution"]),
-        "Range" to sentOrSource(video?.dynamicRange?.value?.let { rangeLabel(it, null) }, sourceCells["Range"]),
+        "Range" to sentOrSource(video?.dynamicRange?.value?.let { rangeLabel(it, sentProfile) }, sourceCells["Range"]),
         "Codec" to sentOrSource(video?.let { sentCodecLabel(it.codec?.value, it.profile?.value) }, sourceCells["Codec"]),
         "Bitrate" to sentOrSource(video?.bitrateBps?.value?.let(::formatBitrate), sourceCells["Bitrate"]),
         "Frame rate" to sentOrSource(video?.frameRate?.value?.perSecond?.let(::formatFrameRate), sourceCells["Frame rate"]),
@@ -699,7 +702,7 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
         video?.height?.value ?: if (copy) source?.height else null,
         video?.width?.value ?: if (copy) source?.width else null,
         video?.dynamicRange?.value ?: if (copy) sourceRange else null,
-        if (video?.dynamicRange == null && copy) source?.dolbyVisionProfile else null,
+        if (video?.dynamicRange != null) sentProfile else if (copy) source?.dolbyVisionProfile else null,
     )
     val changed = sourceShort != null && sentShort != null && !sameValue(sourceShort, sentShort)
     val summary = when {
@@ -828,7 +831,8 @@ internal fun playbackInfoReport(
                 video.action?.value?.let { "Video $it" },
                 video.codec?.value, video.profile?.value,
                 resolution(video.width?.value, video.height?.value),
-                video.dynamicRange?.value, video.bitrateBps?.value?.let(::formatBitrate),
+                video.dynamicRange?.value, video.dolbyVisionProfile?.value?.let { "Dolby Vision profile $it" },
+                video.bitrateBps?.value?.let(::formatBitrate),
                 video.frameRate?.value?.perSecond?.let(::formatFrameRate),
             ).joinToString(" · "))
         }

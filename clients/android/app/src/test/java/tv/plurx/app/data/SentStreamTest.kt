@@ -72,6 +72,17 @@ class SentStreamTest {
     }
 
     @Test
+    fun aCopyCarriesItsDolbyVisionProfile() {
+        val sent = checkNotNull(parse(
+            """{"session":{"kind":"hls","id":"s-1"},"video":{"action":{"value":"copy","basis":"planned"},""" +
+                """"dynamic_range":{"value":"dolby_vision","basis":"planned"},"dolby_vision_profile":{"value":8,"basis":"planned"}}}""",
+        ))
+        assertEquals(8L, sent.video?.dolbyVisionProfile?.value)
+        assertEquals("dolby_vision", sent.video?.dynamicRange?.value)
+        assertEquals(false, sent.sampled)
+    }
+
+    @Test
     fun directPlaySendsTheFileUnchanged() {
         val sent = checkNotNull(parse("""{"session":{"kind":"direct_file","id":"42"},"packaging":{"value":"file","basis":"planned"}}"""))
         assertTrue(sent.sendsFileUnchanged)

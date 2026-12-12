@@ -160,6 +160,30 @@ class PlaybackInfoModelTest {
         assertEquals("854×480", sent.group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Resolution" }.sent)
     }
 
+    /** A video copy can change its signalling; its own planned range and profile win over the file's (API §9.7). */
+    @Test
+    fun aCopyDrawsTheRangeAndProfileItCarries() {
+        val profile7 = rich.copy(
+            kind = SessionKind.DirectStream,
+            source = rich.source?.copy(range = "dolby_vision", dolbyVisionProfile = 7),
+        )
+        fun range(video: SentVideo) = checkNotNull(pictureComparison(profile7.copy(sentStream = encoded.copy(video = video))))
+            .group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Range" }
+
+        val converted = range(SentVideo(action = planned("copy"), dynamicRange = planned("dolby_vision"), dolbyVisionProfile = planned(8L)))
+        assertEquals(rangeLabel("dolby_vision", 7), converted.source)
+        assertEquals(rangeLabel("dolby_vision", 8), converted.sent)
+        assertTrue(converted.changed)
+
+        val stripped = range(SentVideo(action = planned("copy"), dynamicRange = planned("hdr10")))
+        assertEquals(rangeLabel("hdr10", null), stripped.sent)
+        assertTrue(stripped.changed)
+
+        val untouched = range(SentVideo(action = planned("copy")))
+        assertEquals(converted.source, untouched.sent)
+        assertFalse(untouched.changed)
+    }
+
     @Test
     fun aCopyShowsTheSourceValueWhereTheCopyCarriesNone() {
         val copied = rich.copy(
