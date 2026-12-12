@@ -1826,6 +1826,8 @@ jobs:
         run: make web-shared-library-browser-check
       - name: Test subtitle model setup and generated-caption completion in a real browser
         run: make subtitle-generation-browser-check
+      - name: Test Playback info's keyboard, strip and docking path over real playback
+        run: make playback-info-browser-check
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
