@@ -230,11 +230,24 @@ private struct PlaybackInfoFieldsFixture: Decodable {
     struct Field: Decodable {
         let id: String
         let label: String
-        let modes: [String]
+        let home: String
+        let group: String?
+        let appliesTo: [String]
+        let summary: [String]?
+        let foldsInto: String?
+        let subRows: [String]?
         let availableOn: [String]?
     }
 
+    struct Page: Decodable {
+        let id: String
+        let label: String
+        let groups: [String]?
+    }
+
+    let pages: [Page]
     let fields: [Field]
+    let plannedFields: [Field]
 }
 
 /// `tests/playback/playback-surface-contract.json`, decoded literally.
@@ -2981,8 +2994,7 @@ final class AppleClientTests: XCTestCase {
                 .standardizedFileURL,
             encoding: .utf8
         )
-        // PlaybackStatsView has a `closeButton` of its own further down the
-        // file; anchor on the player's, which is the iOS-only one.
+        // Anchor on the player's own close button, the iOS-only one.
         let closeButton = try XCTUnwrap(
             playerSource.range(of: "#if os(iOS)\n    private var closeButton: some View {")
         )
@@ -4941,22 +4953,25 @@ final class AppleClientTests: XCTestCase {
             PlaybackInfoFieldsFixture.self,
             from: Data(contentsOf: fixtureURL)
         )
-        for mode in PlaybackStatsMode.allCases {
-            let expected = fixture.fields.filter { field in
-                field.modes.contains(mode.rawValue)
-                    && (field.availableOn == nil || field.availableOn?.contains("apple") == true)
-            }.map(\.label)
-            XCTAssertEqual(
-                PlaybackStatsView.contractFieldLabels(for: mode),
-                expected,
-                mode.rawValue
-            )
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.rawValue), fixture.pages.map(\.id))
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.label), fixture.pages.map(\.label))
+        let diagnostics = try XCTUnwrap(fixture.pages.first { $0.id == "diagnostics" })
+        XCTAssertEqual(PlaybackDiagnosticsGroup.allCases.map(\.rawValue), diagnostics.groups)
+
+        let ours = applePlaybackInfoFields.filter { !$0.planned }
+        let planned = applePlaybackInfoFields.filter(\.planned)
+        XCTAssertEqual(ours.map(\.id), fixture.fields.map(\.id), "same rows, same order")
+        XCTAssertEqual(planned.map(\.id), fixture.plannedFields.map(\.id))
+        for (field, contract) in zip(ours + planned, fixture.fields + fixture.plannedFields) {
+            XCTAssertEqual(field.label, contract.label, field.id)
+            XCTAssertEqual(field.home.rawValue, contract.home, field.id)
+            XCTAssertEqual(field.group?.rawValue, contract.group, field.id)
+            XCTAssertEqual(Set(field.appliesTo.map(\.rawValue)), Set(contract.appliesTo), field.id)
+            XCTAssertEqual(Set(field.summary.map(\.rawValue)), Set(contract.summary ?? []), field.id)
+            XCTAssertEqual(field.foldsInto, contract.foldsInto, field.id)
+            XCTAssertEqual(field.subRows, contract.subRows ?? [], field.id)
+            XCTAssertEqual(field.measuredHere, contract.availableOn?.contains("apple") ?? true, field.id)
         }
-        let compact = fixture.fields.filter { $0.modes.contains("mini")
-            && ($0.availableOn == nil || $0.availableOn?.contains("apple") == true) }
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.id),
-                       ["decode_resolution", "stream_frame", "player_state", "client_loaded"])
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.label), compact.map(\.label))
     }
 
     func testPlayerRootCarriesTheRemoteAdapter() throws {
@@ -4985,23 +5000,14 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(adapterSource.contains("PlayerInputRouting.route("))
     }
 
-    func testMiniInfoIsAStripAndDoesNotSuppressTheIdleHide() {
-        // Mini keeps the transport live and is not the `info` state, so
-        // `transport × idle → hide` still applies. Treating it as a modal
-        // meant the chrome never hid while the strip was up, and `back` then
-        // hid the chrome and stranded the strip with no producer to close it.
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .mini)
-        )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .standard)
-        )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .debug)
-        )
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: false, statsMode: .standard)
-        )
+    func testTheStripIsNotThePanelAndTheInfoStateIsThePanelOnly() throws {
+        // The pinned strip keeps the transport live and is not the `info`
+        // state, so `transport × idle → hide` still applies under it. The
+        // panel is the `info` state and holds the chrome.
+        let source = try playerViewSource()
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("infoOpen: showStats,"))
+        XCTAssertFalse(source.contains("statsMode != .mini"))
     }
 
     func testRevealDoesNotRestoreFocusToAMarkerThatIsNoLongerOffered() {
@@ -5027,16 +5033,15 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
     }
 
-    func testThePhonePanelSwallowsTheTapsThatMissIt() throws {
+    func testATapThatMissesThePanelClosesIt() throws {
+        // `info × tap_surface` is `close_info` on the touch table: the
+        // picture's tap surface routes through the table, and while the panel
+        // is open the state is `info`, so a tap beside the panel closes it
+        // instead of pressing whatever is behind it.
         let source = try playerViewSource()
-        let backdropStart = try XCTUnwrap(source.range(of: "struct PlaybackStatsView: View {"))
-        let backdrop = String(source[backdropStart.lowerBound...].prefix(1600))
-        // Hit-testable, and it acts: `info × tap_surface` is `close_info` on
-        // the touch table, so a tap that misses the panel closes it instead of
-        // pressing whatever is behind it.
-        XCTAssertTrue(backdrop.contains("Color.clear"))
-        XCTAssertTrue(backdrop.contains(".contentShape(Rectangle())"))
-        XCTAssertTrue(backdrop.contains(".onTapGesture { onDismiss() }"))
+        XCTAssertTrue(source.contains("let input = PlayerContractInput.tapSurface"))
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("case .closeInfo:\n            dismissPlaybackInfo()"))
     }
 
     func testTheLockScreenRoutesThroughTheContract() throws {
@@ -5047,13 +5052,14 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input in"))
     }
 
-    func testTheLedgerHeaderPillReadsServerStateRatherThanStalls() throws {
-        let source = try playerViewSource()
-        XCTAssertTrue(source.contains("private var playbackServerStatus: ContractFieldValue"))
+    func testTheServerStatusRowReadsServerStateRatherThanStalls() throws {
+        let source = try sharedClientSource("PlayerPlaybackInfo.swift")
+        XCTAssertTrue(source.contains("var reading = PlaybackServerJobState.reading(producerState: status.producerState,"))
         XCTAssertFalse(
             source.contains("healthLabel"),
-            "the stall count is the Stalls row; the pill is server state"
+            "the stall count is the Stalls row; the server status is server state"
         )
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil).value, "Failed")
     }
 
     private func playerViewSource() throws -> String {
@@ -9391,7 +9397,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct() throws {
-        XCTAssertEqual(playbackInfoExplanation("dv_refit"),
+        XCTAssertEqual(PlayerPlaybackInfoSource.refitNote,
             "Held-out squared code error removed by the served mapping, relative to identity curves. A display may ignore this mapping.")
         let decoder = JSONDecoder()
         let fitted = try decoder.decode(DolbyVisionRefitPlaybackReport.self,
@@ -11389,42 +11395,28 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlayerView.tvShortValue("A very long commentary track title").count, 12)
     }
 
-    func testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale() {
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.panelMaxWidth,
-            1_480,
-            "the standard panel must not reserve unused television width"
-        )
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 28)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 34)
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 18)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 20)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.cardMinimumHeight, 250)
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxWidth
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_920
-        )
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxHeight
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_080,
-            "debug diagnostics must remain inside the tvOS canvas"
-        )
+    func testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale() {
+        let layout = PlaybackInfoLayout.resolve(size: CGSize(width: 1920, height: 1080), safeTop: 0,
+                                                regularWidth: true, compactHeight: false,
+                                                television: true, videoAspect: nil)
+        XCTAssertEqual(layout.panel.width, 1920 * PlaybackInfoLayout.televisionShare)
+        XCTAssertLessThanOrEqual(layout.panel.maxX, 1920)
+        XCTAssertLessThanOrEqual(layout.panel.maxY, 1080)
+        #if os(tvOS)
+        XCTAssertEqual(PlaybackInfoStyle.target, 66)
+        #endif
     }
 
     func testPlaybackInfoResolutionKeepsUnknownDistinctFromAValidPicture() {
-        XCTAssertEqual(playbackInfoResolution(nil), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(.zero), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 0)), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 1080)), "1920×1080")
+        XCTAssertNil(PlaybackInfoFormat.resolution(nil, nil))
+        XCTAssertNil(PlaybackInfoFormat.resolution(0, 0))
+        XCTAssertNil(PlaybackInfoFormat.resolution(1920, 0))
+        XCTAssertEqual(PlaybackInfoFormat.resolution(1920, 1080), "1920×1080")
     }
 
     func testPlaybackInfoPreservesStoredModesAndAddsDetails() {
-        XCTAssertEqual(
-            PlaybackStatsMode.allCases.map(\.label),
-            ["Compact", "Overview", "Details", "Diagnostics"]
-        )
+        XCTAssertEqual(PlaybackStatsMode.allCases.map(\.rawValue), ["mini", "standard", "details", "debug"])
+        XCTAssertEqual(PlaybackStatsMode.defaultsKey, "plurx.playbackInfoMode")
     }
 
     func testShelfMetadataUsesMediaFactsInsteadOfLibraryCategory() throws {
