@@ -1950,6 +1950,13 @@ pub async fn continuous_candidates(
         .as_ref()
         .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         .ok_or_else(|| ApiError::BadRequest("continuous_catalog_requires_caps".into()))?;
+    if caps.needs_constrained_baseline_avc() {
+        return Ok(Json(ContinuousCandidatesResponse {
+            version: 1,
+            candidates: Vec::new(),
+            pairs: Vec::new(),
+        }));
+    }
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     let _permit = SLOTS
         .get_or_init(|| tokio::sync::Semaphore::new(32))
@@ -4391,7 +4398,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 let mut companion_context =
                     crate::transcode::TranscodeManager::candidate_context(&companion.candidate);
                 companion_context.owner_node_id = Some(companion.node_id.clone());
-                companion_context.canonical_caps = Some(caps.clone());
+                companion_context.bind_canonical_caps(caps.clone());
                 companion_context.planning_binding = companion.binding.clone();
                 continuous_media = Some(Box::new(crate::transcode::ContinuousMediaRequest {
                     version: u32::from(family.version),
@@ -4409,7 +4416,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     )),
                 }));
             }
-            context.canonical_caps = Some(caps.clone());
+            context.bind_canonical_caps(caps.clone());
             context.planning_binding = worker_catalog
                 .iter()
                 .find(|entry| {
@@ -4816,7 +4823,13 @@ pub async fn create_continuous(
     super::super::network::RemoteAddress(remote): super::super::network::RemoteAddress,
     Json(body): Json<CreateContinuousFamily>,
 ) -> Result<Json<CreateContinuousResponse>, ApiError> {
-    if !body.valid() {
+    if !body.valid()
+        || body
+            .start
+            .caps
+            .as_ref()
+            .is_some_and(plurx_core::playback::DeviceCaps::needs_constrained_baseline_avc)
+    {
         return Err(ApiError::BadRequest(
             "continuous_family_start_incompatible".into(),
         ));

@@ -2312,6 +2312,12 @@ fn hls_args_inner(
         args.extend(proof.flags());
     }
 
+    if plan.is_some_and(|plan| {
+        plan.options().video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline40
+    }) {
+        args.extend(["-profile:v", "baseline", "-level:v", "4.0", "-bf", "0"].map(str::to_owned));
+    }
+
     if plan
         .and_then(|plan| plan.output_contract().normalized_geometry())
         .and_then(|geometry| geometry.rate_profile)

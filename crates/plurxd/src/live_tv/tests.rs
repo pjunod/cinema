@@ -385,6 +385,7 @@ fn test_encode_delivery(height: u16) -> LiveDeliveryPlan {
             audio_channels: 2,
         },
         video_action: LiveTrackAction::Encode,
+        constrained_baseline: false,
         audio_action: LiveTrackAction::Encode,
         audio_track: 0,
         packaging: LivePackaging::Mpegts,
@@ -3516,7 +3517,7 @@ async fn a_joiner_of_a_warm_opening_starts_when_the_opener_leaves_before_attachi
     let mut held = Vec::new();
     while let Ok(admission) = manager
         .transcode
-        .admit_live_tv(480, "mpeg2video", None, out_h, Duration::ZERO)
+        .admit_live_tv(480, "mpeg2video", None, out_h, false, Duration::ZERO)
         .await
     {
         held.push(admission);
@@ -3936,6 +3937,7 @@ fn live_filter_deinterlaces_interlaced_frames_only() {
         1080,
         720,
         Some(LiveDeinterlaceOutput::Field),
+        None,
     );
     assert!(filter.contains("bwdif=mode=send_field:parity=auto:deint=interlaced"));
     assert!(filter.ends_with("scale=-2:720,format=yuv420p"));
@@ -3944,6 +3946,7 @@ fn live_filter_deinterlaces_interlaced_frames_only() {
         1080,
         720,
         Some(LiveDeinterlaceOutput::Frame),
+        None,
     );
     assert!(frame.contains("bwdif=mode=send_frame:parity=auto:deint=interlaced"));
 }
@@ -4654,7 +4657,7 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
     let idle_threads = manager.transcode.test_software_threads_in_use();
     let admission = manager
         .transcode
-        .admit_live_tv(1080, "h264", None, 720, Duration::ZERO)
+        .admit_live_tv(1080, "h264", None, 720, false, Duration::ZERO)
         .await
         .expect("software Live TV admission");
     let admitted_threads = manager.transcode.test_software_threads_in_use();
@@ -5530,7 +5533,7 @@ async fn the_graph_probe_publishes_the_production_cadence() {
 #[test]
 fn the_live_chain_delivers_eight_bit_to_an_eight_bit_profile() {
     for encoder in [Encoder::Software, Encoder::Nvenc] {
-        let filter = live_video_filter(encoder, 1080, 720, None);
+        let filter = live_video_filter(encoder, 1080, 720, None, None);
         assert!(
             filter.ends_with(",format=yuv420p"),
             "{encoder:?} pins an 8-bit profile and gets whatever the \
@@ -5538,7 +5541,7 @@ fn the_live_chain_delivers_eight_bit_to_an_eight_bit_profile() {
         );
     }
     for encoder in [Encoder::Vaapi, Encoder::Qsv] {
-        let filter = live_video_filter(encoder, 1080, 720, None);
+        let filter = live_video_filter(encoder, 1080, 720, None, None);
         let suffix = encoder
             .filter_suffix()
             .expect("a hardware upload path pins its own format");
@@ -6072,7 +6075,7 @@ async fn live_tv_qualification_counts_the_first_encoded_publication_once() {
     let encoded_session = test_session(temp.path().join("encoded"), 1);
     let admission = manager
         .transcode
-        .admit_live_tv(1080, "h264", None, 720, Duration::ZERO)
+        .admit_live_tv(1080, "h264", None, 720, false, Duration::ZERO)
         .await
         .expect("software Live TV admission");
     encoded_session.record_codec_qualification_publication(&manager.transcode, Some(&admission));

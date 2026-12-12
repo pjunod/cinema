@@ -307,7 +307,7 @@ pub(super) fn restore_selected_candidate(
         .validate()
         .map_err(|_| "static candidate capability query changed")?;
     let mut context = TranscodeManager::candidate_context(selected);
-    context.canonical_caps = Some(query.caps);
+    context.bind_canonical_caps(query.caps);
     context.planning_binding = Some(catalog.binding);
     context.planning_snapshot = Some(snapshot);
     context.owner_node_id = Some(node.to_owned());

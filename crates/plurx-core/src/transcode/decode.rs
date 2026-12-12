@@ -2281,6 +2281,54 @@ impl AttemptRestrictions {
 pub enum VideoSampleEnvelope {
     EncoderDefault,
     ContinuousAvcHigh50,
+    AvcConstrainedBaseline40,
+}
+
+impl VideoSampleEnvelope {
+    pub(super) fn avc_output_profile(self) -> Option<&'static str> {
+        match self {
+            Self::AvcConstrainedBaseline40 => Some("constrainedbaseline"),
+            Self::ContinuousAvcHigh50 => Some("high"),
+            Self::EncoderDefault => None,
+        }
+    }
+}
+
+fn validate_constrained_baseline(
+    request: &TranscodeRequest,
+    facts: &DecodeFacts,
+    geometry: Option<(u32, u32)>,
+    deinterlace: Deinterlace,
+) -> Result<(), PlanError> {
+    let refused = PlanError::InvalidMediaOption("constrained_baseline_video_envelope");
+    let (width, height) = geometry.ok_or(PlanError::InvalidFact("output_geometry"))?;
+    let rate = facts
+        .frame_rate()
+        .value()
+        .ok_or(PlanError::InvalidFact("frame_rate"))?;
+    let width_mbs = u64::from(width.div_ceil(16));
+    let height_mbs = u64::from(height.div_ceil(16));
+    let frame_mbs = width_mbs * height_mbs;
+    // Level 4.0 VCL limits, with the ordinary encoder's 1.5x peak and
+    // two-second VBV. Admission uses the same effective raster and exact
+    // cadence as the output contract.
+    if request.encoder != Encoder::Software
+        || !request.normalized_geometry
+        || request.rate_profile.is_some()
+        || request.options.output_codec == Some(super::VideoCodec::Hevc)
+        || request.options.pipeline.output_grade() != OutputGrade::Sdr
+        || request.options.effective_rate_control != EffectiveRateControl::Vbr
+        || deinterlace != Deinterlace::None
+        || facts.frame_rate().provenance() == FrameRateProvenance::Nominal
+        || frame_mbs > 8192
+        || width_mbs * width_mbs > 8 * 8192
+        || height_mbs * height_mbs > 8 * 8192
+        || frame_mbs * u64::from(rate.numerator()) > 245_760 * u64::from(rate.denominator())
+        || request.options.video_bitrate_kbps > 12_500
+    {
+        return Err(refused);
+    }
+    Ok(())
 }
 
 /// Level 5.0 frame-size and macroblock-rate limits, using the exact rational
@@ -3226,11 +3274,17 @@ impl ResolvedTranscode {
         let options = &self.options;
         // Preserve established standalone artifact keys. The new explicit
         // envelope has its own semantic namespace and never aliases them.
-        if options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50 {
-            feed(
-                "video_sample_envelope",
-                b"continuous-avc-high50-bt709-colr-v4",
-            );
+        match options.video_sample_envelope {
+            VideoSampleEnvelope::EncoderDefault => {}
+            VideoSampleEnvelope::ContinuousAvcHigh50 => {
+                feed(
+                    "video_sample_envelope",
+                    b"continuous-avc-high50-bt709-colr-v4",
+                );
+            }
+            VideoSampleEnvelope::AvcConstrainedBaseline40 => {
+                feed("video_sample_envelope", b"avc-constrained-baseline40-v1");
+            }
         }
 
         feed("height", options.target_height.to_string().as_bytes());
@@ -4005,6 +4059,9 @@ pub fn resolve_transcode(
             return Err(PlanError::IncompatibleRenderer);
         }
     }
+    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline40 {
+        validate_constrained_baseline(request, facts, effective_geometry, deinterlace)?;
+    }
     if options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50 {
         let (width, height) =
             effective_geometry.ok_or(PlanError::InvalidFact("output_geometry"))?;
@@ -4054,11 +4111,14 @@ pub fn resolve_transcode(
                 Some("main".to_owned())
             }
             OutputGrade::Hdr10 => Some("main10".to_owned()),
+            OutputGrade::Sdr if options.video_sample_envelope.avc_output_profile().is_some() => {
+                options
+                    .video_sample_envelope
+                    .avc_output_profile()
+                    .map(str::to_owned)
+            }
             OutputGrade::Sdr
-                if request.encoder == Encoder::Software
-                    || request.rate_profile.is_some()
-                    || options.video_sample_envelope
-                        == VideoSampleEnvelope::ContinuousAvcHigh50 =>
+                if request.encoder == Encoder::Software || request.rate_profile.is_some() =>
             {
                 Some("high".to_owned())
             }

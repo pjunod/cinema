@@ -168,7 +168,7 @@ impl TranscodeManager {
             &Workload::of(file, target_height),
             Self::num_from(&planning.settings, keys::SW_POOL_THREADS, default_threads),
         );
-        let options = self.live_lookup_options(
+        let mut options = self.live_lookup_options(
             self.rate_control_snapshot(),
             encoder,
             file,
@@ -179,8 +179,13 @@ impl TranscodeManager {
             Some(software_threads),
             OutputGrade::Sdr,
         );
+        let constrained_baseline =
+            Self::selected_constrained_baseline(request.candidate_context.as_deref());
+        if constrained_baseline {
+            Self::apply_constrained_baseline_options(&mut options);
+        }
         let policy = AdaptiveRecipePolicy {
-            reorder_frames: Self::vod_reorder_from_snapshot(planning),
+            reorder_frames: !constrained_baseline && Self::vod_reorder_from_snapshot(planning),
             dv_preferences: Self::vod_dv_preferences_from_snapshot(planning),
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -297,7 +302,10 @@ impl TranscodeManager {
             intent.audio_delivery,
             options,
         )?;
-        if let Some(candidate) = intent.candidate.as_ref() {
+        if let Some(candidate) = intent.candidate.as_ref().filter(|_| {
+            options.video_sample_envelope
+                != transcode::VideoSampleEnvelope::AvcConstrainedBaseline40
+        }) {
             options.normalized_geometry = candidate.normalized;
             if let Some(profile) = candidate.profile {
                 options.auto_quality_rate_profile = Some(profile);

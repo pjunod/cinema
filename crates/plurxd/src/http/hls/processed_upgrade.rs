@@ -2115,7 +2115,7 @@ async fn stage_verified_remote_fel(
         let mut request = route_recipe.request.clone();
         let mut selected =
             crate::transcode::TranscodeManager::candidate_context(&catalog.candidate);
-        selected.canonical_caps = Some(catalog.caps.clone());
+        selected.bind_canonical_caps(catalog.caps.clone());
         selected.catalog_query = catalog.catalog_query.clone();
         selected.planning_binding = Some(catalog.binding.clone());
         selected.owner_node_id = Some(owner.to_owned());

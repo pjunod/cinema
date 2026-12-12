@@ -237,6 +237,8 @@ enum RateControlWire {
 #[serde(deny_unknown_fields)]
 struct WireOptions<'a> {
     rate_profile: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    constrained_baseline: bool,
     normalized_geometry: bool,
     target_height: i64,
     video_bitrate_kbps: u32,
@@ -262,12 +264,14 @@ impl<'a> WireOptions<'a> {
             || options.subtitle_burn.is_some()
             || options.start_seconds != 0.0
             || options.start_number != 0
-            || options.video_sample_envelope != VideoSampleEnvelope::EncoderDefault
+            || options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50
         {
             return Err(invalid());
         }
         Ok(Self {
             rate_profile: options.auto_quality_rate_profile.is_some(),
+            constrained_baseline: options.video_sample_envelope
+                == VideoSampleEnvelope::AvcConstrainedBaseline40,
             normalized_geometry: options.normalized_geometry,
             target_height: options.target_height,
             video_bitrate_kbps: options.video_bitrate_kbps,
@@ -294,6 +298,11 @@ impl<'a> WireOptions<'a> {
 
     fn into_options(self) -> TranscodeOptions {
         TranscodeOptions {
+            video_sample_envelope: if self.constrained_baseline {
+                VideoSampleEnvelope::AvcConstrainedBaseline40
+            } else {
+                VideoSampleEnvelope::EncoderDefault
+            },
             auto_quality_rate_profile: self
                 .rate_profile
                 .then_some(AutoQualityRateProfile::H264Sdr1440P30V1),
@@ -365,7 +374,9 @@ pub(in crate::transcode) fn encode(
                     candidate_id: candidate.candidate_id.0,
                     recipe_digest: candidate.recipe_digest,
                     normalized_geometry: candidate.normalized_geometry,
-                    rate_profile: candidate.profile.is_some(),
+                    rate_profile: candidate.profile.is_some()
+                        && options.video_sample_envelope
+                            != VideoSampleEnvelope::AvcConstrainedBaseline40,
                     processed_dv: candidate.selected_candidate.processed_dv,
                 }),
         },
@@ -552,6 +563,17 @@ mod tests {
             decode_options(&encode_options(&options).expect("valid planner regression fixture"))
                 .expect("valid planner regression fixture"),
             options
+        );
+        let constrained = TranscodeOptions {
+            video_sample_envelope: VideoSampleEnvelope::AvcConstrainedBaseline40,
+            effective_rate_control: EffectiveRateControl::Vbr,
+            normalized_geometry: true,
+            ..options
+        };
+        assert_eq!(
+            decode_options(&encode_options(&constrained).expect("constrained AVC options"))
+                .expect("constrained AVC options"),
+            constrained
         );
         bytes.push(0);
         assert!(decode(&bytes).is_err());

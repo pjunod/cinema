@@ -3718,7 +3718,7 @@ impl TranscodeManager {
             context.display_target_note = display_target_note;
             context.dv_row_facts = dv_row_facts.clone();
             context.catalog_query = original.catalog_query.clone();
-            context.canonical_caps = Some(caps.clone());
+            context.bind_canonical_caps(caps.clone());
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
             context.owner_node_id = self.cache_location().map(|(_, node)| node.to_owned());
@@ -4421,7 +4421,15 @@ impl TranscodeManager {
             .continuous_media
             .as_ref()
             .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio);
-        let (mut encoder, mut grade) = if shared_audio_role {
+        let constrained_baseline =
+            Self::selected_constrained_baseline(req.candidate_context.as_deref());
+        if constrained_baseline && req.continuous_media.is_some() {
+            return Err(vod_refusal_error(
+                "continuous_family_start_incompatible",
+                "the selected decoder requires ordinary Constrained Baseline AVC",
+            ));
+        }
+        let (mut encoder, mut grade) = if shared_audio_role || constrained_baseline {
             // This process maps no video. It needs neither a GPU permit nor a
             // video tone-map proof merely because its source contains HDR.
             (Encoder::Software, OutputGrade::Sdr)
@@ -4493,15 +4501,17 @@ impl TranscodeManager {
                         // on an HDR delivery, so the grade chosen for a burn
                         // is no longer always the burn-free one: choose again
                         // without the burn, and keep the range.
-                        (encoder, grade) = self
-                            .encoder_and_grade_preferring(
-                                file,
-                                req.hdr10,
-                                target_height,
-                                false,
-                                hwaccel,
-                            )
-                            .await?;
+                        if !constrained_baseline {
+                            (encoder, grade) = self
+                                .encoder_and_grade_preferring(
+                                    file,
+                                    req.hdr10,
+                                    target_height,
+                                    false,
+                                    hwaccel,
+                                )
+                                .await?;
+                        }
                         (None, None)
                     }
                 }
@@ -4524,7 +4534,9 @@ impl TranscodeManager {
             grade,
         );
         options = self.encoded_start_audio_options(req, file, options)?;
-        if let Some(context) = req.candidate_context.as_ref() {
+        if constrained_baseline {
+            Self::apply_constrained_baseline_options(&mut options);
+        } else if let Some(context) = req.candidate_context.as_ref() {
             options.normalized_geometry = context.normalized_geometry;
             if let Some(profile) = context.profile {
                 options.auto_quality_rate_profile = Some(profile);
@@ -4709,7 +4721,7 @@ impl TranscodeManager {
             .then(|| transcode::Rational::new(grid.numerator, grid.denominator))
             .flatten();
         let plan = plan.with_sdr_avc_qualification(&self.caps, cadence, options.force_idr).with_vaapi_hdr_policy(&self.caps);
-        let reorder_frames = Self::vod_reorder_from_snapshot(&planning);
+        let reorder_frames = !constrained_baseline && Self::vod_reorder_from_snapshot(&planning);
         if let Some(context) = req.candidate_context.as_ref().filter(|_| !processed_trial) {
             // Continuous roles verify the muxed catalog plan; every other
             // candidate verifies the qualified execution plan itself.
@@ -5639,7 +5651,7 @@ impl TranscodeManager {
             file.audio_offset_ms = projected.audio_offset_ms;
             let mut context = Self::candidate_context(selected);
             context.catalog_query = Some(query.clone());
-            context.canonical_caps = Some(query.caps);
+            context.bind_canonical_caps(query.caps);
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
             context.owner_node_id = Some(predecessor.owner_node_id.clone());

@@ -7654,6 +7654,7 @@ async fn run_live_session_inner(
                     source_codec,
                     source.hdr.as_deref(),
                     delivery.output.height,
+                    delivery.constrained_baseline,
                     ADMISSION_WAIT,
                 ) => admission.map_err(|why| {
                     LiveTvError::EncoderCapacity(format!(
@@ -8844,6 +8845,7 @@ impl LiveTvTranscodePlan {
             || software_threads == Some(0)
             || (delivery.video_action == LiveTrackAction::Encode && encoder.is_none())
             || (delivery.video_action == LiveTrackAction::Copy && encoder.is_some())
+            || (delivery.constrained_baseline && encoder != Some(Encoder::Software))
         {
             return Err(LiveTvError::CodecUnsupported(
                 "the live-TV transcode execution contract is invalid".into(),
@@ -9122,6 +9124,9 @@ fn live_ffmpeg_command_for_output(
                         .unwrap_or(plan.delivery.output.height),
                     plan.delivery.output.height,
                     plan.delivery.deinterlace_output,
+                    plan.delivery
+                        .constrained_baseline
+                        .then_some(plan.delivery.output.width),
                 )
             };
             command.args(["-vf", &filter]);
@@ -9139,6 +9144,9 @@ fn live_ffmpeg_command_for_output(
                 plan.force_idr,
                 plan.software_threads,
             ));
+            if plan.delivery.constrained_baseline {
+                command.args(["-profile:v", "baseline", "-bf", "0"]);
+            }
             command.args(live_caption_args(encoder));
         }
     }
@@ -9286,6 +9294,7 @@ fn live_video_filter(
     source_height: u16,
     output_height: u16,
     deinterlace: Option<LiveDeinterlaceOutput>,
+    exact_width: Option<u16>,
 ) -> String {
     let mut filters = Vec::new();
     if let Some(output) = deinterlace {
@@ -9294,7 +9303,9 @@ fn live_video_filter(
             output.as_str()
         ));
     }
-    if output_height < source_height {
+    if let Some(width) = exact_width {
+        filters.push(format!("scale={width}:{output_height}"));
+    } else if output_height < source_height {
         filters.push(format!("scale=-2:{output_height}"));
     }
     match encoder {
@@ -11199,6 +11210,7 @@ fn graph_probe_delivery(height: u16) -> LiveDeliveryPlan {
             audio_channels: 2,
         },
         video_action: LiveTrackAction::Encode,
+        constrained_baseline: false,
         audio_action: LiveTrackAction::Encode,
         audio_track: 0,
         packaging: LivePackaging::Mpegts,

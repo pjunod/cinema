@@ -323,6 +323,18 @@ object Caps {
                         val profileVideo = runCatching {
                             MediaCodecInfo.CodecCapabilities.createFromProfileLevel(advertisedType, level.profile, level.level)
                                 ?.videoCapabilities
+                        }.getOrNull() ?: runCatching {
+                            // Some platform builds have no synthetic capabilities for
+                            // constrained AVC constants. The parent profile at the
+                            // same level has the same coded-size and cadence limits;
+                            // decoder admission still uses the actual component.
+                            val levelProfile = when (profile) {
+                                "constrainedbaseline" -> MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                                "constrainedhigh" -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                                else -> return@runCatching null
+                            }
+                            MediaCodecInfo.CodecCapabilities.createFromProfileLevel(advertisedType, levelProfile, level.level)
+                                ?.videoCapabilities
                         }.getOrNull()
                         val size = sizes.firstOrNull { (width, height) ->
                             runCatching {

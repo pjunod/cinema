@@ -104,28 +104,11 @@ impl VideoCaps {
     /// accepts its constrained subset, while a constrained-only claim needs
     /// a known compatible output profile.
     pub fn accepts_h264_profile(&self, output_profile: Option<&str>) -> bool {
-        let normalize = |value: &str| -> String {
-            value
-                .chars()
-                .filter(|character| !character.is_whitespace())
-                .flat_map(char::to_lowercase)
-                .collect()
-        };
-        let output = output_profile.map(normalize);
         self.profiles.is_empty()
-            || self.profiles.iter().any(|claim| {
-                let claim = normalize(claim);
-                match output.as_deref() {
-                    Some(profile) => {
-                        claim == profile
-                            || matches!(
-                                (claim.as_str(), profile),
-                                ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
-                            )
-                    }
-                    None => !matches!(claim.as_str(), "constrainedbaseline" | "constrainedhigh"),
-                }
-            })
+            || self
+                .profiles
+                .iter()
+                .any(|claim| h264_profile_accepts(claim, output_profile))
     }
 
     /// Check this entry's actual coded/output dimensions and rate. A known
@@ -164,6 +147,27 @@ impl VideoCaps {
             && measured_rate.is_some()
             && actual_rate.is_some())
         .then_some(true)
+    }
+}
+
+pub fn h264_profile_accepts(claim: &str, output: Option<&str>) -> bool {
+    fn normalize(value: &str) -> String {
+        value
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let claim = normalize(claim);
+    match output.map(normalize).as_deref() {
+        Some(profile) => {
+            claim == profile
+                || matches!(
+                    (claim.as_str(), profile),
+                    ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+                )
+        }
+        None => !matches!(claim.as_str(), "constrainedbaseline" | "constrainedhigh"),
     }
 }
 
@@ -421,6 +425,27 @@ pub struct LegacyCaps {
 impl DeviceCaps {
     /// The version this server understands.
     pub const VERSION: u8 = 2;
+
+    /// Whether an SDR AVC encode must use the Constrained Baseline recipe.
+    /// Keep this derived from the canonical request so catalog and worker
+    /// restoration require no additional field in a shared candidate.
+    pub fn needs_constrained_baseline_avc(&self) -> bool {
+        let mut sdr_avc = self
+            .video
+            .iter()
+            .filter(|entry| entry.codec == "h264" && entry.present.contains(&Transfer::Sdr));
+        !sdr_avc
+            .clone()
+            .any(|entry| entry.accepts_h264_profile(Some("high")))
+            && sdr_avc.any(|entry| {
+                entry.profiles.iter().any(|profile| {
+                    profile
+                        .split_whitespace()
+                        .collect::<String>()
+                        .eq_ignore_ascii_case("constrainedbaseline")
+                })
+            })
+    }
 
     /// [`VideoCaps::geometry_admission`] for one of this document's entries,
     /// read against the whole document. An entry with no measured width (a

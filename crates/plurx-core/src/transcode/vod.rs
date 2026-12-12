@@ -2076,6 +2076,7 @@ pub fn vod_pipe_args_with_source_clock(
         args.extend(["-tag:v".to_owned(), VOD_HEVC_SAMPLE_ENTRY.to_owned()]);
     }
     let reorder = reorder
+        && media.video_sample_envelope != super::VideoSampleEnvelope::AvcConstrainedBaseline40
         && args
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
@@ -3412,6 +3413,87 @@ mod tests {
         )
         .expect("actual encoder output satisfies the unchanged family verifier");
         assert_eq!(rung.facts.codec, "avc1.640032");
+    }
+
+    #[test]
+    fn constrained_avc_emitted_init_matches_selected_profile() {
+        use crate::fmp4::{avc_rfc6381_codec, FragmentReader, Unit};
+        use crate::transcode::*;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let input = temp.path().join("source.mkv");
+        let generated = Command::new(crate::testfixtures::ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=640x360:r=24:d=1",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "pools=none:frame-threads=1:log-level=error",
+            ])
+            .arg(&input)
+            .output()
+            .expect("ffmpeg fixture process");
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let (source, ordinary, mut execution, _, capabilities) = encoded_recipe_fixture(false);
+        execution.source_path = input;
+        let facts = DecodeFacts::from_ffprobe_json(
+            &serde_json::json!({"streams":[{
+                "index":0,"codec_type":"video","codec_name":"hevc","profile":"Main",
+                "width":640,"height":360,"pix_fmt":"yuv420p","avg_frame_rate":"24/1",
+                "r_frame_rate":"24/1","sample_aspect_ratio":"1:1","field_order":"progressive",
+                "color_transfer":"bt709","disposition":{"attached_pic":0}
+            }]}),
+            DecodeSourceIdentity::from_sha256("a".repeat(64)).expect("source identity"),
+        )
+        .expect("decoder facts");
+        let mut options = ordinary.options().clone();
+        options.video_sample_envelope = VideoSampleEnvelope::AvcConstrainedBaseline40;
+        let policy = DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None);
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Software, options).with_normalized_geometry(),
+            &facts,
+            &capabilities,
+            &policy,
+            &AttemptRestrictions::none(),
+        )
+        .expect("constrained AVC plan");
+        assert_eq!(
+            plan.output_contract().output_profile(),
+            Some("constrainedbaseline")
+        );
+        assert_ne!(plan.plan_digest(), ordinary.plan_digest());
+        let grid = VodFrameGrid::new(24, 1).expect("grid");
+        let args = vod_pipe_args_with_reorder(&source, &plan, &execution, grid, 1.0, true);
+        assert!(!args.windows(2).any(|pair| pair == ["-bf", "2"]));
+        let output = Command::new(crate::testfixtures::ffmpeg())
+            .args(args)
+            .output()
+            .expect("production AVC encode");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reader = FragmentReader::new();
+        reader.push(&output.stdout);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("parse emitted init") else {
+            panic!("production output must begin with init");
+        };
+        assert_eq!(
+            avc_rfc6381_codec(&init).expect("AVC codec").as_deref(),
+            Some("avc1.42c028")
+        );
     }
 
     #[test]

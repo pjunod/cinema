@@ -317,7 +317,18 @@ impl DeviceProfile {
     /// its minimum is its ceiling.
     fn codec_height_ceiling(&self, codec: &str, video_profile: Option<&str>) -> Option<i64> {
         let codec = codec.to_ascii_lowercase();
+        let rows = || {
+            self.profile_max_heights
+                .range((codec.clone(), String::new())..)
+                .take_while(|((entry_codec, _), _)| *entry_codec == codec)
+        };
         let by_profile = video_profile.and_then(|profile| {
+            if codec == "h264" {
+                return rows()
+                    .filter(|((_, claim), _)| caps::h264_profile_accepts(claim, Some(profile)))
+                    .map(|(_, height)| *height)
+                    .max();
+            }
             let normalized: String = profile
                 .chars()
                 .filter(|character| !character.is_whitespace())
@@ -330,12 +341,7 @@ impl DeviceProfile {
         if let Some(height) = by_profile {
             return Some(height);
         }
-        let narrowest = self
-            .profile_max_heights
-            .range((codec.clone(), String::new())..)
-            .take_while(|((entry_codec, _), _)| *entry_codec == codec)
-            .map(|(_, height)| *height)
-            .min();
+        let narrowest = rows().map(|(_, height)| *height).min();
         narrowest.or_else(|| self.video_max_heights.get(&codec).copied())
     }
 

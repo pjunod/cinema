@@ -363,6 +363,9 @@ pub(crate) struct LiveDeliveryPlan {
     pub(crate) source: LiveSourceFacts,
     pub(crate) output: LiveDeliveryOutput,
     pub(crate) video_action: LiveTrackAction,
+    /// Exact profile required by this decoder for an encoded AVC tune.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) constrained_baseline: bool,
     pub(crate) audio_action: LiveTrackAction,
     /// Ordinal of the selected source audio stream (`0:a:<audio_track>`).
     #[serde(default)]
@@ -456,11 +459,21 @@ fn encoded_output_for_request(
     height: u16,
     explicit_height: Option<u16>,
     output_frame_rate: Option<LiveRational>,
+    constrained_baseline_caps: Option<&DeviceCaps>,
 ) -> Option<(u16, u16)> {
     request
         .video_limits
         .iter()
         .filter(|limit| normalized(&limit.codec) == codec)
+        .filter(|limit| {
+            constrained_baseline_caps.is_none()
+                || limit.profile.as_deref().is_none_or(|profile| {
+                    plurx_core::playback::caps::h264_profile_accepts(
+                        profile,
+                        Some("constrainedbaseline"),
+                    )
+                })
+        })
         .filter_map(|limit| {
             let width_limited_height = if width > limit.max_width {
                 u16::try_from(u32::from(height) * u32::from(limit.max_width) / u32::from(width))
@@ -476,8 +489,28 @@ fn encoded_output_for_request(
             .into_iter()
             .min()?;
             let output = scaled_output_size(width, height, maximum_height);
-            (output.0 <= limit.max_width && rate_within(output_frame_rate, limit.max_frame_rate))
-                .then_some(output)
+            (output.0 <= limit.max_width
+                && rate_within(output_frame_rate, limit.max_frame_rate)
+                && constrained_baseline_caps.is_none_or(|caps| {
+                    output.0 > 0
+                        && output.1 > 0
+                        && output.0.is_multiple_of(2)
+                        && output.1.is_multiple_of(2)
+                        && caps.video.iter().any(|entry| {
+                            let rate = output_frame_rate.map(|rate| (rate.num, rate.den));
+                            entry.codec == "h264"
+                                && entry.present.contains(&Transfer::Sdr)
+                                && entry.accepts_h264_profile(Some("constrainedbaseline"))
+                                && rate.is_some()
+                                && caps.video_geometry_admission(
+                                    entry,
+                                    u32::from(output.0),
+                                    u32::from(output.1),
+                                    rate,
+                                ) != Some(false)
+                        })
+                }))
+            .then_some(output)
         })
         // Select one complete limit. Taking the maximum of each field across
         // different limits can invent a 1080p60 capability from a 1080p30 row
@@ -504,6 +537,12 @@ fn video_limit_supports(source: &LiveSourceFacts, limit: &LiveVideoLimit) -> boo
     };
     normalized(&limit.codec) == normalized(codec)
         && limit.profile.as_deref().is_none_or(|claimed| {
+            if normalized(codec) == "h264" {
+                return plurx_core::playback::caps::h264_profile_accepts(
+                    claimed,
+                    source.video_profile.as_deref(),
+                );
+            }
             source
                 .video_profile
                 .as_deref()
@@ -522,9 +561,10 @@ fn device_video_supports(source: &LiveSourceFacts, caps: &DeviceCaps) -> bool {
     let Some(profile) = source.video_profile.as_deref() else {
         return false;
     };
-    let Some(height) = source.height else {
+    let Some((width, height)) = source.width.zip(source.height) else {
         return false;
     };
+    let rate = source.frame_rate.map(|rate| (rate.num, rate.den));
     let codec = normalized(codec);
     caps.video.iter().any(|entry| {
         let profile_fits = if codec == "h264" {
@@ -538,9 +578,9 @@ fn device_video_supports(source: &LiveSourceFacts, caps: &DeviceCaps) -> bool {
         };
         normalized(&entry.codec) == codec
             && profile_fits
-            && entry
-                .max_height
-                .is_none_or(|maximum| i64::from(height) <= maximum)
+            && caps.video_geometry_admission(entry, u32::from(width), u32::from(height), rate)
+                != Some(false)
+            && (entry.max_frame_rate.is_none() || rate.is_some())
             && match source.hdr.as_deref() {
                 None | Some("sdr") => true,
                 Some("hlg") => entry.present.contains(&Transfer::Hlg),
@@ -1022,6 +1062,9 @@ pub(crate) fn resolve_live_delivery(
         } else {
             source.frame_rate
         };
+    let constrained_baseline_caps = caps.as_ref().filter(|caps| {
+        video_action == LiveTrackAction::Encode && caps.needs_constrained_baseline_avc()
+    });
     let (output_width, output_height) = if video_action == LiveTrackAction::Encode {
         if let Some(request) = request {
             encoded_output_for_request(
@@ -1031,6 +1074,7 @@ pub(crate) fn resolve_live_delivery(
                 height,
                 explicit_height,
                 output_frame_rate,
+                constrained_baseline_caps,
             )
             .ok_or_else(|| {
                 "client_route_unsupported: no single final video limit admits the encoded dimensions and frame rate"
@@ -1096,6 +1140,7 @@ pub(crate) fn resolve_live_delivery(
             audio_channels,
         },
         video_action,
+        constrained_baseline: constrained_baseline_caps.is_some(),
         audio_action,
         audio_track: track.index,
         packaging,
@@ -1279,6 +1324,56 @@ mod tests {
         assert_eq!(plan.audio_action, LiveTrackAction::Copy);
         assert_eq!(plan.packaging, LivePackaging::Fmp4);
         assert_eq!(plan.output.height, 2160);
+    }
+
+    #[test]
+    fn constrained_avc_live_fallback_keeps_profile_and_geometry_together() {
+        let mut input = source();
+        input.video_codec = Some("h264".into());
+        input.video_profile = Some("Constrained Baseline".into());
+        input.hdr = None;
+        input.width = Some(1920);
+        input.height = Some(1080);
+        input.frame_rate = Some(LiveRational { num: 30, den: 1 });
+        input.audio_codec = Some("aac".into());
+        let mut playback = request("aac");
+        playback.caps = serde_json::json!({
+            "v":2,"video":[
+                {"codec":"h264","profiles":["constrainedhigh"],"max_width":1920,"max_height":1080,"present":["sdr"]},
+                {"codec":"h264","profiles":["constrainedbaseline"],"max_width":1280,"max_height":720,"present":["sdr"]}
+            ],"audio":["aac"],"containers":["mpegts"],"transports":["hls"]
+        });
+        playback.hls_formats[0].container = "mpegts".into();
+        playback.hls_formats[0].video = "h264".into();
+        playback.video_limits = [
+            ("constrainedhigh", 1920, 1080),
+            ("constrainedbaseline", 1280, 720),
+        ]
+        .into_iter()
+        .map(|(profile, max_width, max_height)| LiveVideoLimit {
+            codec: "h264".into(),
+            profile: Some(profile.into()),
+            max_width,
+            max_height,
+            max_frame_rate: LiveRational { num: 30, den: 1 },
+            interlaced: false,
+        })
+        .collect();
+        let support = LiveExecutionSupport {
+            video_encode: true,
+            audio_encode: true,
+            tone_map: false,
+        };
+        let plan = resolve_live_delivery(
+            &input,
+            Some(&playback),
+            &LiveQualityPolicy::default(),
+            &support,
+        )
+        .expect("compatible constrained encode");
+        assert_eq!(plan.video_action, LiveTrackAction::Encode);
+        assert!(plan.constrained_baseline);
+        assert_eq!((plan.output.width, plan.output.height), (1280, 720));
     }
 
     #[test]
