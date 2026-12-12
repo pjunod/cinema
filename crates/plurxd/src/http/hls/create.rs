@@ -3711,17 +3711,23 @@ async fn create_with_purpose_inner(
     // The ask's arrival order, taken once here: a re-planned attempt is the
     // same request and keeps its place (D3 review S2).
     let arrived_at_ms = unix_ms();
-    super::start_plan::replan_once_after_stale(&applied, || {
-        Box::pin(create_with_purpose_attempt(
-            user.clone(),
-            state.clone(),
-            id,
-            headers.clone(),
-            remote,
-            req.clone(),
-            arrived_at_ms,
-            purpose.clone(),
-        ))
+    let authority = state.cluster.authority();
+    // A serving outage that the running sessions sit out inside the grace
+    // must not reach the one viewer whose create it interrupted
+    // (`readmit_create_once_after_outage`).
+    super::fence::readmit_create_once_after_outage(&authority, &state.transcode, || {
+        super::start_plan::replan_once_after_stale(&applied, || {
+            Box::pin(create_with_purpose_attempt(
+                user.clone(),
+                state.clone(),
+                id,
+                headers.clone(),
+                remote,
+                req.clone(),
+                arrived_at_ms,
+                purpose.clone(),
+            ))
+        })
     })
     .await
 }

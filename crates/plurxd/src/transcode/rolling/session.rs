@@ -911,6 +911,21 @@ pub(super) enum SessionRegistrationRejection {
     Producer(crate::playback_control::ProducerAttemptRejection),
 }
 
+impl SessionRegistrationRejection {
+    /// The start error for a `what` session whose registration was refused.
+    /// A fence refusal is this node losing serving authority before the
+    /// session was published, so it carries the serving-fence class every
+    /// create answers as an authority loss (a 503 the create may re-admit
+    /// after the outage), never an untyped internal error.
+    pub(super) fn start_error(self, what: &str) -> String {
+        let message = format!("{what} registration rejected: {self:?}");
+        match self {
+            Self::ServingFence => crate::transcode::serving_fence_error(message),
+            _ => message,
+        }
+    }
+}
+
 /// How far a session's published media runs ahead of the client's download
 /// frontier, in seconds and in bytes.
 ///

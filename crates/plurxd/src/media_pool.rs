@@ -360,15 +360,25 @@ pub(crate) struct BudgetedCatalogRequest {
     pub request: QualityCatalogRequest,
 }
 
+/// The viewer can leave while an attempt owns its claim. Serialize that
+/// departure with releasing the claim so a detached owner may finish its
+/// current attempt, but cannot start another one.
+#[derive(Default)]
+struct CreateOwnership {
+    deadline: Option<tokio::time::Instant>,
+    detached: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct CreateStartupBudget {
     pub deadline: tokio::time::Instant,
     calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
     local_resolver_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
     binding: std::sync::Arc<std::sync::Mutex<Option<PlanningBinding>>>,
-    /// The ONE advisory-evidence deadline of this create, minted on first use
-    /// and shared by every later advisory read of the same request.
-    advisory: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    /// The ONE advisory-evidence deadline of this create attempt, minted on
+    /// first use and shared by every later advisory read of the same attempt
+    /// (a re-admission starts a fresh one, [`begin_create_readmission`]).
+    advisory: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The create's source link identity, fenced once and reused by every
     /// pre-start advisory read that derives a candidate binding from it.
     source_link: std::sync::Arc<
@@ -377,10 +387,11 @@ pub(crate) struct CreateStartupBudget {
     /// Where this create spent its time and its Store operations, phase by
     /// phase. Shared with the create worker, so marks it records land here.
     phases: std::sync::Arc<std::sync::Mutex<CreatePhaseLedger>>,
-    /// Set once, when the create acquires its durable request claim: the
-    /// instant its owned work must be finished by, inside the claim's window.
-    /// Before it is set the create's work runs to `deadline`, the viewer's.
-    owner: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    /// Set once per attempt, when the create acquires its durable request
+    /// claim: the instant its owned work must be finished by, inside the
+    /// claim's window. Before it is set the create's work runs to `deadline`,
+    /// the viewer's. A re-admission clears it with the claim it described.
+    owner: std::sync::Arc<std::sync::Mutex<CreateOwnership>>,
     /// When the viewer's whole start runs out: what it said it had left as
     /// this create began, unclamped. `deadline` bounds this create's answer;
     /// this bounds the work an owner does for it.
@@ -463,11 +474,55 @@ impl CreateStartupBudget {
     /// The bound this create's own work runs to: the viewer's allowance until
     /// it owns its request claim, the claim's window after.
     pub(crate) fn work_deadline(&self) -> tokio::time::Instant {
-        self.owner.get().copied().unwrap_or(self.deadline)
+        self.owner_deadline().unwrap_or(self.deadline)
     }
     /// When the create's owned work must end, once it owns its claim.
     pub(crate) fn owner_deadline(&self) -> Option<tokio::time::Instant> {
-        self.owner.get().copied()
+        self.ownership().deadline
+    }
+    fn ownership(&self) -> std::sync::MutexGuard<'_, CreateOwnership> {
+        self.owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn detach_viewer(&self) -> Option<tokio::time::Instant> {
+        let mut owner = self.ownership();
+        owner.detached = true;
+        owner.deadline
+    }
+    /// Mark this attempt the owner of its claim until `deadline`, unless it
+    /// already is: the first claim of an attempt fixes its window.
+    fn own_until(&self, deadline: tokio::time::Instant) {
+        self.ownership().deadline.get_or_insert(deadline);
+    }
+    /// Forget everything one create attempt set for itself, so the next
+    /// attempt of the same request runs exactly as a fresh arrival would:
+    /// on the viewer's allowance until its own claim, with its own advisory
+    /// window, plan and source link. The request's accounting (catalog calls
+    /// and phases) and the viewer's clocks are kept: they describe the
+    /// request, not the attempt.
+    fn reset_attempt(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        fn clear<T>(slot: &std::sync::Mutex<Option<T>>) {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        {
+            let mut owner = self.ownership();
+            owner.deadline = None;
+            if owner.detached {
+                return false;
+            }
+        }
+        clear(&self.advisory);
+        clear(&self.binding);
+        clear(&self.source_link);
+        clear(&self.start_plan);
+        self.plan.from_view.store(false, Ordering::Relaxed);
+        self.plan.refuted.store(false, Ordering::Relaxed);
+        self.plan.replanned.store(false, Ordering::Relaxed);
+        true
     }
     /// How long an owner works for this create's viewer: until the viewer's
     /// whole remaining start has run out plus `repost` (the wait and round
@@ -664,7 +719,7 @@ impl<T: Send + 'static> Drop for OwnedCreate<T> {
             return;
         };
         let (Some(deadline), Ok(runtime)) = (
-            self.budget.owner_deadline(),
+            self.budget.detach_viewer(),
             tokio::runtime::Handle::try_current(),
         ) else {
             task.abort();
@@ -689,7 +744,7 @@ impl<T: Send + 'static> Drop for OwnedCreate<T> {
 #[cfg(test)]
 pub(crate) fn own_create_until(deadline: tokio::time::Instant) {
     let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
-        let _ = budget.owner.set(deadline);
+        budget.own_until(deadline);
     });
 }
 
@@ -699,8 +754,30 @@ pub(crate) fn own_create_until(deadline: tokio::time::Instant) {
 /// outside a create.
 pub(crate) fn own_create_for_viewer(claim_limit: tokio::time::Instant, repost: Duration) {
     let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
-        let _ = budget.owner.set(budget.owner_window(claim_limit, repost));
+        budget.own_until(budget.owner_window(claim_limit, repost));
     });
+}
+
+/// Begin a re-admission of the running create: its previous attempt was
+/// refused and its claim settled by that attempt's guards, so nothing it
+/// set for itself may carry over. From here the create is again the viewer's
+/// request, cancelled with it and bounded by its allowance, until the next
+/// attempt claims. Refuse a new admission if the viewer already left while
+/// the old claim was owned. Outside a budget scope there is no detached task.
+pub(crate) fn begin_create_readmission() -> bool {
+    CREATE_STARTUP_BUDGET
+        .try_with(CreateStartupBudget::reset_attempt)
+        .unwrap_or(true)
+}
+
+/// When the running create's owned work must end, if it owns its claim now;
+/// `None` outside a create.
+#[cfg(test)]
+pub(crate) fn create_owner_deadline() -> Option<tokio::time::Instant> {
+    CREATE_STARTUP_BUDGET
+        .try_with(CreateStartupBudget::owner_deadline)
+        .ok()
+        .flatten()
 }
 
 /// Close the current create phase as `name`; a no-op outside a create.
@@ -746,9 +823,12 @@ pub(crate) fn advisory_share(
 pub(crate) fn create_advisory_deadline(maximum: Duration) -> tokio::time::Instant {
     CREATE_STARTUP_BUDGET
         .try_with(|budget| {
+            let deadline = advisory_share(budget.work_deadline(), maximum);
             *budget
                 .advisory
-                .get_or_init(|| advisory_share(budget.work_deadline(), maximum))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(deadline)
         })
         .unwrap_or_else(|_| deadline_after(maximum))
 }
@@ -847,7 +927,7 @@ pub(crate) fn create_plan_refuted() -> bool {
     use std::sync::atomic::Ordering;
     CREATE_STARTUP_BUDGET
         .try_with(|budget| {
-            budget.owner.get().is_none()
+            budget.owner_deadline().is_none()
                 && budget.plan.from_view.load(Ordering::Relaxed)
                 && budget.plan.refuted.load(Ordering::Relaxed)
                 && !budget.plan.replanned.load(Ordering::Relaxed)
@@ -860,7 +940,7 @@ pub(crate) fn create_plan_refuted() -> bool {
 /// noted before the claim, while a re-plan costs nothing durable.
 pub(crate) fn note_create_catalog(result: &QualityCatalogResult) {
     let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
-        if budget.owner.get().is_none() && result.causes.contains(&CatalogCause::StaleSource) {
+        if budget.owner_deadline().is_none() && result.causes.contains(&CatalogCause::StaleSource) {
             budget
                 .plan
                 .refuted
@@ -876,7 +956,7 @@ pub(crate) fn take_create_replan() -> bool {
     use std::sync::atomic::Ordering;
     CREATE_STARTUP_BUDGET
         .try_with(|budget| {
-            budget.owner.get().is_none()
+            budget.owner_deadline().is_none()
                 && budget.plan.from_view.load(Ordering::Relaxed)
                 && budget.plan.refuted.swap(false, Ordering::Relaxed)
                 && !budget.plan.replanned.swap(true, Ordering::Relaxed)

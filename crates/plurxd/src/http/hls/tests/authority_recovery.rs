@@ -631,3 +631,315 @@ async fn abandoning_after_the_first_media_handoff_then_reauthorizing_publishes_o
         "the same attempt, not a replacement"
     );
 }
+
+/// The create refusal the lab3 cold starts answered with: a worker that
+/// lost serving authority after its admission (the `lost authority before
+/// shared-cache pinning` arm).
+fn lost_authority_refusal() -> crate::http::error::ApiError {
+    crate::http::error::ApiError::ServiceUnavailable(crate::transcode::serving_fence_error(
+        "the local worker lost authority before shared-cache pinning",
+    ))
+}
+
+/// A create whose attempt was refused because authority was lost while it
+/// ran waits for the manager to resolve that outage inside the session grace
+/// and is admitted once more under the generation that came back. The second
+/// attempt's answer is the create's, not the 503 (AC-1 cold starts: 9 of 10
+/// unindexed first plays answered 503 to a 300-400 ms outage).
+#[tokio::test(start_paused = true)]
+async fn a_create_refused_by_an_outage_inside_the_grace_is_admitted_again_once() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let authority = fence.authority();
+    let arrival = authority.state();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let fence_ref = &fence;
+    let attempts_ref = &attempts;
+    let started = tokio::time::Instant::now();
+    let answer = super::fence::readmit_create_once_after_outage(&authority, &manager, || async move {
+        if attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            // Lost mid-create; back 400 ms later, after the attempt refused.
+            fence_ref.validation_set_ready(false).await;
+            let fence = fence_ref.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                fence.validation_set_ready(true).await;
+            });
+            return Err(lost_authority_refusal());
+        }
+        // The re-admission runs under the generation that came back.
+        let now = fence_ref.authority().state();
+        assert!(now.ready, "re-admitted only once authority is held");
+        assert_ne!(now.loss_generation, arrival.loss_generation);
+        Ok(now.loss_generation)
+    })
+    .await;
+    assert_eq!(
+        answer.expect("the re-admitted create answers"),
+        arrival.loss_generation + 1
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(400),
+        "it waited for the outage, not a fixed retry"
+    );
+}
+
+/// An outage that comes and goes while the attempt is still running (the
+/// lab3 shape: authority was already back when the worker refused) needs no
+/// wait at all: the attempt is admitted again at once.
+#[tokio::test(start_paused = true)]
+async fn a_create_refused_after_the_outage_already_ended_is_admitted_again_at_once() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let authority = fence.authority();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let fence_ref = &fence;
+    let attempts_ref = &attempts;
+    let started = tokio::time::Instant::now();
+    let answer = super::fence::readmit_create_once_after_outage(&authority, &manager, || async move {
+        if attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            fence_ref.validation_set_ready(false).await;
+            settle().await;
+            fence_ref.validation_set_ready(true).await;
+            settle().await;
+            return Err(crate::http::error::ApiError::TypedRetry {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                code: "media_owner_transition",
+                message: "the ingress node lost serving authority before session activation"
+                    .to_owned(),
+                retry_after_seconds: 1,
+            });
+        }
+        Ok(())
+    })
+    .await;
+    answer.expect("the re-admitted create answers");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// The bounds: no re-admission when authority never moved, for a refusal
+/// that is not the cluster changing, past an outage that expires, or a
+/// second time.
+#[tokio::test(start_paused = true)]
+async fn a_create_is_admitted_again_only_after_its_own_outage_and_only_once() {
+    for case in ["unmoved", "ordinary", "expired", "twice"] {
+        let (fence, manager, _owner, _base) = fenced_manager().await;
+        let authority = fence.authority();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let fence_ref = &fence;
+        let attempts_ref = &attempts;
+        let answer =
+            super::fence::readmit_create_once_after_outage(&authority, &manager, || async move {
+                attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match case {
+                    "unmoved" => {}
+                    "ordinary" => {
+                        fence_ref.validation_set_ready(false).await;
+                        fence_ref.validation_set_ready(true).await;
+                        settle().await;
+                        return Err::<(), _>(crate::http::error::ApiError::BadRequest(
+                            "intent: invalid".to_owned(),
+                        ));
+                    }
+                    // Lost and never back: the grace runs out.
+                    "expired" => fence_ref.validation_set_ready(false).await,
+                    _ => {
+                        fence_ref.validation_set_ready(false).await;
+                        fence_ref.validation_set_ready(true).await;
+                        settle().await;
+                    }
+                }
+                Err(lost_authority_refusal())
+            })
+            .await;
+        let expected_attempts = if case == "twice" { 2 } else { 1 };
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            expected_attempts,
+            "{case}"
+        );
+        let error = answer.expect_err(case);
+        match case {
+            "ordinary" => assert!(
+                matches!(error, crate::http::error::ApiError::BadRequest(_)),
+                "{case}: the ordinary refusal is answered unchanged"
+            ),
+            _ => assert!(
+                matches!(error, crate::http::error::ApiError::ServiceUnavailable(_)),
+                "{case}: the refusal is answered unchanged"
+            ),
+        }
+    }
+}
+
+/// A create that reaches the handler inside a loss waits for it before its
+/// one attempt, which then admits under the generation that came back.
+#[tokio::test(start_paused = true)]
+async fn a_create_arriving_inside_an_outage_waits_for_it_before_its_attempt() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let authority = fence.authority();
+    fence.validation_set_ready(false).await;
+    settle().await;
+    let recovering = fence.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        recovering.validation_set_ready(true).await;
+    });
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let attempts_ref = &attempts;
+    let started = tokio::time::Instant::now();
+    let answer = super::fence::readmit_create_once_after_outage(&authority, &manager, || async move {
+        attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })
+    .await;
+    answer.expect("the create answers once authority is back");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    assert!(authority.state().ready);
+}
+
+/// The re-admitted attempt starts as a fresh arrival: the refused attempt's
+/// claim ownership is gone, so its stages run to the viewer's allowance, not
+/// the settled claim's window.
+#[tokio::test(start_paused = true)]
+async fn a_readmitted_create_does_not_inherit_the_refused_attempts_claim() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let authority = fence.authority();
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let viewer_deadline = budget.deadline;
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let fence_ref = &fence;
+    let attempts_ref = &attempts;
+    let answer = budget
+        .scope(super::fence::readmit_create_once_after_outage(
+            &authority,
+            &manager,
+            || async move {
+                if attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // The lab3 shape: refused after the claim.
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    assert!(crate::media_pool::create_owner_deadline().is_some());
+                    fence_ref.validation_set_ready(false).await;
+                    fence_ref.validation_set_ready(true).await;
+                    settle().await;
+                    return Err(lost_authority_refusal());
+                }
+                assert_eq!(
+                    crate::media_pool::create_owner_deadline(),
+                    None,
+                    "the settled claim's window does not carry over"
+                );
+                assert!(
+                    crate::media_pool::create_stage_deadline(Duration::from_secs(60))
+                        < viewer_deadline,
+                    "the attempt runs on the viewer's allowance until its own claim"
+                );
+                Ok(())
+            },
+        ))
+        .await;
+    answer.expect("the re-admitted create answers");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A viewer that goes away while its create waits out the outage cancels it:
+/// the refused attempt's claim is settled, so nothing owns the create past
+/// the request, and no second attempt starts for nobody.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_leaving_during_the_outage_wait_cancels_the_readmission() {
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = {
+        let (authority, fence, attempts) = (fence.authority(), fence.clone(), attempts.clone());
+        let manager = std::sync::Arc::clone(&manager);
+        budget.scope(async move {
+            super::fence::readmit_create_once_after_outage(&authority, &manager, move || {
+                let (fence, attempts) = (fence.clone(), attempts.clone());
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    // Lost, and still out when the attempt refuses.
+                    fence.validation_set_ready(false).await;
+                    Err::<(), _>(lost_authority_refusal())
+                }
+            })
+            .await
+        })
+    };
+    let create = crate::media_pool::OwnedCreate::spawn(&budget, task);
+    while attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        settle().await;
+    }
+    settle().await;
+    assert_eq!(
+        budget.owner_deadline(),
+        None,
+        "waiting for the outage, the create is the viewer's request again"
+    );
+    drop(create);
+    settle().await;
+    fence.validation_set_ready(true).await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second attempt starts for a viewer that has gone"
+    );
+}
+
+/// If the viewer leaves while the first claim is still owned, let that
+/// attempt settle, but never admit a new attempt for the departed viewer.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_leaving_before_claim_reset_prevents_readmission() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let (fence, manager, _owner, _base) = fenced_manager().await;
+    let budget = crate::media_pool::CreateStartupBudget::new(5_000);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let claimed = Arc::new(tokio::sync::Notify::new());
+    let refuse = Arc::new(tokio::sync::Notify::new());
+    let (finished, answer) = tokio::sync::oneshot::channel();
+    let task = {
+        let authority = fence.authority();
+        let (attempts, claimed, refuse) = (attempts.clone(), claimed.clone(), refuse.clone());
+        budget.scope(async move {
+            let result =
+                super::fence::readmit_create_once_after_outage(&authority, &manager, || async {
+                    if attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return Ok(());
+                    }
+                    crate::media_pool::own_create_until(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                    );
+                    claimed.notify_one();
+                    refuse.notified().await;
+                    fence.validation_set_ready(false).await;
+                    settle().await;
+                    fence.validation_set_ready(true).await;
+                    settle().await;
+                    Err(lost_authority_refusal())
+                })
+                .await;
+            let _ = finished.send(result.is_err());
+        })
+    };
+    let create = crate::media_pool::OwnedCreate::spawn(&budget, task);
+    claimed.notified().await;
+    assert!(budget.owner_deadline().is_some());
+    drop(create);
+    refuse.notify_one();
+    let refused = answer.await.expect("the first claim must settle");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(refused);
+}

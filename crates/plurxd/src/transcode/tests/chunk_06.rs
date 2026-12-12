@@ -1037,6 +1037,27 @@
         assert!(session.control.is_retired());
     }
 
+    /// A rolling start whose registration the fence refused is this node
+    /// losing serving authority before publication. The create answers it as
+    /// the serving-fence 503 it may re-admit after the outage, not the
+    /// untyped 500 one lab3 cold start got ("rolling copy session
+    /// registration rejected: ServingFence").
+    #[test]
+    fn a_fence_refused_registration_is_a_serving_fence_start_error() {
+        let fenced = SessionRegistrationRejection::ServingFence.start_error("rolling copy session");
+        assert!(crate::transcode::is_serving_fence_error(&fenced));
+        assert_eq!(
+            crate::http::hls::session_start_error_status_for_test(1, fenced),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let released = SessionRegistrationRejection::SessionRelease.start_error("rolling session");
+        assert!(!crate::transcode::is_serving_fence_error(&released));
+        assert_eq!(
+            released,
+            "rolling session registration rejected: SessionRelease"
+        );
+    }
+
     #[tokio::test]
     async fn in_flight_vod_publication_rechecks_direct_serving_authority() {
         use plurx_core::cluster::migration::status::ReplicationMonitor;
