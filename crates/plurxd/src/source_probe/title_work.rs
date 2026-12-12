@@ -1322,6 +1322,7 @@ async fn execute(
                     })
                 } else {
                     let context = super::m7_comparison::TitleContext {
+                        renditions: &state,
                         state: &state,
                         file: &file,
                         demand: &demand,

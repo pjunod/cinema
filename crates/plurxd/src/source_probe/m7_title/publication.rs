@@ -6,9 +6,8 @@ use super::{
 };
 use crate::{
     producer_spawn::{ChildStdio, ChildStdios, Descriptors},
-    renditiondir::{InitIdentity, RenditionDir, INIT_NAME},
     source_input::SourceInput,
-    titlestore::Manifest,
+    source_probe::rendition::RenditionInit,
     vodgen::{self, Generation, Outcome, Sink},
 };
 use plurx_core::{
@@ -22,6 +21,7 @@ use plurx_core::{
         CopyVideoOptions,
     },
 };
+use plurxd_base::titlestore::Manifest;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
@@ -257,8 +257,7 @@ impl FittedPublication {
         retain: u32,
         last: u32,
     ) -> Result<PublishedRange, String> {
-        let dir = RenditionDir::new(&root);
-        dir.create().await.map_err(|e| e.to_string())?;
+        let dir = context.renditions.create_rendition(&root).await?;
         let held = SourceFenceForInput::new(title)?;
         let input = SourceInput::open_background_held(
             held.0,
@@ -278,7 +277,7 @@ impl FittedPublication {
         &self,
         context: &TitleContext<'_>,
         input: &SourceInput,
-        dir: RenditionDir,
+        dir: Box<dyn RenditionInit>,
         start: u32,
         retain: u32,
         last: u32,
@@ -377,12 +376,9 @@ impl FittedPublication {
         let (consumed, init) = crate::m7_copy::read_muxer_init_bounded(&mut source, MAX_INIT_BYTES)
             .await
             .map_err(|e| e.to_string())?;
-        let identity = InitIdentity::establish(&init, self.index.promotion.clone())
-            .map_err(|e| e.to_string())?;
-        let served = identity.served_init_for(&init).map_err(|e| e.to_string())?;
-        dir.write_init(&served.bytes)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (identity, served) = dir
+            .publish_init(&init, self.index.promotion.clone())
+            .await?;
         let sink = PublicationSink {
             dir,
             manifest: Mutex::new(Manifest::new(self.plan.clone())),
@@ -427,7 +423,8 @@ impl FittedPublication {
             .await
             .map_err(|e| e.to_string())?;
         Ok(PublishedRange {
-            root: sink.dir.path().to_owned(),
+            root: sink.dir.root().to_owned(),
+            init_path: sink.dir.init_path(),
             retain,
             last,
             init_hash: Sha256::digest(&served.bytes).into(),
@@ -448,7 +445,7 @@ impl SourceFenceForInput {
 }
 
 struct PublicationSink {
-    dir: RenditionDir,
+    dir: Box<dyn RenditionInit>,
     manifest: Mutex<Manifest>,
     retain: u32,
     last: u32,
@@ -472,7 +469,7 @@ impl Sink for PublicationSink {
         if entry >= self.retain {
             let mut manifest = self.manifest.lock().await;
             self.dir
-                .materialize_owned(&mut manifest, entry, bytes, super::super::now_ms(), None)
+                .publish_segment(&mut manifest, entry, bytes, super::super::now_ms())
                 .await?;
         }
         Ok(())
@@ -480,6 +477,7 @@ impl Sink for PublicationSink {
 }
 
 struct PublishedRange {
+    init_path: PathBuf,
     root: PathBuf,
     retain: u32,
     last: u32,
@@ -556,7 +554,7 @@ fn read_publication(
     clock: SourceClock,
     window: &BTreeMap<i64, FrameEvidence>,
 ) -> Result<PublicationEvidence, String> {
-    let init = std::fs::read(published.root.join(INIT_NAME)).map_err(|e| e.to_string())?;
+    let init = std::fs::read(published.init_path).map_err(|e| e.to_string())?;
     if <[u8; 32]>::from(Sha256::digest(&init)) != published.init_hash {
         return Err("published F+ init changed before M7 readback".into());
     }
