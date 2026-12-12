@@ -2487,6 +2487,7 @@ private fun PlayerInfo(
     )
     val source = plan.source
     val clientLoadedSeconds = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1_000.0
+    val picture = pictureReadings(player.videoSize)
     val method = playbackDeliverySummary(
         mode = controller.deliveryMode,
         encoder = controller.encoder,
@@ -2515,11 +2516,9 @@ private fun PlayerInfo(
             container = source?.container?.uppercase(),
             sourceAudio = sourceAudioSummary(source),
             playingVideo = videoFormatSummary(videoFormat),
-            streamFrame = player.videoSize.takeIf { it.width > 0 && it.height > 0 && it.unappliedRotationDegrees == 0 }
-                ?.let { "${it.width}×${it.height}" },
-            streamPixelAspect = player.videoSize.takeIf { it.width > 0 && it.height > 0 && it.unappliedRotationDegrees == 0 }
-                ?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
-                ?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
+            decodeResolution = picture.playerSize,
+            streamFrame = picture.streamFrame,
+            streamPixelAspect = picture.streamPixelAspect,
             playingAudio = selectedAudio,
             deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
             deliveredAudio = controller.deliveredAudio,
@@ -2542,7 +2541,7 @@ private fun PlayerInfo(
             hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
             subtitles = selectedSubtitle,
             decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
-            stalls = "${controller.playbackStallCount} (${controller.playbackStallCount} supply · 0 decode)",
+            stalls = interruptionsReading(controller.playbackStallCount),
             observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
             streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }
                 ?.toLong()?.let(::formatBitrate),
@@ -2666,6 +2665,37 @@ internal data class PlaybackInfoDetails(
     val surfaceHistory: String? = null,
 )
 
+internal data class PictureReadings(
+    /** The picture the stream carries: the decoder's cropped output, in coded pixels. */
+    val streamFrame: String? = null,
+    val streamPixelAspect: String? = null,
+    /** The size the player presents that picture at, pixel aspect applied. */
+    val playerSize: String? = null,
+)
+
+/**
+ * What an attached player's video size says, kept as separate facts.
+ *
+ * Neither is read from `player.videoFormat`: on HLS, Media3 replaces that
+ * format's width and height with the master playlist's `RESOLUTION`, which is
+ * an advertisement rather than a measurement.
+ */
+internal fun pictureReadings(size: VideoSize): PictureReadings {
+    if (size.width <= 0 || size.height <= 0 || size.unappliedRotationDegrees != 0) return PictureReadings()
+    val ratio = size.pixelWidthHeightRatio.takeIf { it.isFinite() && it > 0f }
+    return PictureReadings(
+        streamFrame = "${size.width}×${size.height}",
+        streamPixelAspect = ratio?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
+        playerSize = ratio?.let { "${(size.width * it).roundToInt()}×${size.height}" },
+    )
+}
+
+/**
+ * The stall tracker sees a film clock that stopped advancing, not why it
+ * stopped, so a total is all there is to report.
+ */
+internal fun interruptionsReading(total: Int): String = total.toString()
+
 internal data class PlaybackWaitPresentation(
     val title: String,
     val detail: String,
@@ -2710,18 +2740,28 @@ internal fun PlaybackInfoOverlay(
             .padding(PlaybackOverlayInset),
     ) {
         val panelHeight = (maxHeight - transportReserve).coerceAtLeast(minOf(maxHeight, PlaybackPanelMinHeight))
-        val facts = playbackInfoRows(details, reasons).mapNotNull { row ->
-            row.value?.let { value ->
-                PlaybackInfoFact(row.id, row.label, value,
-                    listOfNotNull(playbackInfoExplanation(row.id), row.note).joinToString(" ").ifEmpty { null },
-                    playbackInfoGroup(row.section), PlaybackStatsMode.Standard !in row.modes)
-            }
-        }
+        val facts = playbackInfoFacts(details, reasons)
         PlaybackInfoPanel(
             title = details.title, facts = facts, mode = mode, onMode = onMode, onClose = onDismiss,
             modifier = Modifier.align(Alignment.TopEnd).widthIn(max = 900.dp).fillMaxWidth().heightIn(max = panelHeight)
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}),
         )
+    }
+}
+
+/**
+ * The rows that have a value, as the panel takes them. A row is diagnostic-only
+ * when the contract leaves it out of Details; being absent from Overview says
+ * nothing about that.
+ */
+internal fun playbackInfoFacts(
+    details: PlaybackInfoDetails,
+    reasons: List<String>,
+): List<PlaybackInfoFact> = playbackInfoRows(details, reasons).mapNotNull { row ->
+    row.value?.let { value ->
+        PlaybackInfoFact(row.id, row.label, value,
+            listOfNotNull(playbackInfoExplanation(row.id), row.note).joinToString(" ").ifEmpty { null },
+            playbackInfoGroup(row.section), PlaybackStatsMode.Details !in row.modes)
     }
 }
 
@@ -2775,7 +2815,11 @@ internal fun playbackInfoRows(
     reasons: List<String>,
 ): List<InfoRow> {
     val status = details.sessionStatus
-    val speed = status?.recent_speed ?: status?.speed
+    // Milli-realtime (1000 = 1.0×): media produced over wall time across the
+    // server's recent active-encode window of at most 15 s, idle time excluded.
+    // The server drops the sample once it is 15 s old.
+    val activeSpeed = status?.active_encode_milli_realtime?.let { it / 1_000.0 }
+    val speed = activeSpeed ?: status?.recent_speed ?: status?.speed
     val subtitleParts = splitLedgerValue(details.subtitles, facts = 1)
     val fetchReserveNote = buildList {
         if (status?.suspended == true) add("Holding buffer")
@@ -2800,18 +2844,20 @@ internal fun playbackInfoRows(
         InfoRow("session", "Session", "PLAYBACK", setOf(PlaybackStatsMode.Debug), details.sessionId, placement = "notes"),
         InfoRow("source_video", "Original video", "SOURCE", StandardAndDebug, details.sourceVideo, placement = "notes"),
         InfoRow("source_resolution", "Source frame", "SOURCE", StandardAndDebug, details.sourceResolution),
-        InfoRow("source_pixel_aspect", "Source pixel aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
-        InfoRow("source_display_aspect", "Source display aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
+        // A library or downloaded source carries no sample aspect ratio to this
+        // client, so neither source shape row has a fact to draw.
+        InfoRow("source_pixel_aspect", "Source pixel aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), null),
+        InfoRow("source_display_aspect", "Source display aspect", "SOURCE", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), null),
         InfoRow("source_bitrate", "Source bitrate", "SOURCE", StandardAndDebug, details.sourceBitrate),
         InfoRow("container", "Container", "SOURCE", StandardAndDebug, details.container),
         InfoRow("source_audio", "Source audio track", "SOURCE", StandardAndDebug, details.sourceAudio, placement = "notes"),
         InfoRow("source_file", "File", "SOURCE", setOf(PlaybackStatsMode.Debug), details.sourceFile, placement = "notes"),
         InfoRow("av_offset", "AV offset", "SOURCE", setOf(PlaybackStatsMode.Debug), details.audioSync ?: "0 ms"),
-        InfoRow("decode_resolution", "Player display size", "NOW DECODING", AllInfoModes, "Unavailable", note = "Not reported by this player"),
+        InfoRow("decode_resolution", "Player display size", "NOW DECODING", AllInfoModes, details.decodeResolution ?: "Unavailable", note = if (details.decodeResolution != null) null else "Not reported by this player"),
         InfoRow("stream_frame", "Stream frame", "NOW DECODING", AllInfoModes, details.streamFrame ?: "Unavailable", note = if (details.streamFrame != null) "Measured stream · decoded/cropped frame" else "Unavailable"),
-        InfoRow("stream_pixel_aspect", "Stream pixel aspect", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), details.streamPixelAspect ?: "Not measured"),
-        InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
-        InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Not verified"),
+        InfoRow("stream_pixel_aspect", "Stream pixel aspect", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), details.streamPixelAspect),
+        InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), null),
+        InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), null),
         InfoRow("stream_format", "Stream format", "NOW DECODING", StandardAndDebug, details.playingVideo ?: "Not reported"),
         InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, details.deviceAudio ?: "Not reported"),
         InfoRow(
@@ -2986,7 +3032,7 @@ internal fun playbackInfoRows(
             "SERVER",
             StandardAndDebug,
             speed?.let { String.format(Locale.US, "%.2f×", it) },
-            note = if (status?.recent_speed == null && status?.speed != null) "average" else null,
+            note = if (activeSpeed == null && status?.recent_speed == null && status?.speed != null) "average" else null,
             tone = speed?.let { encodeTone(it, status) } ?: PlaybackStatTone.Muted,
         ),
         InfoRow(

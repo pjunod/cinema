@@ -495,6 +495,9 @@ impl crate::vodserve::VodSessionInfo {
                 bytes = add(bytes, string(value))?;
             }
         }
+        if let Some(sent) = &self.sent_stream {
+            bytes = add(bytes, sent.requested_heap_bytes()?)?;
+        }
         Some(bytes)
     }
 }

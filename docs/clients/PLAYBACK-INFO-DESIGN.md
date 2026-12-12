@@ -178,10 +178,10 @@ attachment is discarded and never drawn.
 A real zero is a measurement and is drawn. "Off" is a measurement. Neither is
 ever used to stand in for unknown.
 
-The full field map is [field-homes.json](playback-info-design/field-homes.json): all 87 contract
-fields, one home each. [check_homes.py](playback-info-design/check_homes.py) verifies it against
-the fixture (run on 2026-12-12 against `c43d4bd`: 87 placed, no duplicates,
-none missing).
+The full field map is in the contract fixture,
+`tests/playback/playback-info-fields.json`: all 87 contract fields carry one
+`home` each, and `tests/playback/player-input-contract.test.js` fails when a
+field has none, has a group its page lacks, or names an unknown session kind.
 
 ## 3. Layout and navigation on each surface
 
@@ -339,7 +339,7 @@ values from one title never appear under the next.
 | Change | Why |
 |---|---|
 | Keep `modes` and the four stored values | Saved settings keep working |
-| Add `home` to every field, from [field-homes.json](playback-info-design/field-homes.json) | One place per field, checkable |
+| Add `home` to every field, with `group` on Diagnostics | One place per field, checkable |
 | Add `summary` where a field may repeat on Overview or the strip | Repetition becomes a listed exception, not a habit |
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
 | Remove `always` | It forced empty rows. Player picture's startup rule replaces it |
@@ -347,7 +347,7 @@ values from one title never appear under the next.
 | Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
-| Add four Live TV fields: `live_edge`, `reception_strength`, `reception_quality`, `reception_symbol_quality` (listed apart under `additions` in [field-homes.json](playback-info-design/field-homes.json)) | They are client-only rows outside the contract today |
+| Add four Live TV fields: `live_edge`, `reception_strength`, `reception_quality`, `reception_symbol_quality` (listed apart as `planned_fields` until the Live TV page draws them) | They are client-only rows outside the contract today |
 
 Two tests hold the contract: every field has one `home` and a valid
 `applies_to`; and each client's row builder, run over a fixture session of
@@ -446,8 +446,8 @@ use today does not report them; both are corrected here.
 ## 9. Milestones and their checks
 
 1. **Contract.** Fixture carries `home`, `summary`, `applies_to`; `always`
-   and `unavailable_rendering` gone. *Check:* `check_homes.py` passes against
-   the fixture; the fixture test passes.
+   and `unavailable_rendering` gone. *Check:* the fixture tests in
+   `tests/playback/player-input-contract.test.js` pass.
 2. **Client repairs 1–8.** *Check:* on each client, for the combinations it
    supports, a transcode, a direct play, a download and a Live TV session
    show no constant, placeholder or invented value on any page.

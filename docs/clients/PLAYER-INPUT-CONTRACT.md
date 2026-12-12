@@ -668,136 +668,152 @@ include source observation time, reception and live-edge distance. Diagnostics
 show server sample age when available; no synthetic freshness or health score is
 created for a platform that does not report it.
 
+**One home per reading.** Since 2026-12-12 every field also carries where
+the accepted redesign ([PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md))
+draws it. `home` is the page, with `group` on Diagnostics; a field has exactly
+one. `applies_to` lists the session kinds the reading can exist for, so a
+client offers no row for a kind outside it. `summary` lists the only other
+places the reading may repeat (the Overview topic rows, the stats strip).
+`folds_into` names the field that will carry a reading shown twice today.
+`planned_fields` are the four Live TV readings clients draw outside the
+contract today; they join `fields` when the Live TV page is built. Nothing
+reads these keys to draw a row yet: the layout tasks in
+[PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) do, and
+`always` and `unavailable_rendering` stay until the task that replaces them
+with the six `reading_states`.
+
 <!-- contract:info:begin -->
 
 _Generated from [`tests/playback/playback-info-fields.json`](../../tests/playback/playback-info-fields.json) by `scripts/player-contract-table`; do not edit by hand._
 
+Session kinds: **D** Direct play: the file is sent as stored. **R** Direct stream (method remux): the server repackages without re-encoding. **T** Transcode: the server is encoding now. **C** Cached transcode: a finished encode is served. **L** Live TV. **O** Offline: a downloaded copy played from the device.
+
 **PLAYBACK**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Method` | – | ✓ | ✓ | ✓ | text | grid | all | The delivery verdict — the same vocabulary on every client: Direct play · Remux · Transcode · Transcode · cached; the encoder and rung follow as a clause ("Transcode · nvenc · 1080p"). |
-| `Playback mode` | – | – | – | ✓ | text | grid | web | Live HLS / VOD HLS / progressive — the web presentation kind. Native players have one presentation. |
-| `Position` | – | ✓ | ✓ | ✓ | position | grid | all |  |
-| `Reason` | – | ✓ | ✓ | ✓ | list | notes | all | Why the server chose this method. |
-| `Build` | – | – | – | ✓ | text | grid | all | always shown |
-| `Transport` | – | – | – | ✓ | text | notes | all |  |
-| `File ID` | – | – | – | ✓ | text | grid | all |  |
-| `Session` | – | – | – | ✓ | text | notes | all |  |
-| `Switched` | – | – | – | ✓ | list | notes | web | Auto-quality moves this session. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Method` | – | ✓ | ✓ | ✓ | text | grid | all | Overview | all | Repeats on: strip. The delivery verdict — the same vocabulary on every client: Direct play · Remux · Transcode · Transcode · cached; the encoder and rung follow as a clause ("Transcode · nvenc · 1080p"). |
+| `Playback mode` | – | – | – | ✓ | text | grid | web | Diagnostics / Session | D R T C L | Live HLS / VOD HLS / progressive — the web presentation kind. Native players have one presentation. |
+| `Position` | – | ✓ | ✓ | ✓ | position | grid | all | Diagnostics / Session | all |  |
+| `Reason` | – | ✓ | ✓ | ✓ | list | notes | all | Overview | all | Why the server chose this method. |
+| `Build` | – | – | – | ✓ | text | grid | all | Diagnostics / Session | all | always shown |
+| `Transport` | – | – | – | ✓ | text | notes | all | Diagnostics / Session | all |  |
+| `File ID` | – | – | – | ✓ | text | grid | all | Diagnostics / Session | D R T C O |  |
+| `Session` | – | – | – | ✓ | text | notes | all | Diagnostics / Session | D R T C L |  |
+| `Switched` | – | – | – | ✓ | list | notes | web | Diagnostics / Session | T C L | Auto-quality moves this session. |
 
 **SOURCE**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Original video` | – | ✓ | ✓ | ✓ | list | notes | all | codec · profile · bit depth · HDR format. |
-| `Source frame` | – | ✓ | ✓ | ✓ | resolution | grid | all |  |
-| `Source pixel aspect` | – | – | ✓ | ✓ | text | grid | all |  |
-| `Source display aspect` | – | – | ✓ | ✓ | text | grid | all |  |
-| `Source bitrate` | – | ✓ | ✓ | ✓ | bitrate | grid | all |  |
-| `Container` | – | ✓ | ✓ | ✓ | text | grid | all |  |
-| `Source audio track` | – | ✓ | ✓ | ✓ | list | notes | all | codec · channels · language, "+N tracks" when more exist. |
-| `File` | – | – | – | ✓ | text | notes | all |  |
-| `AV offset` | – | – | – | ✓ | millis | grid | all | always shown Applied offset; the container-declared value follows in parentheses when it differs. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Original video` | – | ✓ | ✓ | ✓ | list | notes | all | Picture | all | Repeats on: overview. codec · profile · bit depth · HDR format. |
+| `Source frame` | – | ✓ | ✓ | ✓ | resolution | grid | all | Picture | all | Repeats on: overview. |
+| `Source pixel aspect` | – | – | ✓ | ✓ | text | grid | all | Picture | all |  |
+| `Source display aspect` | – | – | ✓ | ✓ | text | grid | all | Picture | all |  |
+| `Source bitrate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Picture | all |  |
+| `Container` | – | ✓ | ✓ | ✓ | text | grid | all | Picture | all |  |
+| `Source audio track` | – | ✓ | ✓ | ✓ | list | notes | all | Audio and subtitles | all | Repeats on: overview. codec · channels · language, "+N tracks" when more exist. |
+| `File` | – | – | – | ✓ | text | notes | all | Diagnostics / Session | D R T C O |  |
+| `AV offset` | – | – | – | ✓ | millis | grid | all | Diagnostics / Player | all | always shown Applied offset; the container-declared value follows in parentheses when it differs. |
 
 **NOW DECODING**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Player display size` | ✓ | ✓ | ✓ | ✓ | resolution | grid | all | always shown Presentation dimensions reported by the attached player; not encoded frame dimensions. |
-| `Stream frame` | ✓ | ✓ | ✓ | ✓ | resolution | grid | all | always shown Encoded output plan or eligible attached stream sample, with provenance shown beside the value. |
-| `Stream pixel aspect` | – | – | ✓ | ✓ | text | grid | all |  |
-| `Frame comparison` | – | – | ✓ | ✓ | text | grid | all |  |
-| `Aspect comparison` | – | – | ✓ | ✓ | text | grid | all |  |
-| `Stream format` | – | ✓ | ✓ | ✓ | text | grid | all | always shown Codec, scan and cadence only. Stream frame is the sole active output dimension row. |
-| `Device audio output` | – | ✓ | ✓ | ✓ | text | grid | all | always shown Speaker or HDMI output only when reported by the platform; never inferred from the audio track. |
-| `Delivered audio` | – | ✓ | ✓ | ✓ | text | notes | web · apple · android | Server-reported delivered_audio for the selected track: Copy or Encode, codec, channels and bitrate ("Copy · EAC3 · 6 ch", "Encode · AAC · 2 ch · 160 kb/s"), with the server's reason as a note under the same label. Unavailable when the server sent none. |
-| `Dynamic range` | – | ✓ | ✓ | ✓ | text | notes | all | Mini shows source-to-delivered format ("DV P7 → HDR10"); the web ledger separates server delivery, browser HDR capability and unverified display output. |
-| `Enhancement` | – | ✓ | ✓ | ✓ | list | notes | all | Server-computed Dolby Vision enhancement: FEL / RPU / DYN pills for what is active, one neutral line per enhancement explaining it or why it is unused. Absent for non-DV sources. |
-| `Dolby Vision metadata` | – | – | ✓ | ✓ | list | notes | web · apple · android | Sub-rows: In the file · Applied by Cinema · Left for the display. Server-computed, one sub-row each in this order: the display-metadata levels the title carries (Unavailable until recorded, never an empty list), the levels the served picture consumed, the levels the delivered RPU leaves for the display. Clients render each sub-row's text. Absent for non-DV sources; a processed delivery's rows ride its effective_processing report and clear with it. |
-| `Display target` | – | – | ✓ | ✓ | list | notes | web · apple · android | Sub-rows: Reported peak · Mapped for · Title peak. Server-computed for a processed HDR10 or SDR delivery only, riding its effective_processing report: the peak the client reported and from where, what the stream was mapped for (targeted, already fits, or not targeted with the server's reason in words), and the scanned title peak. What the client reported, not a measurement of the panel. |
-| `HDR10+ metadata` | – | – | ✓ | ✓ | list | notes | web · apple · android | Sub-rows: Delivered · For the display. Server-computed for a title the scan found HDR10+ (SMPTE ST 2094-40), or a Dolby Vision title whose re-encode carries HDR10+ plurx generated from its pictures, one sub-row each in this order: whether the delivered stream carries the dynamic metadata (copied from the file, carried into a re-encode, generated per Dolby Vision shot, or not carried with the reason in words), and what the display does with it (the client's display.hdr10plus capability: it reports HDR10+, it does not, or the player cannot ask; never claimed when nothing was delivered). Absent for every other title, and for a re-encode owned by another node. Clients render each sub-row's text. |
-| `F+ curves` | – | ✓ | ✓ | ✓ | text | notes | web · apple | Mapping curves carried by the served conversion: fitted gain is held-out squared code error against identity. Identity explains why these bytes carry no fitted mapping; a display may ignore mapping. |
-| `Stream audio track` | – | ✓ | ✓ | ✓ | list | notes | all | Selected stream audio track metadata; not a claim about speaker or HDMI output. |
-| `Frames` | – | ✓ | ✓ | ✓ | fraction | grid | web · android | dropped / total. AVPlayer does not expose it. |
-| `Frame rate` | – | – | – | ✓ | text | grid | web |  |
-| `Player state` | ✓ | ✓ | ✓ | ✓ | text | grid | all | One vocabulary: Playing · Paused · Buffering · Ended · Failed. |
-| `Waiting reason` | – | – | – | ✓ | text | notes | apple |  |
-| `Decoder` | – | – | – | ✓ | text | grid | web · android | Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
-| `Buffering interruptions` | – | ✓ | ✓ | ✓ | text | grid | all | "2 (1 supply · 1 decode)" — player-side stall count this session. |
-| `Subtitles` | – | ✓ | ✓ | ✓ | text | grid | all | Track name; the delivery clause (native · burned · overlay) is a note under the same label. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Player display size` | ✓ | ✓ | ✓ | ✓ | resolution | grid | all | Picture | all | always shown Repeats on: overview · strip. Presentation dimensions reported by the attached player; not encoded frame dimensions. |
+| `Stream frame` | ✓ | ✓ | ✓ | ✓ | resolution | grid | all | Picture | R T C L | always shown Repeats on: overview. Encoded output plan or eligible attached stream sample, with provenance shown beside the value. |
+| `Stream pixel aspect` | – | – | ✓ | ✓ | text | grid | all | Picture | R T C L |  |
+| `Frame comparison` | – | – | ✓ | ✓ | text | grid | all | Picture | R T C L |  |
+| `Aspect comparison` | – | – | ✓ | ✓ | text | grid | all | Picture | R T C L |  |
+| `Stream format` | – | ✓ | ✓ | ✓ | text | grid | all | Picture | R T C L | always shown Repeats on: overview. Codec, scan and cadence only. Stream frame is the sole active output dimension row. |
+| `Device audio output` | – | ✓ | ✓ | ✓ | text | grid | all | Audio and subtitles | all | always shown Speaker or HDMI output only when reported by the platform; never inferred from the audio track. |
+| `Delivered audio` | – | ✓ | ✓ | ✓ | text | notes | web · apple · android | Audio and subtitles | D R T C L | Repeats on: overview · strip. Server-reported delivered_audio for the selected track: Copy or Encode, codec, channels and bitrate ("Copy · EAC3 · 6 ch", "Encode · AAC · 2 ch · 160 kb/s"), with the server's reason as a note under the same label. Unavailable when the server sent none. |
+| `Dynamic range` | – | ✓ | ✓ | ✓ | text | notes | all | Picture | all | Repeats on: overview · strip. Mini shows source-to-delivered format ("DV P7 → HDR10"); the web ledger separates server delivery, browser HDR capability and unverified display output. |
+| `Enhancement` | – | ✓ | ✓ | ✓ | list | notes | all | Picture | D R T C | Server-computed Dolby Vision enhancement: FEL / RPU / DYN pills for what is active, one neutral line per enhancement explaining it or why it is unused. Absent for non-DV sources. |
+| `Dolby Vision metadata` | – | – | ✓ | ✓ | list | notes | web · apple · android | Picture | D R T C | Sub-rows: In the file · Applied by Cinema · Left for the display. Server-computed, one sub-row each in this order: the display-metadata levels the title carries (Unavailable until recorded, never an empty list), the levels the served picture consumed, the levels the delivered RPU leaves for the display. Clients render each sub-row's text. Absent for non-DV sources; a processed delivery's rows ride its effective_processing report and clear with it. |
+| `Display target` | – | – | ✓ | ✓ | list | notes | web · apple · android | Picture | T C | Sub-rows: Reported peak · Mapped for · Title peak. Server-computed for a processed HDR10 or SDR delivery only, riding its effective_processing report: the peak the client reported and from where, what the stream was mapped for (targeted, already fits, or not targeted with the server's reason in words), and the scanned title peak. What the client reported, not a measurement of the panel. |
+| `HDR10+ metadata` | – | – | ✓ | ✓ | list | notes | web · apple · android | Picture | D R T C | Sub-rows: Delivered · For the display. Server-computed for a title the scan found HDR10+ (SMPTE ST 2094-40), or a Dolby Vision title whose re-encode carries HDR10+ plurx generated from its pictures, one sub-row each in this order: whether the delivered stream carries the dynamic metadata (copied from the file, carried into a re-encode, generated per Dolby Vision shot, or not carried with the reason in words), and what the display does with it (the client's display.hdr10plus capability: it reports HDR10+, it does not, or the player cannot ask; never claimed when nothing was delivered). Absent for every other title, and for a re-encode owned by another node. Clients render each sub-row's text. |
+| `F+ curves` | – | ✓ | ✓ | ✓ | text | notes | web · apple | Picture | R T C | Mapping curves carried by the served conversion: fitted gain is held-out squared code error against identity. Identity explains why these bytes carry no fitted mapping; a display may ignore mapping. |
+| `Stream audio track` | – | ✓ | ✓ | ✓ | list | notes | all | Audio and subtitles | all | Repeats on: overview. Selected stream audio track metadata; not a claim about speaker or HDMI output. |
+| `Frames` | – | ✓ | ✓ | ✓ | fraction | grid | web · android | Playback health | D R T C L | dropped / total. AVPlayer does not expose it. |
+| `Frame rate` | – | – | – | ✓ | text | grid | web | Picture | D R T C L |  |
+| `Player state` | ✓ | ✓ | ✓ | ✓ | text | grid | all | Overview | all | One vocabulary: Playing · Paused · Buffering · Ended · Failed. |
+| `Waiting reason` | – | – | – | ✓ | text | notes | apple | Diagnostics / Player | all |  |
+| `Decoder` | – | – | – | ✓ | text | grid | web · android | Diagnostics / Player | all | Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
+| `Buffering interruptions` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | D R T C L | Repeats on: overview. "2 (1 supply · 1 decode)" — player-side stall count this session. |
+| `Subtitles` | – | ✓ | ✓ | ✓ | text | grid | all | Audio and subtitles | all | Repeats on: overview. Track name; the delivery clause (native · burned · overlay) is a note under the same label. |
 
 **BUFFERING / DELIVERY**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Source read` | – | – | – | ✓ | text | grid | all | always shown Measured source read activity only. Configured input pacing is not a measurement; unsupported clients show Unavailable. |
-| `Ready on server` | – | ✓ | ✓ | ✓ | seconds | grid | all | always shown Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is Unavailable. |
-| `Ready state` | – | – | – | ✓ | text | grid | all | always shown Ready · Missing · Unavailable; kept separate so unknown is never rendered as zero. |
-| `Ready anchor` | – | – | – | ✓ | millis | grid | all |  |
-| `Ready end` | – | – | – | ✓ | millis | grid | all |  |
-| `Later ready` | – | – | – | ✓ | text | notes | all | A later contiguous ready island is diagnostic context, never runway at the current playhead. |
-| `HTTP wait` | – | ✓ | ✓ | ✓ | text | grid | all | Active server-side media responses waiting for publication. This does not describe client buffering. |
-| `Buffered on device` | ✓ | ✓ | ✓ | ✓ | seconds | grid | all | Contiguous native/browser loaded media ahead of the attached current playhead. Prepared successors never contribute. |
-| `Presentation` | – | ✓ | ✓ | ✓ | text | grid | all | The player's observed presentation state; it does not infer a server or network cause. |
-| `Last advance` | – | ✓ | ✓ | ✓ | millis | grid | all | Age of the last observed film-clock or frame advance. Unavailable until an advance has been observed. |
-| `Server response rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Server-reported completed-response rate; "· idle" appended when delivery has gone quiet. Completion is not proof of receipt or decode. |
-| `Server responses completed` | – | ✓ | ✓ | ✓ | bytes | grid | all | Server-reported completed response bytes for this session. Never labelled Transferred. |
-| `Delivery idle` | – | – | – | ✓ | millis | grid | all |  |
-| `Status sample age` | – | – | – | ✓ | millis | grid | all | Age since this client received the currently displayed server sample. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Source read` | – | – | – | ✓ | text | grid | all | Diagnostics / Data availability | R T C L | always shown Measured source read activity only. Configured input pacing is not a measurement; unsupported clients show Unavailable. |
+| `Ready on server` | – | ✓ | ✓ | ✓ | seconds | grid | all | Playback health | R T C L | always shown Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is Unavailable. |
+| `Ready state` | – | – | – | ✓ | text | grid | all | Playback health | R T C L | always shown Folds into `Ready on server`. Ready · Missing · Unavailable; kept separate so unknown is never rendered as zero. |
+| `Ready anchor` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |
+| `Ready end` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |
+| `Later ready` | – | – | – | ✓ | text | notes | all | Diagnostics / Ready window | R T C L | A later contiguous ready island is diagnostic context, never runway at the current playhead. |
+| `HTTP wait` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Requests and delivery | R T C L | Active server-side media responses waiting for publication. This does not describe client buffering. |
+| `Buffered on device` | ✓ | ✓ | ✓ | ✓ | seconds | grid | all | Playback health | D R T C L | Repeats on: overview · strip. Contiguous native/browser loaded media ahead of the attached current playhead. Prepared successors never contribute. |
+| `Presentation` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Player | all | Folds into `Player state`. The player's observed presentation state; it does not infer a server or network cause. |
+| `Last advance` | – | ✓ | ✓ | ✓ | millis | grid | all | Diagnostics / Player | all | Age of the last observed film-clock or frame advance. Unavailable until an advance has been observed. |
+| `Server response rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Diagnostics / Requests and delivery | R T C L | Server-reported completed-response rate; "· idle" appended when delivery has gone quiet. Completion is not proof of receipt or decode. |
+| `Server responses completed` | – | ✓ | ✓ | ✓ | bytes | grid | all | Diagnostics / Requests and delivery | R T C L | Server-reported completed response bytes for this session. Never labelled Transferred. |
+| `Delivery idle` | – | – | – | ✓ | millis | grid | all | Diagnostics / Requests and delivery | R T C L |  |
+| `Status sample age` | – | – | – | ✓ | millis | grid | all | Diagnostics / Requests and delivery | R T C L | Age since this client received the currently displayed server sample. |
 
 **NETWORK**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Observed download rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | The player's own throughput estimate. |
-| `Stream rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | The declared rate of the rendition being played. |
-| `Transferred` | – | – | – | ✓ | bytes | grid | apple | Client access-log bytes — a different number from Delivered, so a different label. |
-| `Requests` | – | – | – | ✓ | count | grid | apple |  |
-| `Started in` | – | – | – | ✓ | seconds | grid | all | Time to first frame. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Observed download rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Playback health | D R T C L | Repeats on: strip. The player's own throughput estimate. |
+| `Stream rate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Playback health | D R T C L | The declared rate of the rendition being played. |
+| `Transferred` | – | – | – | ✓ | bytes | grid | apple | Diagnostics / Player | D R T C L | Client access-log bytes — a different number from Delivered, so a different label. |
+| `Requests` | – | – | – | ✓ | count | grid | apple | Diagnostics / Player | D R T C L |  |
+| `Started in` | – | – | – | ✓ | seconds | grid | all | Playback health | D R T C L | Time to first frame. |
 
 **SERVER**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Server state` | – | ✓ | ✓ | ✓ | text | grid | all | always shown One vocabulary: No server-side session · Active · Holding buffer · Served from cache (+ the VOD states on the web). Debug shows it too. |
-| `Encoder` | – | ✓ | ✓ | ✓ | text | grid | all |  |
-| `Encode speed` | – | ✓ | ✓ | ✓ | speed | grid | all | "(avg)" appended when only the cumulative figure exists. Never abbreviated to Encode. |
-| `Production actual` | – | ✓ | ✓ | ✓ | seconds | grid | all | Actor-owned media produced beyond accepted client demand. This is producer control, not a client or server-ready buffer. |
-| `Production target` | – | ✓ | ✓ | ✓ | seconds | grid | all | Actor-owned pacing target. Advisory policy is never relabelled as measured buffer. |
-| `Producer` | – | ✓ | ✓ | ✓ | text | grid | all |  |
-| `Fetch reserve` | – | – | – | ✓ | seconds | grid | all | Compatibility frontier measured beyond the last fetched segment, not beyond the playhead. |
-| `Fetch reserve bytes` | – | – | – | ✓ | bytes | grid | all |  |
-| `Produced` | – | – | – | ✓ | clock | grid | all |  |
-| `Pacing` | – | – | – | ✓ | speed | grid | all |  |
-| `Held` | – | – | – | ✓ | yesno | grid | all |  |
-| `Hold reason` | – | – | – | ✓ | text | grid | all |  |
-| `Suspend count` | – | – | – | ✓ | count | grid | all |  |
-| `Demand window` | – | – | – | ✓ | text | grid | web |  |
-| `Request idle` | – | – | – | ✓ | seconds | grid | all |  |
-| `Last request` | – | – | – | ✓ | text | notes | all |  |
-| `Playlist` | – | – | – | ✓ | text | grid | all |  |
-| `Published end` | – | – | – | ✓ | millis | grid | all |  |
-| `Fetched end` | – | – | – | ✓ | millis | grid | all |  |
-| `Control` | – | ✓ | ✓ | ✓ | text | grid | all | Playback-control session owner and state; timing and failure are notes under the same label in Debug. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Server state` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | R T C L | always shown One vocabulary: No server-side session · Active · Holding buffer · Served from cache (+ the VOD states on the web). Debug shows it too. |
+| `Encoder` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | T C L |  |
+| `Encode speed` | – | ✓ | ✓ | ✓ | speed | grid | all | Playback health | T C L | "(avg)" appended when only the cumulative figure exists. Never abbreviated to Encode. |
+| `Production actual` | – | ✓ | ✓ | ✓ | seconds | grid | all | Diagnostics / Production | T L | Actor-owned media produced beyond accepted client demand. This is producer control, not a client or server-ready buffer. |
+| `Production target` | – | ✓ | ✓ | ✓ | seconds | grid | all | Diagnostics / Production | T L | Actor-owned pacing target. Advisory policy is never relabelled as measured buffer. |
+| `Producer` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Production | T L |  |
+| `Fetch reserve` | – | – | – | ✓ | seconds | grid | all | Diagnostics / Ready window | R T C L | Compatibility frontier measured beyond the last fetched segment, not beyond the playhead. |
+| `Fetch reserve bytes` | – | – | – | ✓ | bytes | grid | all | Diagnostics / Ready window | R T C L |  |
+| `Produced` | – | – | – | ✓ | clock | grid | all | Diagnostics / Production | T L |  |
+| `Pacing` | – | – | – | ✓ | speed | grid | all | Diagnostics / Production | T L |  |
+| `Held` | – | – | – | ✓ | yesno | grid | all | Playback health | R T C L | Folds into `Server state`. |
+| `Hold reason` | – | – | – | ✓ | text | grid | all | Playback health | R T C L | Folds into `Server state`. |
+| `Suspend count` | – | – | – | ✓ | count | grid | all | Diagnostics / Production | T L |  |
+| `Demand window` | – | – | – | ✓ | text | grid | web | Diagnostics / Requests and delivery | R T C L |  |
+| `Request idle` | – | – | – | ✓ | seconds | grid | all | Diagnostics / Requests and delivery | R T C L |  |
+| `Last request` | – | – | – | ✓ | text | notes | all | Diagnostics / Requests and delivery | R T C L |  |
+| `Playlist` | – | – | – | ✓ | text | grid | all | Diagnostics / Requests and delivery | R T C L |  |
+| `Published end` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |
+| `Fetched end` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |
+| `Control` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Session | D R T C L | Playback-control session owner and state; timing and failure are notes under the same label in Debug. |
 
 **SURFACE**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Surface` | – | ✓ | ✓ | ✓ | text | grid | all | What is drawn over the picture right now — none · indicator · banner · blocking. |
-| `Fault` | – | ✓ | ✓ | ✓ | text | grid | all | The fault class the surface is projecting: preparing · buffering · recovering · hold · degraded · refused · exhausted · stopped. |
-| `Source` | – | – | – | ✓ | text | grid | all | The raw event the fault came from, as named in tests/playback/playback-surface-contract.json. |
-| `Attached/intent` | – | – | – | ✓ | text | grid | all | The media generation the fault is about and the viewer request it belongs to, if any. |
-| `History` | – | – | – | ✓ | text | notes | all | Last 16 faults: class · source · raised → cleared (by) · player at raise (rate, position, presenting, stopped_by_owner). |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Surface` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Surface | all | What is drawn over the picture right now — none · indicator · banner · blocking. |
+| `Fault` | – | ✓ | ✓ | ✓ | text | grid | all | Diagnostics / Surface | all | The fault class the surface is projecting: preparing · buffering · recovering · hold · degraded · refused · exhausted · stopped. |
+| `Source` | – | – | – | ✓ | text | grid | all | Diagnostics / Surface | all | The raw event the fault came from, as named in tests/playback/playback-surface-contract.json. |
+| `Attached/intent` | – | – | – | ✓ | text | grid | all | Diagnostics / Surface | all | The media generation the fault is about and the viewer request it belongs to, if any. |
+| `History` | – | – | – | ✓ | text | notes | all | Diagnostics / Surface | all | Last 16 faults: class · source · raised → cleared (by) · player at raise (rate, position, presenting, stopped_by_owner). |
 
 **PREPARED SWITCH**
 
-| Row | mini | standard | details | debug | Format | Placement | Available on | Note |
-|---|---|---|---|---|---|---|---|---|
-| `Frames at the switch` | – | – | – | ✓ | text | grid | all | Dropped frames counted over the two seconds either side of a prepared commit, with how much of that window the samples cover. An observation, never a verdict: the bar it is measured against lives in docs/playback-control/QUALITY-SWITCH-CONTINUITY-RESULTS.md. |
-| `Audio at the switch` | – | – | – | ✓ | text | grid | all | Audio discontinuity over the same window — Apple access-log stalls, Android audio-sink underruns, and on the web the reason the analyser probe is deliberately not on the audible path. |
-| `Tap to new quality` | – | – | – | ✓ | millis | grid | all | Wall time from the viewer's tap to the successor's first frame. Reported, never judged. |
+| Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Frames at the switch` | – | – | – | ✓ | text | grid | all | Diagnostics / Prepared switch | D R T C L | Dropped frames counted over the two seconds either side of a prepared commit, with how much of that window the samples cover. An observation, never a verdict: the bar it is measured against lives in docs/playback-control/QUALITY-SWITCH-CONTINUITY-RESULTS.md. |
+| `Audio at the switch` | – | – | – | ✓ | text | grid | all | Diagnostics / Prepared switch | D R T C L | Audio discontinuity over the same window — Apple access-log stalls, Android audio-sink underruns, and on the web the reason the analyser probe is deliberately not on the audible path. |
+| `Tap to new quality` | – | – | – | ✓ | millis | grid | all | Diagnostics / Prepared switch | D R T C L | Wall time from the viewer's tap to the successor's first frame. Reported, never judged. |
 
 <!-- contract:info:end -->
 

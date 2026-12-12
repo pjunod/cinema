@@ -87,12 +87,42 @@ function infoShape(fields) {
     assert.ok(!labels.has(label), "duplicate info label in section"); labels.add(label);
     for (const client of field.available_on || []) assert.ok(["web", "apple", "android"].includes(client));
   }
+  infoHomeShape(fields, ids);
   for (const required of ["container", "server_ready", "http_wait", "client_loaded", "presentation", "status", "subtitles", "stalls"]) {
     assert.ok(ids.has(required), `missing diagnostic field ${required}`);
   }
   for (const banned of ["Ahead", "Buffer ahead", "Encode", "Delivery", "Output", "Range"]) {
     assert.ok(!fields.fields.some(field => field.label === banned), `ambiguous diagnostic label ${banned}`);
   }
+}
+
+// One home per reading: the page (and, on Diagnostics, the group) that draws
+// it, the session kinds it can exist for, and the only other places it may
+// repeat. A field without these is a row some client would have to guess a
+// place for.
+function infoHomeShape(fields, ids) {
+  const pages = new Map(fields.pages.map(page => [page.id, page]));
+  assert.equal(pages.size, fields.pages.length, "duplicate info page");
+  const kinds = Object.keys(fields.session_kinds);
+  const rows = [...fields.fields, ...(fields.planned_fields || [])];
+  for (const field of fields.planned_fields || []) {
+    assert.ok(!ids.has(field.id), `planned info field ${field.id} is already a field`);
+    assert.ok(Object.hasOwn(fields.formats, field.format), "unknown info format");
+  }
+  for (const field of rows) {
+    const page = pages.get(field.home);
+    assert.ok(page, `${field.id}: no home on a known page`);
+    if (page.groups) assert.ok(page.groups.includes(field.group), `${field.id}: no group on ${page.id}`);
+    else assert.equal(field.group, undefined, `${field.id}: ${page.id} has no groups`);
+    assert.ok(Array.isArray(field.applies_to) && field.applies_to.length > 0, `${field.id}: applies to no session kind`);
+    assert.deepEqual(field.applies_to, kinds.filter(kind => field.applies_to.includes(kind)), `${field.id}: session kinds unknown, repeated or out of order`);
+    for (const place of field.summary || []) assert.ok(Object.hasOwn(fields.summary_places, place), `${field.id}: unknown summary place ${place}`);
+    if (field.folds_into !== undefined) {
+      assert.ok(ids.has(field.folds_into) && field.folds_into !== field.id, `${field.id}: folds into an unknown field`);
+      assert.equal(fields.fields.find(row => row.id === field.folds_into).folds_into, undefined, `${field.id}: folds into a folded field`);
+    }
+  }
+  assert.deepEqual(Object.keys(fields.reading_states), ["inapplicable", "pending", "unsupported", "measured", "stale", "failed"]);
 }
 
 function inputExtraShape(contract) {
