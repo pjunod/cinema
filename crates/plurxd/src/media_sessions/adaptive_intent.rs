@@ -1,42 +1,10 @@
 //! Root-scoped adaptive intent, with the existing worker wire shape.
 //! Hashing an owned worker envelope must not deep-clone its application graph.
 use super::*;
-use sha2::{Digest, Sha256};
+use plurxd_media::planning::bounded_digest;
+#[cfg(target_os = "linux")]
+use plurxd_media::planning::bounded_digest_bytes;
 use uuid::Uuid;
-
-pub(crate) fn bounded_digest<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    bounded_digest_bytes(value).map(hex::encode)
-}
-
-pub(crate) fn bounded_digest_bytes<T: serde::Serialize>(value: &T) -> Result<[u8; 32], String> {
-    struct HashedEnvelope {
-        hash: Sha256,
-        bytes: usize,
-    }
-    impl std::io::Write for HashedEnvelope {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|count| *count <= MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES)
-                .ok_or_else(|| {
-                    std::io::Error::other("adaptive binding exceeds its fixed envelope")
-                })?;
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut output = HashedEnvelope {
-        hash: Sha256::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut output, value)
-        .map_err(|_| "adaptive source binding exceeds its bounded request envelope".to_owned())?;
-    Ok(output.hash.finalize().into())
-}
 
 /// Same field order, namespace aliases and omission rules as the owned Wire.
 /// The exhaustive source destructuring below makes a new envelope field a

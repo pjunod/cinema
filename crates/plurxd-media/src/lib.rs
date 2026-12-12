@@ -6,6 +6,7 @@ pub mod decoder_health;
 pub mod hls_codecs;
 pub mod media_tools;
 pub mod pipeprobe;
+pub mod planning;
 pub mod playlist_text;
 pub mod subtitle_models;
 pub mod subtitle_names;

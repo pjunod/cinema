@@ -2338,11 +2338,7 @@ impl TranscodeManager {
     pub(crate) fn vod_reorder_from_snapshot(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
     ) -> bool {
-        snapshot
-            .settings
-            .get("playback.vod_reorder_frames")
-            .map(String::as_str)
-            == Some("2")
+        plurxd_media::planning::vod_reorder_from_snapshot(snapshot)
     }
 }
 

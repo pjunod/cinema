@@ -95,10 +95,8 @@ pub(crate) const ADAPTIVE_ATTEMPT_VERSION: u16 = 1;
 pub(crate) const RELAY_PATH: &str = "/internal/cluster/media/sessions/relay";
 pub(crate) const CONTROL_PATH: &str = "/internal/cluster/media/sessions/control";
 pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 96 * 1024;
-/// Adopt carries the canonical response and recipe plus the separate Prepared
-/// preview. The aggregate is charged and checked before transport entry.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES: usize = 256 * 1024;
+pub(crate) use plurxd_media::planning::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
 pub(crate) const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub(crate) const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
 pub(crate) const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
@@ -2568,9 +2566,7 @@ pub(crate) mod source_link_identity;
 #[cfg(any(target_os = "linux", test))]
 mod adaptive_intent;
 #[cfg(target_os = "linux")]
-pub(crate) use adaptive_intent::bounded_digest as bounded_adaptive_digest;
-#[cfg(target_os = "linux")]
-pub(crate) use adaptive_intent::bounded_digest_bytes as bounded_adaptive_digest_bytes;
+pub(crate) use plurxd_media::planning::bounded_digest as bounded_adaptive_digest;
 
 /// Versioned adaptive preparation retains the authoritative attempt identity
 /// alongside intent that the worker rederives locally before native entry.
