@@ -15,8 +15,9 @@ struct PGSAppearance: Sendable {
 
     let brightness: Int
     let saturation: Int
-    private(set) var size: Int
-    private(set) var lift: Int
+    let size: Int
+    let lift: Int
+    private var baseline: Baseline?
 
     init(defaults: UserDefaults = .standard) {
         func value(_ key: String, choices: [Int], fallback: Int = 100) -> Int {
@@ -30,16 +31,38 @@ struct PGSAppearance: Sendable {
         lift = value(Self.liftKey, choices: Self.liftOptions, fallback: 0)
     }
 
-    /// A forced track can consist entirely of translated signs. Without
-    /// affirmative track information keep its layout even after a manual change.
-    func layout(for track: SubtitleTrack?) -> Self {
-        guard let track, track.isPGSOverlay, !track.forced else {
-            var authored = self
-            authored.size = 100
-            authored.lift = 0
-            return authored
+    private struct Baseline: Hashable, Sendable {
+        let width: Int
+        let height: Int
+        let bottom: Int
+
+        init?(_ cue: PGSOverlayCue) {
+            guard cue.objects.count == 1, let object = cue.objects.first,
+                  object.y * 100 >= cue.canvasHeight * 75,
+                  object.height * 100 <= cue.canvasHeight * 18,
+                  abs(2 * object.x + object.width - cue.canvasWidth) * 100 <= cue.canvasWidth * 4
+            else { return nil }
+            width = cue.canvasWidth
+            height = cue.canvasHeight
+            bottom = object.y + object.height
         }
-        return self
+    }
+
+    /// A centered image alone can be a sign. Only adjust an unambiguous
+    /// recurring baseline on an ordinary track. Sample the same bounded
+    /// manifest prefix on every seek, counting each distinct image once.
+    func layout(for track: SubtitleTrack?, cues: [PGSOverlayCue]) -> Self {
+        var result = self
+        result.baseline = nil
+        guard size != 100 || lift != 0, let track, track.isPGSOverlay, !track.forced else { return result }
+        var seen = Set<String>()
+        var counts: [Baseline: Int] = [:]
+        for cue in cues.prefix(256) {
+            guard let key = Baseline(cue), seen.insert(cue.objects[0].image).inserted else { continue }
+            counts[key, default: 0] += 1
+        }
+        result.baseline = counts.first { $0.value >= 3 && $0.value > seen.count / 2 }?.key
+        return result
     }
 
     /// PGS has coordinates but no dialogue/sign classification. Even with
@@ -49,10 +72,7 @@ struct PGSAppearance: Sendable {
         let width = CGFloat(cue.canvasWidth), height = CGFloat(cue.canvasHeight)
         let original = PGSOverlayPolicy.objectFrame(object, canvasWidth: cue.canvasWidth,
                                                    canvasHeight: cue.canvasHeight, destination: destination)
-        guard size != 100 || lift != 0, cue.objects.count == 1, !original.isEmpty,
-              CGFloat(object.y) >= height * 0.75, CGFloat(object.height) <= height * 0.18,
-              abs(CGFloat(object.x) + CGFloat(object.width) / 2 - width / 2) <= width * 0.02
-        else { return original }
+        guard let baseline, Baseline(cue) == baseline, !original.isEmpty else { return original }
 
         let canvasScale = min(destination.width / width, destination.height / height)
         let canvas = CGRect(x: destination.midX - width * canvasScale / 2,

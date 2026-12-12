@@ -654,7 +654,7 @@ private struct PGSAppearanceSettings: View {
                     saturation = 100
                 }
             } footer: {
-                Text("Applies to PGS overlays on this device the next time you open a video. Video colors stay the same.")
+                Text("Applies to PGS overlays on this device the next time you open a video. Brightness adjusts SDR colors up to white, even on HDR video. Video colors stay the same.")
             }
             Section {
                 SettingsPicker("Size", value: "\(size)%", selection: $size) {
@@ -670,7 +670,7 @@ private struct PGSAppearanceSettings: View {
             } header: {
                 Text("Bottom-center images")
             } footer: {
-                Text("Adjusts single, short images centered near the bottom, including signs in that position. Movement is a percentage of the subtitle canvas height. Forced tracks and other images keep their layout.")
+                Text("Adjusts short, single images that share a common position at the bottom center. Signs in that same position may move too. Forced tracks keep their layout. Position uses a percentage of the subtitle canvas height.")
             }
         }
         .navigationTitle("Picture subtitles")

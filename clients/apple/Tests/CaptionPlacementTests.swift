@@ -118,7 +118,7 @@ extension CaptionPlacementTests {
         let original = PGSAppearance(defaults: defaults)
         defaults.set(150, forKey: PGSAppearance.sizeKey)
         defaults.set(10, forKey: PGSAppearance.liftKey)
-        let adjusted = PGSAppearance(defaults: defaults)
+        let preferences = PGSAppearance(defaults: defaults)
         let destination = CGRect(x: 10, y: 20, width: 1000, height: 800)
         func frame(_ style: PGSAppearance, _ object: PGSOverlayObject, group: Bool = false) -> CGRect {
             let cue = PGSOverlayCue(id: "a", startMs: 0, endMs: 1000, canvasWidth: 1000, canvasHeight: 500,
@@ -127,15 +127,28 @@ extension CaptionPlacementTests {
         }
         let dialogue = PGSOverlayObject(image: "text", x: 300, y: 400, width: 400, height: 50)
         XCTAssertEqual(frame(original, dialogue), CGRect(x: 310, y: 570, width: 400, height: 50))
-        XCTAssertEqual(frame(adjusted, dialogue), CGRect(x: 210, y: 495, width: 600, height: 75))
+        func examples(y: Int) -> [PGSOverlayCue] {
+            (0..<3).map { index in
+                let object = PGSOverlayObject(image: "line-\(y)-\(index)", x: 300, y: y, width: 400, height: 50)
+                return PGSOverlayCue(id: object.image, startMs: index * 1000, endMs: index * 1000 + 900,
+                                     canvasWidth: 1000, canvasHeight: 500, objects: [object])
+            }
+        }
         var track = SubtitleTrack(index: 4, codec: "hdmv_pgs_subtitle", default: false, forced: true,
                                   text: false, overlay: PGSOverlayPolicy.protocolName)
-        XCTAssertEqual(frame(adjusted.layout(for: track), dialogue), frame(original, dialogue))
-        XCTAssertEqual(frame(adjusted.layout(for: nil), dialogue), frame(original, dialogue))
+        let cues = examples(y: 400)
+        let authored = frame(original, dialogue)
+        XCTAssertEqual(frame(preferences.layout(for: track, cues: cues), dialogue), authored)
+        XCTAssertEqual(frame(preferences.layout(for: nil, cues: cues), dialogue), authored)
         track.forced = false
-        XCTAssertEqual(frame(adjusted.layout(for: track), dialogue), frame(adjusted, dialogue))
+        for ambiguous in [[cues[0]], Array(repeating: cues[0], count: 4), cues + examples(y: 430)] {
+            XCTAssertEqual(frame(preferences.layout(for: track, cues: ambiguous), dialogue), authored)
+        }
+        let adjusted = preferences.layout(for: track, cues: cues)
+        XCTAssertEqual(frame(adjusted, dialogue), CGRect(x: 210, y: 495, width: 600, height: 75))
         XCTAssertEqual(frame(adjusted, dialogue, group: true), frame(original, dialogue))
         for sign in [
+            PGSOverlayObject(image: "center sign", x: 300, y: 430, width: 400, height: 50),
             PGSOverlayObject(image: "left", x: 30, y: 400, width: 400, height: 50),
             PGSOverlayObject(image: "top", x: 300, y: 40, width: 400, height: 50),
             PGSOverlayObject(image: "art", x: 300, y: 380, width: 400, height: 120)
@@ -144,7 +157,7 @@ extension CaptionPlacementTests {
         }
         defaults.set(-5, forKey: PGSAppearance.liftKey)
         let wide = PGSOverlayObject(image: "wide", x: 100, y: 450, width: 800, height: 50)
-        let clamped = frame(PGSAppearance(defaults: defaults), wide)
+        let clamped = frame(PGSAppearance(defaults: defaults).layout(for: track, cues: examples(y: 450)), wide)
         XCTAssertEqual(clamped.width, 1000)
         XCTAssertEqual(clamped.maxY, 670)
         XCTAssertEqual(clamped.width / clamped.height, 16)
@@ -239,5 +252,36 @@ extension CaptionPlacementTests {
         monitor.bind(nil, surface: surface)
         XCTAssertTrue(second.outputs.isEmpty)
         first.remove(seek)
+    }
+}
+
+extension CaptionPlacementTests {
+    func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {
+        let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
+        let traits = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
+        let text = "A long sentence needs to wrap without losing the end of the first line.\n" +
+                   "Every word of the second line must stay visible on a short screen."
+        let node = CATextLayer()
+        node.isWrapped = true
+        func layout(_ value: String, _ rect: CGRect) throws -> UIFont {
+            CaptionPlacement.layout(node, text: value, video: rect, safeArea: safe, traits: traits, displayScale: 2)
+            let label = try XCTUnwrap(node.string as? NSAttributedString)
+            XCTAssertEqual(label.string, value)
+            let bounds = label.boundingRect(with: CGSize(width: node.bounds.width, height: .greatestFiniteMagnitude),
+                                            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            XCTAssertTrue(safe.contains(node.frame))
+            XCTAssertLessThanOrEqual(ceil(bounds.height), node.bounds.height)
+            return try XCTUnwrap(label.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        }
+        let fitted = try layout(text, safe)
+        XCTAssertEqual(node.bounds.width, safe.width)
+        let video = safe.insetBy(dx: 0, dy: 20)
+        let withBar = try layout(text, video)
+        XCTAssertEqual(fitted.pointSize, withBar.pointSize)
+        let short = try layout("Hello", video)
+        let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .boldSystemFont(ofSize: 20), compatibleWith: traits)
+        XCTAssertEqual(short.pointSize, preferred.pointSize)
+        XCTAssertLessThan(node.frame.minY, video.maxY)
     }
 }
