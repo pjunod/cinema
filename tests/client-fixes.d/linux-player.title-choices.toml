@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.title-choices"
+commits = ["85a4de44880a2f1f558b39d9873d41203c740ec5", "868be4ec5f19244cd800f88180217b9892a8eec9"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'self.title.save(**pending["updates"])'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_off_reselect_sidecar_then_quality_and_reset(self):"
