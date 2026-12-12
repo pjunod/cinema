@@ -356,7 +356,7 @@ fn selected_copy_request(
         producer.sha256(),
     )
     .map_err(|error| format!("selected copy executable plan: {error}"))?;
-    let command = CopyPipeCommand::compile(
+    let mut command = CopyPipeCommand::compile(
         source.clone(),
         video,
         executable,
@@ -367,6 +367,9 @@ fn selected_copy_request(
         audio_delivery,
     )
     .map_err(|error| format!("selected copy command: {error}"))?;
+    let (native_handles, native_memory) = runtime
+        .select_copy_native_resources(&mut command, planning.report.engine())
+        .unwrap_or_default();
     let Metric::Known(cpu_ns_per_second) = capacity.cpu_ns_per_second else {
         crate::cluster_features::record_admission_refusal(
             crate::cluster_features::AdmissionPath::CopyVod,
@@ -399,7 +402,10 @@ fn selected_copy_request(
             resources: Metric::Known(ResourceVector {
                 cpu_ns_per_second,
                 peak_memory_bytes: 0,
-                handles: u64::from(output.live_handles) + 9,
+                handles: u64::from(output.live_handles)
+                    .checked_add(9)
+                    .and_then(|handles| handles.checked_add(native_handles))
+                    .ok_or("selected copy handle demand overflows")?,
                 processes: 1,
                 hardware_slots: 0,
                 tuner_slots: 0,
@@ -418,7 +424,9 @@ fn selected_copy_request(
     let Metric::Known(resources) = &mut request.demand.resources else {
         return Err("selected copy known component disappeared".into());
     };
-    resources.peak_memory_bytes = known_memory;
+    resources.peak_memory_bytes = known_memory
+        .checked_add(native_memory)
+        .ok_or("selected copy memory demand overflows")?;
     Ok(request)
 }
 

@@ -487,6 +487,21 @@ impl NodeResourceRuntime {
                 role.sealed = Some(graph.seal());
             }
         }
+        let refused_native_graph = {
+            let bundle = owner.state.lock().await;
+            let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+            let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+            if copy.native_plan.is_some() && copy.entered && role.roots.is_empty() {
+                role.sealed.as_ref().map(SealedPhysicalGraph::select_same)
+            } else {
+                None
+            }
+        };
+        if let Some(graph) = refused_native_graph {
+            tokio::time::timeout_at(deadline.into(), graph.reap_refused_finite_native_root())
+                .await
+                .map_err(|_| OperationError::Deadline)??;
+        }
         self.reconcile_copy_acquisition_for_cleanup(owner, index, output_member, deadline)
             .await?;
         #[cfg(all(test, feature = "fixtures"))]
@@ -499,7 +514,9 @@ impl NodeResourceRuntime {
             let role = bundle.roles.get(index).ok_or(OperationError::State)?;
             let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
             (
-                !copy.entered && role.roots.is_empty() && copy.task.is_none(),
+                (!copy.entered || copy.native_plan.is_some())
+                    && role.roots.is_empty()
+                    && copy.task.is_none(),
                 copy.entered && role.roots.len() == 1 && copy.task.is_none(),
                 role.bootstrap
                     .get(&output_member)
@@ -666,7 +683,7 @@ impl NodeResourceRuntime {
             // pre-entry refusal. Allow only this original root here; the SAME
             // graph's positive no-acquisition constructor below remains owed.
             if role.refunded
-                || copy.entered
+                || (copy.entered && copy.native_plan.is_none())
                 || copy.task.is_some()
                 || !role.roots.is_empty()
                 || role.retirement.is_some()
@@ -721,6 +738,9 @@ impl NodeResourceRuntime {
                     copy.acquisition_id,
                 )
                 .await?;
+            if proof.native_setup_closed() != copy.entered {
+                return Err(OperationError::State);
+            }
             copy.never_root_closure = Some(proof);
             #[cfg(all(test, feature = "fixtures"))]
             self.fixture_copy_stage(super::copy_vod::CopyStartFixtureStage::NeverRootProofStored)
@@ -942,7 +962,10 @@ impl NodeResourceRuntime {
             &copy.process_closure,
         ) {
             (Some(proof), None, None)
-                if !copy.entered && copy.task.is_none() && copy.terminal.is_none() =>
+                if proof.native_setup_closed() == copy.entered
+                    && (!copy.entered || copy.native_plan.is_some())
+                    && copy.task.is_none()
+                    && copy.terminal.is_none() =>
             {
                 CopyCloseEvidence::NeverRoot(proof)
             }
@@ -1036,6 +1059,16 @@ impl NodeResourceRuntime {
                         && planned.adapter == Adapter::ProcessRoot =>
                 {
                     match evidence.root() {
+                        None if matches!(evidence, CopyCloseEvidence::NeverRoot(proof) if proof.native_setup_closed()) => {
+                            v2::ClosedFact::FiniteNativeSetupClosedV1 {
+                                planned: planned.clone(),
+                                arm_operation_id: v2::Id::new(copy.acquisition_id)?,
+                                arm_prior_sequence: copy
+                                    .native_arm_prior_sequence
+                                    .ok_or(OperationError::State)?,
+                                operation_id: close_id,
+                            }
+                        }
                         None => v2::ClosedFact::LegacyNeverAcquiredV1 {
                             planned: planned.clone(),
                             operation_id: close_id,

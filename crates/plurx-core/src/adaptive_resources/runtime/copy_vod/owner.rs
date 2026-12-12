@@ -735,6 +735,9 @@ impl CopyVodOwner {
         self.runtime
             .resolve_preparation(&self.preparation, deadline)
             .await?;
+        self.runtime
+            .prepare_copy_native_factory(&self.preparation, 0, deadline)
+            .await?;
         for (member, spec) in self.source_members.iter().zip(&mut self.source_specs) {
             if spec.is_some() {
                 self.runtime
@@ -945,6 +948,16 @@ impl NodeResourceRuntime {
         let Metric::Known(resources) = request.demand.resources else {
             return Err(invalid_before_reservation());
         };
+        let native_plan = self.copy_native_plan(&request.command);
+        if request.command.native_engine.is_some() && native_plan.is_none() {
+            return Err(invalid_before_reservation());
+        }
+        let (native_handles, native_memory) = match native_plan.as_ref() {
+            Some(plan) => plan
+                .requested_resources()
+                .ok_or_else(invalid_before_reservation)?,
+            None => (0, 0),
+        };
         let bounds = &request.output;
         let max_pending_bytes = request
             .parser_limits
@@ -961,10 +974,17 @@ impl NodeResourceRuntime {
             binary_path_projected,
         )
         .map_err(|_| invalid_before_reservation())?;
+        let minimum_handles = u64::from(bounds.live_handles)
+            .checked_add(9)
+            .and_then(|handles| handles.checked_add(native_handles))
+            .ok_or_else(invalid_before_reservation)?;
+        let minimum_memory = minimum_total_memory
+            .checked_add(native_memory)
+            .ok_or_else(invalid_before_reservation)?;
         if resources.processes != 1 || resources.cpu_ns_per_second == 0
             || resources.hardware_slots != 0 || resources.tuner_slots != 0
-            || resources.handles < u64::from(bounds.live_handles).saturating_add(9)
-            || resources.peak_memory_bytes < minimum_total_memory
+            || resources.handles < minimum_handles
+            || resources.peak_memory_bytes < minimum_memory
             || resources.scratch_bytes < bounds.reserved_storage_bytes
             || request.demand.trial
             // The naming range bounds lifetime indices. The resident limit
@@ -1170,7 +1190,11 @@ impl NodeResourceRuntime {
                 .to_str()
                 .ok_or_else(invalid_before_reservation)?
                 .to_owned(),
-            recovery: if self.owner.platform_domain.continuity_provider.as_deref()
+            recovery: if native_plan.is_some() {
+                RecoveryMethod::LiveOnly {
+                    reason: v2::FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+                }
+            } else if self.owner.platform_domain.continuity_provider.as_deref()
                 == Some("linux_kernel_pid_namespace_v1")
                 && matches!(&self.owner.os_boot, BootIdentity::Known { provider, .. }
                     if provider == "linux_kernel_boot_id")
@@ -1238,7 +1262,10 @@ impl NodeResourceRuntime {
             retained: None,
         }];
         let family = self.new_family()?;
-        let preparation = match self.prepare_typed_families_claiming(
+        let contained = native_plan
+            .as_ref()
+            .and_then(|plan| self.contained_producer_bound(plan));
+        let preparation = match self.prepare_typed_families_claiming_initialized_collected(
             &[FamilyDemand {
                 identity: family,
                 roles: &roles,
@@ -1248,9 +1275,15 @@ impl NodeResourceRuntime {
                 members: plans,
             }],
             Some(&[MemoryClaim::UnknownProducerPeak]),
+            None,
             deadline,
+            None,
+            false,
+            contained,
+            None,
+            |_| (),
         ) {
-            Ok(preparation) => preparation,
+            Ok((preparation, ())) => preparation,
             Err(error) => {
                 let _ = self.remove_unused_family(family);
                 return Err(error.into());
@@ -1275,6 +1308,7 @@ impl NodeResourceRuntime {
             root_acquisition_id.uuid(),
             source_members,
             request.command,
+            native_plan,
             None,
             Arc::clone(&app_state),
             Arc::clone(&cleanup_custody),
