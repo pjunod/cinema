@@ -117,6 +117,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn part_paths_sort_by_number_then_padding_and_spelling() {
+        let mut parts = ["part 10", "part 02", "part 2", "Part 2", "part 1"];
+        parts.sort_by(|a, b| natural_path_cmp(Path::new(a), Path::new(b)));
+        assert_eq!(parts, ["part 1", "Part 2", "part 2", "part 02", "part 10"]);
+    }
+
+    #[test]
     fn chapter_table_is_named_sorted_and_converted_to_milliseconds() {
         let raw = r#"{"chapters":[
             {"id":8,"start_time":"12.500","end_time":"20.000","tags":{"title":"Second"}},

@@ -961,6 +961,8 @@ paths = [
   "crates/plurxd/src/state/m7_publication.rs",
   "crates/plurxd/src/transcode/**",
   "crates/plurxd-telemetry/src/session_correlation.rs",
+  "crates/plurxd-media/src/copyseg.rs",
+  "crates/plurxd-media/src/copyseg/presentation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/source_fence.rs",
   "crates/plurxd-media/src/hls_codecs.rs",
@@ -1073,6 +1075,7 @@ paths = [
   "crates/plurxd/src/analysis_progress.rs",
   "crates/plurxd/src/background_work.rs",
   "crates/plurxd/src/vod/serve/copy_request.rs",
+  "crates/plurxd/src/copy_analysis/lease.rs",
   "crates/plurxd/src/state/job_manager.rs",
   "crates/plurxd/src/state/playback_viewer_demand.rs",
   "crates/plurxd/src/state/store_metrics_tests.rs",
@@ -1111,6 +1114,8 @@ paths = [
   "crates/plurxd/src/state/m7_publication.rs",
   "crates/plurxd/src/transcode/**",
   "crates/plurxd-telemetry/src/session_correlation.rs",
+  "crates/plurxd-media/src/copyseg.rs",
+  "crates/plurxd-media/src/copyseg/presentation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/source_fence.rs",
 ]
@@ -1165,6 +1170,7 @@ paths = [
   "crates/plurx-core/tests/support/subtitle_jobs.rs",
   "crates/plurx-cluster-check/tests/page_latency_schema.rs",
   "crates/plurxd/tests/cluster_activity.rs",
+  "crates/plurxd-catalog-http/src/browse.rs",
   "crates/plurxd/src/http/browse.rs",
   "crates/plurxd/src/http/annotations.rs",
   "crates/plurxd/src/http/curation.rs",
@@ -1184,6 +1190,9 @@ title = "Native server API and runtime"
 contract = "The single server binary exposes stable native endpoints, coordinates background work safely, carries authenticated cluster media control without widening household credentials, and publishes a permanent Dolby Vision replacement only after exact media verification and a final source-identity fence."
 paths = [
   "crates/plurxd-catalog-http/src/lib.rs",
+  "crates/plurxd-catalog-http/src/artwork.rs",
+  "crates/plurxd-catalog-http/src/audiobooks.rs",
+  "crates/plurxd-catalog-http/src/ids.rs",
   "crates/plurxd-catalog-http/src/reading.rs",
   "crates/plurxd-catalog-http/Cargo.toml",
   "crates/plurxd-media/src/subtitle_models.rs",
@@ -1245,6 +1254,9 @@ id = "api.contract"
 title = "Shared native API wire contract"
 contract = "The server, Apple clients, and Android clients decode the same representative JSON without field-name or type drift."
 paths = [
+  "crates/plurxd-catalog-http/src/artwork.rs",
+  "crates/plurxd-catalog-http/src/audiobooks.rs",
+  "crates/plurxd-catalog-http/src/ids.rs",
   "crates/plurxd-catalog-http/src/reading.rs",
   "crates/plurxd/src/http/test_agents.rs",
   "crates/plurxd/src/http/tests.rs",
@@ -1267,6 +1279,7 @@ title = "Library discovery and catalog maintenance"
 contract = "Scans find supported media, update existing items idempotently, and preserve user-owned files."
 paths = [
   "crates/plurxd-catalog-http/src/items.rs",
+  "crates/plurxd-catalog-http/src/browse.rs",
   "crates/plurxd-catalog-http/src/libraries.rs",
   "crates/plurx-core/src/store/sqlite/media/tests.rs",
   "crates/plurxd/src/http/images/jellyfin_artwork_tests.rs",
@@ -1385,6 +1398,7 @@ paths = [
   "crates/plurxd-media/src/copyrange.rs",
   "crates/plurxd-media/src/copyrange/*.rs",
   "crates/plurxd-media/src/copyseg.rs",
+  "crates/plurxd-media/src/copyseg/presentation.rs",
   "crates/plurxd/src/copyrange.rs",
   "crates/plurxd/src/copyrange/*.rs",
   "tests/support/rust_source_inventory.rs",
@@ -1477,7 +1491,7 @@ paths = [
   "crates/plurxd-telemetry/src/playstart.rs",
   "crates/plurxd-base/src/{delivery,produce,scratch_ledger}.rs",
   "crates/plurxd-admission/src/{admission,waitpool}.rs",
-  "crates/plurxd/src/{bounded_process,copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
+  "crates/plurxd/src/{bounded_process,copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd-base/src/seam_hooks.rs",
   "crates/plurxd-playback/src/playback_control.rs",
@@ -1660,6 +1674,7 @@ id = "library.channels"
 title = "Scheduled channels from library media"
 contract = "Authenticated users define bounded movie and episode selections whose immutable, deterministic rotations resolve from server time on every client. Following playback uses the finite HLS session lifecycle without writing ordinary watch history; readiness facts in Developer settings are advisory and never gate explicit enablement."
 paths = [
+  "crates/plurxd/src/copy_analysis/lease.rs",
   "crates/plurxd/src/state/job_manager.rs",
   "crates/plurx-core/src/library_channels.rs",
   "crates/plurx-core/src/channel_subjects.rs",

@@ -154,6 +154,38 @@ class CatalogCase(unittest.TestCase):
             with self.subTest(point=point):
                 self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
 
+    def test_catalog_codecs_keep_their_wire_and_page_read_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        wire = ("server.api", "api.contract")
+        for module, required in (
+            ("artwork", wire),
+            ("audiobooks", wire),
+            ("ids", wire),
+            ("browse", ("cluster.page-reads", "library.catalog")),
+        ):
+            path = f"crates/plurxd-catalog-http/src/{module}.rs"
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_copy_and_source_moves_keep_their_direct_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        rolling = ("cluster.membership", "cluster.media-observation", "playback.pipeline")
+        for path, required in (
+            ("crates/plurxd-media/src/copyseg.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/presentation.rs", rolling),
+            ("crates/plurxd/src/source_fence.rs", (*rolling, "sharing.authority")),
+            (
+                "crates/plurxd/src/copy_analysis/lease.rs",
+                ("cluster.media-observation", "library.channels", "playback.pipeline"),
+            ),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         selection = select_points(catalog, (".gitignore",))
