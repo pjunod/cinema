@@ -407,7 +407,7 @@ mod qualification {
         clock: std::time::Instant,
     ) {
         let cancel = CancellationToken::new();
-        let worker = crate::subtitle_translation::manager::worker_pass(state, &cancel);
+        let worker = crate::subtitle_translation::worker_pass(state, &cancel);
         tokio::pin!(worker);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

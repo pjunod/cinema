@@ -1069,6 +1069,17 @@ impl std::fmt::Display for PeerActivityStopError {
 impl std::error::Error for PeerActivityStopError {}
 
 #[async_trait::async_trait]
+impl crate::subtitle_translation::TranslationOwners for PeerActivityClient {
+    async fn owner(
+        &self,
+        target: &str,
+    ) -> Result<Option<crate::subtitle_models::OwnerAvailability>, ClusterError> {
+        let outcome = self.owner_snapshot(target).await?;
+        Ok(outcome.translation_owner(target))
+    }
+}
+
+#[async_trait::async_trait]
 impl crate::background_jobs::analysis_reconcile::PeerEngines for PeerActivityClient {
     async fn extend_engines(
         &self,

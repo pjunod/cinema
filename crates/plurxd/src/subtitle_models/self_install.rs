@@ -28,11 +28,11 @@ use std::collections::BTreeMap;
 use tokio::sync::RwLock;
 
 /// Local resources used to observe and schedule model installation.
-pub(super) struct InstallDeps<'a> {
-    pub(super) store: &'a dyn plurx_core::store::Store,
-    pub(super) subtitle_models: &'a Runtime,
-    pub(super) node_id: &'a str,
-    pub(super) authority:
+pub(crate) struct InstallDeps<'a> {
+    pub(crate) store: &'a dyn plurx_core::store::Store,
+    pub(crate) subtitle_models: &'a Runtime,
+    pub(crate) node_id: &'a str,
+    pub(crate) authority:
         std::sync::Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
 }
 
@@ -255,7 +255,7 @@ pub(super) async fn pass_with(
 }
 
 /// Let an explicit quality override install the selected model on its worker.
-pub(super) async fn ensure_speech(
+pub(crate) async fn ensure_speech(
     state: &InstallDeps<'_>,
     spec: &CatalogModel,
 ) -> Result<Requirement, StoreError> {

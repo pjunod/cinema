@@ -2,10 +2,7 @@
 pub(crate) mod config;
 mod installer;
 mod manager;
-#[cfg(test)]
-pub(crate) use manager::reconcile_peer_finishes;
 pub(crate) mod profile;
-pub(crate) use manager::{reconcile_after_demand, worker_pass};
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
@@ -136,13 +133,6 @@ struct WorkerBoot<'a> {
     boot_id: &'a str,
 }
 
-fn worker_boot(state: &AppState) -> WorkerBoot<'_> {
-    WorkerBoot {
-        node_id: &state.node_id,
-        boot_id: &state.subtitle_models.boot_id,
-    }
-}
-
 /// One speech profile's readiness on this node, from the one model receipt.
 /// A profile is verified when the current receipt for its model matches this
 /// node, this boot, the packaged engine and the model file it names
@@ -193,7 +183,7 @@ tokio::task_local! {
 }
 
 struct LocalWorker<'a> {
-    store: &'a dyn plurx_core::store::Store,
+    store: &'a Arc<dyn plurx_core::store::Store>,
     node_id: &'a str,
     server_name: &'a str,
     models: &'a crate::subtitle_models::Runtime,
@@ -214,7 +204,7 @@ impl<'a> LocalWorker<'a> {
 
     fn execution(&self) -> runtime::Execution<'a> {
         runtime::Execution {
-            store: self.store,
+            store: self.store.as_ref(),
             translation: &self.models.translation,
             worker: self.transcode,
             #[cfg(unix)]
@@ -227,7 +217,7 @@ impl<'a> LocalWorker<'a> {
 
 fn local_worker(state: &AppState) -> LocalWorker<'_> {
     LocalWorker {
-        store: state.store.as_ref(),
+        store: &state.store,
         node_id: &state.node_id,
         server_name: &state.server_name,
         models: &state.subtitle_models,
@@ -237,6 +227,46 @@ fn local_worker(state: &AppState) -> LocalWorker<'_> {
         #[cfg(unix)]
         cache_root: &state.runtime_cache_dir,
     }
+}
+
+/// A failed peer read must defer takeover. A successful read without a
+/// matching owner is a distinct observation evaluated by the manager.
+#[async_trait::async_trait]
+pub(crate) trait TranslationOwners: Sync {
+    async fn owner(
+        &self,
+        target: &str,
+    ) -> Result<
+        Option<crate::subtitle_models::OwnerAvailability>,
+        plurxd_cluster::cluster::ClusterError,
+    >;
+}
+
+struct Manager<'a> {
+    worker: LocalWorker<'a>,
+    owners: &'a dyn TranslationOwners,
+}
+
+fn manager_inputs(state: &AppState) -> Manager<'_> {
+    Manager {
+        worker: local_worker(state),
+        owners: &state.peer_activity,
+    }
+}
+
+pub(crate) async fn reconcile_after_demand(state: &AppState, operation_id: &str, user_id: i64) {
+    manager::reconcile_after_demand(&manager_inputs(state), operation_id, user_id).await
+}
+
+pub(crate) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
+    manager::reconcile_peer_finishes(&manager_inputs(state)).await
+}
+
+pub(crate) async fn worker_pass(
+    state: &AppState,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<bool, StoreError> {
+    manager::worker_pass(&manager_inputs(state), shutdown).await
 }
 
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {
@@ -482,13 +512,21 @@ pub(crate) async fn eligible_worker(
     file: &MediaFile,
     selected: &TranslationProfile,
 ) -> Result<String, ApiError> {
+    eligible_local_worker(&local_worker(state), file, selected).await
+}
+
+async fn eligible_local_worker(
+    worker: &LocalWorker<'_>,
+    file: &MediaFile,
+    selected: &TranslationProfile,
+) -> Result<String, ApiError> {
     // Create validated the selected audio and source clock before worker choice.
     if !profile::registered(selected) {
         return Err(ApiError::BadRequest(
             "Choose the current translation profile".into(),
         ));
     }
-    let rows = workers_public(state).await?;
+    let rows = observe_worker(worker).await?;
     if !rows.iter().any(|w| {
         w["eligible"] == true
             && w["capabilities"].as_array().is_some_and(|caps| {
@@ -504,7 +542,7 @@ pub(crate) async fn eligible_worker(
             "Install and test the translation model in Settings",
         ));
     }
-    source_worker(&state.node_id, file).await
+    source_worker(worker.node_id, file).await
 }
 
 pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<String, ApiError> {
