@@ -541,7 +541,7 @@ fn producer_args(progress: Progress, args: &[String]) -> Vec<String> {
     full
 }
 
-pub(crate) use crate::media_tools::configure_ffmpeg_runtime;
+pub(crate) use plurxd_media::media_tools::configure_ffmpeg_runtime;
 
 #[cfg(test)]
 mod tests {

@@ -89,7 +89,6 @@ mod m7_copy;
 pub(crate) use plurxd_telemetry::media_io;
 mod media_pool;
 mod media_sessions;
-pub(crate) use plurxd_media::media_tools;
 mod meter;
 pub(crate) use plurxd_base::mkv_sparse;
 mod offline;
