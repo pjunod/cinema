@@ -148,6 +148,7 @@ mod subtitle_source;
 mod subtitle_text_translation;
 mod subtitle_transcription;
 mod subtitle_translation;
+mod subtitle_translation_app;
 mod subtitles;
 #[path = "state/system_info.rs"]
 mod system_info;
@@ -4113,7 +4114,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(subtitle_translation::schedule::run(
+    tokio::spawn(subtitle_translation_app::schedule::run(
         state.clone(),
         background_shutdown.clone(),
     ));

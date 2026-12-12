@@ -1662,16 +1662,17 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         if shutdown.is_cancelled() {
             return;
         }
-        let translating =
-            match boxed_worker_pass(|| crate::subtitle_translation::worker_pass(&state, &shutdown))
-                .await
-            {
-                Ok(active) => active,
-                Err(error) => {
-                    tracing::debug!(%error,"translation worker pass stopped");
-                    false
-                }
-            };
+        let translating = match boxed_worker_pass(|| {
+            crate::subtitle_translation_app::worker_pass(&state, &shutdown)
+        })
+        .await
+        {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::debug!(%error,"translation worker pass stopped");
+                false
+            }
+        };
         let translating_text =
             match crate::subtitle_text_translation::manager::worker_pass(&state, &shutdown).await {
                 Ok(active) => active,

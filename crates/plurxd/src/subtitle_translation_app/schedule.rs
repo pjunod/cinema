@@ -68,7 +68,7 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
     settings: &Settings,
     search: impl Fn(i64) -> F,
 ) -> Result<(), StoreError> {
-    super::sweep::scan(
+    crate::subtitle_translation::sweep::scan(
         &super::local_worker(state),
         lease,
         shutdown,

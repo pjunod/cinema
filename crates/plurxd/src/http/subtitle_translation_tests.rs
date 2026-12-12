@@ -1665,7 +1665,7 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
             TEST_WORKER_OBSERVATIONS
                 .scope(
                     verified,
-                    crate::subtitle_translation::reconcile_peer_finishes(&f.state),
+                    crate::subtitle_translation_app::reconcile_peer_finishes(&f.state),
                 )
                 .await
                 .expect("recover scheduled finish with no viewer or heartbeat");
@@ -1756,7 +1756,8 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
 
 #[tokio::test]
 async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receipt_quota() {
-    use crate::subtitle_translation::{profile, schedule, TEST_WORKER_OBSERVATIONS};
+    use crate::subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS};
+    use crate::subtitle_translation_app::schedule;
     use std::cell::Cell;
     for rate_limited in [false, true] {
         let f = fixture().await;

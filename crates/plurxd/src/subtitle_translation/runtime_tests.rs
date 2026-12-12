@@ -330,7 +330,7 @@ async fn verified(f: &Fixture) -> VerifiedSource {
         .await
         .expect("idle speech admission");
     verify_source(
-        crate::subtitle_translation::execution(&f.state),
+        crate::subtitle_translation_app::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -616,7 +616,7 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     cancelled.cancel();
     reason(
         verify_source(
-            crate::subtitle_translation::execution(&f.state),
+            crate::subtitle_translation_app::execution(&f.state),
             &f.file,
             &f.revision,
             &f.fence(),
@@ -630,7 +630,7 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     changed.source_size += 1;
     reason(
         verify_source(
-            crate::subtitle_translation::execution(&f.state),
+            crate::subtitle_translation_app::execution(&f.state),
             &f.file,
             &changed,
             &f.fence(),
@@ -713,7 +713,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
         hash,
     });
     let resumed = verify_source(
-        crate::subtitle_translation::execution(&f.state),
+        crate::subtitle_translation_app::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -740,7 +740,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
         hash,
     });
     let finished = verify_source(
-        crate::subtitle_translation::execution(&f.state),
+        crate::subtitle_translation_app::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -915,7 +915,7 @@ async fn translate_range_uses_real_source_clock_and_decoder_then_removes_private
         .await
         .expect("speech admission");
     let draft = translate_range(
-        crate::subtitle_translation::execution(&f.state),
+        crate::subtitle_translation_app::execution(&f.state),
         &f.file,
         &source,
         &recipe,
@@ -952,7 +952,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
         .expect("speech admission");
     reason(
         translate_range(
-            crate::subtitle_translation::execution(&f.state),
+            crate::subtitle_translation_app::execution(&f.state),
             &f.file,
             &source,
             &recipe,
@@ -973,7 +973,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
         .expect("self-consistent changed-source recipe");
     reason(
         translate_range(
-            crate::subtitle_translation::execution(&f.state),
+            crate::subtitle_translation_app::execution(&f.state),
             &f.file,
             &source,
             &other_source,
@@ -989,7 +989,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
     std::fs::write(&model.path, b"replacement").expect("model replaced after opening");
     reason(
         translate_range(
-            crate::subtitle_translation::execution(&f.state),
+            crate::subtitle_translation_app::execution(&f.state),
             &f.file,
             &source,
             &recipe,
@@ -1023,7 +1023,7 @@ async fn cancelling_translation_awaits_the_owned_recognizer_before_removing_atte
     let cancel = CancellationToken::new();
     let fence = f.fence();
     let mut operation = Box::pin(translate_range(
-        crate::subtitle_translation::execution(&f.state),
+        crate::subtitle_translation_app::execution(&f.state),
         &f.file,
         &source,
         &recipe,

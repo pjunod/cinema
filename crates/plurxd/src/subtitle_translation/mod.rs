@@ -1,15 +1,16 @@
 //! Progressive foreign-speech translation over durable source and core fences.
 pub(crate) mod config;
 mod installer;
-mod manager;
+pub(crate) mod manager;
 pub(crate) mod profile;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
-pub(crate) mod schedule;
-mod sweep;
+pub(crate) mod sweep;
 
-use crate::{api_error::ApiError, state::AppState, subtitle_models::artifacts};
+#[cfg(test)]
+use crate::state::AppState;
+use crate::{api_error::ApiError, subtitle_models::artifacts};
 use plurx_core::{
     domain::MediaFile,
     error::StoreError,
@@ -183,16 +184,16 @@ tokio::task_local! {
     pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
-struct LocalWorker<'a> {
-    store: &'a Arc<dyn plurx_core::store::Store>,
-    node_id: &'a str,
-    server_name: &'a str,
-    models: &'a crate::subtitle_models::Runtime,
-    transcode: &'a crate::transcode::TranscodeManager,
-    shutdown: &'a tokio_util::sync::CancellationToken,
-    authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+pub(crate) struct LocalWorker<'a> {
+    pub(crate) store: &'a Arc<dyn plurx_core::store::Store>,
+    pub(crate) node_id: &'a str,
+    pub(crate) server_name: &'a str,
+    pub(crate) models: &'a crate::subtitle_models::Runtime,
+    pub(crate) transcode: &'a crate::transcode::TranscodeManager,
+    pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
+    pub(crate) authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     #[cfg(unix)]
-    cache_root: &'a std::path::Path,
+    pub(crate) cache_root: &'a std::path::Path,
 }
 
 impl<'a> LocalWorker<'a> {
@@ -203,7 +204,7 @@ impl<'a> LocalWorker<'a> {
         }
     }
 
-    fn execution(&self) -> runtime::Execution<'a> {
+    pub(crate) fn execution(&self) -> runtime::Execution<'a> {
         runtime::Execution {
             store: self.store.as_ref(),
             translation: &self.models.translation,
@@ -213,20 +214,6 @@ impl<'a> LocalWorker<'a> {
             #[cfg(unix)]
             cache_root: self.cache_root,
         }
-    }
-}
-
-fn local_worker(state: &AppState) -> LocalWorker<'_> {
-    LocalWorker {
-        store: &state.store,
-        node_id: &state.node_id,
-        server_name: &state.server_name,
-        models: &state.subtitle_models,
-        transcode: &state.transcode,
-        shutdown: &state.shutdown,
-        authority: state.jobs.execution_authority(),
-        #[cfg(unix)]
-        cache_root: &state.runtime_cache_dir,
     }
 }
 
@@ -243,38 +230,12 @@ pub(crate) trait TranslationOwners: Sync {
     >;
 }
 
-struct Manager<'a> {
-    worker: LocalWorker<'a>,
-    owners: &'a dyn TranslationOwners,
+pub(crate) struct Manager<'a> {
+    pub(crate) worker: LocalWorker<'a>,
+    pub(crate) owners: &'a dyn TranslationOwners,
 }
 
-fn manager_inputs(state: &AppState) -> Manager<'_> {
-    Manager {
-        worker: local_worker(state),
-        owners: &state.peer_activity,
-    }
-}
-
-pub(crate) async fn reconcile_after_demand(state: &AppState, operation_id: &str, user_id: i64) {
-    manager::reconcile_after_demand(&manager_inputs(state), operation_id, user_id).await
-}
-
-pub(crate) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
-    manager::reconcile_peer_finishes(&manager_inputs(state)).await
-}
-
-pub(crate) async fn worker_pass(
-    state: &AppState,
-    shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<bool, StoreError> {
-    manager::worker_pass(&manager_inputs(state), shutdown).await
-}
-
-pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {
-    observe_worker(&local_worker(state)).await
-}
-
-async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiError> {
+pub(crate) async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiError> {
     #[cfg(test)]
     if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
         return Ok(observations);
@@ -508,15 +469,7 @@ pub(crate) async fn selected_file_capability(
         file.duration_ms.ok_or("delivery_unsupported")?,
     )
 }
-pub(crate) async fn eligible_worker(
-    state: &AppState,
-    file: &MediaFile,
-    selected: &TranslationProfile,
-) -> Result<String, ApiError> {
-    eligible_local_worker(&local_worker(state), file, selected).await
-}
-
-async fn eligible_local_worker(
+pub(crate) async fn eligible_local_worker(
     worker: &LocalWorker<'_>,
     file: &MediaFile,
     selected: &TranslationProfile,
@@ -567,10 +520,6 @@ pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<Str
         )
     })?;
     Ok(node_id.to_owned())
-}
-
-pub(crate) fn execution(state: &AppState) -> runtime::Execution<'_> {
-    local_worker(state).execution()
 }
 
 pub(crate) struct ReadServices<'a> {

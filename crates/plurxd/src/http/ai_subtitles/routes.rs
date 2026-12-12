@@ -326,7 +326,8 @@ async fn start_audio(
     file: &MediaFile,
     intent: &Intent,
 ) -> Result<String, ApiError> {
-    use crate::subtitle_translation::{config, eligible_worker, profile, selected_file_capability};
+    use crate::subtitle_translation::{config, profile, selected_file_capability};
+    use crate::subtitle_translation_app::eligible_worker;
     ai_subtitles::may_start(state.store.as_ref(), user).await?;
     if let Some(receipt) = config::replay(
         state.store.as_ref(),
@@ -461,7 +462,7 @@ async fn start_audio(
         })
         .await?;
     let id = operation_id(&receipt)?;
-    crate::subtitle_translation::reconcile_after_demand(state, &id, user.id).await;
+    crate::subtitle_translation_app::reconcile_after_demand(state, &id, user.id).await;
     Ok(id)
 }
 
@@ -863,7 +864,7 @@ pub(crate) async fn update_viewer(
             })
             .await?;
         if updated {
-            crate::subtitle_translation::reconcile_after_demand(&state, &operation_id, user.id)
+            crate::subtitle_translation_app::reconcile_after_demand(&state, &operation_id, user.id)
                 .await;
         }
     }
@@ -1101,7 +1102,7 @@ pub(crate) async fn describe(
             audio_quality(current.quality, true),
         )
         .id()?;
-        Ok(crate::subtitle_translation::workers_public(&state)
+        Ok(crate::subtitle_translation_app::workers_public(&state)
             .await?
             .iter()
             .any(|worker| {

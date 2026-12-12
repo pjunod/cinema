@@ -175,7 +175,7 @@ mod qualification {
             0,
             "production resource guards released after publish"
         );
-        let workers = crate::subtitle_translation::workers_public(state)
+        let workers = crate::subtitle_translation_app::workers_public(state)
             .await
             .expect("live physical readiness inspection");
         assert!(
@@ -407,7 +407,7 @@ mod qualification {
         clock: std::time::Instant,
     ) {
         let cancel = CancellationToken::new();
-        let worker = crate::subtitle_translation::worker_pass(state, &cancel);
+        let worker = crate::subtitle_translation_app::worker_pass(state, &cancel);
         tokio::pin!(worker);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

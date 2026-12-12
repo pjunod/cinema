@@ -163,7 +163,7 @@ async fn start_finish_only(
     Ok(result)
 }
 
-pub(super) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
+pub(crate) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
     state: &LocalWorker<'_>,
     lease: &plurxd_base::job_lease::ActiveJobLease,
     shutdown: &CancellationToken,
