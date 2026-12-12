@@ -763,6 +763,10 @@ pub struct VodSessionInfo {
     /// explicit peak option. `default` is policy provenance, not source metadata.
     pub tone_map_peak_nits: Option<u32>,
     pub tone_map_peak_source: Option<&'static str>,
+    /// The delivered picture is tone-mapped: HDR input, SDR output, on any
+    /// pipeline. The peak above is optional detail that only some graphs
+    /// expose; clients show tone mapping from this flag.
+    pub tone_mapped: bool,
     pub playlist_shape: &'static str,
     pub producer_state: &'static str,
     pub producer_hold: Option<&'static str>,
@@ -979,6 +983,8 @@ pub struct VodDeliveryInfo {
     /// The creating request's [`crate::delivery::client_label`], if known.
     pub client: Option<&'static str>,
     pub target_height: i64,
+    /// The rendition tone-maps HDR to SDR, on any pipeline.
+    pub tone_mapped: bool,
     pub started_unix: i64,
     pub idle_seconds: u64,
     /// What this delivery has actually handed the viewer.

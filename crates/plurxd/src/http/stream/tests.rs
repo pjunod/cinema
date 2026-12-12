@@ -3579,3 +3579,52 @@ fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
         }
     }
 }
+
+/// `/decision` names the candidate the create will take. With the 2160 rung
+/// decoder incompatible and no compatible rung playable yet, it names the
+/// 1080 rung instead of nothing (which sent the client to a create the server
+/// then refused), and names nothing only when no rung is compatible.
+#[test]
+fn decision_names_the_highest_decoder_compatible_rung_below_an_incompatible_auto_height() {
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+    let row = |height: u32, compatible: bool| {
+        let digest = [(height / 8) as u8; 32];
+        QualityCandidate {
+            processed_dv: false,
+            id: CandidateId::for_recipe_digest(digest),
+            recipe_digest: digest,
+            route: CandidateRoute::Encode,
+            planned_codec: None,
+            normalized_geometry: true,
+            width: height * 16 / 9,
+            height,
+            target_height: height,
+            average_bps: None,
+            peak_bps: None,
+            grade: plurx_core::transcode::OutputGrade::Sdr,
+            decoder_compatible: compatible,
+            complete_cache: false,
+            sustainable: false,
+        }
+    };
+    let catalog = vec![row(2160, false), row(1080, true), row(720, true)];
+    let aspect = plurx_core::playback::geometry::DisplayAspect::from_source(
+        3840,
+        2160,
+        Some((1, 1)),
+        Some(0),
+    );
+    for display_aspect in [aspect, None] {
+        assert_eq!(
+            decision_quality_candidate_id(&catalog, true, display_aspect, None, 2160),
+            Some(catalog[1].id),
+            "aspect known: {}",
+            display_aspect.is_some()
+        );
+    }
+    let none_compatible = vec![row(2160, false), row(1080, false), row(720, false)];
+    assert_eq!(
+        decision_quality_candidate_id(&none_compatible, true, aspect, None, 2160),
+        None
+    );
+}
