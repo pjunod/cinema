@@ -13,3 +13,11 @@ source = "clients/apple/Sources/CaptionBars.swift"
 source_anchor = "self.bars.observe(fraction, at: displayTime)"
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {"
+
+[[fixes]]
+id = "apple.accessibility-caption-fit"
+commits = ["816875415107bbc320b6a2fa2e231ab49f294219"]
+source = "clients/apple/Sources/CaptionPlacement.swift"
+source_anchor = "if fit.height > safeArea.height {"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {"
