@@ -94,8 +94,9 @@ pub(crate) struct StartRow {
     #[serde(default)]
     pub start_kind: Option<String>,
     /// On a rolling start, from the create's arrival to the first playlist
-    /// the session could serve: the server's share of `ttff_ms`. Absent when
-    /// the session never published, or reused output it already had.
+    /// the session could serve, when the answering node observed both events.
+    /// Absent for already published output or when publication was unobserved,
+    /// including creates and publications recorded on different nodes.
     #[serde(default)]
     pub first_publication_ms: Option<i64>,
     /// The startup window that first playlist had to fill: `native`, `hlsjs`

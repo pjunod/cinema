@@ -122,11 +122,15 @@ class MatrixTests(unittest.TestCase):
         reading = MATRIX.build(rows, 14, NOW)
         native = reading["rolling_server_share"]["native"]
         self.assertEqual(native["starts"], 2)
+        self.assertEqual(native["paired"], 1)
+        self.assertEqual(native["rated"], 2)
         self.assertEqual((native["server_p50_ms"], native["server_p90_ms"]), (3000, 9000))
         self.assertEqual(native["outside_server_p50_ms"], 12000)
         self.assertIsNone(reading["rolling_server_share"]["hlsjs"]["outside_server_p50_ms"])
+        self.assertEqual(reading["rolling_server_share"]["hlsjs"]["paired"], 0)
+        self.assertEqual(reading["rolling_server_share"]["hlsjs"]["rated"], 0)
         self.assertEqual(native["output_p10_bytes_per_s"], 6_000_000)
-        self.assertIn("server time to the first playlist", MATRIX.render(reading))
+        self.assertIn("server time to the first playlist (3/5 observed)", MATRIX.render(reading))
         # Rows from before the field carry no share and add no table.
         self.assertEqual(MATRIX.build(self.rows(), 14, NOW)["rolling_server_share"], {})
         self.assertNotIn("first playlist", MATRIX.render(MATRIX.build(self.rows(), 14, NOW)))

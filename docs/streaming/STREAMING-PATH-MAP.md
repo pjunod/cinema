@@ -159,7 +159,10 @@ Ordered by measured cost.
    playlist and client startup. A second start from retained output published in
    about one second. New rolling sessions record the interval to the first playlist
    (`first_publication_ms`), the startup window, and the playlist's media duration
-   and output bytes. Paired start rows can quantify the time outside that interval.
+   and output bytes when one node recorded both the create and the publication.
+   The benchmark reports how many rolling starts have an observed first playlist
+   and how many of those also have a usable first-frame duration. Creates and
+   publications recorded on different nodes do not enter the paired sample.
 
    **A source read below 1.6 times its bitrate cannot start on a native client at all.**
    A sixth native start, a 69 Mbit/s 4K HDR title, failed: the producer had 15 s of media

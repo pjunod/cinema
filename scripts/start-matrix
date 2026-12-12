@@ -145,6 +145,8 @@ def server_share(rows):
         ]
         out[policy] = {
             "starts": len(members),
+            "paired": len(outside_server),
+            "rated": len(rates),
             "server_p50_ms": percentile(server, 0.5),
             "server_p90_ms": percentile(server, 0.9),
             "outside_server_p50_ms": percentile(outside_server, 0.5) if outside_server else None,
@@ -273,17 +275,19 @@ def render(reading, previous=None):
     shares = reading.get("rolling_server_share") or {}
     if shares:
         megabytes = lambda rate: "-" if rate is None else f"{rate / 1e6:.1f}"
+        recorded = sum(cell["starts"] for cell in shares.values())
+        rolling = sum(reading["rolling_reasons"].values())
         lines.append("")
-        lines.append("Rolling starts by server time to the first playlist")
+        lines.append(f"Rolling starts by server time to the first playlist ({recorded}/{rolling} observed)")
         lines.append(
-            f"  {'startup window':16} {'starts':>6} {'server':>8} {'p90':>8} {'outside server':>14} "
-            f"{'output MB/s':>12} {'slowest 10%':>12}"
+            f"  {'startup window':16} {'starts':>6} {'paired':>6} {'server':>8} {'p90':>8} {'outside server':>14} "
+            f"{'rated':>6} {'output MB/s':>12} {'slowest 10%':>12}"
         )
         for policy, cell in sorted(shares.items()):
             lines.append(
-                f"  {policy:16} {cell['starts']:>6} {seconds(cell['server_p50_ms']):>8} "
+                f"  {policy:16} {cell['starts']:>6} {cell['paired']:>6} {seconds(cell['server_p50_ms']):>8} "
                 f"{seconds(cell['server_p90_ms']):>8} {seconds(cell['outside_server_p50_ms']):>14} "
-                f"{megabytes(cell['output_p50_bytes_per_s']):>12} "
+                f"{cell['rated']:>6} {megabytes(cell['output_p50_bytes_per_s']):>12} "
                 f"{megabytes(cell['output_p10_bytes_per_s']):>12}"
             )
     for title, name in (
