@@ -730,9 +730,15 @@ pub async fn optimize_transcoder(
             "The request reached a different server node. Reload System settings.".into(),
         ));
     }
-    crate::transcoder_optimization::start(state)
-        .await
-        .map_err(ApiError::Conflict)?;
+    crate::transcoder_optimization::start(
+        state.store,
+        state.node_id,
+        state.runtime_cache_dir,
+        state.system,
+        state.transcode,
+    )
+    .await
+    .map_err(ApiError::Conflict)?;
     Ok(Json(serde_json::json!({"running": true})))
 }
 

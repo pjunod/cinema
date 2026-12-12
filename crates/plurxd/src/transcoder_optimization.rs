@@ -7,7 +7,6 @@ use plurx_core::store::Store;
 use plurx_core::transcode::{Encoder, EncoderCaps};
 use serde::{Deserialize, Serialize};
 
-use crate::state::AppState;
 use crate::system_info::SystemInfo;
 
 pub const ENCODERS: [Encoder; 5] = [
@@ -101,37 +100,6 @@ pub async fn load(
         }))
 }
 
-fn benchmark_thread_budgets() -> [usize; 3] {
-    use crate::admission::Workload;
-    [
-        Workload {
-            source_height: 1080,
-            codec: "h264",
-            hdr: None,
-            target_height: 720,
-        },
-        Workload {
-            source_height: 2160,
-            codec: "hevc",
-            hdr: None,
-            target_height: 1080,
-        },
-        Workload {
-            source_height: 2160,
-            codec: "hevc",
-            hdr: Some("hdr10"),
-            target_height: 1080,
-        },
-    ]
-    .map(|workload| workload.software_threads())
-}
-
-/// Reserve the largest actual production workload's software budget while
-/// each case still uses its own matching production thread count.
-pub fn benchmark_threads() -> usize {
-    benchmark_thread_budgets().into_iter().max().unwrap_or(1)
-}
-
 #[derive(Clone, Default, Serialize)]
 pub struct Status {
     pub running: bool,
@@ -192,12 +160,18 @@ pub async fn status(system: &SystemInfo, manager: &crate::transcode::TranscodeMa
     status
 }
 
-pub async fn start(state: AppState) -> Result<(), String> {
+pub(crate) async fn start(
+    store: Arc<dyn Store>,
+    node_id: String,
+    runtime_cache_dir: std::path::PathBuf,
+    system: Arc<SystemInfo>,
+    transcode: Arc<crate::transcode::TranscodeManager>,
+) -> Result<(), String> {
     let mut status = STATUS.lock().await;
     if status.running {
         return Err("Optimization is already running on this node".into());
     }
-    if state.transcode.active_sessions().await > 0 {
+    if transcode.active_sessions().await > 0 {
         return Err("Stop playback before benchmarking this node".into());
     }
     status.running = true;
@@ -205,15 +179,14 @@ pub async fn start(state: AppState) -> Result<(), String> {
     status.comparison = None;
     tokio::spawn(async move {
         let run = async {
-            let _admission = state
-                .transcode
+            let _admission = transcode
                 .admit_transcoder_benchmark()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("The node is busy; run optimization when idle"))?;
-            let caps = plurx_core::transcode::detect_encoders(&state.system.ffmpeg).await;
+            let caps = plurx_core::transcode::detect_encoders(&system.ffmpeg).await;
             // Qualify the same production graph selector for every encoder,
             // then apply production's per-source session routing to it.
-            let scratch = tempfile::tempdir_in(&state.runtime_cache_dir)?;
+            let scratch = tempfile::tempdir_in(&runtime_cache_dir)?;
             let mut proven = Vec::new();
             for encoder in ENCODERS
                 .into_iter()
@@ -222,18 +195,18 @@ pub async fn start(state: AppState) -> Result<(), String> {
                 let pipe = if encoder == Encoder::Software {
                     plurx_core::transcode::Pipeline::Cpu
                 } else {
-                    crate::pipeprobe::probe(scratch.path(), &state.runtime_cache_dir, encoder)
+                    crate::pipeprobe::probe(scratch.path(), &runtime_cache_dir, encoder)
                         .await
                         .selected()
                 };
                 proven.push((encoder, pipe));
             }
             let comparison = comparison::measure(
-                &state.system.ffmpeg,
+                &system.ffmpeg,
                 &caps,
-                &state.runtime_cache_dir,
+                &runtime_cache_dir,
                 &proven,
-                &state.transcode,
+                &transcode,
             )
             .await?;
             if comparison.status != "complete" {
@@ -250,14 +223,14 @@ pub async fn start(state: AppState) -> Result<(), String> {
                 results: Vec::new(),
                 comparison: Some(comparison),
             };
-            save(&state.store, &state.node_id, &report).await?;
+            save(&store, &node_id, &report).await?;
             Ok::<_, anyhow::Error>(report)
         };
         let playback = async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if state.transcode.active_sessions().await > 0
-                    || state.transcode.transcoder_benchmark_must_yield()
+                if transcode.active_sessions().await > 0
+                    || transcode.transcoder_benchmark_must_yield()
                 {
                     break;
                 }

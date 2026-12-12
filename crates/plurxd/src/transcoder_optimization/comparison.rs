@@ -109,7 +109,7 @@ impl PolicySnapshot {
             hardware_decode_override: std::env::var("PLURX_HWDECODE")
                 .ok()
                 .map(|value| value.trim().to_lowercase()),
-            software_threads: super::benchmark_thread_budgets(),
+            software_threads: crate::admission::benchmark_thread_budgets(),
             ffprobe_identity: executable_stamp(&crate::ffmpeg::ffprobe_bin()).ok(),
         }
     }
