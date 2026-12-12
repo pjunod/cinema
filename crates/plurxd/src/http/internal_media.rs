@@ -626,7 +626,12 @@ pub(crate) async fn subtitle_range(
     let request = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let answer = tokio::time::timeout(
         crate::subtitle_ranges::WORK_BUDGET,
-        crate::subtitle_ranges::execute(&state, request),
+        crate::subtitle_ranges::execute(
+            state.store.as_ref(),
+            &state.node_id,
+            &state.subs_dir,
+            request,
+        ),
     )
     .await
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
