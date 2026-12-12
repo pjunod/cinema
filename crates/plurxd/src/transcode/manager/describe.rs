@@ -363,7 +363,7 @@ impl TranscodeManager {
                 || self.caps.qsv
                 || self.caps.vaapi
                 || self.caps.videotoolbox,
-            cpu_threads: budget.max(crate::transcoder_optimization::benchmark_threads()),
+            cpu_threads: budget.max(crate::admission::benchmark_threads()),
             decoder_threads: None,
         };
         let permit = self.admissions.try_admit_bundle(

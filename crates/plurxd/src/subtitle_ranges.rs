@@ -336,12 +336,13 @@ fn verify_requested_source(
 /// Peer execution opens only the library's stored path, never a caller path.
 /// The returned bytes are bound to the sampled digest and exact range.
 pub(crate) async fn execute(
-    state: &crate::state::AppState,
+    store: &dyn plurx_core::store::Store,
+    node_id: &str,
+    subs_dir: &std::path::Path,
     request: Request,
 ) -> Result<Answer, String> {
     let _claim = RangeClaim::acquire(&request)?;
-    let file = state
-        .store
+    let file = store
         .get_file(request.file_id)
         .await
         .map_err(|e| e.to_string())?
@@ -350,14 +351,12 @@ pub(crate) async fn execute(
         return Err("invalid subtitle range identity".to_owned());
     }
     let attested =
-        crate::fragment_index_cluster::attest_source(&state.node_id, &file, None, &|_| {}).await?;
+        crate::fragment_index_cluster::attest_source(node_id, &file, None, &|_| {}).await?;
     verify_requested_source(&request, &attested)?;
-    tokio::fs::create_dir_all(&state.subs_dir)
+    tokio::fs::create_dir_all(subs_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let tmp = state
-        .subs_dir
-        .join(format!(".range-{}.vtt", uuid::Uuid::new_v4()));
+    let tmp = subs_dir.join(format!(".range-{}.vtt", uuid::Uuid::new_v4()));
     let cleanup = Temp(tmp.clone());
     crate::subtitles::extract_vtt_window(
         &tmp,

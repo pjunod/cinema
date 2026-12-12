@@ -16,7 +16,7 @@ pub(crate) const PASSWORD: &str = "subtitles.opensubtitles.password";
 pub(crate) const AUTO: &str = AUTOMATIC_KEY;
 /// The automatic subtitle download switch; AI subtitles derives its
 /// `download_match` default from it.
-pub(crate) const AUTOMATIC_KEY: &str = "subtitles.automatic";
+pub(crate) use crate::ai_subtitles::settings::DOWNLOAD_KEY as AUTOMATIC_KEY;
 pub(crate) const LANGUAGES: &str = "subtitles.languages";
 pub(crate) const CURSOR: &str = "subtitles.auto_cursor";
 pub(crate) const AUTOMATIC_LEASE: &str = "subtitles:automatic";

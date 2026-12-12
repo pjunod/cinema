@@ -1668,6 +1668,36 @@ impl Admissions {
     }
 }
 
+pub(crate) fn benchmark_thread_budgets() -> [usize; 3] {
+    [
+        Workload {
+            source_height: 1080,
+            codec: "h264",
+            hdr: None,
+            target_height: 720,
+        },
+        Workload {
+            source_height: 2160,
+            codec: "hevc",
+            hdr: None,
+            target_height: 1080,
+        },
+        Workload {
+            source_height: 2160,
+            codec: "hevc",
+            hdr: Some("hdr10"),
+            target_height: 1080,
+        },
+    ]
+    .map(|workload| workload.software_threads())
+}
+
+/// Reserve the largest actual production workload's software budget while
+/// each case still uses its own matching production thread count.
+pub(crate) fn benchmark_threads() -> usize {
+    benchmark_thread_budgets().into_iter().max().unwrap_or(1)
+}
+
 /// The shape of one transcode, for admission purposes.
 ///
 /// Three fields of the source and one of the output, because that is the whole
