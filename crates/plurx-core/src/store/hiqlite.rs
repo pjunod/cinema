@@ -2576,6 +2576,7 @@ impl HiqliteAuthStore {
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
+        store.install_background_job_dispatch(None).await?;
         Ok(store)
     }
 
@@ -2814,7 +2815,8 @@ impl HiqliteAuthStore {
                     self.install_analysis_history_sweep_schema(admission)
                         .await?;
                     self.install_later_run_indexes(admission).await?;
-                    return self.install_source_leases_schema(admission, false).await;
+                    self.install_source_leases_schema(admission, false).await?;
+                    return self.install_background_job_dispatch(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5592,6 +5594,69 @@ impl HiqliteAuthStore {
         Err(StoreError::Migration(
             "terminal history sweep schema install did not settle".into(),
         ))
+    }
+
+    async fn background_job_dispatch_installed(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed dispatch schema must be present before a new writer serves.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        if !super::background_job_dispatch::installed_hiqlite(&shape)? {
+            return Ok(false);
+        }
+        let rows = self
+            .client()
+            // authority: admission requires the committed migration marker.
+            .query_consistent_map::<CountRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::MARKER_SQL,
+                params!(),
+            )
+            .await?;
+        if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            return Err(StoreError::Migration(
+                "invalid command dispatch marker".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn require_background_job_dispatch(&self) -> Result<(), StoreError> {
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        Err(StoreError::Migration(
+            "command dispatch migration has not been committed by a voter".into(),
+        ))
+    }
+
+    async fn install_background_job_dispatch(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        let statements = super::background_job_dispatch::hiqlite_statements()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        result?;
+        self.require_background_job_dispatch().await
     }
 
     async fn delegation_schema_version(&self) -> Result<Option<i64>, StoreError> {

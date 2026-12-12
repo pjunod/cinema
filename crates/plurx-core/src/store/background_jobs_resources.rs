@@ -474,7 +474,7 @@ pub(super) async fn pause_background<T: QueueSql>(
     let body = encode(
         &serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"token":token,"now_ms":now_ms}),
     )?;
-    let rows=store.queue_sql(format!(r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+    let rows=store.queue_sql(format!(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_pause',$1,CASE WHEN EXISTS(SELECT 1 FROM background_jobs job
         WHERE {} AND (EXISTS(SELECT 1 FROM background_job_reservations held WHERE held.job_id=job.id AND held.fence=job.fence AND held.resource_key LIKE 'source_io%')
           OR EXISTS(SELECT 1 FROM background_source_pauses paused WHERE paused.job_id=job.id AND paused.fence=job.fence))) THEN 'true' ELSE 'false' END
@@ -514,7 +514,7 @@ pub(super) async fn resume_background<T: QueueSql>(
         "job.owner_node_id",
         "json_extract($1,'$.now_ms')",
     );
-    let rows=store.queue_sql(format!(r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+    let rows=store.queue_sql(format!(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_resume',$1,CASE WHEN EXISTS(SELECT 1 FROM background_jobs job
         JOIN background_source_pauses paused ON paused.job_id=job.id AND paused.fence=job.fence
           AND paused.node_id=job.owner_node_id AND paused.boot_id=job.owner_boot_id AND paused.claim_id=job.claim_id
@@ -747,6 +747,22 @@ mod source_tests {
           CREATE TABLE subtitle_translation_range_continuities(job_id TEXT,fence INTEGER,demand_id TEXT,continuity_id TEXT);
           CREATE TABLE subtitle_translation_assets(id TEXT,retired_at_ms INTEGER,source_json TEXT,profile_json TEXT);").expect("dispatch turn dependencies");
         super::super::source_leases::install_for_fixture(&connection);
+        // This fixture keeps only the source-arbitration dependencies. Install
+        // the same family table, handlers and receipt projection as v160.
+        for sql in super::super::background_job_dispatch::SCHEMA.split("-- next statement") {
+            let sql = sql.trim();
+            if sql.starts_with("CREATE TABLE background_job_source_commands")
+                || sql.split_once("BEGIN").is_some_and(|(head, _)| {
+                    head.contains(" ON background_job_source_commands")
+                        || head.contains("CREATE TRIGGER job_dispatch_source_lease_receipt_")
+                })
+                || sql.starts_with("CREATE VIEW job_dispatch_service_scopes")
+            {
+                connection
+                    .execute_batch(sql)
+                    .expect("source dispatch fixture");
+            }
+        }
         // These contracts insert running jobs directly rather than claiming
         // them; give each the lease its claim would have written.
         connection.execute_batch("CREATE TRIGGER fixture_claimed_job_lease AFTER INSERT ON background_jobs WHEN NEW.state='running' BEGIN
@@ -1934,9 +1950,11 @@ mod source_tests {
         );
         assert_eq!(
             connection
-                .query_row("SELECT count(*) FROM background_job_commands", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM background_job_source_commands",
+                    [],
+                    |row| { row.get::<_, i64>(0) }
+                )
                 .expect("bounded commands"),
             0
         );
@@ -3229,7 +3247,7 @@ pub(super) async fn suspend_analysis_interest<T: QueueSql>(
     body["user_id"] = receipt.principal.local_user_id().into();
     body["now_ms"] = now_ms.into();
     body["id"] = uuid::Uuid::new_v4().to_string().into();
-    let rows=store.queue_sql(r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+    let rows=store.queue_sql(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_suspend_interest',$1,CASE WHEN EXISTS(
         SELECT 1 FROM background_job_waiters waiter JOIN analysis_requests request ON request.request_id=json_extract(waiter.consumer_ref,'$.analysis_request_id')
         JOIN files file ON file.id=request.file_id AND file.size=request.source_size AND file.mtime=request.source_mtime
@@ -3261,7 +3279,7 @@ pub(super) async fn restore_analysis_interest<T: QueueSql>(
     body["user_id"] = receipt.principal.local_user_id().into();
     body["now_ms"] = now_ms.into();
     body["id"] = uuid::Uuid::new_v4().to_string().into();
-    let rows=store.queue_sql(r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+    let rows=store.queue_sql(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_restore_interest',$1,CASE WHEN EXISTS(SELECT 1 FROM playback_analysis_suspensions held
         WHERE held.receipt_id=json_extract($1,'$.receipt_id') AND held.user_id=json_extract($1,'$.user_id')
           AND held.playback_id=json_extract($1,'$.playback_id') AND held.incarnation_id=json_extract($1,'$.incarnation_id')
@@ -3588,7 +3606,7 @@ async fn claim_background_service_inner<T: QueueSql>(
     // A pre-pressure unlimited receipt becomes finite under the SAME identity;
     // its local spend ledger therefore cannot be reset by a resumed reader.
     let sql = format!(
-        r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
+        r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       WITH custody AS ({custody}),
       prior AS (SELECT * FROM background_source_service_grants WHERE owner_key=json_extract($1,'$.owner_key') AND epoch_id=json_extract($1,'$.epoch_id')),
       resource_set AS (SELECT CASE WHEN EXISTS(SELECT 1 FROM source_lease_permissions fg WHERE fg.resource_key='source_io'

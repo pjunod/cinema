@@ -1435,6 +1435,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::analysis_history_sweep::MIGRATION_V2,
     // v159: indexes for the Activity view's later-run lookups.
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
+    // v160: dispatch background commands to their own family tables.
+    super::background_job_dispatch::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2141,6 +2143,7 @@ impl SqliteStore {
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;
+        super::background_job_dispatch::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

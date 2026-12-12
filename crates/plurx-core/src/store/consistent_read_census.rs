@@ -593,6 +593,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("custody_migration_settled", STARTUP),
     ("access_tokens_schema_version", STARTUP),
     ("analysis_history_sweep_schema_version", STARTUP),
+    ("background_job_dispatch_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("delegation_schema_version", STARTUP),

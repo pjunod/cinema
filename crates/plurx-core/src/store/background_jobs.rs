@@ -878,7 +878,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     ELSE 'accepted' END AS outcome
   FROM job_snapshot
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.id'), 'enqueue', body,
   CASE outcome
     WHEN 'accepted' THEN json_object('outcome', outcome,
@@ -1668,7 +1668,7 @@ WITH inputs AS (
     AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || job.owner_node_id)
     AND job.revision < 9223372036854775807
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,
   COALESCE(json_group_array(json(result)), '[]') FROM outcomes
 RETURNING result_json
@@ -3337,7 +3337,7 @@ impl ArtifactViewerInterest {
 }
 
 const JOIN_ANALYSIS_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_analysis_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM analysis_requests request JOIN files file
@@ -3363,7 +3363,7 @@ RETURNING result_json
 "#;
 
 const JOIN_ARTIFACT_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_artifact_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM background_jobs job
@@ -3398,7 +3398,7 @@ WHERE EXISTS (SELECT 1 FROM background_job_waiters waiter
 "#;
 
 const REFRESH_ANALYSIS_VIEWERS_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 VALUES (json_extract($1, '$.command_id'), 'refresh_analysis_viewers', $1, '{}')
 RETURNING result_json
 "#;

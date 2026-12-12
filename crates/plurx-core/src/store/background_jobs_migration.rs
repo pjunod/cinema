@@ -39,7 +39,7 @@ ORDER BY legacy_key LIMIT 128
 "#;
 
 const REJECT_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'legacy_reject', $1, '{}'
 WHERE EXISTS (SELECT 1 FROM background_job_legacy WHERE legacy_key = json_extract($1, '$.legacy_key')
     AND state = 'awaiting_import') RETURNING result_json

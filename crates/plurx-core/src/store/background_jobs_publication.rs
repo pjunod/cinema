@@ -100,7 +100,7 @@ WITH request AS (
     WHEN recipe_matches = 0 OR location_matches = 0 OR NOT COALESCE(artifact_matches, 0) THEN 'artifact_conflict'
     ELSE 'published' END AS outcome FROM snapshot
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_transcode_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.token.claim_id'), 'publish_transcode', body,
   CASE WHEN outcome IN ('published','already_published') THEN
     json_object('outcome', outcome, 'job_id', id, 'result_ref', artifact || '')

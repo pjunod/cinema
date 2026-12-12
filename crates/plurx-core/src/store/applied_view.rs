@@ -546,6 +546,10 @@ pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
     // `WHEN NEW.operation='subtitle_managed_config'`.
     ("background_job_commands", Some("'subtitle_managed_config'")),
+    (
+        "background_job_subtitle_commands",
+        Some("'subtitle_managed_config'"),
+    ),
 ];
 
 /// Whether a replicated statement may write `settings`: directly, or by
@@ -569,6 +573,11 @@ pub(crate) const FILES_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `dv_title_jobs_bind` (dv_title_jobs.sql):
     // `WHEN NEW.operation='bind_dv_title'`.
     ("background_job_commands", Some("'bind_dv_title'")),
+    (
+        "background_job_dv_title_commands",
+        Some("'publish_dv_title'"),
+    ),
+    ("background_job_dv_title_commands", Some("'bind_dv_title'")),
 ];
 
 /// Tables whose deletes reach `files` through `ON DELETE` actions: `files`
@@ -2166,7 +2175,7 @@ mod tests {
             sql_texts("store/dv_title_jobs.rs", include_str!("dv_title_jobs.rs"))
                 .into_iter()
                 .filter(|sql| {
-                    sql.contains("INSERT INTO background_job_commands")
+                    sql.contains("INSERT INTO background_job_dv_title_commands")
                         && (sql.contains("'publish_dv_title'") || sql.contains("'bind_dv_title'"))
                 })
                 .collect();

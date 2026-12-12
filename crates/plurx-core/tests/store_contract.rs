@@ -14430,6 +14430,19 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 /// unactivated current extension, then let ordinary open reinstall it.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn rewind_empty_managed_subtitle_extension(client: &Client) {
+    use queue_fixture::source_extensions_fixture::{
+        dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
+    };
+    let dispatch_shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
+    let dispatch_drops = dispatch_fixture_rewind(&dispatch_shape, true);
+    for query in dispatch_fixture_empty_queries(&dispatch_shape) {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(query, hiqlite::params!())
+            .await
+            .expect("command family envelope inventory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, 0, "command family must be empty");
+    }
     assert_unactivated_contract_baseline(client).await;
     // These independently recognized current extensions must be validated
     // before the queue teardown. Their drops join the one transaction below.
@@ -14619,8 +14632,9 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(jobs.len(), 1);
     let translation_drops =
         queue_fixture::validated_empty_translation_rewind(&shape, &counts, jobs[0].value);
-    let mut statements: Vec<_> = scan_request_drops
+    let mut statements: Vec<_> = dispatch_drops
         .into_iter()
+        .chain(scan_request_drops)
         .chain(coordination_drops)
         .chain(source_drops)
         .chain(tail_drops)

@@ -360,7 +360,7 @@ pub(super) async fn bind<T: QueueSql>(
     }
     let body = serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"revision":revision,"scanner":scanner,"generation":generation,"now_ms":now_ms});
     let rows=store.queue_sql(r#"
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
  'file_id',file_id,'previous_revision',revision,
  'revision',CASE WHEN scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner')
@@ -601,7 +601,7 @@ WITH input AS (SELECT json($1) AS body), verdict AS (
  FROM input LEFT JOIN dv_title_jobs_demand d ON d.file_id=json_extract(body,'$.output.file_id')
  LEFT JOIN files f ON f.id=d.file_id
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.id'),'publish_dv_title',body,
  json_object('outcome',outcome,'job_id',NULL,'revision',revision,
   'file_id',json_extract(body,'$.output.file_id'))
@@ -705,7 +705,7 @@ WITH input AS (SELECT json($1) AS body), observation AS (
    (SELECT __CURRENT_FIT_TABLE__ FROM files f WHERE f.id=json_extract(body,'$.output.file_id'))
  THEN 'artifact_conflict' ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_dv_title',body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,
  'file_id',json_extract(body,'$.output.file_id'),'result_ref',output||'') ELSE json_object('outcome',outcome) END

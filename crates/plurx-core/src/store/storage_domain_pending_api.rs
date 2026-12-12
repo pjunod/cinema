@@ -177,7 +177,7 @@ pub(super) async fn apply<T: QueueSql>(
     let waiting = waiting_sql(store).await?;
     let sql = format!(
         r#"
-INSERT INTO background_job_commands(id, operation, request_json, result_json)
+INSERT INTO background_job_resources_commands(id, operation, request_json, result_json)
 SELECT json_extract($1, '$.id'), 'storage_domains_apply', $1,
  json_object('revision', pending.revision, 'verdict', CASE
    WHEN pending.state != 'pending' THEN 'nothing'

@@ -67,7 +67,7 @@ pub(super) async fn sync<T: QueueSql>(store: &T, input: SyncPredictions) -> Resu
         return Err(StoreError::Task("prediction page too large".into()));
     }
     let rows = store.queue_sql(r#"
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_predictions_commands(id,operation,request_json,result_json)
 SELECT 'sync-predictions', 'sync_predictions', $1, 'true'
 WHERE EXISTS (SELECT 1 FROM job_leases WHERE resource = json_extract($1,'$.lease.resource')
  AND owner_node_id = json_extract($1,'$.lease.owner_node_id') AND fence = json_extract($1,'$.lease.fence')
