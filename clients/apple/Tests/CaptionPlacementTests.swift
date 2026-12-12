@@ -109,3 +109,135 @@ final class CaptionPlacementTests: XCTestCase {
         }.cgImage)
     }
 }
+
+extension CaptionPlacementTests {
+    func testManualBitmapLayoutPreservesAuthoredGroupsAndAnchorsToCanvas() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let original = PGSAppearance(defaults: defaults)
+        defaults.set(150, forKey: PGSAppearance.sizeKey)
+        defaults.set(10, forKey: PGSAppearance.liftKey)
+        let adjusted = PGSAppearance(defaults: defaults)
+        let destination = CGRect(x: 10, y: 20, width: 1000, height: 800)
+        func frame(_ style: PGSAppearance, _ object: PGSOverlayObject, group: Bool = false) -> CGRect {
+            let cue = PGSOverlayCue(id: "a", startMs: 0, endMs: 1000, canvasWidth: 1000, canvasHeight: 500,
+                                    objects: group ? [object, object] : [object])
+            return style.frame(for: object, in: cue, destination: destination)
+        }
+        let dialogue = PGSOverlayObject(image: "text", x: 300, y: 400, width: 400, height: 50)
+        XCTAssertEqual(frame(original, dialogue), CGRect(x: 310, y: 570, width: 400, height: 50))
+        XCTAssertEqual(frame(adjusted, dialogue), CGRect(x: 210, y: 495, width: 600, height: 75))
+        var track = SubtitleTrack(index: 4, codec: "hdmv_pgs_subtitle", default: false, forced: true,
+                                  text: false, overlay: PGSOverlayPolicy.protocolName)
+        XCTAssertEqual(frame(adjusted.layout(for: track), dialogue), frame(original, dialogue))
+        XCTAssertEqual(frame(adjusted.layout(for: nil), dialogue), frame(original, dialogue))
+        track.forced = false
+        XCTAssertEqual(frame(adjusted.layout(for: track), dialogue), frame(adjusted, dialogue))
+        XCTAssertEqual(frame(adjusted, dialogue, group: true), frame(original, dialogue))
+        for sign in [
+            PGSOverlayObject(image: "left", x: 30, y: 400, width: 400, height: 50),
+            PGSOverlayObject(image: "top", x: 300, y: 40, width: 400, height: 50),
+            PGSOverlayObject(image: "art", x: 300, y: 380, width: 400, height: 120)
+        ] {
+            XCTAssertEqual(frame(adjusted, sign), frame(original, sign))
+        }
+        defaults.set(-5, forKey: PGSAppearance.liftKey)
+        let wide = PGSOverlayObject(image: "wide", x: 100, y: 450, width: 800, height: 50)
+        let clamped = frame(PGSAppearance(defaults: defaults), wide)
+        XCTAssertEqual(clamped.width, 1000)
+        XCTAssertEqual(clamped.maxY, 670)
+        XCTAssertEqual(clamped.width / clamped.height, 16)
+    }
+
+    private func raster(top: Int, bottom: Int, picture: UInt8 = 150, tenBit: Bool = false,
+                        fullRange: Bool = false) throws -> CVPixelBuffer {
+        let format: OSType = tenBit
+            ? (fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        var raw: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, format, nil, &raw), kCVReturnSuccess)
+        let pixels = try XCTUnwrap(raw)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(pixels, []), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 0))
+        let pitch = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        for y in 0..<360 {
+            let value: UInt8 = y < top || y >= 360 - bottom ? (fullRange ? 0 : 16) : picture
+            let row = base.advanced(by: y * pitch)
+            if tenBit {
+                row.initializeMemory(as: UInt16.self, repeating: UInt16(value) << 8, count: 640)
+            } else {
+                row.initializeMemory(as: UInt8.self, repeating: value, count: 640)
+            }
+        }
+        return pixels
+    }
+
+    func testBarEvidenceRejectsDarkFramesAsymmetryAndWrongAspect() throws {
+        for depth in [false, true] {
+            for full in [false, true] {
+                let pixels = try raster(top: 48, bottom: 48, tenBit: depth, fullRange: full)
+                XCTAssertEqual(CaptionBars.measure(pixels, aspect: 16.0 / 9), 47.0 / 360, accuracy: 0.0001)
+                XCTAssertEqual(CaptionBars.measure(pixels, aspect: 9.0 / 16), 0)
+            }
+        }
+        for pixels in [try raster(top: 48, bottom: 48, picture: 20), try raster(top: 0, bottom: 48),
+                       try raster(top: 60, bottom: 48), try raster(top: 0, bottom: 0, picture: 16)] {
+            XCTAssertEqual(CaptionBars.measure(pixels, aspect: 16.0 / 9), 0)
+        }
+    }
+
+    func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let cue = CaptionCue(cueId: "1", startMs: 0, endMs: 2000, text: "Inside the margin")
+        surface.applyCaptionWindow(.init(revision: 1, baseMs: 0, offsetMs: 0, cues: [cue]), to: item)
+        let layer = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let label = try XCTUnwrap(layer.sublayers?.first as? CATextLayer)
+        var bars = CaptionBars()
+        let scope = try raster(top: 48, bottom: 48)
+        func present(_ buffer: CVPixelBuffer, _ time: Double) {
+            bars.observe(CaptionBars.measure(buffer, aspect: 16.0 / 9), at: time)
+            surface.setCaptionInset(bars.inset)
+            surface.layoutCaptions(videoRect: surface.bounds)
+        }
+        present(scope, 0)
+        let original = label.frame
+        for time in [0.1, 0.1, 0.2] {
+            present(scope, time)
+            XCTAssertEqual(label.frame, original)
+        }
+        present(scope, 0.3)
+        XCTAssertGreaterThanOrEqual(label.frame.minY, 624)
+        present(try raster(top: 0, bottom: 0), 0.34)
+        XCTAssertEqual(label.frame, original)
+        for time in [0.4, 0.5, 0.6, 0.7] { present(scope, time) }
+        XCTAssertGreaterThan(bars.inset, 0)
+        present(scope, 30)
+        XCTAssertEqual(bars.inset, 0)
+        present(scope, 0)
+        XCTAssertEqual(bars.inset, 0)
+    }
+
+    func testMonitorKeepsSeekOutputAndRetiresItsOwnOutput() throws {
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 960, height: 540))
+        let first = AVPlayerItem(asset: AVMutableComposition())
+        let second = AVPlayerItem(asset: AVMutableComposition())
+        let seek = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        first.add(seek)
+        let monitor = CaptionBarMonitor()
+        monitor.bind(first, surface: surface)
+        let reader = try XCTUnwrap(first.outputs.first { $0 !== seek })
+        XCTAssertFalse(reader.suppressesPlayerRendering)
+        monitor.bind(first, surface: surface)
+        XCTAssertEqual(first.outputs.count, 2)
+        monitor.bind(second, surface: surface)
+        XCTAssertEqual(first.outputs.count, 1)
+        XCTAssertTrue(first.outputs.first === seek)
+        XCTAssertTrue(second.outputs.first === reader)
+        monitor.bind(nil, surface: surface)
+        XCTAssertTrue(second.outputs.isEmpty)
+        first.remove(seek)
+    }
+}

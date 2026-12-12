@@ -630,8 +630,15 @@ private extension View {
 }
 
 private struct PGSAppearanceSettings: View {
+    @AppStorage(PGSAppearance.sizeKey) private var size = 100
+    @AppStorage(PGSAppearance.liftKey) private var lift = 0
     @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100
     @AppStorage(PGSAppearance.saturationKey) private var saturation = 100
+
+    private func positionLabel(_ value: Int) -> String {
+        if value == 0 { return "Original" }
+        return value > 0 ? "Up \(value)%" : "Down \(-value)%"
+    }
 
     var body: some View {
         Form {
@@ -647,7 +654,23 @@ private struct PGSAppearanceSettings: View {
                     saturation = 100
                 }
             } footer: {
-                Text("Applies to PGS overlays on this device the next time you open a video. Signs and dialogue keep their original positions. Video colors stay the same.")
+                Text("Applies to PGS overlays on this device the next time you open a video. Video colors stay the same.")
+            }
+            Section {
+                SettingsPicker("Size", value: "\(size)%", selection: $size) {
+                    ForEach(PGSAppearance.sizeOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                SettingsPicker("Position", value: positionLabel(lift), selection: $lift) {
+                    ForEach(PGSAppearance.liftOptions, id: \.self) { Text(positionLabel($0)).tag($0) }
+                }
+                Button("Restore original layout") {
+                    size = 100
+                    lift = 0
+                }
+            } header: {
+                Text("Bottom-center images")
+            } footer: {
+                Text("Adjusts single, short images centered near the bottom, including signs in that position. Movement is a percentage of the subtitle canvas height. Forced tracks and other images keep their layout.")
             }
         }
         .navigationTitle("Picture subtitles")

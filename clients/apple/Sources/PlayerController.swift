@@ -5394,7 +5394,8 @@ final class PlayerController: ObservableObject {
                     generation: generation,
                     baseMs: itemBaseMs,
                     sourceRange: sourceRange,
-                    cues: rendered
+                    cues: rendered,
+                    appearance: self.pgsAppearance.layout(for: self.subtitles.first { $0.index == trackIndex })
                 )
                 self.pgsOverlayWindowFailures = 0
                 self.pgsOverlayStatus = .ready

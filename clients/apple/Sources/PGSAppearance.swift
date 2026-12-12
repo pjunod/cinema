@@ -6,17 +6,64 @@ import Foundation
 struct PGSAppearance: Sendable {
     static let brightnessKey = "plurx.pgsBrightnessPercent"
     static let saturationKey = "plurx.pgsSaturationPercent"
+    static let sizeKey = "plurx.pgsSizePercent"
+    static let liftKey = "plurx.pgsLiftPercent"
+    static let sizeOptions = [75, 90, 100, 110, 125, 150]
+    static let liftOptions = [-5, 0, 5, 10, 15]
     static let brightnessOptions = [50, 75, 100, 125, 150]
     static let saturationOptions = [0, 50, 75, 100, 125, 150]
 
     let brightness: Int
     let saturation: Int
+    private(set) var size: Int
+    private(set) var lift: Int
 
     init(defaults: UserDefaults = .standard) {
-        let gain = defaults.object(forKey: Self.brightnessKey) as? Int
-        let color = defaults.object(forKey: Self.saturationKey) as? Int
-        brightness = gain.flatMap { Self.brightnessOptions.contains($0) ? $0 : nil } ?? 100
-        saturation = color.flatMap { Self.saturationOptions.contains($0) ? $0 : nil } ?? 100
+        func value(_ key: String, choices: [Int], fallback: Int = 100) -> Int {
+            guard let stored = defaults.object(forKey: key) as? Int,
+                  choices.contains(stored) else { return fallback }
+            return stored
+        }
+        brightness = value(Self.brightnessKey, choices: Self.brightnessOptions)
+        saturation = value(Self.saturationKey, choices: Self.saturationOptions)
+        size = value(Self.sizeKey, choices: Self.sizeOptions)
+        lift = value(Self.liftKey, choices: Self.liftOptions, fallback: 0)
+    }
+
+    /// A forced track can consist entirely of translated signs. Without
+    /// affirmative track information keep its layout even after a manual change.
+    func layout(for track: SubtitleTrack?) -> Self {
+        guard let track, track.isPGSOverlay, !track.forced else {
+            var authored = self
+            authored.size = 100
+            authored.lift = 0
+            return authored
+        }
+        return self
+    }
+
+    /// PGS has coordinates but no dialogue/sign classification. Even with
+    /// manual adjustments, leave multi-object and positioned artwork alone.
+    /// Work in the authored canvas so letterboxing never changes the offset.
+    func frame(for object: PGSOverlayObject, in cue: PGSOverlayCue, destination: CGRect) -> CGRect {
+        let width = CGFloat(cue.canvasWidth), height = CGFloat(cue.canvasHeight)
+        let original = PGSOverlayPolicy.objectFrame(object, canvasWidth: cue.canvasWidth,
+                                                   canvasHeight: cue.canvasHeight, destination: destination)
+        guard size != 100 || lift != 0, cue.objects.count == 1, !original.isEmpty,
+              CGFloat(object.y) >= height * 0.75, CGFloat(object.height) <= height * 0.18,
+              abs(CGFloat(object.x) + CGFloat(object.width) / 2 - width / 2) <= width * 0.02
+        else { return original }
+
+        let canvasScale = min(destination.width / width, destination.height / height)
+        let canvas = CGRect(x: destination.midX - width * canvasScale / 2,
+                            y: destination.midY - height * canvasScale / 2,
+                            width: width * canvasScale, height: height * canvasScale)
+        let factor = min(CGFloat(size) / 100, canvas.width / original.width)
+        let w = original.width * factor, h = original.height * factor
+        let bottom = original.maxY - canvas.height * CGFloat(lift) / 100
+        return CGRect(x: max(canvas.minX, min(original.midX - w / 2, canvas.maxX - w)),
+                      y: max(canvas.minY, min(bottom - h, canvas.maxY - h)),
+                      width: w, height: h)
     }
 
     private static let context = CIContext(options: [

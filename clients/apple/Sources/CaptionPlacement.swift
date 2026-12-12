@@ -1,7 +1,7 @@
 import UIKit
 
-/// Only for literal generated/shared cues. The video rectangle describes the
-/// entire raster, including any encoded bars. Darkness inside it proves nothing.
+/// Only for literal generated/shared cues. The rectangle is the confirmed
+/// picture area within the player surface.
 enum CaptionPlacement {
     @MainActor
     static func layout(
