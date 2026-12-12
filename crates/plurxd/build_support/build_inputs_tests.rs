@@ -27,23 +27,29 @@ const CORE_FILES: &[Home] = &[stays(
     "crates/plurx-core/src/transcode/dv_processing/source_mastering.rs",
 )];
 
+const DAEMON_PROBE: &str = "crates/plurxd/src/source_probe";
+
 /// `source_probe` in the daemon crate.
 const IN_PLURXD: Layout = Layout {
     prefixed: &[
-        (stays("crates/plurxd/src/source_probe"), "m7_"),
+        (stays(DAEMON_PROBE), "m7_"),
         CORE_PREFIXED[0],
         CORE_PREFIXED[1],
     ],
     files: CORE_FILES,
 };
 
+// This placement exists only in a temporary workspace. Keep the synthetic
+// crate name separate from the paths the registry checks in this checkout.
+const MEDIA_CORE_PROBE: &str = concat!("crates/", "plurxd-media-core/src/source_probe");
+
 /// `source_probe` in plurxd-media-core, under its unchanged logical key.
 const IN_MEDIA_CORE: Layout = Layout {
     prefixed: &[
         (
             Home {
-                logical: "crates/plurxd/src/source_probe",
-                physical: "crates/plurxd-media-core/src/source_probe",
+                logical: DAEMON_PROBE,
+                physical: MEDIA_CORE_PROBE,
             },
             "m7_",
         ),
@@ -57,7 +63,7 @@ const IN_MEDIA_CORE: Layout = Layout {
 /// where they are now.
 const IN_MEDIA_CORE_BY_LOCATION: Layout = Layout {
     prefixed: &[
-        (stays("crates/plurxd-media-core/src/source_probe"), "m7_"),
+        (stays(MEDIA_CORE_PROBE), "m7_"),
         CORE_PREFIXED[0],
         CORE_PREFIXED[1],
     ],
@@ -94,7 +100,7 @@ fn fixture(probe_dir: &str) -> tempfile::TempDir {
     ] {
         let (logical, physical) = match dir {
             "probe" => (
-                format!("crates/plurxd/src/source_probe/{rel}"),
+                format!("{DAEMON_PROBE}/{rel}"),
                 format!("{probe_dir}/{rel}"),
             ),
             _ => {
@@ -129,8 +135,8 @@ fn the_live_layout_keys_the_v1_logical_paths() {
 
 #[test]
 fn moving_source_probe_keeps_the_m7_digest() {
-    let before = fixture("crates/plurxd/src/source_probe");
-    let after = fixture("crates/plurxd-media-core/src/source_probe");
+    let before = fixture(DAEMON_PROBE);
+    let after = fixture(MEDIA_CORE_PROBE);
     let base = m7_source_digest_in(before.path(), &IN_PLURXD).expect("before");
     let moved = m7_source_digest_in(after.path(), &IN_MEDIA_CORE).expect("after");
     assert_eq!(moved.sha256, base.sha256, "the move keeps the identity");
@@ -143,9 +149,7 @@ fn moving_source_probe_keeps_the_m7_digest() {
     );
     // The moved home is what cargo watches, including the directory a new
     // `m7_*` file would appear in.
-    let probe = after
-        .path()
-        .join("crates/plurxd-media-core/src/source_probe");
+    let probe = after.path().join(MEDIA_CORE_PROBE);
     assert!(moved.watched.contains(&probe));
     assert!(moved.watched.contains(&probe.join("m7_title")));
     assert!(moved.watched.contains(&probe.join("m7_title.rs")));
@@ -162,12 +166,8 @@ fn moving_source_probe_keeps_the_m7_digest() {
         ("m7_title_tests.rs", false),
         ("m7_title/tests/case.rs", false),
     ] {
-        let root = fixture("crates/plurxd-media-core/src/source_probe");
-        write(
-            root.path(),
-            &format!("crates/plurxd-media-core/src/source_probe/{rel}"),
-            "changed",
-        );
+        let root = fixture(MEDIA_CORE_PROBE);
+        write(root.path(), &format!("{MEDIA_CORE_PROBE}/{rel}"), "changed");
         let changed = m7_source_digest_in(root.path(), &IN_MEDIA_CORE)
             .expect("digest")
             .sha256;

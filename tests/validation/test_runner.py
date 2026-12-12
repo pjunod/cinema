@@ -172,13 +172,15 @@ class CatalogCase(unittest.TestCase):
     def test_catalog_codecs_keep_their_wire_and_page_read_contracts(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         wire = ("server.api", "api.contract")
-        for module, required in (
-            ("artwork", wire),
-            ("audiobooks", wire),
-            ("ids", wire),
-            ("browse", ("cluster.page-reads", "library.catalog")),
+        for path, required in (
+            ("crates/plurxd-catalog-http/src/artwork.rs", wire),
+            ("crates/plurxd-catalog-http/src/audiobooks.rs", wire),
+            ("crates/plurxd-catalog-http/src/ids.rs", wire),
+            (
+                "crates/plurxd-catalog-http/src/browse.rs",
+                ("cluster.page-reads", "library.catalog"),
+            ),
         ):
-            path = f"crates/plurxd-catalog-http/src/{module}.rs"
             selection = select_points(catalog, (path,))
             for point in required:
                 with self.subTest(path=path, point=point):
@@ -220,14 +222,17 @@ class CatalogCase(unittest.TestCase):
 
     def test_ffmpeg_helpers_and_their_tests_select_playback(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
-        for module in ("ffmpeg_process", "ffprobe_compare"):
-            for suffix in (".rs", "/tests.rs"):
-                path = f"crates/plurxd-media/src/{module}{suffix}"
-                selection = select_points(catalog, (path,))
-                with self.subTest(path=path):
-                    self.assertIn(
-                        f"path:{path}", selection.reasons.get("playback.pipeline", ())
-                    )
+        for path in (
+            "crates/plurxd-media/src/ffmpeg_process.rs",
+            "crates/plurxd-media/src/ffmpeg_process/tests.rs",
+            "crates/plurxd-media/src/ffprobe_compare.rs",
+            "crates/plurxd-media/src/ffprobe_compare/tests.rs",
+        ):
+            selection = select_points(catalog, (path,))
+            with self.subTest(path=path):
+                self.assertIn(
+                    f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                )
 
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")

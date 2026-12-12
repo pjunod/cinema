@@ -9,6 +9,8 @@ others the split creates); `crates/<crate>/src` stands for any of them:
 
 * `path`: `crates/<crate>/src/<file, dir, stem, glob or {a,b} pattern>`,
   including Python pathlib joins of literal components rooted at `__file__`;
+* `move-origin`: historical `from` paths in validation/moves.toml. Their
+  destinations are ordinary paths and must exist;
 * `test-id`: `crates/<crate>/src/<file>.rs::<module path>::<test>` (known-red);
 * `module-id`: in data and tooling files, a token `a::b::c` whose prefix is a
   module of a plurxd crate (or starts with the crate's name, `plurxd_base::`)
@@ -416,7 +418,14 @@ def scan(repo: Path):
                     line = lineno(mt.start())
                     literal_paths.add((line, tok))
                     ok = True if _SRC_ONLY.fullmatch(tok) else idx.path_exists(tok)
-                    refs.append((rel, line, cls, "path", tok, ok))
+                    kind = "path"
+                    if rel == "validation/moves.toml":
+                        # A move preserves the spelling that corrective commits
+                        # used. Only the destination points into today's tree.
+                        prefix = text[text.rfind("\n", 0, mt.start()) + 1:mt.start()]
+                        if re.fullmatch(r"""\s*from\s*=\s*["']""", prefix):
+                            kind = "move-origin"
+                    refs.append((rel, line, cls, kind, tok, ok))
         if p.suffix == ".py" and "crates" in text and "plurxd" in text:
             for line, end, tok in _python_paths(text, repo, rel):
                 if not any((n, tok) in literal_paths for n in range(line, end + 1)):
@@ -613,6 +622,8 @@ def run(args) -> int:
             b = json.loads(Path(args.baseline).read_text())
             for f, e in b["registry_files"].items():
                 for s in e["stale"]:
+                    if s["kind"] == "move-origin":
+                        continue  # a historical name cannot excuse a broken destination
                     if "dead" in s:
                         base_dead.update((f, s["ref"], d) for d in s["dead"])
                     else:
@@ -622,7 +633,7 @@ def run(args) -> int:
             if e["class"] not in ("registry", "tooling", "rust"):
                 continue
             for s in e["stale"]:
-                if (f, s["ref"]) in base:
+                if s["kind"] == "move-origin" or (f, s["ref"]) in base:
                     continue
                 new_dead = [d for d in s.get("dead", []) if (f, s["ref"], d) not in base_dead]
                 if "dead" in s and not new_dead:

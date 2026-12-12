@@ -1515,7 +1515,7 @@ paths = [
   "crates/plurxd-telemetry/src/playstart.rs",
   "crates/plurxd-base/src/{delivery,produce,scratch_ledger}.rs",
   "crates/plurxd-admission/src/{admission,waitpool}.rs",
-  "crates/plurxd/src/{bounded_process,copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
+  "crates/plurxd/src/{copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd-base/src/seam_hooks.rs",
   "crates/plurxd-playback/src/playback_control.rs",

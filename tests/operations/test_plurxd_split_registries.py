@@ -77,6 +77,10 @@ class RegistriesTest(unittest.TestCase):
                 """
             ),
             "validation/points.py": 'POINTS = "validation/points.toml"\n',
+            "validation/moves.toml": (
+                f'[[moves]]\nfrom = "{SRC}removed.rs"\nto = "{BASE}logbuf.rs"\n'
+                f"[[moves]]\nfrom = '{SRC}old.rs'\nto = '{BASE}missing.rs'\n"
+            ),
             "validation/merge-errata.toml": f'reason = "fixed in {SRC}removed.rs"\n',
             "docs/NOTES.md": f"See `{SRC}also_removed.rs`.\n",
             "Makefile": "test:\n\tcargo test -p plurxd --bin plurxd\n",
@@ -131,6 +135,35 @@ class RegistriesTest(unittest.TestCase):
         self.assertIn(("validation/points.toml", "fixseg::tests::keeps", B + "::fixseg::tests::keeps"), got)
         self.assertFalse(any(r[0] == "validation/merge-errata.toml" for r in rows))  # history is not rewritten
 
+
+    def test_move_origins_are_historical_but_destinations_must_stay_live(self):
+        rel = "validation/moves.toml"
+        refs = [r for r in self.refs if r[0] == rel]
+        self.assertEqual(
+            [(r[3], r[4]) for r in refs],
+            [
+                ("move-origin", SRC + "removed.rs"),
+                ("path", BASE + "logbuf.rs"),
+                ("move-origin", SRC + "old.rs"),
+                ("path", BASE + "missing.rs"),
+            ],
+        )
+        pairs = [(SRC + "removed.rs", BASE + "other.rs"), (BASE + "logbuf.rs", SRC + "logbuf.rs")]
+        self.assertEqual([r[4] for r in moved(refs, pairs)], [BASE + "logbuf.rs"])
+        args = argparse.Namespace(repo=str(self.repo), moved=None, out=None, check=True, baseline=None)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1)
+        lines = [line for line in out.getvalue().splitlines() if rel in line]
+        self.assertEqual(lines, [f"stale: {rel}:6 (path) {BASE}missing.rs"])
+
+        baseline = self.repo / "baseline.json"
+        baseline.write_text(json.dumps(summarize(self.refs, self.repo, with_readers=False)))
+        args.baseline = str(baseline)
+        table = self.repo / rel
+        table.write_text(table.read_text().replace(BASE + "logbuf.rs", SRC + "old.rs"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1)
+        self.assertIn(f"stale: {rel}:3 (path) {SRC}old.rs", out.getvalue())
 
     def test_patterns_every_brace_alternative_must_match(self):
         stale, live = self.stale(), {(r[0], r[4]) for r in self.refs if r[5]}
