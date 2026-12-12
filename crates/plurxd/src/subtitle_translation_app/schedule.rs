@@ -75,22 +75,25 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
         settings,
         search,
         subtitle_downloads::configured(state),
-        async |file: &MediaFile| schedule_text(state, file).await,
+        state,
     )
     .await
 }
 
-async fn schedule_text(state: &AppState, file: &MediaFile) -> bool {
-    for candidate in selection::candidates(file, selection::Route::Text, None) {
-        let selection::Source::Text(track, language) = candidate else {
-            continue;
-        };
-        if crate::subtitle_text_translation::api::schedule(state, file, track.index, language)
-            .await
-            .is_ok()
-        {
-            return true;
+#[async_trait::async_trait]
+impl crate::subtitle_translation::sweep::TextScheduler for AppState {
+    async fn schedule_text(&self, file: &MediaFile) -> bool {
+        for candidate in selection::candidates(file, selection::Route::Text, None) {
+            let selection::Source::Text(track, language) = candidate else {
+                continue;
+            };
+            if crate::subtitle_text_translation::api::schedule(self, file, track.index, language)
+                .await
+                .is_ok()
+            {
+                return true;
+            }
         }
+        false
     }
-    false
 }

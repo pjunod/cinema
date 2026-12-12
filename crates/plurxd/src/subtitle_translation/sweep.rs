@@ -163,6 +163,11 @@ async fn start_finish_only(
     Ok(result)
 }
 
+#[async_trait::async_trait]
+pub(crate) trait TextScheduler: Sync {
+    async fn schedule_text(&self, file: &MediaFile) -> bool;
+}
+
 pub(crate) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
     state: &LocalWorker<'_>,
     lease: &plurxd_base::job_lease::ActiveJobLease,
@@ -170,7 +175,7 @@ pub(crate) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
     settings: &Settings,
     search: impl Fn(i64) -> F,
     configured: impl std::future::Future<Output = Result<bool, ApiError>>,
-    schedule_text: impl std::ops::AsyncFn(&MediaFile) -> bool,
+    text: &dyn TextScheduler,
 ) -> Result<(), StoreError> {
     let cursor = state
         .store
@@ -272,7 +277,7 @@ pub(crate) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
                 next = id;
                 continue;
             }
-            if settings.translate_text && schedule_text(&file).await {
+            if settings.translate_text && text.schedule_text(&file).await {
                 next = id;
                 continue;
             }
