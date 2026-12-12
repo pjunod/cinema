@@ -172,7 +172,7 @@ pub(crate) async fn reconcile_after_demand(state: &AppState, operation_id: &str,
 
 /// A finish can outlive both its viewers and its original producer. Probe the
 /// bounded active set on the library scheduler, outside the viewer claim loop.
-pub(super) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
+pub(crate) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
     use futures_util::{stream, StreamExt};
     let peers = read(
         state,

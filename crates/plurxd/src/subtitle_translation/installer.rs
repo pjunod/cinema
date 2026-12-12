@@ -13,7 +13,8 @@ mod qualification {
     use super::super::profile;
     use crate::{
         http::extract::{AdminUser, AuthUser},
-        subtitle_translation::{api, config},
+        http::subtitle_translation as api,
+        subtitle_translation::config,
     };
     use crate::{state::AppState, subtitle_models::artifacts};
     use axum::{
@@ -265,7 +266,7 @@ mod qualification {
             return;
         }
         let operation = reply(
-            super::super::api::operation(
+            api::operation(
                 AuthUser(admin.clone()),
                 State(state.clone()),
                 Path(viewer["operation_id"].as_str().expect("operation").into()),
@@ -278,7 +279,7 @@ mod qualification {
             return;
         };
         let manifest = reply(
-            super::super::api::manifest(
+            api::manifest(
                 AuthUser(admin.clone()),
                 State(state.clone()),
                 Path(asset.into()),
@@ -308,7 +309,7 @@ mod qualification {
                 )
                 .expect("header"),
             );
-            let response = super::super::api::segment(
+            let response = api::segment(
                 AuthUser(admin.clone()),
                 State(state.clone()),
                 Path((
@@ -380,7 +381,7 @@ mod qualification {
             "intent_expires_at_ms":crate::clock::clock_ms()+300000,"expected_operation_epoch":viewer["operation_epoch"],
             "demand_generation":generation.to_string(),"playback_id":viewer["playback_id"],"continuity_id":viewer["continuity_id"],
             "position_ms":position,"playback_rate":1.0,"paused":false})).expect("typed heartbeat");
-        let response = super::super::api::demand(
+        let response = api::demand(
             AuthUser(admin.clone()),
             State(state.clone()),
             Path((

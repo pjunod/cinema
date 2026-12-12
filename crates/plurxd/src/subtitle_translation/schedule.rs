@@ -1,6 +1,6 @@
 use super::{profile, selected_file_capability, AppState};
 use crate::ai_subtitles::{selection, settings::Settings};
-use crate::http::error::ApiError;
+use crate::api_error::ApiError;
 use crate::subtitle_downloads;
 use plurx_core::{
     domain::{AudioStream, MediaFile},
@@ -79,7 +79,7 @@ pub(crate) async fn start_finish_only(
     {
         return Err(ApiError::BadRequest("Unsupported spoken language".into()));
     }
-    let quality = crate::ai_subtitles::settings::read(state)
+    let quality = crate::ai_subtitles::settings::read_store(state.store.as_ref())
         .await?
         .settings
         .quality;
@@ -217,7 +217,7 @@ async fn sweep(state: &AppState, shutdown: &CancellationToken) -> Result<(), Sto
     result
 }
 
-pub(super) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
+pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
     state: &AppState,
     lease: &crate::job_lease::ActiveJobLease,
     shutdown: &CancellationToken,

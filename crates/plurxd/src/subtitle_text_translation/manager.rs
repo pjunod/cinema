@@ -216,7 +216,7 @@ async fn execute(
             ..
         } => {
             let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
-            if !config::read(state)
+            if !config::read(state.store.as_ref())
                 .await
                 .map_err(|_| failure("configuration_conflict"))?
                 .enabled

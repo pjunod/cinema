@@ -90,6 +90,7 @@ pub(super) enum Error {
 
 pub(super) struct TitleContext<'a> {
     pub state: &'a AppState,
+    pub renditions: &'a dyn super::rendition::RenditionFactory,
     pub file: &'a MediaFile,
     pub demand: &'a TitleDemand,
     pub tools: &'a ToolSet,

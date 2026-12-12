@@ -1,5 +1,6 @@
 //! Saved text-translation preference; readiness never changes operator intent.
-use crate::{http::error::ApiError, state::AppState};
+use crate::api_error::ApiError;
+use plurx_core::store::Store;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const KEY: &str = "subtitles.text_translation.config.v1";
@@ -13,8 +14,8 @@ pub(crate) struct Snapshot {
     pub model_id: String,
     pub target_language: String,
 }
-pub(crate) async fn read(state: &AppState) -> Result<Snapshot, ApiError> {
-    let (raw, generation) = state.store.get_setting_pair(KEY, GENERATION).await?;
+pub(crate) async fn read(store: &dyn Store) -> Result<Snapshot, ApiError> {
+    let (raw, generation) = store.get_setting_pair(KEY, GENERATION).await?;
     let revision = generation.unwrap_or_else(|| "0".into());
     revision_number(&revision)?;
     let saved = match raw {

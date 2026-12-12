@@ -1057,6 +1057,44 @@ mod tests {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn fitted_publication_keeps_init_and_retained_segments_in_one_directory() {
+        use crate::source_probe::rendition::RenditionInit;
+
+        let (_temp, rendition) = dir().await;
+        let owner: &dyn RenditionInit = &rendition;
+        let (first, _) = two_generations();
+        let (identity, served) = owner
+            .publish_init(&first, PromotionInputs::default())
+            .await
+            .expect("publish fitted init");
+        assert_eq!(owner.root(), rendition.path());
+        assert_eq!(owner.init_path(), rendition.path().join(INIT_NAME));
+        let bytes = tokio::fs::read(owner.init_path()).await.expect("read init");
+        assert_eq!(bytes, served.bytes);
+        assert_eq!(digest(&bytes), identity.served_init);
+
+        let mut manifest = manifest(24);
+        owner
+            .publish_segment(&mut manifest, 0, b"kept".to_vec(), 10)
+            .await
+            .expect("publish retained segment");
+        assert_eq!(
+            tokio::fs::read(owner.root().join(segment_name(0)))
+                .await
+                .expect("read segment"),
+            b"kept"
+        );
+        assert!(manifest.state(0).expect("planned").is_materialized());
+        assert_eq!(manifest.materialized_bytes(), 4);
+        assert!(owner
+            .publish_segment(&mut manifest, u32::MAX, Vec::new(), 11)
+            .await
+            .is_err());
+        assert_eq!(manifest.materialized_bytes(), 4);
+    }
+
     #[test]
     fn a_second_generation_serves_the_same_bytes_as_the_first() {
         let (first, _) = two_generations();

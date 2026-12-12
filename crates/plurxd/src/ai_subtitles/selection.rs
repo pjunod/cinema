@@ -18,14 +18,14 @@ pub(crate) enum Source<'a> {
 }
 
 impl Source<'_> {
-    pub(super) fn route(&self) -> Route {
+    pub(crate) fn route(&self) -> Route {
         match self {
             Self::Text(..) => Route::Text,
             Self::Audio(..) => Route::Audio,
         }
     }
 
-    pub(super) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Text(track, _) => {
                 format!(
@@ -116,4 +116,14 @@ pub(crate) fn candidates(
         choices.extend(audio.map(|audio| Source::Audio(audio, audio_language)));
     }
     choices
+}
+
+pub(crate) fn stored_track(file: &MediaFile, artifact: &str) -> Option<i64> {
+    file.subtitle_streams
+        .iter()
+        .find(|track| {
+            file.downloaded_subtitle(track.index)
+                .is_some_and(|caption| caption.stable_id() == artifact)
+        })
+        .map(|track| track.index)
 }

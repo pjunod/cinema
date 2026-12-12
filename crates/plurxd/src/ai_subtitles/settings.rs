@@ -9,7 +9,7 @@
 //! For one release every save also writes the old switches as a mirror in the
 //! same settings transaction, so a node still on the previous release keeps
 //! admitting (or refusing) the same work during a rolling upgrade.
-use crate::{http::error::ApiError, state::AppState};
+use crate::api_error::ApiError;
 use axum::http::StatusCode;
 use plurx_core::store::{
     ai_subtitles::{SETTINGS_GENERATION_KEY as GENERATION, SETTINGS_KEY as KEY},
@@ -129,10 +129,6 @@ async fn current(store: &dyn Store) -> Result<(Settings, i64, BTreeMap<String, S
     Ok((settings, generation, rows))
 }
 
-pub(crate) async fn read(state: &AppState) -> Result<Snapshot, ApiError> {
-    read_store(state.store.as_ref()).await
-}
-
 pub(crate) async fn read_store(store: &dyn Store) -> Result<Snapshot, ApiError> {
     let (settings, generation, _) = current(store).await?;
     Ok(Snapshot {
@@ -152,10 +148,6 @@ pub(crate) async fn seed(store: &dyn Store) -> Result<(), ApiError> {
         .map_err(|_| ApiError::Internal("AI subtitle settings encoding failed".into()))?;
     store.put_setting_if_absent(KEY, &raw).await?;
     Ok(())
-}
-
-pub(crate) async fn save(state: &AppState, input: UpdateRequest) -> Result<Snapshot, ApiError> {
-    save_store(state.store.as_ref(), input).await
 }
 
 pub(crate) async fn save_store(

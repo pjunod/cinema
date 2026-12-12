@@ -785,7 +785,7 @@ pub(super) async fn subtitle_vtt_local_before_with_source<S: SubtitleSegmentSour
         {
             let shifted = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(publication_deadline),
-                crate::ai_subtitles::timing::shifted(state, &file, index, bytes),
+                crate::ai_subtitles::timing::shifted(state.store.as_ref(), &file, index, bytes),
             )
             .await;
             let bytes = match shifted {

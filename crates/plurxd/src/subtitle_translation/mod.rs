@@ -1,8 +1,9 @@
 //! Progressive foreign-speech translation over durable source and core fences.
-pub(crate) mod api;
 pub(crate) mod config;
 mod installer;
 mod manager;
+#[cfg(test)]
+pub(crate) use manager::reconcile_peer_finishes;
 pub(crate) mod profile;
 pub(crate) use manager::{reconcile_after_demand, worker_pass};
 mod read_attestation;
@@ -10,7 +11,7 @@ pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
 pub(crate) mod schedule;
 
-use crate::{http::error::ApiError, state::AppState, subtitle_models::artifacts};
+use crate::{api_error::ApiError, state::AppState, subtitle_models::artifacts};
 use plurx_core::{
     domain::MediaFile,
     error::StoreError,
@@ -181,7 +182,7 @@ fn profile_capability(
 }
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+    pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {

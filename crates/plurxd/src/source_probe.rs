@@ -16,6 +16,8 @@ mod m7_title;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod refit_work;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod rendition;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod title_work;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

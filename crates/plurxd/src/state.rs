@@ -34,6 +34,8 @@ use crate::offline::OfflineManager;
 use crate::trakt::TraktManager;
 use crate::transcode::TranscodeManager;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod m7_publication;
 pub(crate) mod transcode_deps;
 
 #[derive(Clone, Debug, Serialize)]

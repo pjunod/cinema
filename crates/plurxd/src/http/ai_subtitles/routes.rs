@@ -1,4 +1,8 @@
-use super::{selection, settings};
+use crate::ai_subtitles::{
+    self,
+    selection::{self, stored_track},
+    settings,
+};
 use crate::{
     http::{error::ApiError, extract::AuthUser},
     state::AppState,
@@ -109,8 +113,8 @@ pub(crate) async fn start(
         )
         .await?;
     if intent.is_none() {
-        super::may_start(&state, &user).await?;
-        let options = settings::read(&state).await?.settings;
+        ai_subtitles::may_start(state.store.as_ref(), &user).await?;
+        let options = settings::read_store(state.store.as_ref()).await?.settings;
         if input.quality.is_some() && input.route != selection::Route::Audio {
             return Err(ApiError::BadRequest(
                 "Choose the audio route to override AI quality".into(),
@@ -138,6 +142,7 @@ pub(crate) async fn start(
                     crate::subtitle_downloads::try_english_match(&state, file.id).await
                 {
                     tracing::debug!(
+                        target: "plurxd::ai_subtitles::routes",
                         file_id = file.id,
                         code = error.code(),
                         "Automatic subtitle match unavailable"
@@ -322,7 +327,7 @@ async fn start_audio(
     intent: &Intent,
 ) -> Result<String, ApiError> {
     use crate::subtitle_translation::{config, eligible_worker, profile, selected_file_capability};
-    super::may_start(state, user).await?;
+    ai_subtitles::may_start(state.store.as_ref(), user).await?;
     if let Some(receipt) = config::replay(
         state.store.as_ref(),
         user.id,
@@ -381,7 +386,12 @@ async fn start_audio(
     let retry = existing.as_ref().filter(|row| {
         row["state"] == "stopped" || (row["state"] == "failed" && row["reason"] != "source_changed")
     });
-    super::may_start_new(state, user, if retry.is_some() { None } else { joining }).await?;
+    ai_subtitles::may_start_new(
+        state.store.as_ref(),
+        user,
+        if retry.is_some() { None } else { joining },
+    )
+    .await?;
     let playback_id = intent.playback_id.clone().unwrap_or_default();
     let position_ms = if playback_id.is_empty() {
         0
@@ -496,16 +506,6 @@ async fn audio_operation(state: &AppState, user: &User, producer: &str) -> Resul
         .await?;
     rows.pop()
         .ok_or(ApiError::NotFound("audio subtitle operation"))
-}
-
-pub(crate) fn stored_track(file: &MediaFile, artifact: &str) -> Option<i64> {
-    file.subtitle_streams
-        .iter()
-        .find(|track| {
-            file.downloaded_subtitle(track.index)
-                .is_some_and(|caption| caption.stable_id() == artifact)
-        })
-        .map(|track| track.index)
 }
 
 async fn operation(
@@ -669,7 +669,7 @@ async fn published_cues(
     else {
         return Ok(Vec::new());
     };
-    let offset = super::timing::offset_for_track(state, file, index).await?;
+    let offset = ai_subtitles::timing::offset_for_track(state.store.as_ref(), file, index).await?;
     let original_from = (from - offset).max(0);
     let original_to = to - offset;
     if original_to <= original_from {
@@ -685,7 +685,7 @@ async fn published_cues(
             .as_deref()
             .ok_or(ApiError::NotFound("audio subtitle operation"))?;
         let row = audio_operation(state, user, producer).await?;
-        let (cues, _) = crate::subtitle_translation::api::ai_cue_window(
+        let (cues, _) = crate::http::subtitle_translation::ai_cue_window(
             state,
             user.id,
             asset,
@@ -761,7 +761,7 @@ pub(crate) async fn cues(
             IntentRoute::Audio => {
                 let row = audio_operation(&state, &user, producer()?).await?;
                 if let Some(asset) = row["asset_id"].as_str() {
-                    let (cues, coverage) = crate::subtitle_translation::api::ai_cue_window(
+                    let (cues, coverage) = crate::http::subtitle_translation::ai_cue_window(
                         &state,
                         user.id,
                         asset,
@@ -845,7 +845,7 @@ pub(crate) async fn update_viewer(
             "Invalid subtitle playhead position or rate".into(),
         ));
     }
-    super::may_start(&state, &user).await?;
+    ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     let (intent, file) = resolved_intent(&state, &user, id).await?;
     if intent.route == IntentRoute::Audio {
         let playback_id = playback(&intent, input.playback_id)?;
@@ -922,7 +922,7 @@ pub(crate) async fn delete_track(
     Path((file_id, index)): Path<(i64, i64)>,
     Query(input): Query<DeleteTrack>,
 ) -> Result<StatusCode, ApiError> {
-    super::may_start(&state, &user).await?;
+    ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     let file = file(&state, file_id).await?;
     let caption = file
         .downloaded_subtitle(index)
@@ -973,7 +973,7 @@ async fn quota_blocks(
             .store
             .ai_subtitle_active_work(user.id, None, now)
             .await?
-            < super::MAX_ACTIVE_PER_USER
+            < ai_subtitles::MAX_ACTIVE_PER_USER
     {
         return Ok(false);
     }
@@ -1039,7 +1039,7 @@ async fn quota_blocks(
                 .await?
         }
     };
-    Ok(count >= super::MAX_ACTIVE_PER_USER)
+    Ok(count >= ai_subtitles::MAX_ACTIVE_PER_USER)
 }
 
 pub(crate) async fn describe(
@@ -1069,7 +1069,7 @@ pub(crate) async fn describe(
             "search_online":crate::subtitle_downloads::configured(&state).await?,
         })));
     }
-    let current = settings::read(&state).await?.settings;
+    let current = settings::read_store(state.store.as_ref()).await?.settings;
     let may_start = user.is_admin || current.who == settings::Who::Everyone;
     let existing = selection::existing_english(&file);
     let candidates = selection::candidates(&file, selection::Route::Auto, input.audio_index);

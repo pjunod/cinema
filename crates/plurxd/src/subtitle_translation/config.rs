@@ -1,5 +1,5 @@
 //! Translation preference CAS is independent of installed model readiness.
-use crate::http::error::ApiError;
+use crate::api_error::ApiError;
 use axum::http::StatusCode;
 #[cfg(test)]
 use plurx_core::store::subtitle_translation_settings::{
