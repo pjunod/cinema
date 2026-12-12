@@ -3206,7 +3206,9 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
 
 #[tokio::test]
 async fn service_vod_only_refuses_unindexed_copy_before_rolling_allocation() {
+    use super::manager_create::SPLIT_PLANS;
     use plurx_core::store::{keys, SqliteStore};
+    use std::cell::Cell;
     let base = crate::test_tempdir().expect("policy fixture");
     let source = plurx_core::testfixtures::source("h264");
     let probe = plurx_core::scan::probe::probe(&source)
@@ -3245,6 +3247,41 @@ async fn service_vod_only_refuses_unindexed_copy_before_rolling_allocation() {
         Some("vod_index_pending"),
         "{error}"
     );
+
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("read fixture")
+        .expect("catalogued source");
+    for start_seconds in [0.0, 5.4] {
+        let split = SessionRequest {
+            start_seconds,
+            split_audio: true,
+            vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
+            request_id: Some(format!("service-unindexed-split-{start_seconds}")),
+            ..request.clone()
+        };
+        assert!(crate::transcode::split_copy_eligible(&split, &file));
+        SPLIT_PLANS
+            .scope(Cell::new(0), async {
+                let error = create_local_vod(&manager, &split, "test")
+                    .await
+                    .err()
+                    .expect("unindexed split VOD refusal");
+                assert_eq!(
+                    vod_refusal(&error).map(|(code, _)| code),
+                    Some("vod_index_pending"),
+                    "start at {start_seconds}s: {error}"
+                );
+                assert_eq!(
+                    SPLIT_PLANS.with(Cell::get),
+                    0,
+                    "start at {start_seconds}s must resolve the missing index before soundtrack planning"
+                );
+            })
+            .await;
+    }
+
     assert!(
         manager.active_session_ids().await.is_empty(),
         "no rolling worker was allocated"

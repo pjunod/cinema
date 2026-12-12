@@ -272,6 +272,7 @@ impl VodServe {
                 None,
                 true,
                 super::shared::AttachmentPurpose::SelectedDetail,
+                None,
             )
             .await
         {

@@ -5,6 +5,11 @@ use crate::vodserve::StagedProcessedPredecessor;
 #[cfg(target_os = "linux")]
 use plurx_core::transcode::dv_fel_qualification::VerdictState;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SPLIT_PLANS: std::cell::Cell<usize>;
+}
+
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
     #[cfg(target_os = "linux")]
@@ -5540,6 +5545,8 @@ impl TranscodeManager {
         if encoding.is_some() || !split_copy_eligible(req, file) {
             return Ok(Vec::new());
         }
+        #[cfg(test)]
+        let _ = SPLIT_PLANS.try_with(|count| count.set(count.get() + 1));
         let height = file.height.unwrap_or(0).max(2);
         let generation = uuid::Uuid::new_v4().to_string();
         let _held_probe = hold_split_held_probe(file.id);
@@ -6234,11 +6241,13 @@ impl TranscodeManager {
         let soundtrack = self
             .prepare_vod_soundtrack(req, &file, encoding.as_ref())
             .await?;
-        let prepare_split = self.prepare_vod_split_soundtracks(req, &file, encoding.as_ref());
-        let split_soundtracks = if matches!(req.vod_copy_layout, Some(VodCopyLayout::PendingV1)) {
+        // A provisional soundtrack can scan the whole interleaved title.
+        // Let the exact video index resolver decide whether that work is useful.
+        let pending_split: Option<crate::vodserve::PendingSplit<'_>> = if encoding.is_none()
+            && matches!(req.vod_copy_layout, Some(VodCopyLayout::PendingV1))
+            && split_copy_eligible(req, &file)
+        {
             let budget = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
-            // Keep a portion of the startup allowance for the muxed attempt if
-            // this source's optional packet census or child planning is slow.
             let deadline = serving_admission.map_or(budget, |admission| {
                 budget.min(
                     admission.deadline
@@ -6248,19 +6257,21 @@ impl TranscodeManager {
                             / 2,
                 )
             });
-            tokio::time::timeout_at(deadline, prepare_split)
-                .await
-                .unwrap_or_else(|_| {
-                    tracing::info!(
-                        target: "plurxd::transcode",
-                        file_id = file.id,
-                        "split soundtrack planning timed out; preparing muxed copy"
-                    );
-                    Ok(Vec::new())
-                })
-                .unwrap_or_default()
+            let prepare = self.prepare_vod_split_soundtracks(req, &file, None);
+            Some(Box::pin(async move {
+                tokio::time::timeout_at(deadline, prepare)
+                    .await
+                    .map_err(|_| "split soundtrack planning timed out".to_owned())?
+            }))
         } else {
-            prepare_split.await.unwrap_or_default()
+            None
+        };
+        let split_soundtracks = if pending_split.is_some() {
+            Vec::new()
+        } else {
+            self.prepare_vod_split_soundtracks(req, &file, encoding.as_ref())
+                .await
+                .unwrap_or_default()
         };
         let companion = self.prepare_vod_companion(req, &file).await?;
         // A continuous family role executes a video-only or shared-AAC split of
@@ -6358,6 +6369,7 @@ impl TranscodeManager {
                         admission.deadline.into_std(),
                     ),
                     local_viewer.clone(),
+                    pending_split,
                 )
                 .await
                 .map_err(|error| {
@@ -6381,6 +6393,7 @@ impl TranscodeManager {
                     attribution,
                     session_id,
                     local_viewer,
+                    pending_split,
                 )
                 .await?
         };
