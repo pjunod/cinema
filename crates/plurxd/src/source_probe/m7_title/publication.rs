@@ -325,11 +325,11 @@ impl FittedPublication {
             args.splice(insertion..insertion, ["-t".into(), format!("{seconds:.6}")]);
         }
 
-        let pipe = dir.path().join("producer.mp4");
+        let pipe = dir.root().join("producer.mp4");
         let stdout = File::create_new(&pipe).map_err(|e| e.to_string())?;
         let _pipe =
             source_lifetime::register_daemon_file(&stdout, &pipe).map_err(|e| e.to_string())?;
-        let mut command = materialization_command(&program, args, dir.path(), runtime_cache);
+        let mut command = materialization_command(&program, args, dir.root(), runtime_cache);
         let descriptors = Descriptors::default()
             .prepare(
                 &mut command,
