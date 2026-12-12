@@ -5589,6 +5589,45 @@ fn a_first_attempt_on_a_large_remux_is_budgeted_from_its_size() {
     );
 }
 
+/// A node whose storage measures slower than the planned minimum budgets its
+/// first attempt from what it measured, so the pass is not killed a third of
+/// the way through and reread from byte 0.
+#[test]
+fn a_first_attempt_plans_for_the_read_rate_this_node_measured() {
+    assert_eq!(
+        planned_index_read_rate_from(0),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(planned_index_read_rate_from(8_000_000), 6_000_000);
+    assert_eq!(
+        planned_index_read_rate_from(200_000_000),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(
+        planned_index_read_rate_from(1_000),
+        INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC
+    );
+    // Cinema's remuxes: 79 GB at a measured 8 MB/s needs about 2.7 hours.
+    let slow = index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 6_000_000);
+    assert_eq!(
+        slow,
+        Duration::from_secs(79_000_000_000_u64.div_ceil(6_000_000) + 30)
+    );
+    assert!(
+        slow > index_file_budget_at(
+            Some(11_820_000),
+            79_000_000_000,
+            None,
+            INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+        )
+    );
+    // The six-hour ceiling still bounds a pathological rate.
+    assert_eq!(
+        index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 1),
+        Duration::from_secs(INDEX_MEASURED_BUDGET_CEILING_SECS)
+    );
+}
+
 #[tokio::test]
 async fn targeted_request_failures_queue_every_waiter_and_stay_bounded() {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));

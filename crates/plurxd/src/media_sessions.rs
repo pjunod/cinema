@@ -7426,6 +7426,7 @@ pub(crate) async fn lease_loop(state: AppState) {
             fence_and_reap_sessions(&state, cleanup, cycle_deadline).await;
             continue;
         };
+        exclude_terminally_failed_generations(&state.transcode, &routes, &mut live).await;
         let routed_session_ids = routes
             .iter()
             .map(|route| route.session_id.as_str())
@@ -7836,12 +7837,30 @@ pub(crate) async fn lease_loop(state: AppState) {
                         .await;
                     return;
                 };
-                let takeover_eligible = serde_json::from_str::<RemoteStartRequest>(
-                    &exact.recipe_json,
-                )
-                .is_ok_and(|request| {
-                    takeover_recipe_matches_route(&request, &exact) && request.typeless_playlist
-                });
+                // A worker that is gone because its own producer failed for
+                // good is not an owner loss. A successor would rerun the same
+                // immutable recipe against the same source, so holding the
+                // route for one only answers the viewer "retry" until the
+                // lease or maintenance gives out (Hisense U7, 2026-12-08).
+                let failed_terminally = cleanup_state
+                    .transcode
+                    .rolling_generation_failed_terminally(&exact.incarnation_id, exact.owner_epoch);
+                if failed_terminally {
+                    tracing::info!(
+                        session = %crate::transcode::session_log_id(&exact.session_id),
+                        incarnation_id = %exact.incarnation_id,
+                        owner_epoch = exact.owner_epoch,
+                        "rolling producer failed before first publication; ending its durable \
+                         route instead of holding it for a takeover"
+                    );
+                }
+                let takeover_eligible = !failed_terminally
+                    && serde_json::from_str::<RemoteStartRequest>(&exact.recipe_json).is_ok_and(
+                        |request| {
+                            takeover_recipe_matches_route(&request, &exact)
+                                && request.typeless_playlist
+                        },
+                    );
                 if takeover_eligible
                     && cleanup_state
                         .transcode
@@ -7993,6 +8012,11 @@ pub(crate) async fn lease_loop(state: AppState) {
                             .transcode
                             .complete_session_release(&session_id);
                     }
+                }
+                if failed_terminally {
+                    cleanup_state
+                        .transcode
+                        .settle_rolling_terminal_failure(&exact.incarnation_id, exact.owner_epoch);
                 }
                 let _ = settled_tx
                     .send(StaleSettlementResult {
@@ -9319,6 +9343,43 @@ async fn lease_tick_live_after_handoff(
     let mut live = lease_tick_live(first_renewable);
     live.extend(manager.renewable_session_ids().await);
     live
+}
+
+/// Take a route whose rolling producer failed for good out of `live`, so the
+/// tick hands it to stale settlement, which ends it.
+///
+/// Its worker is already retired, but `live` can still name the session: a
+/// request that tries to restore it holds a VOD preparation marker for the
+/// length of its route read. A route sampled live is put in `active`, has no
+/// frontier, and is neither renewed nor settled, so a client retrying fast
+/// enough could keep it out of settlement until its lease ran out, and the
+/// route would fall back to waiting for a takeover. Only the exact failed
+/// generation is touched. A protected takeover or replacement keeps its
+/// liveness, and so does a worker still renewable (its cleanup has not
+/// retired it yet): the route is still being renewed, so the verdict's clock
+/// is restarted rather than left to run out before the worker retires.
+async fn exclude_terminally_failed_generations(
+    manager: &TranscodeManager,
+    routes: &[OwnedMediaSessionLease],
+    live: &mut HashSet<String>,
+) {
+    let failed = manager.rolling_terminal_failures();
+    if failed.is_empty() {
+        return;
+    }
+    let protected = settlement_protected_ids();
+    for route in routes {
+        if failed.get(&route.incarnation_id) != Some(&route.owner_epoch)
+            || protected.contains(&route.session_id)
+        {
+            continue;
+        }
+        if manager.rolling_worker_is_renewable(&route.session_id).await {
+            manager.refresh_rolling_terminal_failure(&route.incarnation_id, route.owner_epoch);
+        } else {
+            live.remove(&route.session_id);
+        }
+    }
 }
 
 fn lease_tick_active<'a>(

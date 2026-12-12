@@ -1159,6 +1159,205 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
     }).await;
 }
 
+/// The Activity page's later-run, request-failure and continuation reads on
+/// both backends: a retry is the cancelled job's latest run, a failed
+/// analysis request that never had a job is listed for a cause retry until a
+/// later request for the same source is queued, and a draining group declines
+/// new work but admits the continuation of work already accepted.
+#[tokio::test]
+async fn activity_later_runs_request_failures_and_continuations_agree() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "activity-later-runs").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+
+        // A cancelled job's retry is its latest run; a live job has none.
+        let original_id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(preparation_request(&file, &original_id, 1000))
+            .await
+            .expect("enqueue");
+        assert_eq!(
+            store.latest_job_run(&original_id).await.expect("live run"),
+            None,
+            "{backend}: a queued job has no later run"
+        );
+        store
+            .cancel_job(CancelJob {
+                job_id: original_id.clone(),
+                now_ms: 1002,
+            })
+            .await
+            .expect("cancel");
+        assert_eq!(
+            store
+                .latest_job_run(&original_id)
+                .await
+                .expect("no retry yet"),
+            None,
+            "{backend}"
+        );
+        let result = store
+            .retry_background_job(
+                &original_id,
+                &uuid::Uuid::new_v4().to_string(),
+                user_id,
+                1003,
+                None,
+            )
+            .await
+            .expect("retry");
+        let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else {
+            panic!("{backend}: retry: {result:?}");
+        };
+        let run = store
+            .latest_job_run(&original_id)
+            .await
+            .expect("later run")
+            .expect("a later run");
+        assert_eq!(
+            (run.job_id.as_deref(), run.live()),
+            (Some(job_id.as_str()), true),
+            "{backend}: {run:?}"
+        );
+
+        // A failed request that never had a job is a cause retry's to act on.
+        let request = |id: &str, at: i64| plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "skip_markers".into(),
+            pipeline_version: "activity-contract".into(),
+            video_identity: String::new(),
+            requested_generation: format!("{id}-generation"),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            // Skip markers are cluster-owned: no target node.
+            target_node_id: String::new(),
+            not_before_ms: at,
+            created_at_ms: at,
+        };
+        store
+            .enqueue_analysis_request(&request("markers", 2000))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: request: {error}"));
+        let claimed = store
+            .claim_analysis_request("node-a", 2001, 3001)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the request is claimable"));
+        assert_eq!(claimed.request_id, "markers", "{backend}");
+        assert!(
+            store
+                .fail_analysis_request(
+                    "markers",
+                    "node-a",
+                    claimed.fence,
+                    "source_unavailable",
+                    2002
+                )
+                .await
+                .expect("fail"),
+            "{backend}"
+        );
+        let failures = store
+            .analysis_request_failures("source_unavailable", None, None, 10)
+            .await
+            .expect("failures");
+        assert_eq!(
+            failures
+                .iter()
+                .map(|failure| failure.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["markers"],
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures("source_unavailable", Some("node-a"), None, 10)
+                .await
+                .expect("node failures")
+                .is_empty(),
+            "{backend}: a node filter keeps only requests targeted at that node"
+        );
+        assert!(
+            store
+                .analysis_request_failures("other", None, None, 10)
+                .await
+                .expect("other code")
+                .is_empty(),
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures(
+                    "source_unavailable",
+                    None,
+                    Some(failures[0].clone()),
+                    10
+                )
+                .await
+                .expect("after the last")
+                .is_empty(),
+            "{backend}: strictly after the cursor"
+        );
+        store
+            .enqueue_analysis_request(&request("markers-again", 2100))
+            .await
+            .expect("later request");
+        assert!(
+            store
+                .analysis_request_failures("source_unavailable", None, None, 10)
+                .await
+                .expect("retried")
+                .is_empty(),
+            "{backend}: a live later request is the retry"
+        );
+
+        // A drain declines new work and admits a continuation.
+        let scan = |generation: &str| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::LibraryScan {
+                library_id: 1,
+                generation: generation.into(),
+            },
+            dedupe_key: format!("activity-drain:{generation}"),
+            priority: 0,
+            not_before_ms: 3000,
+            now_ms: 3000,
+            request: JobRequest {
+                scope: "activity-contract".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "library:1".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        store
+            .put_setting(&job_drain_key(Some("library")), "true")
+            .await
+            .expect("drain");
+        let declined = store.enqueue_job(scan("new")).await.expect("new work");
+        assert!(
+            matches!(declined, EnqueueOutcome::GroupDraining),
+            "{backend}: {declined:?}"
+        );
+        let continued = store
+            .enqueue_continuation(scan("continued"), &job_id)
+            .await
+            .expect("continuation");
+        assert!(
+            matches!(continued, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {continued:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn background_candidates_rotate_scopes_and_offer_lower_work_after_eight_completions() {
     for_each_backend(|store, backend| async move {

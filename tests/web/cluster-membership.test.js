@@ -2858,6 +2858,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
       "/cluster/jobs/<id>/prioritize",
       "/cluster/jobs/<id>/retry",
       "/cluster/jobs/<id>/run-on",
+      "/cluster/jobs/drain",
       "/cluster/jobs/overview",
       "/cluster/jobs/pause",
       "/cluster/jobs/retry-cause",

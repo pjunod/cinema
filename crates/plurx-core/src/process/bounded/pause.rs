@@ -35,6 +35,10 @@ struct State {
     slot_acknowledged: bool,
     credited_since: Option<Instant>,
     credited_total: Duration,
+    // A capacity hold: the owner released every CPU and heavy-lane permit
+    // while all of its children are verified stopped. That is not active
+    // execution, so it earns credit like a finite quota hold.
+    capacity_held: bool,
 }
 impl State {
     fn phase(&self) -> SourcePausePhase {
@@ -115,6 +119,7 @@ impl SourcePauseController {
                 slot_acknowledged: false,
                 credited_since: None,
                 credited_total: Duration::ZERO,
+                capacity_held: false,
             }),
             changed: watch::channel(0).0,
             max_paused,
@@ -140,6 +145,7 @@ impl SourcePauseController {
         }
         let creditable = state.phase() == SourcePausePhase::Paused
             && (!state.slot_gated
+                || state.capacity_held
                 || (state.slot_acknowledged
                     && self
                         .0
@@ -286,6 +292,7 @@ impl SourcePauseController {
         if !state.requested {
             state.requested = true;
             state.slot_acknowledged = false;
+            state.capacity_held = false;
             state.revision = state
                 .revision
                 .checked_add(1)
@@ -325,6 +332,29 @@ impl SourcePauseController {
         self.changed(&mut state);
         true
     }
+    /// The owner released its CPU and heavy-lane permits after this exact
+    /// revision's verified stop: the hold earns active-time credit until
+    /// `end_capacity_hold` or `resume`. A stale revision earns nothing.
+    pub fn confirm_capacity_hold(&self, revision: u64) -> bool {
+        let mut state = self.state();
+        if state.revision != revision || state.phase() != SourcePausePhase::Paused {
+            return false;
+        }
+        if !state.capacity_held {
+            state.capacity_held = true;
+            self.changed(&mut state);
+        }
+        true
+    }
+    /// Stop capacity credit before the owner's validation and reacquisition
+    /// work. The group stays physically stopped until `resume` succeeds.
+    pub fn end_capacity_hold(&self) {
+        let mut state = self.state();
+        if state.capacity_held {
+            state.capacity_held = false;
+            self.changed(&mut state);
+        }
+    }
     /// Call only after the current fenced source slot was reacquired. A stale
     /// acknowledgement cannot resume a later pause or an unverified D-state.
     pub fn resume(&self, revision: u64) -> bool {
@@ -334,6 +364,7 @@ impl SourcePauseController {
         }
         state.requested = false;
         state.slot_acknowledged = false;
+        state.capacity_held = false;
         for stopped in state.children.values_mut() {
             *stopped = false;
         }
@@ -775,6 +806,41 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), clock)
             .await
             .expect("active clock resumes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_capacity_hold_credits_only_its_verified_stopped_revision() {
+        let control = SourcePauseController::new_slot_gated(Duration::from_secs(60));
+        let child = control
+            .enlist(&CancellationToken::new())
+            .await
+            .expect("enlist child");
+        let revision = control.request_pause();
+        // Requested but not yet stopped: no hold may begin.
+        assert!(!control.confirm_capacity_hold(revision));
+        assert!(child.acknowledge(revision));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        // A stopped, slot-gated child with no hold earns nothing.
+        assert_eq!(control.paused_duration(), Duration::ZERO);
+        assert!(!control.confirm_capacity_hold(revision + 1));
+        assert!(control.confirm_capacity_hold(revision));
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert_eq!(control.paused_duration(), Duration::from_millis(300));
+        // Reacquisition work is active time again.
+        control.end_capacity_hold();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_eq!(control.paused_duration(), Duration::from_millis(300));
+        assert!(control.confirm_capacity_hold(revision));
+        assert!(control.resume(revision));
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_eq!(control.paused_duration(), Duration::from_millis(300));
+        // A successor pause starts without the old hold.
+        let next = control.request_pause();
+        assert!(child.acknowledge(next));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(control.paused_duration(), Duration::from_millis(300));
+        drop(child);
     }
 
     #[cfg(target_os = "linux")]

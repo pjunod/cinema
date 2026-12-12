@@ -143,7 +143,7 @@ impl Drop for PrepublicationStartSettlement {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Some(session) = session {
-                    fail_prepublication_transaction(
+                    abandon_prepublication_transaction(
                         &session,
                         "producer start was cancelled before manager publication".to_owned(),
                     )
