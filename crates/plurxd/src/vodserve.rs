@@ -1111,6 +1111,14 @@ impl VerifiedContinuousFamily {
     }
 }
 
+/// Only fresh split copy starts may defer soundtrack planning. The future
+/// borrows the original request and file and is dropped unpolled on an index
+/// miss. Issued presentations already carry their exact soundtrack recipes.
+pub(crate) type PendingSplit<'a> = futures_util::future::BoxFuture<
+    'a,
+    Result<Vec<(SessionRequest, Arc<crate::vodencode::Encoding>)>, String>,
+>;
+
 /// The durable request plus already resolved encoder recipes. Plain copy
 /// callers need no encoder preparation and convert from their request alone.
 pub(crate) struct VodRecipeRequest<'a> {

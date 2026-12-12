@@ -236,6 +236,7 @@ impl PreparedProcessedFel {
                     principal: envelope.principal.clone(),
                     playback_id: envelope.request.playback_id.clone(),
                 },
+                None,
             )
             .await
     }

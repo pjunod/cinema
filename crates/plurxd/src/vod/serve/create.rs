@@ -444,6 +444,7 @@ impl VodServe {
                 viewer: None,
                 expected_attempt: None,
             },
+            None,
         )
         .await
     }
@@ -473,6 +474,7 @@ impl VodServe {
                 viewer: None,
                 expected_attempt: None,
             },
+            None,
         )
         .await
     }
@@ -487,6 +489,7 @@ impl VodServe {
         session_id: String,
         serving_admission: VodServingAdmission,
         viewer: crate::state::PlaybackViewerDemand,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<VodStart, String> {
         self.try_create_with_release_fence(
             req.into(),
@@ -500,10 +503,12 @@ impl VodServe {
                 viewer: Some(viewer),
                 expected_attempt: None,
             },
+            pending_split,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_create_for_viewer<'a>(
         &self,
         req: impl Into<VodRecipeRequest<'a>>,
@@ -512,6 +517,7 @@ impl VodServe {
         attribution: VodAttribution<'_>,
         session_id: String,
         viewer: crate::state::PlaybackViewerDemand,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<VodStart, String> {
         self.try_create_with_release_fence(
             req.into(),
@@ -525,6 +531,7 @@ impl VodServe {
                 viewer: Some(viewer),
                 expected_attempt: None,
             },
+            pending_split,
         )
         .await
     }
@@ -557,6 +564,7 @@ impl VodServe {
                 viewer: Some(viewer),
                 expected_attempt: Some((pending.rendition(), pending.adopted_reader()?)),
             },
+            None,
         )
         .await
     }
@@ -587,6 +595,7 @@ impl VodServe {
                 viewer: None,
                 expected_attempt: None,
             },
+            None,
         )
         .await
     }
@@ -674,6 +683,7 @@ impl VodServe {
             expected_attempt,
             capture_before_build,
             AttachmentPurpose::Playback,
+            None,
         )
         .await
     }
@@ -699,6 +709,7 @@ impl VodServe {
                 settings,
                 viewer,
                 AttachmentPurpose::Playback,
+                None,
                 None,
             )
             .await?;
@@ -728,6 +739,7 @@ impl VodServe {
         expected_attempt: Option<&Arc<Rendition>>,
         capture_before_build: bool,
         purpose: AttachmentPurpose,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<
         (
             RenditionAttachment,
@@ -744,7 +756,15 @@ impl VodServe {
             duration_ms,
             incoming_logical,
         } = self
-            .prepare_recipe(prepared, file, settings, viewer, purpose, None)
+            .prepare_recipe(
+                prepared,
+                file,
+                settings,
+                viewer,
+                purpose,
+                None,
+                pending_split,
+            )
             .await?;
         #[cfg(target_os = "linux")]
         let identity = if finite_software::selected_recipe(
@@ -984,6 +1004,7 @@ impl VodServe {
                 None,
                 AttachmentPurpose::Playback,
                 stored_probe,
+                None,
             )
             .await?;
         if !finite_software::selected_recipe(&recipe, false, false) {
@@ -1588,11 +1609,13 @@ impl VodServe {
             viewer,
             AttachmentPurpose::Playback,
             None,
+            None,
         )
         .await
         .map(|prepared| prepared.recipe.encoding)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_recipe(
         &self,
         prepared: &mut VodRecipeRequest<'_>,
@@ -1601,6 +1624,7 @@ impl VodServe {
         viewer: Option<&crate::state::PlaybackViewerDemand>,
         purpose: AttachmentPurpose,
         stored_encoded_probe: Option<EncodedCopyVideoProbe<'_>>,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<PreparedVodRecipe, String> {
         let req = prepared.request;
         if stored_encoded_probe.is_some() && prepared.encoding.is_none() {
@@ -2018,6 +2042,21 @@ impl VodServe {
                 "its parameter sets vary mid-film (the §2 ruling)",
             ));
         }
+        // Only an eligible fresh AVC split can reach here with a deferred
+        // plan. Video prerequisites (including index demand on a miss) have
+        // settled, but no rendition build or reader is held. Bind the results
+        // to the same source below, before committing either media identity.
+        if let Some(plan) = pending_split {
+            prepared.split_soundtracks = plan.await.map_err(|reason| {
+                crate::transcode::vod_refusal_error("vod_family_invalid", reason)
+            })?;
+            if prepared.split_soundtracks.is_empty() {
+                return Err(crate::transcode::vod_refusal_error(
+                    "vod_family_invalid",
+                    "no split soundtrack was prepared",
+                ));
+            }
+        }
         // Sharing may return an existing rendition and discard this Recipe.
         // Issued proof compatibility belongs to this incoming resolved request.
         let incoming_logical = Some(crate::vodserve::retained_manifest::LogicalOutput::resolve(
@@ -2297,6 +2336,7 @@ impl VodServe {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_create_with_release_fence(
         &self,
         prepared: VodRecipeRequest<'_>,
@@ -2305,6 +2345,7 @@ impl VodServe {
         attribution: VodAttribution<'_>,
         session_id: String,
         fences: VodCreateFences<'_>,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<VodStart, String> {
         let encoded_split = prepared
             .request
@@ -2312,7 +2353,7 @@ impl VodServe {
             .as_ref()
             .filter(|layout| layout.encoded() && (layout.pending() || layout.split()))
             .cloned();
-        let fallback = (!prepared.split_soundtracks.is_empty()
+        let fallback = ((pending_split.is_some() || !prepared.split_soundtracks.is_empty())
             && matches!(
                 prepared.request.vod_copy_layout,
                 Some(VodCopyLayout::PendingV1)
@@ -2331,6 +2372,7 @@ impl VodServe {
             attribution,
             session_id.clone(),
             &fences,
+            pending_split,
         ))
         .await;
         if let Some(requested) = encoded_split.as_ref() {
@@ -2383,6 +2425,7 @@ impl VodServe {
                     attribution,
                     session_id,
                     &fences,
+                    None,
                 ))
                 .await;
             }
@@ -2390,6 +2433,7 @@ impl VodServe {
         started
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attach_vod_session(
         &self,
         mut prepared: VodRecipeRequest<'_>,
@@ -2398,6 +2442,7 @@ impl VodServe {
         attribution: VodAttribution<'_>,
         session_id: String,
         fences: &VodCreateFences<'_>,
+        pending_split: Option<PendingSplit<'_>>,
     ) -> Result<VodStart, String> {
         if let Some(viewer) = &fences.viewer {
             viewer.require_local_authority().map_err(str::to_owned)?;
@@ -2653,7 +2698,8 @@ impl VodServe {
             }
             None => None,
         };
-        let split = !prepared.split_soundtracks.is_empty();
+        let fresh_split = pending_split.is_some();
+        let split = fresh_split || !prepared.split_soundtracks.is_empty();
         let current_split = req.vod_copy_layout.as_ref().is_some_and(|layout| {
             matches!(
                 layout,
@@ -2687,7 +2733,7 @@ impl VodServe {
                 "split soundtracks require an indexed copy video",
             ));
         }
-        let video = self.resolve_rendition(
+        let video = self.resolve_rendition_for_purpose(
             &mut prepared,
             file,
             settings,
@@ -2695,11 +2741,21 @@ impl VodServe {
             None,
             fences.expected_attempt.map(|(rendition, _)| rendition),
             !continuous && !split,
+            AttachmentPurpose::Playback,
+            pending_split,
         );
         let (attachment, incoming_logical, early_retained) =
             before_split_deadline(split_deadline, video)
                 .await
                 .map_err(|error| {
+                    // Pending split and muxed AVC share this exact missing
+                    // video index. Preserve the refusal and its one demand.
+                    if fresh_split
+                        && crate::transcode::vod_refusal(&error)
+                            .is_some_and(|(code, _)| code == "vod_index_pending")
+                    {
+                        return error;
+                    }
                     if split_deadline.is_some() {
                         refuse_split(&error)
                     } else {
@@ -5370,6 +5426,7 @@ mod principal_demand_tests {
                 },
                 "00000000-0000-4000-a000-000000000190".to_owned(),
                 viewer.clone(),
+                None,
             )
             .await
             .expect_err("Shared create needs source admission");
