@@ -244,7 +244,7 @@ impl AdaptiveWorkerQuote {
     }
 }
 
-/// Borrow existing catalog services without retaining a deep AppState copy.
+/// Borrow catalog services without retaining a copy of the daemon state.
 /// Concrete views preserve the same membership, readiness and source checks.
 pub(crate) trait QualityCatalogServices: Send + Sync {
     fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store>;

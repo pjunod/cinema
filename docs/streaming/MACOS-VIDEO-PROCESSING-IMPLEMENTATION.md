@@ -164,7 +164,7 @@ unjustified alternative. The status ledger records that outcome explicitly.
 | [encoder.rs](../../crates/plurx-core/src/transcode/encoder.rs): `encode_args_for`, `video_codec_for` | Preserve rate control and H.264 output initially; Main10 is E4 |
 | [vod.rs](../../crates/plurx-core/src/transcode/vod.rs) | Carry the same plan into independently produced VOD segments |
 | [recipe.rs](../../crates/plurx-core/src/transcode/recipe.rs): `Recipe::hash`, `PipelineDigest` | Bind effective processing identity, preserving unaffected hashes |
-| [pipeprobe.rs](../../crates/plurxd/src/pipeprobe.rs) | Existing HDR10 probe; add a distinct Mac compatibility report without inheriting speed gating |
+| [pipeprobe.rs](../../crates/plurxd-media/src/pipeprobe.rs) | Existing HDR10 probe; add a distinct Mac compatibility report without inheriting speed gating |
 | [ffmpeg.rs](../../crates/plurxd/src/ffmpeg.rs) | Executable resolution/attestation and bounded child lifecycle |
 | [main.rs](../../crates/plurxd/src/main.rs) | Startup wiring and retained capability snapshot |
 | [manager plan](../../crates/plurxd/src/transcode/manager/plan.rs) | Per-session choice and effective recipe |

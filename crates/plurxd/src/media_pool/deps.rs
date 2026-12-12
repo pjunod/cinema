@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 /// The handles media_pool's placement, offer, snapshot and catalog paths
-/// read. Built per call from the same `Arc` handles AppState holds, so
+/// read. Built per call from the daemon's existing `Arc` handles, so
 /// building one costs reference-count increments and one `String` clone.
 #[derive(Clone)]
 pub(crate) struct MediaPoolDeps {
@@ -33,7 +33,7 @@ pub(crate) trait MediaPoolAppHooks: Send + Sync {
     fn source_read_job_occupancy(&self) -> (usize, usize);
 }
 
-/// The same answers AppState gives, read from the same handles.
+/// Read the same live catalog and serving authority as the daemon.
 impl super::QualityCatalogServices for MediaPoolDeps {
     fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
         &self.store

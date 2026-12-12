@@ -7927,12 +7927,12 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-base/src/trakt.rs" = 7
 "crates/plurxd-cluster/src/cluster.rs" = 8
 "crates/plurxd-media/src/decoder_health.rs" = 1
+# Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
+"crates/plurxd-media/src/pipeprobe.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 13
 "crates/plurxd-playback/src/playback_control/tests.rs" = 12
 "crates/plurxd-telemetry/src/diagnostics_delivery.rs" = 1
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
-# Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
-"crates/plurxd-media/src/pipeprobe.rs" = 2
 "crates/plurxd/src/api_error.rs" = 3
 "crates/plurxd/src/copyrange/production.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 2
