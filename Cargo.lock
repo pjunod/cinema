@@ -4018,6 +4018,7 @@ dependencies = [
  "plurx-worker-control",
  "plurxd-admission",
  "plurxd-base",
+ "plurxd-catalog-http",
  "plurxd-cluster",
  "plurxd-media",
  "plurxd-playback",
@@ -4095,6 +4096,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "plurxd-catalog-http"
+version = "0.11.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

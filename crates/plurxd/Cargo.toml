@@ -36,6 +36,7 @@ doc = false
 cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 
 [dependencies]
+plurxd-catalog-http = { path = "../plurxd-catalog-http" }
 plurxd-playback = { path = "../plurxd-playback" }
 plurxd-admission = { path = "../plurxd-admission" }
 plurxd-media = { path = "../plurxd-media" }

@@ -11,7 +11,8 @@ use plurx_core::tracks::{
     deliverable_as_default, lang_matches, prefers_original_audio, select_tracks_with, LangPrefs,
     TrackSelection,
 };
-use serde::{Deserialize, Serialize};
+pub use plurxd_catalog_http::reading::RevisionDto;
+use serde::Serialize;
 
 /// Build the API URL for a cached artwork filename.
 ///
@@ -56,12 +57,6 @@ impl From<WatchState> for WatchDto {
             updated_at: w.updated_at,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct RevisionDto {
-    pub size: i64,
-    pub mtime: i64,
 }
 
 #[derive(Serialize)]
