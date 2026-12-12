@@ -238,7 +238,7 @@ class OperationsContractCase(unittest.TestCase):
             self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def test_decoder_artifact_hash_opens_once_and_enforces_the_stream_ceiling(self):
-        source = read("crates/plurxd/src/decoder_health.rs")
+        source = read("crates/plurxd-media/src/decoder_health.rs")
         digest = source.split("async fn file_digest", 1)[1].split(
             "async fn run", 1
         )[0]

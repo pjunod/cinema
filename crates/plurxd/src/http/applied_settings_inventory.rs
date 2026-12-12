@@ -1150,6 +1150,7 @@ fn plurxd_cluster_never_reads_the_applied_settings_view() {
         ("../plurxd-cluster/src", "serving_fence.rs"),
         ("../plurxd-playback/src", "playback_control.rs"),
         ("../plurxd-admission/src", "admission.rs"),
+        ("../plurxd-media/src", "decoder_health.rs"),
         ("../plurxd-telemetry/src", "telemetry.rs"),
     ] {
         let sources = sources_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(root));

@@ -24,13 +24,14 @@ use std::path::{Component, Path, PathBuf};
 /// separate harness binary and never a daemon child. plurxd-base,
 /// plurxd-cluster, plurxd-playback, plurxd-telemetry and plurxd-version were split out of plurxd and run inside
 /// it.
-const DAEMON_CRATES: [&str; 10] = [
+const DAEMON_CRATES: [&str; 11] = [
     "plurx-core",
     "plurxd",
     "plurxd-base",
     "plurxd-cluster",
     "plurxd-playback",
     "plurxd-admission",
+    "plurxd-media",
     "plurxd-telemetry",
     "plurxd-version",
     "plurx-pgs",

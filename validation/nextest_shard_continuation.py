@@ -177,7 +177,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Telemetry adds a receipt publisher and source roots for the same two guards.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': '0281ce5d8a525d6ad6c66289552613a055dc7f698b694e09910062b9208384bf',
+ '.github/workflows/rust-units.yml': '26cd0aaea620beb288fc722829972dc12fb5c55f1287bdc0fcc07de4f494e4dd',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '4532636077d7c14b9bb1e8bdbb8aa86cbb713f018ae18a9e13d6cca6631f02a7'}
@@ -193,7 +193,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
 # The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
 # Declare the applied-view SQL walks and uncapped output directory.
-RELOCATED_RUST_INPUTS_SHA256 = '54b51e021ac04cda7959ab7c2cef4135d168dbd433e40497ce887c14b724f675'
+RELOCATED_RUST_INPUTS_SHA256 = '95a15cde6f2ee5b7f5135c13deaaf9b69442d58923da70305f810e19d8d97012'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

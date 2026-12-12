@@ -19,6 +19,7 @@ module_roots = [
   "crates/plurxd-cluster/src",
   "crates/plurxd-playback/src",
   "crates/plurxd-admission/src",
+  "crates/plurxd-media/src",
   "crates/plurxd-telemetry/src",
   "crates/plurx-core/src/process",
   "crates/plurx-core/src/scan",
@@ -3189,6 +3190,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-base/src/trakt.rs" = 5
 "crates/plurxd-cluster/src/cluster.rs" = 7
 "crates/plurxd-cluster/src/serving_fence.rs" = 8
+"crates/plurxd-media/src/decoder_health.rs" = 12
+"crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 11
 "crates/plurxd-playback/src/playback_control.rs" = 3
 "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs" = 3
 "crates/plurxd-playback/src/playback_control/tests.rs" = 53
@@ -3215,8 +3218,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Includes the test actor owned by the exact FEL return staging regression.
 "crates/plurxd/src/copyseg.rs" = 8
 "crates/plurxd/src/decode_facts/tests.rs" = 1
-"crates/plurxd/src/decoder_health.rs" = 12
-"crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
 # +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
 # daemon's descendants at stop; awaited before the shutdown receipt is written.
 "crates/plurxd/src/desktop_control.rs" = 8
@@ -4890,9 +4891,9 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
+"crates/plurxd-media/src/decoder_health.rs" = 1
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/copyseg.rs" = 1
-"crates/plurxd/src/decoder_health.rs" = 1
 "crates/plurxd/src/desktop_control.rs" = 1
 "crates/plurxd/src/discovery.rs" = 3
 "crates/plurxd/src/dv_runtime.rs" = 6
@@ -5122,6 +5123,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-base/src/trakt.rs" = 12
 "crates/plurxd-cluster/src/cluster.rs" = 10
 "crates/plurxd-cluster/src/serving_fence.rs" = 12
+"crates/plurxd-media/src/decoder_health.rs" = 3
+"crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 11
 "crates/plurxd-playback/src/playback_control/rolling_ingress.rs" = 1
 "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs" = 2
@@ -5157,8 +5160,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/copyseg.rs" = 10
 "crates/plurxd/src/decode_facts/source_session.rs" = 5
 "crates/plurxd/src/decode_facts/tests.rs" = 6
-"crates/plurxd/src/decoder_health.rs" = 3
-"crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd/src/desktop_control.rs" = 15
 "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 14
@@ -7923,6 +7924,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-base/src/online_subtitles.rs" = 2
 "crates/plurxd-base/src/trakt.rs" = 7
 "crates/plurxd-cluster/src/cluster.rs" = 8
+"crates/plurxd-media/src/decoder_health.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 13
 "crates/plurxd-playback/src/playback_control/tests.rs" = 12
 "crates/plurxd-telemetry/src/diagnostics_delivery.rs" = 1
@@ -7930,7 +7932,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/api_error.rs" = 3
 "crates/plurxd/src/copyrange/production.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 2
-"crates/plurxd/src/decoder_health.rs" = 1
 "crates/plurxd/src/desktop_control.rs" = 5
 "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 4
