@@ -3,8 +3,6 @@
 pub use plurx_core::vod_generation::*;
 
 #[cfg(test)]
-use crate::copyseg::sanitize_stale_dolby_brand;
-#[cfg(test)]
 use crate::renditiondir::InitIdentity;
 #[cfg(test)]
 use plurx_core::fmp4::{CutPolicy, FragmentReader, Init, Unit};

@@ -7,9 +7,6 @@ use plurx_core::{
     testfixtures,
 };
 
-#[path = "../../../../../tests/support/plurxd_test_tempdir.rs"]
-mod tempdir;
-
 pub struct CopyPreparationAuthority;
 
 #[plurx_core::cluster::coordination::cluster_job_async_trait]
@@ -173,7 +170,7 @@ pub async fn d2_store_with_file() -> (Arc<dyn Store>, MediaFile, tempfile::TempD
 pub async fn d2_store_with_source_len(
     len: Option<u64>,
 ) -> (Arc<dyn Store>, MediaFile, tempfile::TempDir) {
-    let base = tempdir::test_tempdir().expect("d2");
+    let base = crate::test_tempdir().expect("d2");
     let path = base.path().join("source.mkv");
     std::fs::copy(fixture_file().path, &path).expect("owned source");
     if let Some(len) = len {

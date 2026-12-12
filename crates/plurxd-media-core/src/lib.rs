@@ -113,9 +113,6 @@ pub(crate) use plurxd_telemetry::playstart;
 pub(crate) use plurxd_telemetry::session_correlation;
 
 #[cfg(test)]
-pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
-
-#[cfg(test)]
 mod test_files;
 #[cfg(test)]
 pub(crate) use test_files::test_temp_path;

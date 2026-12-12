@@ -1647,9 +1647,6 @@ pub use copy_request::enqueue_copy_preparation_for_object_with_viewer;
 mod vod_serve_create;
 #[path = "vod/startup_prediction.rs"]
 mod vod_startup_prediction;
-#[cfg(test)]
-#[cfg(not(feature = "test-support"))]
-pub(crate) use vod_serve_create::AdmittedSourceVodRendition;
 #[cfg(feature = "test-support")]
 pub use vod_serve_create::AdmittedSourceVodRendition;
 #[cfg(target_os = "linux")]

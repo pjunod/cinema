@@ -14,7 +14,7 @@ use plurx_core::{
     },
     scan::dv_title::{DvTitleStats, TitleConstant},
     store::{
-        background_jobs::{BackgroundJob, CancelJob, JobPublishOutcome, JobState},
+        background_jobs::{BackgroundJob, JobPublishOutcome, JobState},
         dv_refit_jobs::{PublishRefitJob, RefitVerdict},
         dv_title_jobs::{PublishTitleJob, TitleOutput},
         SqliteStore, Store,

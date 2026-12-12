@@ -33,7 +33,7 @@ pub(crate) use plurxd_media::subtitle_window_owners::{
 use plurxd_media::subtitle_window_owners::{claim_window, WindowClaim};
 #[cfg(test)]
 pub(crate) use plurxd_media::subtitle_window_owners::{
-    clear_release_fence_for_test, owned_window_for_test, peak_window_flights_for_test,
+    owned_window_for_test, peak_window_flights_for_test,
 };
 
 /// Entries the subtitle cache may hold before the oldest are trimmed, and how

@@ -518,9 +518,6 @@ pub(crate) mod source_preparation;
 mod source_subtitles;
 pub mod start_plan;
 pub mod start_response;
-// Old path (PLAN.md shim): subtitle naming moved to crate::subtitle_names.
-#[cfg(test)]
-pub(crate) use crate::subtitle_names;
 
 // split: begin cluster-adoption
 #[path = "transcode/cluster_adoption.rs"]
