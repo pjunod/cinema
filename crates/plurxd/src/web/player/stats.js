@@ -141,6 +141,7 @@ function playbackInfoSentStream(raw,binding){
     if(act) video={action:act,codec:take(v.codec,text),profile:take(v.profile,text),
       width:take(v.width,positive),height:take(v.height,positive),
       range:take(v.dynamic_range,x=>Object.prototype.hasOwnProperty.call(PI_RANGE,x)),
+      dvProfile:take(v.dolby_vision_profile,x=>Number.isSafeInteger(x)&&x>0&&x<100),
       bitrate:take(v.bitrate_bps,positive),
       frameRate:take(v.frame_rate,x=>!!x&&positive(x.numerator)&&positive(x.denominator))};
   }
@@ -149,9 +150,11 @@ function playbackInfoSentStream(raw,binding){
     const a=raw.audio,act=take(a.action,action);
     if(act){
       const index=take(a.source_index,x=>Number.isSafeInteger(x)&&x>=0);
-      if(binding.audioIndex!=null&&index!=null&&index!==binding.audioIndex) return null;
       audio={action:act,index,codec:take(a.codec,text),channels:take(a.channels,positive),
         bitrate:take(a.bitrate_bps,positive),language:take(a.language,text)};
+      // The description names the default soundtrack (API §9.7); a player
+      // that switched to another one drops `audio` and keeps the rest.
+      if(binding.audioIndex!=null&&index!=null&&index!==binding.audioIndex){ audio=null; leaves.audio=[]; }
     }
   }
   const basis=list=>list.some(leaf=>leaf.basis==="sampled")?"sampled":"planned";
@@ -173,7 +176,9 @@ function playbackInfoComparison(kind,source,sent,language){
   const vcopy=video&&video.action==="copy";
   const sentVideo=!pair?{}:{
     resolution:video&&video.width&&video.height?`${video.width}×${video.height}`:vcopy?src.resolution:null,
-    range:video&&video.range?PI_RANGE[video.range]:vcopy?src.range:null,
+    // A copy can still change its signalling (Dolby Vision to its HDR10 base,
+    // Profile 7 to 8.1): its planned range and profile are drawn, not the source's.
+    range:video&&video.range?(video.range==="dolby_vision"&&video.dvProfile?`Dolby Vision ${video.dvProfile}`:PI_RANGE[video.range]):vcopy?src.range:null,
     codec:video&&video.codec?[piName(PI_VIDEO_CODEC,video.codec),piProfile(video.profile)].filter(Boolean).join(" "):vcopy?src.codec:null,
     bitrate:video&&video.bitrate?piBitrate(video.bitrate):vcopy?src.bitrate:null,
     frameRate:video&&video.frameRate?piFrameRate(video.frameRate):vcopy?src.frameRate:null,

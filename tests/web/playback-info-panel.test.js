@@ -191,11 +191,33 @@ test("sent_stream is bound to its session and discarded whole on any mismatch", 
     ["another session", hlsSent(), { kind: "hls", id: "s-2" }],
     ["another kind", hlsSent(), { kind: "progressive", id: "s-1" }],
     ["another rendition", hlsSent(), { kind: "hls", id: "s-1", rendition: "v720" }],
-    ["another audio track", hlsSent(), { kind: "hls", id: "s-1", audioIndex: 0 }],
     ["no session", { ...hlsSent(), session: null }, { kind: "hls", id: "s-1" }],
     ["no packaging", { ...hlsSent(), packaging: null }, { kind: "hls", id: "s-1" }],
     ["no binding", hlsSent(), null],
   ]) assert.equal(pi.playbackInfoSentStream(raw, binding), null, why);
+});
+
+test("a description of another soundtrack drops only its audio", () => {
+  const other = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 0 });
+  assert.equal(other.audio, null, "the player switched away from the default soundtrack");
+  assert.equal(other.video.width, 1920, "the picture is still this session's");
+  const table = pi.playbackInfoComparison("T", { audio: { codec: "TrueHD", channels: "7.1" } }, other).audio;
+  deepEqual(table.columns, ["Source"]);
+  assert.ok(table.rows.every((row) => row.sent == null));
+});
+
+test("a copy's planned signalling is drawn instead of the source's", () => {
+  const raw = { session: { kind: "progressive", id: "pb-1" }, packaging: { value: "progressive", basis: "planned" },
+    video: { action: { value: "copy", basis: "planned" }, dynamic_range: { value: "dolby_vision", basis: "planned" },
+      dolby_vision_profile: { value: 8, basis: "planned" } } };
+  const source = { resolution: "3840×2160", range: "Dolby Vision 7", codec: "HEVC Main 10" };
+  const picture = pi.playbackInfoComparison("R", source, pi.playbackInfoSentStream(raw, { kind: "progressive", id: "pb-1" })).picture;
+  deepEqual(picture.columns, ["Source", "Planned"]);
+  deepEqual(picture.rows.find((r) => r.id === "range"), { id: "range", label: "Range", source: "Dolby Vision 7", sent: "Dolby Vision 8", changed: true });
+  deepEqual(picture.rows.find((r) => r.id === "resolution"), { id: "resolution", label: "Resolution", source: "3840×2160", sent: "3840×2160", changed: false });
+  const base = { ...raw, video: { action: { value: "copy", basis: "planned" }, dynamic_range: { value: "hdr10", basis: "planned" } } };
+  const stripped = pi.playbackInfoComparison("R", source, pi.playbackInfoSentStream(base, { kind: "progressive", id: "pb-1" })).picture;
+  assert.equal(stripped.rows.find((r) => r.id === "range").sent, "HDR10", "Dolby Vision stripped to its HDR10 base");
 });
 
 test("without a description the Sent column is absent: a player value never stands in for it", () => {
