@@ -1939,6 +1939,7 @@ async fn supervise_writer(store: Arc<dyn WriterStore>, sink: Arc<TelemetrySink>)
                 .dropped_writer_panic
                 .fetch_add(abandoned.len() as u64, Ordering::Relaxed);
             tracing::error!(
+                target: "plurxd::telemetry",
                 lost = abandoned.len(),
                 "playback telemetry writer lost its in-flight batch"
             );
@@ -1953,12 +1954,14 @@ async fn supervise_writer(store: Arc<dyn WriterStore>, sink: Arc<TelemetrySink>)
                 restarts.retain(|at| now.duration_since(*at) < Duration::from_secs(3_600));
                 restarts.push(now);
                 tracing::error!(
+                    target: "plurxd::telemetry",
                     restarts = restarts.len(),
                     "playback telemetry writer panicked; restarting"
                 );
                 if restarts.len() >= WRITER_RESTARTS_PER_HOUR {
                     sink.degraded.store(true, Ordering::Release);
                     tracing::error!(
+                        target: "plurxd::telemetry",
                         "playback telemetry writer exceeded restart budget; sink degraded"
                     );
                 }
@@ -2010,7 +2013,7 @@ async fn process_batch(store: &Arc<dyn WriterStore>, sink: &TelemetrySink, jobs:
     // drain can still find them.
     sink.put_inflight(jobs);
     if let Err(error) = sink.refresh_settings(store.as_ref(), false).await {
-        tracing::warn!(%error, "refreshing playback telemetry settings failed; keeping cached values");
+        tracing::warn!(target: "plurxd::telemetry", %error, "refreshing playback telemetry settings failed; keeping cached values");
     }
     let settings = *sink
         .settings
@@ -2063,7 +2066,7 @@ async fn process_batch(store: &Arc<dyn WriterStore>, sink: &TelemetrySink, jobs:
             sink.metrics
                 .written_error
                 .fetch_add(events.len() as u64, Ordering::Relaxed);
-            tracing::warn!(%error, count = events.len(), "recording playback telemetry batch failed");
+            tracing::warn!(target: "plurxd::telemetry", %error, count = events.len(), "recording playback telemetry batch failed");
         }
     }
     sink.metrics
@@ -2128,6 +2131,7 @@ async fn drain_sink(sink: &Arc<TelemetrySink>) {
             .fetch_add(remaining, Ordering::Relaxed);
         sink.metrics.queue_depth.store(0, Ordering::Relaxed);
         tracing::warn!(
+            target: "plurxd::telemetry",
             remaining,
             "playback telemetry drain reached its two-second bound"
         );
