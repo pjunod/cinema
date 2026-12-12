@@ -5,3 +5,5 @@
 pub mod decoder_health;
 pub mod media_tools;
 pub mod pipeprobe;
+pub mod subtitle_models;
+pub mod subtitle_ranges;

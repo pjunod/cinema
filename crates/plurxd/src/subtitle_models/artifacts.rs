@@ -1,59 +1,10 @@
 //! Local immutable engine/model artifacts. Installed bytes are not a readiness
 //! receipt: the durable owner must still run the production speech self-test.
 use plurx_core::fs_secure::FileIdentity;
-use serde::{Deserialize, Serialize};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CatalogModel {
-    pub id: String,
-    pub label: String,
-    pub languages: Vec<String>,
-    pub download_bytes: u64,
-    pub sha256: String,
-    pub url: String,
-    pub source: String,
-    pub license: String,
-}
-
-pub(crate) struct Engine {
-    pub handle: File,
-    pub path: PathBuf,
-    pub binary_sha256: String,
-    pub adapter_contract: String,
-    pub platform: String,
-    pub identity: FileIdentity,
-    pub self_test_handle: File,
-    pub self_test_identity: FileIdentity,
-    pub self_test_sha256: String,
-}
-
-pub(crate) fn identity_key(identity: FileIdentity) -> String {
-    #[cfg(windows)]
-    let high = identity.inode_high;
-    #[cfg(not(windows))]
-    let high = 0_u64;
-    format!(
-        "v1:{}:{}:{high}:{}:{}:{}",
-        identity.device,
-        identity.inode,
-        identity.size,
-        identity.changed_seconds,
-        identity.changed_nanoseconds
-    )
-}
-
-pub(crate) struct ManagedModel {
-    pub handle: File,
-    pub path: PathBuf,
-    pub sha256: String,
-    pub identity: FileIdentity,
-}
+pub(crate) use plurxd_media::subtitle_models::{identity_key, CatalogModel, Engine, ManagedModel};
 
 #[cfg(unix)]
 mod local {
@@ -65,8 +16,10 @@ mod local {
     use sha2::{Digest, Sha256};
     use std::{
         ffi::CString,
+        fs::File,
         io::{Read, Seek, SeekFrom},
         os::fd::{AsRawFd, FromRawFd},
+        path::PathBuf,
         sync::{Mutex, OnceLock},
         time::Duration,
     };

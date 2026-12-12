@@ -431,7 +431,7 @@ impl SourceNativeTracks {
                     }
                 }
             }
-            let indexed = crate::subtitle_ranges::indexed_text(&self.file, i64::from(index));
+            let indexed = plurxd_media::subtitle_ranges::indexed_text(&self.file, i64::from(index));
             let command = crate::subtitles::held_window_command(
                 &source.handle,
                 &input,
@@ -635,8 +635,9 @@ impl SourceNativeTracks {
             }
         };
         validate_window_text(&output.stdout).map_err(|_| SourceWorkerError::Unsupported)?;
-        let bytes = crate::subtitle_ranges::filter_absolute_window(&output.stdout, anchor, end)
-            .map_err(|_| SourceWorkerError::Unsupported)?;
+        let bytes =
+            plurxd_media::subtitle_ranges::filter_absolute_window(&output.stdout, anchor, end)
+                .map_err(|_| SourceWorkerError::Unsupported)?;
         validate_window_text(&bytes).map_err(|_| SourceWorkerError::Unsupported)?;
         Ok(Some(bytes))
     }
@@ -880,7 +881,7 @@ fn normalize_source_window(
 ) -> Result<Vec<u8>, SourceWorkerError> {
     validate_window_text(raw).map_err(|_| SourceWorkerError::Unsupported)?;
     let bytes = if indexed {
-        crate::subtitle_ranges::filter_absolute_window(raw, anchor, end)
+        plurxd_media::subtitle_ranges::filter_absolute_window(raw, anchor, end)
             .map_err(|_| SourceWorkerError::Unsupported)?
     } else {
         crate::subtitles::normalize_window_cues(raw, anchor)
