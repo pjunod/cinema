@@ -136,6 +136,13 @@ struct WorkerBoot<'a> {
     boot_id: &'a str,
 }
 
+fn worker_boot(state: &AppState) -> WorkerBoot<'_> {
+    WorkerBoot {
+        node_id: &state.node_id,
+        boot_id: &state.subtitle_models.boot_id,
+    }
+}
+
 /// One speech profile's readiness on this node, from the one model receipt.
 /// A profile is verified when the current receipt for its model matches this
 /// node, this boot, the packaged engine and the model file it names
@@ -231,10 +238,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
             },
             &receipts,
             failures.contains(&spec.id),
-            WorkerBoot {
-                node_id: &state.node_id,
-                boot_id: &state.subtitle_models.boot_id,
-            },
+            worker_boot(state),
         )?);
     }
     let (cpu_budget, cpu_used, capacity_available) =

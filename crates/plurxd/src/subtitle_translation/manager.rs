@@ -7,15 +7,16 @@ use plurx_core::store::{
     },
     subtitle_translation::{RangeRecipe, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
+    Store,
 };
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-async fn read(state: &AppState, query: TranslationQuery) -> Result<Vec<Value>, StoreError> {
+async fn read(store: &dyn Store, query: TranslationQuery) -> Result<Vec<Value>, StoreError> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        state.store.read_subtitle_translation(TranslationRead {
+        store.read_subtitle_translation(TranslationRead {
             user_id: 0,
             now_ms: crate::clock::clock_ms(),
             query,
@@ -40,14 +41,14 @@ enum SpeechDemand {
 }
 
 async fn interested(
-    state: &AppState,
+    store: &dyn Store,
     source: &JobPayload,
     running_job: Option<&str>,
 ) -> Result<bool, StoreError> {
     if matches!(source, JobPayload::SubtitleTranslationRange { .. }) {
         if let Some(job_id) = running_job {
             return Ok(read(
-                state,
+                store,
                 TranslationQuery::RangeInterest {
                     job_id: job_id.into(),
                 },
@@ -57,11 +58,11 @@ async fn interested(
             .is_some_and(|row| row["interested"] == true));
         }
     }
-    Ok(speech_demand(state, source).await?.is_some())
+    Ok(speech_demand(store, source).await?.is_some())
 }
 
 async fn speech_demand(
-    state: &AppState,
+    store: &dyn Store,
     source: &JobPayload,
 ) -> Result<Option<SpeechDemand>, StoreError> {
     let (op, epoch, core) = match source {
@@ -78,7 +79,7 @@ async fn speech_demand(
         _ => return Ok(None),
     };
     let demands = read(
-        state,
+        store,
         TranslationQuery::LiveDemands {
             operation_id: op.clone(),
             operation_epoch: epoch,
@@ -92,7 +93,7 @@ async fn speech_demand(
         return Ok(Some(SpeechDemand::Viewer));
     }
     Ok(read(
-        state,
+        store,
         TranslationQuery::Operation {
             operation_id: op.clone(),
         },
@@ -113,16 +114,17 @@ async fn speech_demand(
 /// Whether this node's current boot holds the source binding the store
 /// requires before it accepts this operation's published cues.
 async fn bound_this_boot(
-    state: &AppState,
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
     asset_id: &str,
     operation_id: &str,
     epoch: i64,
 ) -> Result<bool, StoreError> {
     Ok(read(
-        state,
+        store,
         TranslationQuery::SourceBinding {
             asset_id: asset_id.into(),
-            node_id: state.node_id.clone(),
+            node_id: boot.node_id.to_owned(),
         },
     )
     .await?
@@ -130,7 +132,7 @@ async fn bound_this_boot(
     .any(|b| {
         b["operation_id"] == operation_id
             && number(&b["operation_epoch"]) == Some(epoch)
-            && b["boot_id"] == state.subtitle_models.boot_id.as_str()
+            && b["boot_id"] == boot.boot_id
             && b["preparation_ready"] == true
     }))
 }
@@ -168,7 +170,7 @@ pub(crate) async fn reconcile_after_demand(state: &AppState, operation_id: &str,
 pub(crate) async fn reconcile_peer_finishes(state: &AppState) -> Result<(), StoreError> {
     use futures_util::{stream, StreamExt};
     let peers = read(
-        state,
+        state.store.as_ref(),
         TranslationQuery::PeerFinishes {
             local_node_id: state.node_id.clone(),
         },
@@ -194,7 +196,7 @@ pub(crate) async fn reconcile_producer(
     user_id: i64,
 ) -> Result<(), StoreError> {
     let Some(op) = read(
-        state,
+        state.store.as_ref(),
         TranslationQuery::Operation {
             operation_id: operation_id.into(),
         },
@@ -258,7 +260,15 @@ pub(crate) async fn reconcile_producer(
             .is_some()
     {
         if let Some(asset) = op["asset_id"].as_str() {
-            if bound_this_boot(state, asset, operation_id, epoch).await? {
+            if bound_this_boot(
+                state.store.as_ref(),
+                super::worker_boot(state),
+                asset,
+                operation_id,
+                epoch,
+            )
+            .await?
+            {
                 return Ok(());
             }
         }
@@ -358,7 +368,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
         .await
         .clone();
     let mut ops = read(
-        state,
+        state.store.as_ref(),
         TranslationQuery::WorkerOperations {
             node_id: state.node_id.clone(),
             after,
@@ -415,7 +425,16 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
             .as_str()
             .zip(state.subtitle_models.translation.cached(&file).await);
         let (asset, held) = match binding {
-            Some((asset, held)) if bound_this_boot(state, asset, &operation_id, epoch).await? => {
+            Some((asset, held))
+                if bound_this_boot(
+                    state.store.as_ref(),
+                    super::worker_boot(state),
+                    asset,
+                    &operation_id,
+                    epoch,
+                )
+                .await? =>
+            {
                 (asset, held)
             }
             _ => {
@@ -448,7 +467,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
             .as_str()
             .ok_or_else(|| StoreError::Task("translation producer missing".into()))?;
         let demands = read(
-            state,
+            state.store.as_ref(),
             TranslationQuery::LiveDemands {
                 operation_id: operation_id.clone(),
                 operation_epoch: epoch,
@@ -472,7 +491,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
                     break;
                 }
                 let prior = read(
-                    state,
+                    state.store.as_ref(),
                     TranslationQuery::CoreState {
                         operation_id: operation_id.clone(),
                         operation_epoch: epoch,
@@ -599,7 +618,7 @@ async fn execute(
         }
     };
     if !interested(
-        state,
+        state.store.as_ref(),
         source,
         fence.snapshot().await.as_ref().map(|t| t.job_id.as_str()),
     )
@@ -618,7 +637,7 @@ async fn execute(
             let resolved_language = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
-                    state,
+                    state.store.as_ref(),
                     TranslationQuery::LiveDemands {
                         operation_id: operation_id.clone(),
                         operation_epoch: *operation_epoch,
@@ -668,7 +687,8 @@ async fn execute(
                 return Err(StoreError::Task("source_changed".into()));
             }
             if !bound_this_boot(
-                state,
+                state.store.as_ref(),
+                super::worker_boot(state),
                 &recipe.asset_id,
                 &recipe.operation_id,
                 recipe.operation_epoch,
@@ -802,7 +822,7 @@ pub(crate) async fn worker_pass(
         } = &source
         {
             let current = read(
-                state,
+                state.store.as_ref(),
                 TranslationQuery::Operation {
                     operation_id: recipe.operation_id.clone(),
                 },
@@ -834,7 +854,7 @@ pub(crate) async fn worker_pass(
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
             continue;
         }
-        let Some(demand) = speech_demand(state, &source).await? else {
+        let Some(demand) = speech_demand(state.store.as_ref(), &source).await? else {
             state
                 .store
                 .cancel_job(plurx_core::store::background_jobs::CancelJob {
@@ -917,7 +937,7 @@ pub(crate) async fn worker_pass(
                 result=&mut operation=>break result,
                 ()=shutdown.cancelled()=>{cancel.cancel();break operation.await;},
                 ()=tokio::time::sleep(Duration::from_millis(250))=>{
-                    match tokio::time::timeout(Duration::from_secs(2),interested(state,&source,Some(&job.id))).await{Ok(Ok(true))=>{},Ok(Ok(false))|Ok(Err(_))|Err(_)=>{cancel.cancel();let _=operation.await;break Err(StoreError::Task("demand_expired".into()));}}
+                    match tokio::time::timeout(Duration::from_secs(2),interested(state.store.as_ref(),&source,Some(&job.id))).await{Ok(Ok(true))=>{},Ok(Ok(false))|Ok(Err(_))|Err(_)=>{cancel.cancel();let _=operation.await;break Err(StoreError::Task("demand_expired".into()));}}
                 }
             }
         };
