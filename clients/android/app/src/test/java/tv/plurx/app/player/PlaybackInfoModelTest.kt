@@ -62,6 +62,24 @@ class PlaybackInfoModelTest {
     private fun PlaybackInfo.lines() = pages.flatMap { page -> page.groups.flatMap { group -> group.lines.map { page.page to it } } }
 
     @Test
+    fun producerStateIsIndependentOfPlaybackAndCacheKind() {
+        fun details(state: String) = rich.copy(
+            sessionStatus = PlaybackSessionStatus(id = "s-1", producer_state = state, recent_speed = 3.2),
+            statusAgeMs = 2_000L, statusFailed = true,
+        )
+        for ((state, label) in mapOf("failed" to "Failed", "held" to "Paused", "waiting" to "Queued",
+            "running" to "Running", "complete" to "Completed", "vod" to "Completed")) {
+            val active = details(state)
+            assertEquals(label, serverJobState(active)?.word)
+            assertEquals(label, serverJobState(active.copy(kind = SessionKind.CachedTranscode))?.word)
+        }
+        assertNull(serverJobState(details("unknown")))
+        fun speed(state: String) = playbackInfoRows(details(state)).first { it.id == "encode_speed" }.value
+        assertEquals("3.20× · final", speed("complete"))
+        assertEquals("3.20× · 2 s ago", speed("running"))
+    }
+
+    @Test
     fun noKindDrawsAFieldOutsideItsAppliesToOrALineWithoutAValue() {
         SessionKind.entries.forEach { kind ->
             val info = buildPlaybackInfo(rich.copy(kind = kind))
