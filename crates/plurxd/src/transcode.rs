@@ -500,9 +500,7 @@ pub(crate) use media_origin::*;
 // split: end media-origin
 
 // split: begin hls-codecs
-#[path = "transcode/hls_codecs.rs"]
-mod hls_codecs;
-use hls_codecs::*;
+use plurxd_media::hls_codecs::{copied_hls_codecs, served_copy_options};
 // split: end hls-codecs
 
 pub(crate) mod control_response;
@@ -520,6 +518,7 @@ mod source_subtitles;
 pub(crate) mod start_plan;
 pub(crate) mod start_response;
 // Old path (PLAN.md shim): subtitle naming moved to crate::subtitle_names.
+#[cfg(test)]
 pub(crate) use crate::subtitle_names;
 
 // split: begin cluster-adoption

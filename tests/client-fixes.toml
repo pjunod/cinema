@@ -8817,7 +8817,7 @@ test_anchor = "def test_a_title_with_video_but_no_window_fails_instead_of_playin
 [[fixes]]
 id = "claude.plurxd-dual-layer-as-copied"
 commits = ["29b0893726abe3929e0f60af388a01b953a9c46e"]
-source = "crates/plurxd/src/transcode/hls_codecs.rs"
+source = "crates/plurxd-media/src/hls_codecs.rs"
 source_anchor = "|| options.dual_layer_as_copied);"
 test = "crates/plurxd/src/transcode/tests/chunk_04.rs"
 test_anchor = "fn a_copy_hands_dual_layer_over_intact_only_when_the_plan_says_the_client_named_it()"

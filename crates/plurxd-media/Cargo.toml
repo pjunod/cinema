@@ -10,15 +10,20 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 plurx-core = { path = "../plurx-core" }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_urlencoded.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 plurx-core = { path = "../plurx-core", features = ["fixtures"] }

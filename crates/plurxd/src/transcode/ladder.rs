@@ -145,19 +145,7 @@ pub(super) fn audio_delivery_hls_codecs(
     codecs
 }
 
-pub(super) fn audio_sample_type(codec: Option<&str>) -> Option<&'static str> {
-    match codec {
-        Some("aac") => Some("mp4a.40.2"),
-        Some("ac3" | "ac-3") => Some("ac-3"),
-        Some("eac3" | "eac-3" | "ec-3") => Some("ec-3"),
-        Some("mp3") => Some("mp4a.40.34"),
-        Some("alac") => Some("alac"),
-        Some("flac") => Some("fLaC"),
-        Some("truehd") => Some("mlpa"),
-        Some("dts") => Some("mp4a.A9"),
-        _ => None,
-    }
-}
+use plurxd_media::hls_codecs::audio_sample_type;
 
 pub fn advertised_ladder_with_audio(
     source_height: Option<i64>,

@@ -90,15 +90,15 @@ to = "crates/plurxd-version/src/version.rs"
 
 [[moves]]
 from = "crates/plurxd/src/http/hls/playlist_text.rs"
-to = "crates/plurxd/src/transcode/playlist_text.rs"
+to = "crates/plurxd-media/src/playlist_text.rs"
 
 [[moves]]
 from = "crates/plurxd/src/http/hls/subtitle_names.rs"
-to = "crates/plurxd/src/subtitle_names.rs"
+to = "crates/plurxd-media/src/subtitle_names.rs"
 
 [[moves]]
 from = "crates/plurxd/src/transcode/subtitle_names.rs"
-to = "crates/plurxd/src/subtitle_names.rs"
+to = "crates/plurxd-media/src/subtitle_names.rs"
 
 [[moves]]
 from = "crates/plurxd/src/subtitle_models/api.rs"
@@ -255,3 +255,11 @@ to = "crates/plurxd-media/src/pipeprobe.rs"
 [[moves]]
 from = "crates/plurxd/src/pipeprobe/signal.rs"
 to = "crates/plurxd-media/src/pipeprobe/signal.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_names.rs"
+to = "crates/plurxd-media/src/subtitle_names.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/hls_codecs.rs"
+to = "crates/plurxd-media/src/hls_codecs.rs"

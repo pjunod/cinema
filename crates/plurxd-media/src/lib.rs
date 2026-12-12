@@ -3,7 +3,10 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod decoder_health;
+pub mod hls_codecs;
 pub mod media_tools;
 pub mod pipeprobe;
+pub mod playlist_text;
 pub mod subtitle_models;
+pub mod subtitle_names;
 pub mod subtitle_ranges;
