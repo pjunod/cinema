@@ -232,20 +232,33 @@ function renderInfoBlock(fields) {
     `_Generated from [\`tests/playback/playback-info-fields.json\`](${FIELDS_LINK}) by \`scripts/player-contract-table\`; do not edit by hand._`,
   );
   const modes = Object.keys(fields.modes);
+  const pageLabels = new Map(fields.pages.map((page) => [page.id, page.label]));
+  const labelOf = new Map(fields.fields.map((f) => [f.id, f.label]));
+  const allKinds = Object.keys(fields.session_kinds).length;
+  out.push("");
+  out.push(`Session kinds: ${Object.entries(fields.session_kinds).map(([kind, meaning]) => `**${kind}** ${meaning}`).join(" ")}`);
   for (const section of fields.sections) {
     const rows = fields.fields.filter((f) => f.section === section);
     if (rows.length === 0) continue;
     out.push("");
     out.push(`**${section}**`);
     out.push("");
-    out.push(`| Row | ${modes.map((m) => m).join(" | ")} | Format | Placement | Available on | Note |`);
-    out.push(`|---|${modes.map(() => "---").join("|")}|---|---|---|---|`);
+    out.push(`| Row | ${modes.map((m) => m).join(" | ")} | Format | Placement | Available on | Home | Session kinds | Note |`);
+    out.push(`|---|${modes.map(() => "---").join("|")}|---|---|---|---|---|---|`);
     for (const f of rows) {
       const cells = modes.map((m) => (f.modes.includes(m) ? "✓" : "–"));
       const placement = f.placement === "notes" ? "notes" : "grid";
       const avail = f.available_on ? f.available_on.join(" · ") || "none yet" : "all";
-      const note = [f.always ? "always shown" : "", f.sub_rows ? `Sub-rows: ${f.sub_rows.join(" · ")}.` : "", f.note || ""].filter(Boolean).join(" ");
-      out.push(`| \`${f.label}\` | ${cells.join(" | ")} | ${f.format} | ${placement} | ${avail} | ${note} |`);
+      const note = [
+        f.always ? "always shown" : "",
+        f.summary ? `Repeats on: ${f.summary.join(" · ")}.` : "",
+        f.folds_into ? `Folds into \`${labelOf.get(f.folds_into)}\`.` : "",
+        f.sub_rows ? `Sub-rows: ${f.sub_rows.join(" · ")}.` : "",
+        f.note || "",
+      ].filter(Boolean).join(" ");
+      const home = [pageLabels.get(f.home), f.group].filter(Boolean).join(" / ");
+      const kinds = f.applies_to.length === allKinds ? "all" : f.applies_to.join(" ");
+      out.push(`| \`${f.label}\` | ${cells.join(" | ")} | ${f.format} | ${placement} | ${avail} | ${home} | ${kinds} | ${note} |`);
     }
   }
   out.push("");
