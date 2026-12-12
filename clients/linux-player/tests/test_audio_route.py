@@ -212,12 +212,12 @@ class RouteReopenDecision(unittest.TestCase):
 
 
 class MuxedSession(unittest.TestCase):
-    def playback(self, codec, replies, *, convert=False):
+    def playback(self, codec, replies):
         controller = SessionPlayback(
             Mock(), Mock(), {"file_id": FILE_ID, "audio": 3},
             device_caps("t", split_truehd=True, route=Route("pcm", 8)), Mock(), Mock(),
         )
-        controller.decision = {"convert_dolby_vision": convert,
+        controller.decision = {"convert_dolby_vision": False,
                                "audio": [{"index": 3, "codec": codec}]}
         controller.mode = "remux"
         controller.delivery = {"sessions_url": "/sessions"}
@@ -266,10 +266,16 @@ class MuxedSession(unittest.TestCase):
         self.assertIn("hls-split-av-v1", controller.caps["transports"])
         self.assertNotIn("split_audio", controller._call.call_args.args[2])
 
-    def test_native_conversion_keeps_its_transport_selection(self):
-        reply = {"session_id": "split", "playlist_url": "/master.m3u8"}
-        controller = self.playback("truehd", [(201, reply)], convert=True)
+    def test_dolby_vision_conversion_declares_the_same_transport_in_plan_and_start(self):
+        decision = {"convert_dolby_vision": True,
+                    "delivery": {"mode": "remux", "sessions_url": "/sessions"},
+                    "audio": [{"index": 3, "codec": "truehd"}]}
+        reply = {"session_id": "copy", "playlist_url": "/master.m3u8"}
+        controller = self.playback("truehd", [(200, decision), (201, reply)])
+        controller.decide()
         self.assertEqual(controller.create_session(0), reply)
+        self.assertIn("transport=mpv", controller._call.call_args_list[0].args[1])
+        self.assertEqual(controller._call.call_args.args[2]["transport"], "mpv")
         self.assertNotIn("split_audio", controller._call.call_args.args[2])
 
 

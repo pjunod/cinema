@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.google-tv-play-compatibility"
-commits = ["35676f0e"]
-source = "clients/android/app/src/main/AndroidManifest.xml"
-source_anchor = 'android:name="android.hardware.screen.portrait" android:required="false"'
-test = "tests/operations/test_android_tv_play_compatibility.py"
-test_anchor = "test_features_google_tvs_lack_are_declared_not_required"
