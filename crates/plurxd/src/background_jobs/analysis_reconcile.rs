@@ -11,9 +11,7 @@ use plurx_core::store::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::http::error::ApiError;
-use crate::http::internal_activity::{PeerActivityClient, PeerActivityOutcome};
-use crate::state::AppState;
+use crate::api_error::ApiError;
 
 /// What reconciliation reads: the Store, this node's id, and — on a
 /// replicated node — the peer activity inventory that carries each worker's
@@ -24,18 +22,14 @@ pub(crate) struct ReconcileContext<'a> {
     pub(crate) store: &'a dyn Store,
     pub(crate) node_id: &'a str,
     pub(crate) jobs: Option<&'a crate::cluster::Jobs>,
-    pub(crate) peers: Option<&'a PeerActivityClient>,
+    pub(crate) peers: Option<&'a dyn PeerEngines>,
 }
 
-impl<'a> ReconcileContext<'a> {
-    pub(crate) fn of_state(state: &'a AppState) -> Self {
-        Self {
-            store: &*state.store,
-            node_id: &state.node_id,
-            jobs: Some(state.cluster.jobs()),
-            peers: Some(&state.peer_activity),
-        }
-    }
+/// Only the activity transport interprets peer replies. An unavailable
+/// inventory must still refuse reconciliation, even if local facts exist.
+#[async_trait::async_trait]
+pub(crate) trait PeerEngines: Send + Sync {
+    async fn extend_engines(&self, engines: &mut BTreeMap<String, String>) -> Result<(), ApiError>;
 }
 
 /// The candidate reasons the background reconciler acts on, one per
@@ -58,14 +52,6 @@ pub(crate) struct Candidate {
     pub(crate) eligible: bool,
     #[serde(skip)]
     pub(crate) replacement: Option<NewAnalysisRequest>,
-}
-
-/// Every live worker's fragment-index engine digest by node: this node's,
-/// when its engine is current, and each voter peer whose activity snapshot
-/// reported one inside the last 30 seconds. A node absent here retires
-/// nothing: an unreported or stale worker is not evidence of a new engine.
-pub(crate) async fn engines(state: &AppState) -> Result<BTreeMap<String, String>, ApiError> {
-    engines_in(ReconcileContext::of_state(state)).await
 }
 
 /// The live engine set as last read, for callers that must not wait on a
@@ -98,6 +84,10 @@ fn publish_live_engines(engines: &BTreeMap<String, String>) {
     }
 }
 
+/// Every live worker's fragment-index engine digest by node: this node's,
+/// when its engine is current, and each voter peer whose activity snapshot
+/// reported one inside the last 30 seconds. A node absent here retires
+/// nothing: an unreported or stale worker is not evidence of a new engine.
 pub(crate) async fn engines_in(
     ctx: ReconcileContext<'_>,
 ) -> Result<BTreeMap<String, String>, ApiError> {
@@ -125,38 +115,13 @@ async fn read_engines(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, Stri
         if !jobs.clustered() {
             return Ok(engines);
         }
-        let peers = peers.snapshots().await.map_err(|_| {
-            ApiError::Conflict("Worker inventory is unavailable; try again.".into())
-        })?;
-        let now = crate::clock::clock_ms();
-        for (id, outcome) in peers.iter() {
-            if let PeerActivityOutcome::Answered(snapshot) = outcome {
-                if let Some(worker) = &snapshot.workers {
-                    if (-30_000..30_000).contains(&now.saturating_sub(worker.observed_at_ms)) {
-                        if let Some(engine) = &worker.analysis_engine {
-                            if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                engines.insert(id.clone(), engine.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        peers.extend_engines(&mut engines).await?;
     }
     Ok(engines)
 }
 
 /// Whether `old` should be replaced, and by what — the same decision for an
 /// operator's previewed apply and for the background reconciler.
-pub(crate) async fn candidate(
-    state: &AppState,
-    old: &AnalysisRequest,
-    engines: &BTreeMap<String, String>,
-    reassign: bool,
-) -> Result<Candidate, ApiError> {
-    candidate_in(ReconcileContext::of_state(state), old, engines, reassign).await
-}
-
 pub(crate) async fn candidate_in(
     ctx: ReconcileContext<'_>,
     old: &AnalysisRequest,

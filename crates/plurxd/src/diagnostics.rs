@@ -1,12 +1,9 @@
 //! Node-local incident projection: positive attribution, bounded memory, no control.
-use crate::{http::extract::AuthUser, state::AppState};
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+    Json,
 };
 use futures_util::{stream, StreamExt};
 use plurx_core::{
@@ -150,7 +147,7 @@ impl Recorder {
             {
                 session.to_owned()
             } else {
-                crate::transcode::session_log_id(session)
+                crate::session_correlation::session_log_id(session)
             };
             facts.insert("correlation".into(), safe.into());
         }
@@ -231,7 +228,7 @@ impl Recorder {
         if route.owner_node_id.is_empty() || route.owner_node_id.len() > 256 {
             return;
         }
-        let correlation = crate::transcode::session_log_id(&route.session_id);
+        let correlation = crate::session_correlation::session_log_id(&route.session_id);
         let Ok(mut h) = self.history.try_lock() else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -351,7 +348,7 @@ struct Request {
     correlation: Option<String>,
 }
 
-fn private(value: impl IntoResponse) -> Response {
+pub(crate) fn private(value: impl IntoResponse) -> Response {
     let mut r = value.into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -359,27 +356,21 @@ fn private(value: impl IntoResponse) -> Response {
     );
     r
 }
-pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        .without_v07_checks()
-        .route("/api/v1/diagnostics/capabilities", get(capabilities))
-        .route("/api/v1/diagnostics/snapshots", post(create))
-        .route(
-            "/api/v1/diagnostics/snapshots/{id}",
-            get(read).delete(erase),
-        )
-        .route(PEER_PATH, post(peer))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+
+#[async_trait::async_trait]
+pub(crate) trait SnapshotTranscode: Send + Sync {
+    async fn usage(&self) -> ((usize, usize), usize);
 }
-pub(crate) fn eligible(method: &Method, path: &str) -> bool {
-    (method == Method::GET && path == "/api/v1/diagnostics/capabilities")
-        || (path == "/api/v1/diagnostics/snapshots" && method == Method::POST)
-        || (path.starts_with("/api/v1/diagnostics/snapshots/")
-            && (method == Method::GET || method == Method::DELETE))
-        || (path == PEER_PATH && method == Method::POST)
+
+pub(crate) struct SnapshotDeps {
+    pub(crate) store: Arc<dyn plurx_core::store::Store>,
+    pub(crate) cluster: plurxd_cluster::cluster::Cluster,
+    pub(crate) node_id: String,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) transcode: Arc<dyn SnapshotTranscode>,
 }
-async fn capabilities(State(state): State<AppState>) -> Response {
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
+
+pub(crate) fn snapshot_capabilities(recorder: Arc<Recorder>) -> Response {
     let support = recorder
         .publisher()
         .map(|p| p.capabilities())
@@ -388,9 +379,9 @@ async fn capabilities(State(state): State<AppState>) -> Response {
         serde_json::json!({"version":VERSION,"snapshots":true,"server_time_ms":unix_ms(),"max_window_ms":600000,"support":support}),
     ))
 }
-async fn create(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
+pub(crate) fn create_snapshot(
+    user: User,
+    state: SnapshotDeps,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let request: Request =
@@ -503,7 +494,7 @@ fn unavailable(reason: &str) -> Projection {
     }
 }
 async fn collect(
-    state: &AppState,
+    state: &SnapshotDeps,
     recorder: &Recorder,
     scope: &PeerScope,
     nodes: Result<BTreeSet<String>, StatusCode>,
@@ -607,17 +598,15 @@ async fn collect(
         // Deliberately typed, bounded system facts. General/cluster log text
         // stays behind the existing independent administrator export API.
         let mut facts = BTreeMap::new();
-        let (slots, maximum) = state.transcode.hardware_slots().await;
+        let ((slots, maximum), active) = state.transcode.usage().await;
         facts.insert(
             "active_producers".into(),
-            (state.transcode.active_sessions().await as u64)
-                .min(604_800_000)
-                .into(),
+            (active as u64).min(604_800_000).into(),
         );
         facts.insert("hw_slots".into(), (slots as u64).min(604_800_000).into());
         facts.insert("hw_max".into(), (maximum as u64).min(604_800_000).into());
-        facts.insert("app_version".into(), crate::version::SEMVER.into());
-        facts.insert("build".into(), crate::version::BUILD.into());
+        facts.insert("app_version".into(), plurxd_version::version::SEMVER.into());
+        facts.insert("build".into(), plurxd_version::version::BUILD.into());
         facts.insert("phase".into(), "readiness".into());
         facts.insert("observed".into(), state.cluster.ready().into());
         result.events.push(Event {
@@ -673,12 +662,11 @@ fn owned_job(recorder: &Recorder, user: &User, id: &str) -> Result<Arc<Job>, Sta
     }
     Ok(Arc::clone(job))
 }
-async fn read(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
+pub(crate) fn read_snapshot(
+    user: User,
+    recorder: Arc<Recorder>,
+    id: String,
 ) -> Result<Response, StatusCode> {
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
     let job = owned_job(&recorder, &user, &id)?;
     let slot = job
         .result
@@ -691,12 +679,11 @@ async fn read(
         None => Json(serde_json::json!({"version":VERSION,"state":"pending"})),
     }))
 }
-async fn erase(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
+pub(crate) fn erase_snapshot(
+    user: User,
+    recorder: Arc<Recorder>,
+    id: String,
 ) -> Result<Response, StatusCode> {
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
     let job = owned_job(&recorder, &user, &id)?;
     job.cancel.cancel();
     recorder
@@ -707,12 +694,10 @@ async fn erase(
         .remove(&id);
     Ok(private(StatusCode::NO_CONTENT))
 }
-async fn peer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+pub(crate) async fn peer_snapshot(
+    store: Arc<dyn plurx_core::store::Store>,
     body: Bytes,
-) -> Result<Response, StatusCode> {
-    crate::http::internal_media::authorize(&state, &headers, "POST", PEER_PATH, &body).await?;
+) -> Result<Vec<u8>, StatusCode> {
     let scope: PeerScope =
         serde_json::from_value(strict_json(&body, 16 * 1024).map_err(|_| StatusCode::BAD_REQUEST)?)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -724,8 +709,7 @@ async fn peer(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let user = state
-        .store
+    let user = store
         .get_user(scope.user_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -733,31 +717,13 @@ async fn peer(
     if generation(&user) != scope.generation {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
+    let recorder = crate::telemetry::diagnostics(store);
     let projection = recorder.local(&scope)?;
     let bytes = serde_json::to_vec(&projection).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if bytes.len() > 192 * 1024 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let auth = plurxd_cluster::cluster::calls::exact_auth_from_headers(&headers)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let payload = plurxd_cluster::cluster::calls::signed_response_payload(200, &bytes);
-    let signature = state
-        .cluster
-        .authentication()
-        .sign_exact_response(&auth.node_id, &auth.nonce, PEER_PATH, &payload)
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let mut response = private(bytes);
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        plurxd_cluster::cluster::calls::RESPONSE_SIGNATURE_HEADER,
-        axum::http::HeaderValue::from_str(&signature)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-    );
-    Ok(response)
+    Ok(bytes)
 }
 
 #[cfg(test)]

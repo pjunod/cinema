@@ -62,6 +62,7 @@ mod dv_refit_serving;
 #[cfg(unix)]
 mod dv_segment;
 mod dv_tools;
+mod session_correlation;
 pub(crate) use plurxd_base::dvpipe;
 mod ffmpeg;
 mod ffmpeg_support;

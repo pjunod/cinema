@@ -946,7 +946,7 @@ impl StartAttemptRecord {
             session_id: self
                 .session_id
                 .as_deref()
-                .map(crate::transcode::session_log_id),
+                .map(crate::session_correlation::session_log_id),
             file_id: Some(self.file_id),
             event: "start_attempt".to_owned(),
             method: self.route.map(str::to_owned),
@@ -973,7 +973,7 @@ pub(crate) fn presented_event(
     plurx_core::domain::PlaybackEvent {
         at_unix_ms: now_unix_ms,
         user_id: Some(user_id),
-        session_id: raw_session_id.map(crate::transcode::session_log_id),
+        session_id: raw_session_id.map(crate::session_correlation::session_log_id),
         file_id: Some(file_id),
         event: "start_presented".to_owned(),
         method: method.map(|m| clip_text(m, 16)),
@@ -1807,7 +1807,7 @@ mod start_record_tests {
         assert_eq!(event.method.as_deref(), Some("rolling"));
         assert_eq!(
             event.session_id,
-            Some(crate::transcode::session_log_id("session-a"))
+            Some(crate::session_correlation::session_log_id("session-a"))
         );
         let extra: serde_json::Value =
             serde_json::from_str(event.extra.as_deref().expect("extra")).expect("JSON");

@@ -1154,7 +1154,7 @@ impl AppState {
             .with_dv_disk_capabilities(system.dv_disk.clone())
             .with_applied_view(applied.clone())
             .with_cluster(cluster.jobs().clone(), cluster.calls(), cluster.directory())
-            .with_peer_activity(peer_activity.clone()),
+            .with_peer_activity(Arc::new(peer_activity.clone())),
         );
         let sharing = Arc::new(crate::sharing::SharingManager::new(
             Arc::clone(&credential_key),
@@ -1423,6 +1423,17 @@ impl AppState {
         );
     }
 
+    pub(crate) fn reconcile_context(
+        &self,
+    ) -> crate::background_jobs::analysis_reconcile::ReconcileContext<'_> {
+        crate::background_jobs::analysis_reconcile::ReconcileContext {
+            store: &*self.store,
+            node_id: &self.node_id,
+            jobs: Some(self.cluster.jobs()),
+            peers: Some(&self.peer_activity),
+        }
+    }
+
     /// Refresh all Store-backed Prometheus gauges as one complete sample.
     /// A failure preserves the previous sample and increments its bounded
     /// source counter.
@@ -1435,7 +1446,7 @@ impl AppState {
         // Due pre-worker requests split into eligible and incompatible
         // against the engines live workers run now. An empty or unreadable
         // inventory is unknown, not "nobody can run anything".
-        let live = crate::background_jobs::analysis_reconcile::engines(self)
+        let live = crate::background_jobs::analysis_reconcile::engines_in(self.reconcile_context())
             .await
             .ok()
             .filter(|engines| !engines.is_empty())
