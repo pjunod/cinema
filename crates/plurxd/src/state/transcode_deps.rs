@@ -12,14 +12,14 @@ use crate::transcode::source_playback::PreparedSourcePlayback;
 use crate::transcode::start_response::StartResponse;
 use crate::transcode::{StartInfo, TranscodeAppHooks, TranscodeDeps};
 
-// Owner and coordinator tasks hold Arc<TranscodeDeps> so the state and hook
-// futures stay out of their measured frames.
-/// Keep the same state instance for callers holding an Arc.
-pub(crate) fn shared(state: &Arc<AppState>) -> Arc<TranscodeDeps> {
-    Arc::new(with_app(
-        state,
-        Arc::clone(state) as Arc<dyn TranscodeAppHooks>,
-    ))
+impl AppState {
+    /// Compose transcode dependencies that retain this same shared state instance.
+    pub(crate) fn shared_transcode_deps(self: &Arc<Self>) -> Arc<TranscodeDeps> {
+        Arc::new(with_app(
+            self,
+            Arc::clone(self) as Arc<dyn TranscodeAppHooks>,
+        ))
+    }
 }
 
 /// Transfer an owned state into the hook when the caller passes a state clone.
