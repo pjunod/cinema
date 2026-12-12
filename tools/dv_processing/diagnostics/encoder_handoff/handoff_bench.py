@@ -144,6 +144,12 @@ def measure_repack(width, height, frames, fps, verify_frames=2, threads=None, ff
                "-i", "pipe:0", "-vf", "format=p010le", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]
     if threads is not None:
         command[1:1] = ["-filter_threads", str(threads)]
+    # Prepare the independent reference before either process is timed.
+    check = set(range(min(verify_frames, frames))) | ({frames - 1} if verify_frames else set())
+    expected = {}
+    for key in {index % distinct for index in check}:
+        planes = handoff_equivalence.to_planes(data[key], width, height, "yuv420p10le")
+        expected[key] = handoff_equivalence.from_planes(planes, "p010le")
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     started = time.monotonic_ns()
 
@@ -157,8 +163,6 @@ def measure_repack(width, height, frames, fps, verify_frames=2, threads=None, ff
     writer = threading.Thread(target=feed, daemon=True)
     writer.start()
     done, verified = [], 0
-    check = set(range(min(verify_frames, frames))) | ({frames - 1} if verify_frames else set())
-    expected = {}
     for index in range(frames):
         out = child.stdout.read(size)
         if len(out) != size:
@@ -166,9 +170,6 @@ def measure_repack(width, height, frames, fps, verify_frames=2, threads=None, ff
         done.append(time.monotonic_ns())
         if index in check:
             key = index % distinct
-            if key not in expected:
-                planes = handoff_equivalence.to_planes(data[key], width, height, "yuv420p10le")
-                expected[key] = handoff_equivalence.from_planes(planes, "p010le")
             if out != expected[key]:
                 raise RuntimeError(f"format=p010le changed the samples of frame {index}")
             verified += 1

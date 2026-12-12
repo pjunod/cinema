@@ -11,12 +11,15 @@ rule; equivalence across yuv420p10le and p010le; and the offline host-stage
 runner's fidelity on a tiny raster.
 """
 import contextlib
+import copy
+import itertools
 from fractions import Fraction
 import io
 from pathlib import Path
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/dv_processing/diagnostics/encoder_handoff"))
@@ -83,17 +86,28 @@ CONTROLS = {"node": "lab-node-a", "codec": "hevc", "encoder": "hevc_nvenc", "gra
             "segment_seconds": 4, "bitrate_kbps": 40000, "width": 64, "height": 32,
             "fps_num": 24, "fps_den": 1, "source_sha256": "ab" * 32, "start_frame": 0, "frames": 6}
 SECOND = 1_000_000_000
+RUN_IDS = itertools.count()
+
+
+def evidence(offset):
+    samples = b"".join(handoff_bench.synthetic_frame(64, 32, offset + i) for i in range(6))
+    return eq.compare_streams(io.BytesIO(samples), io.BytesIO(samples), 64, 32)
+
+
+PASS = {"input": evidence(0), "output": evidence(1)}
 
 
 def stream(name, start, interval_s, frames=6, latency_s=0.5, rss=100):
     first = start + int(latency_s * SECOND)
     done = [first + int(i * interval_s * SECOND) for i in range(frames)]
-    return {"id": name, "started_ns": start, "first_segment_ns": first, "ended_ns": done[-1],
+    hashes = {k + "_sha256": [frame["baseline_sha256"] for frame in v["per_frame"]]
+              for k, v in PASS.items()}
+    return {**hashes, "id": name, "started_ns": start, "first_segment_ns": first, "ended_ns": done[-1],
             "frame_done_ns": done, "peak_rss_bytes": rss}
 
 
 def run(arm="baseline", route="fel-streaming-nvenc", interval=1 / 30, streams=None, **controls):
-    return {"schema": hm.RUN_SCHEMA, "arm": arm, "route": route,
+    return {"schema": hm.RUN_SCHEMA, "run_id": str(next(RUN_IDS)), "arm": arm, "route": route,
             "subtitle_burn": route in model.BURN_ROUTES,
             "controls": {**CONTROLS, **controls},
             "streams": streams or [stream("s0", 0, interval)]}
@@ -113,13 +127,16 @@ class MetricTests(unittest.TestCase):
         r = run(streams=[stream("s0", 0, 1 / 48, latency_s=0.25, rss=300),
                          stream("s1", 0, 1 / 24, latency_s=0.75, rss=200)])
         m = hm.run_metrics(r)
+        self.assertEqual(m["run_id"], r["run_id"])
         self.assertAlmostEqual(m["frame_time_p95_s"], 1 / 24, places=6)
         self.assertAlmostEqual(m["frame_time_p50_s"], 1 / 48, places=6)
         self.assertAlmostEqual(m["sustained_speed_min"], 1.0, places=4)
         self.assertAlmostEqual(m["first_segment_latency_max_s"], 0.75)
         self.assertEqual(m["peak_rss_max_bytes"], 300)
         self.assertEqual(m["peak_rss_sum_bytes"], 500)
-        self.assertEqual(m["simultaneous_streams"], 2)
+        self.assertEqual(m["simultaneous_streams"], 1)
+        self.assertFalse(m["shared_steady_window"])
+        self.assertEqual(m["simultaneous_streams_realtime"], 0)
         self.assertEqual(m["peak_device_max_bytes"], "unmeasured")
         for s in r["streams"]:
             s["peak_device_bytes"] = 1000
@@ -162,9 +179,6 @@ class MetricTests(unittest.TestCase):
                 hm.validate_run(bad)
 
 
-PASS = {"verdict": "equivalent"}
-
-
 class CompareTests(unittest.TestCase):
     def arms(self, base_interval=1 / 20, cand_interval=1 / 40, n=3):
         return ([run("baseline", interval=base_interval) for _ in range(n)],
@@ -184,6 +198,48 @@ class CompareTests(unittest.TestCase):
             report = hm.compare(base, cand, equivalence)
             self.assertFalse(report["gain_established"])
             self.assertIn("pixel equivalence missing or failed", report["why_not"])
+
+    def test_gain_requires_both_exact_reports_bound_to_each_stream_and_frame(self):
+        base, cand = self.arms()
+        for stage in ("input", "output"):
+            for key, value in (("width", 128), ("frames", 1), ("tolerance", 1),
+                               ("exact_frames", 0), ("problems", ["truncated"]), ("per_frame", [])):
+                bad = copy.deepcopy(PASS)
+                bad[stage][key] = value
+                self.assertFalse(hm.compare(base, cand, bad)["gain_established"])
+            bad = copy.deepcopy(PASS)
+            bad[stage]["per_frame"][0]["candidate_sha256"] = "aa" * 32
+            self.assertFalse(hm.compare(base, cand, bad)["gain_established"])
+            bad_cand = copy.deepcopy(cand)
+            bad_cand[-1]["streams"][0][stage + "_sha256"].reverse()
+            self.assertFalse(hm.compare(base, bad_cand, PASS)["gain_established"])
+            del bad_cand[-1]["streams"][0][stage + "_sha256"]
+            self.assertFalse(hm.compare(base, bad_cand, PASS)["gain_established"])
+        for evidence in ({"verdict": "equivalent"}, {"output": PASS["output"]}):
+            self.assertFalse(hm.compare(base, cand, evidence)["gain_established"])
+
+    def test_refuse_duplicate_runs_partial_frames_and_mismatched_load(self):
+        base, cand = self.arms()
+        with self.assertRaisesRegex(hm.RunError, "duplicate"):
+            hm.compare(base, [cand[0]] * 3, PASS)
+        cand[0]["streams"][0]["frame_done_ns"].pop()
+        with self.assertRaisesRegex(hm.RunError, "frame count"):
+            hm.compare(base, cand, PASS)
+        base, cand = self.arms()
+        for r in base:
+            r["streams"].append(stream("s1", 0, 1 / 20))
+        with self.assertRaisesRegex(hm.RunError, "stream count"):
+            hm.compare(base, cand, PASS)
+        for r in cand:
+            r["streams"].append(stream("s1", SECOND, 1 / 40))
+        with self.assertRaisesRegex(hm.RunError, "shared steady"):
+            hm.compare(base, cand, PASS)
+        for r in cand:
+            r["streams"][1] = stream("s1", 0, 1 / 40)
+        self.assertTrue(hm.compare(base, cand, PASS)["gain_established"])
+        cand[1]["streams"][1]["id"] = "s0"
+        with self.assertRaisesRegex(hm.RunError, "unique"):
+            hm.compare(base, cand, PASS)
 
     def test_no_gain_with_too_few_repeats(self):
         base, cand = self.arms(n=2)
@@ -209,6 +265,18 @@ class CompareTests(unittest.TestCase):
         burn = [run("candidate", "burn-cpu-overlay") for _ in range(3)]
         with self.assertRaisesRegex(hm.RunError, "subtitle-burn"):
             hm.compare(base, burn, PASS)
+
+    def test_comparison_requires_a_matched_encoder_route(self):
+        base, cand = self.arms()
+        for r in cand:
+            r["route"] = "device-vaapi-dmabuf"
+        with self.assertRaisesRegex(hm.RunError, "matching streaming"):
+            hm.compare(base, cand, PASS)
+        for r in base:
+            r["route"] = "fel-streaming-vaapi"
+        for r in base + cand:
+            r["controls"]["encoder"] = "hevc_vaapi"
+        self.assertTrue(hm.compare(base, cand, PASS)["gain_established"])
 
     def test_arm_labels_and_single_route(self):
         base, cand = self.arms()
@@ -299,6 +367,14 @@ class HostStageTests(unittest.TestCase):
         self.assertEqual(result["frames"], 5)
         self.assertEqual(result["verified_frames"], 5)
         self.assertEqual(result["bytes_moved"], 5 * eq.frame_bytes(W, H))
+
+    def test_repack_references_ready_before_starting_ffmpeg(self):
+        with mock.patch.object(handoff_bench.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(eq, "from_planes", wraps=eq.from_planes) as convert, \
+                mock.patch.object(handoff_bench.subprocess, "Popen", side_effect=OSError("launch")):
+            with self.assertRaisesRegex(OSError, "launch"):
+                handoff_bench.measure_repack(W, H, 4, Fraction(24))
+            self.assertEqual(convert.call_count, 2)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg performs the production repack")
     def test_repack_stage_matches_independent_p010(self):

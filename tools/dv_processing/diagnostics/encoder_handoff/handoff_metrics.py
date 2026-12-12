@@ -2,7 +2,8 @@
 
 A run record (schema RUN_SCHEMA) is what one arm produced on one node:
 
-    {"schema": "plurx-encoder-handoff-run/1",
+    {"schema": "plurx-encoder-handoff-run/2",
+     "run_id": "<unique capture identifier>",
      "arm": "baseline" | "candidate",
      "route": one of handoff_model.ROUTES,
      "subtitle_burn": false,
@@ -11,9 +12,9 @@ A run record (schema RUN_SCHEMA) is what one arm produced on one node:
                   "source_sha256", "start_frame", "frames"},
      "streams": [{"id", "started_ns", "first_segment_ns", "ended_ns",
                   "frame_done_ns": [...], "peak_rss_bytes",
+                  "input_sha256": [...], "output_sha256": [...],
                   "peak_device_bytes" (optional: GPU memory, where the node reports it)}],
-     "traffic": {"<counter>": {"bytes": int, "source": "<how it was read>"}},
-     "output_sha256": ["<decoded frame hash>", ...]}
+     "traffic": {"<counter>": {"bytes": int, "source": "<how it was read>"}}}
 
 Astra's design (§5.6): same node, codec, grade, segment and bitrate; p95
 frame time, first-segment latency, sustained speed, peak memory,
@@ -24,10 +25,11 @@ a gain on a metric only when it is established conservatively (GAIN_RULE).
 
 from fractions import Fraction
 import math
+import re
 
 import handoff_model
 
-RUN_SCHEMA = "plurx-encoder-handoff-run/1"
+RUN_SCHEMA = "plurx-encoder-handoff-run/2"
 CONTROL_KEYS = ("node", "codec", "encoder", "grade", "segment_seconds", "bitrate_kbps",
                 "width", "height", "fps_num", "fps_den", "source_sha256", "start_frame", "frames")
 MIN_REPEATS = 3
@@ -75,13 +77,38 @@ def validate_run(run):
     missing = [k for k in CONTROL_KEYS if k not in controls]
     if missing:
         raise RunError(f"missing controls: {', '.join(missing)}")
-    if controls["fps_num"] <= 0 or controls["fps_den"] <= 0:
-        raise RunError("frame rate must be positive")
+    for field in ("frames", "fps_num", "fps_den", "width", "height", "bitrate_kbps", "start_frame"):
+        if type(controls[field]) is not int or controls[field] < (0 if field == "start_frame" else 1):
+            raise RunError(f"invalid {field}")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(controls["source_sha256"])):
+        raise RunError("invalid source_sha256")
+    for field in ("node", "codec", "encoder", "grade"):
+        if not isinstance(controls[field], str) or not controls[field].strip():
+            raise RunError(f"missing {field}")
+    seconds = controls["segment_seconds"]
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        raise RunError("invalid segment_seconds")
+    if not isinstance(run.get("run_id"), str) or not run["run_id"].strip():
+        raise RunError("a capture needs a unique run_id")
     streams = run.get("streams")
     if not streams:
         raise RunError("a run needs at least one stream")
+    ids = set()
     for stream in streams:
+        identity = stream.get("id")
+        if not isinstance(identity, str) or not identity.strip() or identity in ids:
+            raise RunError("stream IDs must be present and unique")
+        ids.add(identity)
         done = stream.get("frame_done_ns", [])
+        if len(done) != controls["frames"]:
+            raise RunError("frame count differs from controls")
+        for key in ("started_ns", "first_segment_ns", "ended_ns", "peak_rss_bytes", "peak_device_bytes"):
+            if key == "peak_device_bytes" and key not in stream:
+                continue
+            if type(stream.get(key)) is not int or stream[key] < 0:
+                raise RunError(f"missing or invalid {key}")
+        if any(type(t) is not int for t in done):
+            raise RunError("invalid frame timestamps")
         if len(done) < 2:
             raise RunError(f"stream {stream.get('id')} needs at least two frames")
         if any(b <= a for a, b in zip(done, done[1:])):
@@ -90,10 +117,6 @@ def validate_run(run):
             raise RunError(f"stream {stream.get('id')} start, first segment and end are out of order")
         if not (stream["started_ns"] <= done[0] and done[-1] <= stream["ended_ns"]):
             raise RunError(f"stream {stream.get('id')} frames fall outside the stream")
-        if stream.get("peak_rss_bytes", -1) < 0:
-            raise RunError(f"stream {stream.get('id')} has no peak memory")
-        if "peak_device_bytes" in stream and stream["peak_device_bytes"] < 0:
-            raise RunError(f"stream {stream.get('id')} has a negative device memory peak")
     for name, counter in run.get("traffic", {}).items():
         if not isinstance(counter.get("bytes"), int) or counter["bytes"] < 0 or not counter.get("source"):
             raise RunError(f"traffic counter {name} needs bytes and its source")
@@ -101,7 +124,7 @@ def validate_run(run):
 
 
 def max_overlap(intervals):
-    """Largest number of [start, end] intervals open at one instant."""
+    """Largest number of [start, end) intervals open at one instant."""
     events = sorted([(s, 1) for s, _ in intervals] + [(e, -1) for _, e in intervals],
                     key=lambda ev: (ev[0], ev[1]))
     live = peak = 0
@@ -117,18 +140,23 @@ def run_metrics(run, warmup_frames=1):
     validate_run(run)
     c = run["controls"]
     fps = Fraction(c["fps_num"], c["fps_den"])
-    intervals, speeds, latencies = [], [], []
+    latencies, windows = [], []
     for stream in run["streams"]:
         done = stream["frame_done_ns"]
         if len(done) - 1 <= warmup_frames:
             raise RunError(f"stream {stream['id']} is shorter than its warmup")
-        steady = done[warmup_frames:]
-        intervals += [(b - a) / 1e9 for a, b in zip(steady, steady[1:])]
-        achieved = (len(steady) - 1) / ((steady[-1] - steady[0]) / 1e9)
-        speeds.append(achieved / float(fps))
+        windows.append(done[warmup_frames:])
         latencies.append((stream["first_segment_ns"] - stream["started_ns"]) / 1e9)
-    simultaneous = max_overlap([(s["started_ns"], s["ended_ns"]) for s in run["streams"]])
-    realtime = min(speeds) >= 1.0
+    # Open sessions can overlap solely in startup or drain. Require a full
+    # timed interval from every stream in the same post-warmup window.
+    simultaneous = max_overlap([(w[0], w[-1]) for w in windows])
+    start, end = max(w[0] for w in windows), min(w[-1] for w in windows)
+    shared = [[t for t in w if start <= t <= end] for w in windows]
+    concurrent = all(len(w) >= 2 for w in shared)
+    timed = shared if concurrent else windows
+    intervals = [(b - a) / 1e9 for w in timed for a, b in zip(w, w[1:])]
+    speeds = [(len(w) - 1) * 1e9 / (w[-1] - w[0]) / float(fps) for w in timed]
+    realtime = concurrent and min(speeds) >= 1.0
     wall = (max(s["ended_ns"] for s in run["streams"]) - min(s["started_ns"] for s in run["streams"])) / 1e9
     frames = sum(len(s["frame_done_ns"]) for s in run["streams"])
     measured = {
@@ -140,6 +168,7 @@ def run_metrics(run, warmup_frames=1):
     raster = handoff_model.Raster(c["width"], c["height"], fps)
     model = handoff_model.route_model(run["route"], raster, subtitle_burn=run["subtitle_burn"]).summary()
     return {
+        "run_id": run["run_id"],
         "arm": run["arm"],
         "route": run["route"],
         "subtitle_burn": run["subtitle_burn"],
@@ -156,6 +185,7 @@ def run_metrics(run, warmup_frames=1):
         # host memory alone could show a gain that is only a relocation.
         "peak_device_max_bytes": (max(s["peak_device_bytes"] for s in run["streams"])
                                   if all("peak_device_bytes" in s for s in run["streams"]) else "unmeasured"),
+        "shared_steady_window": concurrent,
         "simultaneous_streams": simultaneous,
         "simultaneous_streams_realtime": simultaneous if realtime else 0,
         "logical_payload": model["logical_payload"],
@@ -168,10 +198,40 @@ def _controls(run):
     return {k: run["controls"][k] for k in CONTROL_KEYS}
 
 
+def _exact_samples(runs, reports):
+    """Match independent canonical hashes at both boundaries on every stream."""
+    if not isinstance(reports, dict):
+        return False
+    c = runs[0]["controls"]
+    for stage in ("input", "output"):
+        report = reports.get(stage)
+        if not isinstance(report, dict):
+            return False
+        expected = {"width": c["width"], "height": c["height"], "frames": c["frames"],
+                    "exact_frames": c["frames"], "tolerance": 0, "problems": [], "verdict": "equivalent"}
+        if any(report.get(k) != v for k, v in expected.items()):
+            return False
+        records = report.get("per_frame")
+        if not isinstance(records, list) or len(records) != c["frames"]:
+            return False
+        hashes = []
+        for i, frame in enumerate(records):
+            if not isinstance(frame, dict) or frame.get("frame") != i:
+                return False
+            digest = frame.get("baseline_sha256")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return False
+            if frame.get("candidate_sha256") != digest:
+                return False
+            hashes.append(digest)
+        if any(s.get(stage + "_sha256") != hashes for r in runs for s in r["streams"]):
+            return False
+    return True
+
+
 def compare(baseline_runs, candidate_runs, equivalence=None):
-    """Compare two arms. `equivalence` is a handoff_equivalence report of the
-    candidate's output against the baseline's; without a passing one no gain
-    is claimed."""
+    """Compare two arms. `equivalence` is a mapping of input and output
+    to exact handoff_equivalence reports. Both must match every capture."""
     runs = list(baseline_runs) + list(candidate_runs)
     if not baseline_runs or not candidate_runs:
         raise RunError("both arms need runs")
@@ -179,6 +239,10 @@ def compare(baseline_runs, candidate_runs, equivalence=None):
         validate_run(run)
     if any(r["arm"] != "baseline" for r in baseline_runs) or any(r["arm"] != "candidate" for r in candidate_runs):
         raise RunError("runs filed under the wrong arm")
+    if len({r["run_id"] for r in runs}) != len(runs):
+        raise RunError("duplicate run_id cannot count as a repeat")
+    if len({len(r["streams"]) for r in runs}) != 1:
+        raise RunError("compare one stream count at a time")
     reference = _controls(runs[0])
     for run in runs[1:]:
         diff = sorted(k for k, v in _controls(run).items() if reference[k] != v)
@@ -190,9 +254,16 @@ def compare(baseline_runs, candidate_runs, equivalence=None):
     for arm in (baseline_runs, candidate_runs):
         if len({r["route"] for r in arm}) != 1:
             raise RunError("one arm, one route")
+    pairs = {"fel-streaming-nvenc": ("device-nvenc-cuda", "hevc_nvenc"),
+             "fel-streaming-vaapi": ("device-vaapi-dmabuf", "hevc_vaapi")}
+    if not runs[0]["subtitle_burn"] and pairs.get(runs[0]["route"]) != (
+            candidate_runs[0]["route"], reference["encoder"]):
+        raise RunError("comparison needs matching streaming and device routes for this encoder")
     base = [run_metrics(r) for r in baseline_runs]
     cand = [run_metrics(r) for r in candidate_runs]
-    equivalent = bool(equivalence) and equivalence.get("verdict") == "equivalent"
+    if not all(m["shared_steady_window"] for m in base + cand):
+        raise RunError("streams need complete intervals in a shared steady window")
+    equivalent = _exact_samples(runs, equivalence)
     enough = len(base) >= MIN_REPEATS and len(cand) >= MIN_REPEATS
     metrics = {}
     for name, lower in METRICS.items():
@@ -205,13 +276,15 @@ def compare(baseline_runs, candidate_runs, equivalence=None):
         reasons.append("pixel equivalence missing or failed")
     if not enough:
         reasons.append(f"fewer than {MIN_REPEATS} runs in an arm")
+    if not reasons and not any(m["established"] for m in metrics.values()):
+        reasons.append("no metric separates across all repeats")
     return {
         "controls": reference,
         "subtitle_burn": burns.pop(),
         "baseline_route": baseline_runs[0]["route"],
         "candidate_route": candidate_runs[0]["route"],
         "gain_rule": GAIN_RULE,
-        "equivalence": equivalence.get("verdict") if equivalence else "missing",
+        "equivalence": "exact" if equivalent else "missing or failed",
         "metrics": metrics,
         "gain_established": any(m["established"] for m in metrics.values()),
         "why_not": reasons,

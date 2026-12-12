@@ -37,7 +37,7 @@ The reconstructed recipe refuses a subtitle burn (`vod_completed_reconstructed_p
 | `handoff_metrics.py` | Validates run records and computes Astra's metrics. `compare()` refuses arms whose controls differ and claims a gain only under the rule below |
 | `handoff_equivalence.py` | Frame-by-frame pixel equivalence. Either side may be yuv420p10le or p010le. Bit-exact by default, with per-frame SHA-256 and the first difference located. Also a CLI |
 | `handoff_bench.py` | Offline measurement of the two host-side stages (pipe and `format=p010le` repack), each verified against an independent unpacking |
-| `results/host-stage-offline-20261212.json` | Three repeats of the bench at 4K24 |
+| `results/host-stage-offline-20261212.json` | Historical 4K24 evidence with reference conversion inside the timer. Excluded from speed claims |
 
 Tests: `python3 -m unittest tests.operations.test_encoder_handoff` (also part of `make operations-check`). The repack test needs `ffmpeg` and is skipped without it.
 
@@ -47,30 +47,21 @@ Tests: `python3 -m unittest tests.operations.test_encoder_handoff` (also part of
 - **First-segment latency**: time from stream start to the first segment being available, per stream. The maximum and median are reported.
 - **Sustained speed**: steady-state frames per second divided by the source rate, per stream. The slowest stream is reported.
 - **Peak memory**: host RSS high-water mark, as a maximum and as a sum over concurrent streams. GPU memory is reported where the node gives it, and as `unmeasured` otherwise. A device-resident handoff moves encoder surfaces into GPU memory, so host memory alone could show a gain that is only a relocation.
-- **Simultaneous streams**: the largest number of streams open at once. `simultaneous_streams_realtime` keeps that count only if every stream held at least 1.0× speed.
+- **Simultaneous streams**: the largest number of overlapping post-warmup streams. Comparisons require a common steady window containing at least one complete interval per stream. Frame times and speeds use those shared intervals. Without that window, individual run summaries report whole-stream figures and zero simultaneous real-time streams. At a fixed load, every stream must hold at least 1.0× in the common window to count toward real-time playback. Compare each stream count separately when sweeping capacity.
 
 ### Gain rule
 
-A metric counts as improved only when all of the following hold:
+Use `plurx-encoder-handoff-run/2` records as described in `handoff_metrics.py`. Give each independent capture a unique `run_id`. Capture every completion and two ordered lists of canonical SHA-256 digests per stream, `input_sha256` at encoder input and `output_sha256` after decoding. Compute digests from saved samples outside the measured interval. Use the same source window for every stream, including all repeats.
 
-- each arm has at least three runs;
-- pixel equivalence passed;
-- every candidate run beats every baseline run on that metric.
+Call `compare(baseline_runs, candidate_runs, {"input": input_report, "output": output_report})`. Generate each report with `handoff_equivalence.compare_streams` on the respective baseline and candidate frames. Both reports must match the raster and complete frame count with zero tolerance and identical hashes at every index for every stream in every capture. Missing or partial evidence cannot establish a gain.
 
-Otherwise `why_not` says what is missing. Each arm uses one route, and both arms use identical controls: node, codec, encoder, grade, segment length, bitrate, raster, rate, source hash and window.
+Use one matched encoder pair at a time, either streaming NVENC against CUDA with `hevc_nvenc` or streaming VA-API against DMA-BUF with `hevc_vaapi`. Keep burn-only comparisons separate. Match the stream count, node, codec, encoder, grade, segment length, bitrate, raster, rate, source hash and window. Each metric requires at least three independent runs per arm and every candidate must beat every baseline on that metric. Check the metric name before interpreting a gain. A lower host RSS alone says nothing about total memory or speed.
 
-## Offline result: the host stages alone
+## Historical host-stage runs
 
-This was measured with `handoff_bench.py --frames 96`, three repeats, on an 18-core arm64 Mac (unified memory, not a lab node), using synthetic frames.
+The archived 4K24 synthetic measurements predate the timing correction. Python reference conversion ran inside the timed loop and could block FFmpeg. Discard those throughput and latency numbers for decisions. The current harness prepares references before launching FFmpeg. By default the pipe checks the first and last frame and the repack checks frames 0, 1 and the last. Selected sample comparisons still contribute to wall time.
 
-| Stage at 4K24 | Throughput | × real time | p50 / p95 per frame | Consumer peak RSS |
-|---|---|---|---|---|
-| Pipe into a separate reader | 6.7–7.0 GB/s | 11.2–11.7 | 3.1–3.2 / 3.5–3.9 ms | 49 MB |
-| ffmpeg `format=p010le`, pipe in and out | 1.53–1.58 GB/s | 2.6 | 5.5–5.8 / 6.6–7.3 ms | 415 MB |
-
-Every checked frame came back sample-for-sample identical (frames 0, 1 and the last).
-
-On this machine, the CPU stages cost about 9 ms of a 41.7 ms frame. That is not obviously the limit for one stream. The open questions are the bus crossings and the CPU contention with decode and other streams on a real node. Neither can be measured offline. This result does not establish a gain.
+The repack already includes input and output pipes. Adding its timing to the separate pipe experiment double-counts transfers. Neither experiment measures GPU crossings, encoding or end-to-end gain.
 
 ## Feasible device-resident path
 

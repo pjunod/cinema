@@ -2,6 +2,7 @@
  "schema": "plurx-encoder-handoff-host-stage-repeats/1",
  "date": "2026-12-12",
  "command": "handoff_bench.py --frames 96 (three repeats)",
+ "timing_caveat": "Historical only. Reference generation blocked timed FFmpeg reads. Exclude from performance decisions.",
  "kind": "offline host-stage measurement; not an arm run, no GPU stage, no node",
  "machine": {
   "system": "Darwin",
