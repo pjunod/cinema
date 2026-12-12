@@ -96,8 +96,17 @@ fn is_prune(sql: &str) -> bool {
 }
 
 fn is_renewal(sql: &str) -> bool {
-    sql.strip_prefix('\n').unwrap_or(sql).starts_with("WITH inputs AS (\n  SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms\n  FROM json_each($1, '$.tokens') token")
-        && sql.strip_suffix('\n').unwrap_or(sql).ends_with("INSERT INTO background_job_commands (id, operation, request_json, result_json)\nSELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,\n  COALESCE(json_group_array(json(result)), '[]') FROM outcomes\nRETURNING result_json")
+    const PREFIX: &str = "WITH inputs AS (\n  SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms\n  FROM json_each($1, '$.tokens') token";
+    const RECEIPT: &str = " (id, operation, request_json, result_json)\nSELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,\n  COALESCE(json_group_array(json(result)), '[]') FROM outcomes\nRETURNING result_json";
+    sql.strip_prefix('\n').unwrap_or(sql).starts_with(PREFIX)
+        && sql
+            .strip_suffix('\n')
+            .unwrap_or(sql)
+            .strip_suffix(RECEIPT)
+            .is_some_and(|statement| {
+                statement.ends_with("\nINSERT INTO background_job_commands")
+                    || statement.ends_with("\nINSERT INTO background_job_lifecycle_commands")
+            })
 }
 
 fn is_analysis_enqueue(queries: &[Query]) -> bool {
@@ -261,11 +270,23 @@ mod tests {
             .split_once("\"#;")
             .expect("end of renewal SQL")
             .0;
-        assert_eq!(execute(renewal).class, "background_job_lease_renewal");
-        assert_eq!(
-            execute(&renewal.replace("'renew', $1,", "'finish', $1,")).class,
-            "execute"
+        let legacy_renewal = renewal.replace(
+            "INSERT INTO background_job_lifecycle_commands (",
+            "INSERT INTO background_job_commands (",
         );
+        assert_ne!(legacy_renewal, renewal, "fixture uses the current table");
+        for statement in [renewal, &legacy_renewal] {
+            assert_eq!(execute(statement).class, "background_job_lease_renewal");
+            assert_eq!(
+                execute(&statement.replace("'renew', $1,", "'finish', $1,")).class,
+                "execute"
+            );
+        }
+        let unrelated = renewal.replace(
+            "INSERT INTO background_job_lifecycle_commands (",
+            "INSERT INTO unrelated_commands (",
+        );
+        assert_eq!(execute(&unrelated).class, "execute");
 
         let store = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
