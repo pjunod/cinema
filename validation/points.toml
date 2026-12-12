@@ -2126,6 +2126,7 @@ paths = [
   "tests/operations/test_sharing_host.py",
   "crates/plurxd/src/sharing_client.rs",
   "crates/plurxd/src/sharing_connection_custody.rs",
+  "crates/plurxd/src/http/sharing_ingress_close.rs",
   "crates/plurxd/src/sharing_playback_client.rs",
   "crates/plurxd/src/sharing_asset_client.rs",
   "crates/plurxd/src/transcode/source_actor.rs",

@@ -104,6 +104,7 @@ pub(crate) mod sharing;
 mod sharing_decision_decode;
 pub(crate) use sharing_decision_decode::bounded_decision_value;
 pub(crate) mod sharing_direct_wire;
+mod sharing_ingress_close;
 #[allow(dead_code)]
 pub(crate) mod sharing_playback_wire;
 #[allow(dead_code)]
@@ -2851,7 +2852,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             crate::sharing_connection_custody::CLOSE_PATH,
-            post(crate::sharing_connection_custody::close_http).layer(DefaultBodyLimit::max(2048)),
+            post(sharing_ingress_close::close_http).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             crate::media_sessions::RELAY_PATH,

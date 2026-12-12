@@ -8044,6 +8044,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Includes the fixture-only split HTTP client.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 88
 "crates/plurxd/src/http/sharing.rs" = 1
+"crates/plurxd/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
@@ -8080,7 +8081,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/sharing.rs" = 15
 "crates/plurxd/src/sharing_asset_client.rs" = 3
 "crates/plurxd/src/sharing_client.rs" = 6
-"crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_diagnosis.rs" = 1
 "crates/plurxd/src/sharing_direct_client.rs" = 1
 "crates/plurxd/src/sharing_host.rs" = 9
