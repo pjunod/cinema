@@ -1,10 +1,10 @@
 //! Closed public translation projections. Store recipes, paths and source
 //! binding authority never cross this boundary.
-use super::config;
-#[cfg(test)]
-use super::config::UpdateRequest;
 #[cfg(test)]
 use crate::http::extract::AdminUser;
+use crate::subtitle_translation::config;
+#[cfg(test)]
+use crate::subtitle_translation::config::UpdateRequest;
 use crate::{
     http::{error::ApiError, extract::AuthUser},
     state::AppState,
@@ -112,13 +112,15 @@ fn private_headers(response: &mut Response, now: i64, expiry: Option<i64>) -> Re
     Ok(())
 }
 fn languages() -> Vec<String> {
-    super::profile::model_spec_for(&super::profile::default_profile())
-        .expect("registered default speech profile")
-        .languages
+    crate::subtitle_translation::profile::model_spec_for(
+        &crate::subtitle_translation::profile::default_profile(),
+    )
+    .expect("registered default speech profile")
+    .languages
 }
 #[cfg(test)]
 fn selected_profile(model: &str, profile_id: &str) -> Result<TranslationProfile, ApiError> {
-    super::profile::profiles()
+    crate::subtitle_translation::profile::profiles()
         .into_iter()
         .find(|p| model == p.model_id && p.id().is_ok_and(|id| id == profile_id))
         .ok_or_else(invalid)
@@ -127,27 +129,29 @@ fn selected_profile(model: &str, profile_id: &str) -> Result<TranslationProfile,
 #[cfg(test)]
 fn configured_default_profile(saved: &config::Snapshot) -> Option<TranslationProfile> {
     if let Some(id) = saved.profile_id.as_deref() {
-        return super::profile::profiles().into_iter().find(|profile| {
-            profile.id().is_ok_and(|candidate| candidate == id)
-                && saved
-                    .model_id
-                    .as_deref()
-                    .is_none_or(|model| model == profile.model_id)
-        });
+        return crate::subtitle_translation::profile::profiles()
+            .into_iter()
+            .find(|profile| {
+                profile.id().is_ok_and(|candidate| candidate == id)
+                    && saved
+                        .model_id
+                        .as_deref()
+                        .is_none_or(|model| model == profile.model_id)
+            });
     }
     if let Some(model) = saved.model_id.as_deref() {
-        return super::profile::profiles()
+        return crate::subtitle_translation::profile::profiles()
             .into_iter()
             .find(|profile| profile.model_id == model && profile.task.is_translation());
     }
-    Some(super::profile::default_profile())
+    Some(crate::subtitle_translation::profile::default_profile())
 }
 #[cfg(test)]
 fn profile_summary(
     profile: TranslationProfile,
     preferred_model: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let model = super::profile::model_spec_for(&profile)?;
+    let model = crate::subtitle_translation::profile::model_spec_for(&profile)?;
     let is_default = preferred_model == Some(profile.model_id.as_str());
     Ok(
         json!({"profile_id":profile.id()?,"model_id":profile.model_id,"model_sha256":profile.model_sha256,
@@ -195,11 +199,11 @@ pub async fn models(
     );
     let default_profile_id = preferred.as_ref().map(TranslationProfile::id).transpose()?;
     let preferred_model = preferred.as_ref().map(|profile| profile.model_id.as_str());
-    let models = super::profile::model_specs().into_iter().map(|model| json!({"id":model.id,"label":model.label,"download_bytes":model.download_bytes,"sha256":model.sha256,"source":model.source,"license":model.license})).collect::<Vec<_>>();
+    let models = crate::subtitle_translation::profile::model_specs().into_iter().map(|model| json!({"id":model.id,"label":model.label,"download_bytes":model.download_bytes,"sha256":model.sha256,"source":model.source,"license":model.license})).collect::<Vec<_>>();
     response(
         json!({"version":1,"catalog_revision":"plurx-managed-subtitle-models-v2",
         "models":models,"default_profile_id":default_profile_id,
-        "profiles":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(super::workers_public(&state).await?)?,"server_now_ms":crate::clock::clock_ms()}),
+        "profiles":crate::subtitle_translation::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(crate::subtitle_translation::workers_public(&state).await?)?,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 #[cfg(test)]
@@ -367,7 +371,8 @@ pub async fn options(
     let mut source_origin_ms = None;
     let mut capability_reason = "direct_audio_selection_unverified";
     for track in &file.audio_streams {
-        let clock = super::selected_file_capability(&state, &file, track.index).await;
+        let clock =
+            crate::subtitle_translation::selected_file_capability(&state, &file, track.index).await;
         if let Ok(clock) = clock {
             any_supported = true;
             source_origin_ms = Some(clock.origin_samples.div_euclid(16));
@@ -379,8 +384,8 @@ pub async fn options(
     }
     response(
         json!({"version":1,"file_id":file.id.to_string(),"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),
-        "content_revision":null,"duration_ms":file.duration_ms,"source_origin_ms":source_origin_ms,"timeline_contract":super::profile::selected_profile().timeline_contract,
-        "default_profile_id":default_profile_id,"audio_tracks":audio,"subtitle_streams":file.subtitle_streams,"models":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,
+        "content_revision":null,"duration_ms":file.duration_ms,"source_origin_ms":source_origin_ms,"timeline_contract":crate::subtitle_translation::profile::selected_profile().timeline_contract,
+        "default_profile_id":default_profile_id,"audio_tracks":audio,"subtitle_streams":file.subtitle_streams,"models":crate::subtitle_translation::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,
         "capability":{"supported":any_supported,"reason":if any_supported{None}else{Some(capability_reason)}},
         "permissions":{"read":true,"demand":may,"stop":may,"resume":may},
         "assets":assets,"assets_next_cursor":next,"server_now_ms":crate::clock::clock_ms()}),
@@ -696,7 +701,7 @@ async fn mutate(
         .as_str()
         .filter(|_| reconcile_producer)
     {
-        super::reconcile_after_demand(state, operation_id, user_id).await;
+        crate::subtitle_translation::reconcile_after_demand(state, operation_id, user_id).await;
     } else {
         state.subtitle_models.translation.wake.notify_one();
     }
@@ -775,7 +780,7 @@ pub async fn create(
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     window(&input.playback_id, input.position_ms, input.playback_rate)?;
     let task = input.task.unwrap_or_else(|| {
-        super::profile::profiles()
+        crate::subtitle_translation::profile::profiles()
             .into_iter()
             .find(|profile| profile.id().is_ok_and(|id| id == input.profile_id))
             .map_or(SpeechTask::default(), |profile| profile.task)
@@ -837,9 +842,12 @@ pub async fn create(
             crate::clock::clock_ms(),
         ));
     }
-    let duration = super::selected_file_capability(&state, &file, input.audio_index)
-        .await
-        .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::clock::clock_ms()))?;
+    let duration =
+        crate::subtitle_translation::selected_file_capability(&state, &file, input.audio_index)
+            .await
+            .map_err(|code| {
+                config::failure(StatusCode::CONFLICT, code, crate::clock::clock_ms())
+            })?;
     let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
         &SourceRevision {
             file_id: file.id,
@@ -865,7 +873,7 @@ pub async fn create(
     let target = if let Some(existing) = existing.first() {
         field(existing, "target_node_id")?.to_owned()
     } else {
-        super::eligible_worker(&state, &file, &profile).await?
+        crate::subtitle_translation::eligible_worker(&state, &file, &profile).await?
     };
     mutate(
         &state,
@@ -1288,7 +1296,7 @@ pub async fn operation(
     let row = operation_row(&state, user.id, &operation_id).await?;
     let mut answer = operation_projection(&state, &row).await?;
     if let Some(asset) = row["asset_id"].as_str() {
-        super::authorize_asset_source(&state, asset).await?;
+        crate::subtitle_translation::authorize_asset_source(&state, asset).await?;
         let lease = acquire_lease(&state, user.id, asset).await?;
         let (ranges, next) = failure_page(
             &state,
@@ -1390,7 +1398,7 @@ async fn asset_row(
     if !valid_digest(asset_id) {
         return Err(invalid());
     }
-    super::authorize_asset_source(state, asset_id).await?;
+    crate::subtitle_translation::authorize_asset_source(state, asset_id).await?;
     let mut rows = read_rows(
         state,
         user_id,
@@ -1697,7 +1705,7 @@ pub async fn manifest(
         return Err(invalid());
     }
     let asset = asset_row(&state, user.id, &asset_id).await?;
-    let profile = super::profile::profiles()
+    let profile = crate::subtitle_translation::profile::profiles()
         .into_iter()
         .find(|p| p.id().is_ok_and(|id| id == asset.profile_id))
         .ok_or_else(observation_error)?;
@@ -2031,18 +2039,18 @@ mod tests {
         };
         assert_eq!(
             configured_default_profile(&saved),
-            Some(super::super::profile::default_profile())
+            Some(crate::subtitle_translation::profile::default_profile())
         );
         saved.model_id = Some("small".into());
         assert_eq!(
             configured_default_profile(&saved),
-            Some(super::super::profile::selected_profile())
+            Some(crate::subtitle_translation::profile::selected_profile())
         );
-        for profile in super::super::profile::profiles() {
+        for profile in crate::subtitle_translation::profile::profiles() {
             let summary = profile_summary(profile.clone(), Some("small")).expect("profile summary");
             assert_eq!(summary["default"], profile.model_id == "small");
         }
-        let transcribe = super::super::profile::for_task(SpeechTask::Transcribe);
+        let transcribe = crate::subtitle_translation::profile::for_task(SpeechTask::Transcribe);
         saved.profile_id = Some(transcribe.id().expect("explicit task"));
         assert_eq!(configured_default_profile(&saved), Some(transcribe));
         saved.model_id = Some("base".into());
@@ -2059,7 +2067,7 @@ mod tests {
 
     #[test]
     fn profile_projection_exposes_both_registered_small_task_defaults() {
-        let profiles = super::super::profile::profiles()
+        let profiles = crate::subtitle_translation::profile::profiles()
             .into_iter()
             .map(|profile| {
                 profile_summary(profile, Some("small")).expect("registered profile summary")
@@ -2111,7 +2119,7 @@ mod tests {
     }
 
     fn create_input() -> CreateRequest {
-        let profile = super::super::profile::selected_profile();
+        let profile = crate::subtitle_translation::profile::selected_profile();
         CreateRequest {
             version: 1,
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -2185,7 +2193,7 @@ mod tests {
                         source_size: 100,
                         source_mtime: 20,
                     },
-                    profile: super::super::profile::selected_profile(),
+                    profile: crate::subtitle_translation::profile::selected_profile(),
                     audio_index: 0,
                     spoken_language: "de".into(),
                     duration_ms: 61000,
@@ -2275,5 +2283,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "api_http_tests.rs"]
+#[path = "subtitle_translation_tests.rs"]
 mod lifecycle_tests;

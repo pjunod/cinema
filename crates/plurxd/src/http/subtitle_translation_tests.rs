@@ -160,7 +160,7 @@ fn envelope_value() -> Value {
     json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::clock::clock_ms()+120_000})
 }
 fn create_input(fixture: &Fixture, language: &str) -> CreateRequest {
-    let profile = super::super::profile::selected_profile();
+    let profile = crate::subtitle_translation::profile::selected_profile();
     input(
         json!({"version":1,"request_id":uuid::Uuid::new_v4().to_string(),"intent_expires_at_ms":crate::clock::clock_ms()+120_000,"source_size":fixture.file.size.to_string(),"source_mtime":fixture.file.mtime.to_string(),"audio_index":0,"spoken_language":language,"output_language":"en","task":"translate","model_id":profile.model_id,"profile_id":profile.id().expect("profile"),"playback_id":uuid::Uuid::new_v4().to_string(),"position_ms":0,"playback_rate":1.0,"paused":false}),
     )
@@ -214,7 +214,7 @@ async fn seed_operation(f: &Fixture, language: &str) -> (CreateRequest, Value) {
                     source_size: f.file.size,
                     source_mtime: f.file.mtime,
                 },
-                profile: super::super::profile::selected_profile(),
+                profile: crate::subtitle_translation::profile::selected_profile(),
                 audio_index: 0,
                 spoken_language: language.into(),
                 duration_ms: 61_000,
@@ -324,7 +324,7 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
 async fn authorize(f: &Fixture, asset: &str) {
     let until = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match super::super::authorize_asset_source(&f.state, asset).await {
+        match crate::subtitle_translation::authorize_asset_source(&f.state, asset).await {
             Ok(()) => return,
             Err(error)
                 if error.code() == Some("source_verifying")
@@ -495,7 +495,7 @@ async fn settings_models_and_options_project_saved_preferences_without_qualifyin
     .await;
     assert_eq!(catalog["profiles"].as_array().expect("profiles").len(), 8);
     assert_eq!(catalog["models"].as_array().expect("models").len(), 2);
-    let default_profile_id = super::super::profile::default_profile()
+    let default_profile_id = crate::subtitle_translation::profile::default_profile()
         .id()
         .expect("default profile");
     assert_eq!(catalog["default_profile_id"], default_profile_id);
@@ -1511,7 +1511,7 @@ async fn seed_operation_as(f: &Fixture, user: &User, language: &str) -> Value {
                     source_size: f.file.size,
                     source_mtime: f.file.mtime,
                 },
-                profile: super::super::profile::selected_profile(),
+                profile: crate::subtitle_translation::profile::selected_profile(),
                 audio_index: 0,
                 spoken_language: language.into(),
                 duration_ms: 61_000,
@@ -1665,7 +1665,7 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
             TEST_WORKER_OBSERVATIONS
                 .scope(
                     verified,
-                    crate::subtitle_translation::manager::reconcile_peer_finishes(&f.state),
+                    crate::subtitle_translation::reconcile_peer_finishes(&f.state),
                 )
                 .await
                 .expect("recover scheduled finish with no viewer or heartbeat");

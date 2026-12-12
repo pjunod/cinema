@@ -2233,6 +2233,8 @@ paths = [
   "crates/plurx-core/tests/subtitle_translation_retarget.rs",
   "crates/plurx-core/tests/store_contract/subtitle_translation_upgrade.rs",
   "crates/plurxd/src/subtitle_translation/**",
+  "crates/plurxd/src/http/subtitle_translation.rs",
+  "crates/plurxd/src/http/subtitle_translation_tests.rs",
   "crates/plurxd/src/http/subtitle_text_translation.rs",
   "crates/plurxd/src/subtitle_text_translation/api.rs",
   "crates/plurxd/src/subtitle_text_translation/artifacts.rs",

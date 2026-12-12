@@ -685,7 +685,7 @@ async fn published_cues(
             .as_deref()
             .ok_or(ApiError::NotFound("audio subtitle operation"))?;
         let row = audio_operation(state, user, producer).await?;
-        let (cues, _) = crate::subtitle_translation::api::ai_cue_window(
+        let (cues, _) = crate::http::subtitle_translation::ai_cue_window(
             state,
             user.id,
             asset,
@@ -761,7 +761,7 @@ pub(crate) async fn cues(
             IntentRoute::Audio => {
                 let row = audio_operation(&state, &user, producer()?).await?;
                 if let Some(asset) = row["asset_id"].as_str() {
-                    let (cues, coverage) = crate::subtitle_translation::api::ai_cue_window(
+                    let (cues, coverage) = crate::http::subtitle_translation::ai_cue_window(
                         &state,
                         user.id,
                         asset,

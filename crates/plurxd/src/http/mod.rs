@@ -36,6 +36,7 @@ pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
 pub(crate) mod ai_subtitles;
+pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
 mod fix_match;
@@ -2123,44 +2124,43 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/files/{id}/subtitle-translation/assets",
-            get(crate::subtitle_translation::api::assets),
+            get(subtitle_translation::assets),
         )
         .route(
             "/subtitle-translation/operations/{id}",
-            get(crate::subtitle_translation::api::operation),
+            get(subtitle_translation::operation),
         )
         .route(
             "/subtitle-translation/operations/{id}/demands/{demand}",
-            put(crate::subtitle_translation::api::demand)
-                .delete(crate::subtitle_translation::api::release),
+            put(subtitle_translation::demand).delete(subtitle_translation::release),
         )
         .route(
             "/subtitle-translation/operations/{id}/stop",
-            post(crate::subtitle_translation::api::stop),
+            post(subtitle_translation::stop),
         )
         .route(
             "/subtitle-translation/operations/{id}/retry",
-            post(crate::subtitle_translation::api::retry),
+            post(subtitle_translation::retry),
         )
         .route(
             "/subtitle-translation/operations/{id}/failed-ranges",
-            get(crate::subtitle_translation::api::failed_ranges),
+            get(subtitle_translation::failed_ranges),
         )
         .route(
             "/subtitle-translation/assets/{id}/manifest",
-            get(crate::subtitle_translation::api::manifest),
+            get(subtitle_translation::manifest),
         )
         .route(
             "/subtitle-translation/assets/{id}/segments",
-            get(crate::subtitle_translation::api::segments),
+            get(subtitle_translation::segments),
         )
         .route(
             "/subtitle-translation/assets/{id}/coverage",
-            get(crate::subtitle_translation::api::coverage),
+            get(subtitle_translation::coverage),
         )
         .route(
             "/subtitle-translation/assets/{id}/segments/{segment}",
-            get(crate::subtitle_translation::api::segment),
+            get(subtitle_translation::segment),
         )
         .route(
             "/subtitle-transcription/jobs/{id}",

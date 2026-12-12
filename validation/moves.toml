@@ -159,3 +159,11 @@ to = "crates/plurxd-cluster/src/settings_changes.rs"
 [[moves]]
 from = "crates/plurxd/src/ai_subtitles/routes.rs"
 to = "crates/plurxd/src/http/ai_subtitles/routes.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/api.rs"
+to = "crates/plurxd/src/http/subtitle_translation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/api_http_tests.rs"
+to = "crates/plurxd/src/http/subtitle_translation_tests.rs"

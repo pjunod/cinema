@@ -1,8 +1,9 @@
 //! Progressive foreign-speech translation over durable source and core fences.
-pub(crate) mod api;
 pub(crate) mod config;
 mod installer;
 mod manager;
+#[cfg(test)]
+pub(crate) use manager::reconcile_peer_finishes;
 pub(crate) mod profile;
 pub(crate) use manager::{reconcile_after_demand, worker_pass};
 mod read_attestation;
