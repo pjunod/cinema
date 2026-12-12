@@ -1,0 +1,211 @@
+"use strict";
+// Playback info in a real browser with real local playback (shipped assets,
+// intercepted server). PLAYBACK-INFO-DESIGN.md §9 item 4: Info → topic →
+// Overview → strip → reopen → close with pointer and keyboard; Back and
+// Escape close from any depth and return focus to Info without pausing or
+// seeking; docking changes neither the player's size nor the stream.
+// WATCH_MEDIA must be a local H.264 MP4 at least 60 s long.
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
+const {test}=require("node:test");
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+const root=path.resolve(__dirname,"../../crates/plurxd/src/web");
+const media=fs.readFileSync(process.env.WATCH_MEDIA);
+const output=process.env.PLAYBACK_INFO_SCREENSHOTS;
+if(output)fs.mkdirSync(output,{recursive:true});
+const movie={id:"20",title:"Beyond the horizon",kind:"movie",library_id:"1",year:2026,runtime_ms:120000,
+  overview:"Two travellers set out across an unfamiliar coastline.",watch:{position_ms:0,watched:false}};
+const file={id:"120",filename:"Coast.mp4",available:true,duration_ms:120000,size:media.length,video_codec:"h264",width:1280,height:720};
+
+async function openPlayer(viewport){
+  const browser=await chromium.launch({headless:true,channel:process.env.PLAYWRIGHT_CHANNEL||undefined});
+  const page=await browser.newPage({viewport});
+  const errors=[],decisions=[],requests=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("console",m=>{if(m.type()==="error")errors.push(m.text());});
+  page.on("request",r=>requests.push(r.url().replace("http://pbinfo.test","")));
+  await page.addInitScript(()=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout","classic");});
+  await page.route("http://pbinfo.test/**",async route=>{
+    const u=new URL(route.request().url()),p=u.pathname,k=p.replace("/api/v1","");
+    if(p==="/")return route.fulfill({contentType:"text/html",body:fs.readFileSync(path.join(root,"index.html"))});
+    if(p.startsWith("/assets/")){const f=path.join(root,p.slice(8));return fs.existsSync(f)?route.fulfill({contentType:p.endsWith(".css")?"text/css":"text/javascript",body:fs.readFileSync(f)}):route.fulfill({status:404,body:""});}
+    if(p==="/fixture.mp4"){
+      const range=route.request().headers().range;
+      if(range){const m=/bytes=(\d+)-(\d*)/.exec(range),start=Number(m[1]),end=m[2]?Math.min(Number(m[2]),media.length-1):media.length-1;
+        return route.fulfill({status:206,contentType:"video/mp4",headers:{"accept-ranges":"bytes","content-range":`bytes ${start}-${end}/${media.length}`},body:media.subarray(start,end+1)});}
+      return route.fulfill({contentType:"video/mp4",headers:{"accept-ranges":"bytes"},body:media});
+    }
+    let answer={};
+    if(k==="/server")answer={name:"Cinema",version:"dev",setup_required:false};
+    else if(k==="/me")answer={id:"1",username:"Viewer",is_admin:false};
+    else if(k==="/libraries")answer=[{id:"1",name:"Cinema",kind:"movie"}];
+    else if(k==="/items/20")answer={item:movie,files:[file],children:[],ancestors:[]};
+    else if(k.includes("/decision")){decisions.push(k);answer={method:"direct_play",play_url:"/fixture.mp4",
+      source:{video_codec:"h264",video_profile:"High",width:1280,height:720,duration_ms:120000,container:"mov,mp4,m4a,3gp,3g2,mj2"},
+      audio:[],subtitles:[],ladder:[],reasons:[],delivered_dynamic_range:"sdr",
+      sent_stream:{session:{kind:"direct_file",id:"120"},packaging:{value:"file",basis:"planned"}}};}
+    else if(k==="/activity")answer={streams:0,scanning:0};
+    else if(k==="/dvr/overview")answer={counts:{},active:[],availability:"complete"};
+    else if(k==="/dvr/reminders")answer={rows:[]};
+    return route.fulfill({contentType:"application/json",body:JSON.stringify(answer)});
+  });
+  try{
+  await page.goto("http://pbinfo.test/#/item/20");
+  await page.waitForFunction(()=>WATCH_ITEM_PAGE?.item.id==="20");
+  // Played from outside the item route, the player takes the whole window.
+  await page.evaluate(()=>{history.replaceState(null,"","#/");const p=WATCH_ITEM_PAGE;
+    return play(p.playable.id,p.item.title,0,p.playable.duration_ms,playbackMetaFor(p,p.playable));});
+  await page.waitForFunction(()=>document.getElementById("video").readyState>=2);
+  await page.evaluate(()=>document.getElementById("video").play());
+  await page.waitForFunction(()=>PLAYER?.started&&PLAYER.ttffMs!=null&&!document.getElementById("ploading").classList.contains("on"));
+  await page.waitForFunction(()=>document.getElementById("video").currentTime>0.5);
+  }catch(error){
+    const state=await page.evaluate(()=>({hash:location.hash,item:WATCH_ITEM_PAGE?.item?.id,watch:WATCH?.mode,
+      started:PLAYER?.started,ttff:PLAYER?.ttffMs,ready:document.getElementById("video")?.readyState,
+      loading:document.getElementById("ploading")?.classList.contains("on"),time:document.getElementById("video")?.currentTime,
+      src:document.getElementById("video")?.currentSrc,err:document.getElementById("video")?.error?.message,msg:document.getElementById("ploading")?.innerText})).catch(e=>e.message);
+    await browser.close();
+    throw new Error(`${error.message}\nstate ${JSON.stringify(state)}\nerrors ${JSON.stringify(errors)}\nrequests ${JSON.stringify(requests.filter(r=>!r.startsWith("/assets/")))}`);
+  }
+  return {browser,page,errors,decisions};
+}
+const geometry=page=>page.evaluate(()=>{const v=document.getElementById("video"),pl=document.getElementById("player");
+  return {video:v.getBoundingClientRect().toJSON(),player:pl.getBoundingClientRect().toJSON(),time:v.currentTime,paused:v.paused,
+    active:document.activeElement?.id||document.activeElement?.dataset?.piTab||document.activeElement?.dataset?.piAction||document.activeElement?.tagName};});
+const shot=async(page,name)=>{if(output)await page.screenshot({path:path.join(output,`${name}.png`)});};
+
+test("keyboard: Info opens the docked panel, arrows and Tab stay inside, Escape returns to Info without pausing or seeking",async()=>{
+  const {browser,page,errors,decisions}=await openPlayer({width:1440,height:810});
+  try{
+    const before=await geometry(page);
+    const asked=decisions.length;
+    await page.evaluate(()=>{playerActivity();document.getElementById("statsbtn").focus();});
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>document.getElementById("statsov").classList.contains("on"));
+    const open=await page.evaluate(()=>({form:PI_PLAYER.form,page:PI_PLAYER.page,docked:document.getElementById("player").classList.contains("pi-docked"),
+      tab:document.activeElement?.dataset?.piTab||null,selected:document.querySelector('#statsov [aria-selected="true"]')?.dataset.piTab,
+      expanded:document.getElementById("statsbtn").getAttribute("aria-expanded"),text:document.getElementById("statsov").innerText}));
+    assert.deepEqual([open.form,open.page,open.docked,open.tab,open.selected,open.expanded],["dock","overview",true,"overview","overview","true"]);
+    assert.match(open.text,/Direct Play/);
+    assert.match(open.text,/This browser plays the file as stored\./);
+    assert.doesNotMatch(open.text,/Not reported|Unavailable/);
+    const docked=await geometry(page);
+    assert.equal(docked.video.height,before.video.height,"docking keeps the picture's height, so Auto's ceiling is unchanged");
+    assert.deepEqual(docked.player,before.player,"docking does not resize the player");
+    assert.equal(Math.round(docked.video.width),Math.round(before.player.width-456),"the picture refits beside the 456 px panel");
+    assert.equal(decisions.length,asked,"docking does not ask for another stream");
+    assert.equal(docked.paused,false);
+    await shot(page,"keyboard-overview-docked");
+    // Arrows move focus through the panel's controls; Enter activates.
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.piTab),"picture");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>PI_PLAYER.page==="picture");
+    const picture=await page.evaluate(()=>document.querySelector("#statsov .pi-body").innerText);
+    assert.match(picture,/File, sent unchanged/i);
+    assert.match(picture,/1280×720/);
+    const walk=[];
+    for(let i=0;i<30;i++){await page.keyboard.press("Tab");walk.push(await page.evaluate(()=>{const a=document.activeElement;
+      return (document.getElementById("statsov").contains(a)?"in:":"out:")+a.tagName+"."+(a.className||"")+(a.dataset.piTab||a.dataset.piAction||a.dataset.piOpen||a.id||"");}));}
+    assert.ok(walk.every(step=>step.startsWith("in:")),`Tab stays inside the panel: ${walk.join(" ")}`);
+    for(let i=0;i<6;i++)await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(()=>document.getElementById("statsov").contains(document.activeElement)),true,"arrows stay inside the panel");
+    // Diagnostics, then Escape from that depth.
+    await page.evaluate(()=>playbackInfoGo(PI_PLAYER,"diagnostics"));
+    const diagnostics=await page.evaluate(()=>document.querySelector("#statsov .pi-body").innerText);
+    assert.match(diagnostics,/Copy report/);
+    assert.match(diagnostics,/DATA AVAILABILITY|Data availability/i);
+    await shot(page,"keyboard-diagnostics-docked");
+    const deep=await geometry(page);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(()=>!document.getElementById("statsov").classList.contains("on"));
+    const closed=await geometry(page);
+    assert.equal(closed.active,"statsbtn","focus returns to the Info control");
+    assert.equal(closed.paused,false,"closing does not pause");
+    assert.ok(closed.time>=deep.time&&closed.time-deep.time<2,`closing does not seek (${deep.time} → ${closed.time})`);
+    assert.equal(await page.evaluate(()=>document.getElementById("player").classList.contains("pi-docked")),false);
+    assert.deepEqual((await geometry(page)).video,before.video,"the picture returns to its full width");
+    assert.equal(decisions.length,asked);
+    // The i key toggles it too, and reopens on the page the stored value names.
+    await page.evaluate(()=>{localStorage.setItem("plurx_stats_mode","debug");});
+    await page.keyboard.press("i");
+    await page.waitForFunction(()=>PI_PLAYER.open);
+    assert.equal(await page.evaluate(()=>PI_PLAYER.page),"diagnostics");
+    await page.keyboard.press("i");
+    await page.waitForFunction(()=>!PI_PLAYER.open);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+test("pointer: Info → topic → Overview → strip → Expand → close",async()=>{
+  const {browser,page,errors}=await openPlayer({width:1440,height:810});
+  try{
+    await page.evaluate(()=>playerActivity());
+    await page.locator("#statsbtn").click();
+    await page.waitForFunction(()=>PI_PLAYER.open);
+    await page.locator('#statsov .pi-trow[data-pi-open="health"]').click();
+    assert.equal(await page.evaluate(()=>PI_PLAYER.page),"health");
+    const health=await page.evaluate(()=>document.querySelector("#statsov .pi-body").innerText);
+    assert.match(health,/Device buffer/);
+    assert.match(health,/no server conversion is running/i);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("plurx_stats_mode")),"details");
+    await page.locator('#statsov [data-pi-tab="overview"]').click();
+    assert.equal(await page.evaluate(()=>PI_PLAYER.page),"overview");
+    // Pin: the strip replaces the panel and the stored value becomes Compact.
+    await page.locator('#statsov [data-pi-action="pin"]').click();
+    await page.waitForFunction(()=>!PI_PLAYER.open&&!document.getElementById("pistrip").hidden);
+    const strip=await page.evaluate(()=>{const s=document.getElementById("pistrip"),r=s.getBoundingClientRect();
+      return {text:s.innerText.replace(/\s+/g," "),height:r.height,bg:getComputedStyle(s).backgroundColor,
+        mode:localStorage.getItem("plurx_stats_mode"),active:document.activeElement?.id,
+        targets:[...s.querySelectorAll("button")].map(b=>{const x=b.getBoundingClientRect();return [x.width,x.height];})};});
+    assert.match(strip.text,/Direct Play/);
+    assert.match(strip.text,/Buffer \d+\.\d s/);
+    assert.ok(strip.height<=64,"one line");
+    assert.doesNotMatch(strip.bg,/rgba\(.*, 0\.\d+\)/,"opaque");
+    assert.equal(strip.mode,"mini");
+    assert.equal(strip.active,"statsbtn");
+    for(const [w,h] of strip.targets)assert.ok(w>=44&&h>=44,`strip buttons are 44 px targets (${w}×${h})`);
+    await page.evaluate(()=>{document.getElementById("player").classList.add("idle");});
+    assert.equal(await page.locator("#pistrip").isVisible(),true,"the strip stays while the controls hide");
+    await shot(page,"pointer-strip");
+    await page.locator('#pistrip [data-pi-action="expand"]').click();
+    await page.waitForFunction(()=>PI_PLAYER.open&&document.getElementById("pistrip").hidden);
+    assert.equal(await page.evaluate(()=>[PI_PLAYER.page,localStorage.getItem("plurx_stats_mode")].join()),"overview,standard");
+    await page.locator('#statsov [data-pi-action="close"]').click();
+    await page.waitForFunction(()=>!PI_PLAYER.open);
+    assert.equal(await page.evaluate(()=>document.activeElement?.id),"statsbtn");
+    // Compact pins the strip again on the next playback.
+    await page.evaluate(()=>{localStorage.setItem("plurx_stats_mode","mini");playbackInfoPlayerAttached();});
+    assert.equal(await page.locator("#pistrip").isVisible(),true);
+    await page.locator('#pistrip [data-pi-action="unpin"]').click();
+    assert.equal(await page.locator("#pistrip").isVisible(),false);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+test("under the docking threshold the panel is a sheet and the picture keeps its box",async()=>{
+  const {browser,page,errors}=await openPlayer({width:1200,height:760});
+  try{
+    const before=await geometry(page);
+    await page.evaluate(()=>{playerActivity();toggleStats();});
+    await page.waitForFunction(()=>PI_PLAYER.open);
+    const sheet=await page.evaluate(()=>({form:PI_PLAYER.form,docked:document.getElementById("player").classList.contains("pi-docked"),
+      rect:document.getElementById("statsov").getBoundingClientRect().toJSON(),tabs:!!document.querySelector("#statsov .pi-tabs"),
+      focus:document.activeElement?.dataset?.piOpen||null}));
+    assert.deepEqual([sheet.form,sheet.docked,sheet.tabs],["side",false,false]);
+    assert.equal(sheet.focus,"picture","focus starts on the first topic row");
+    assert.deepEqual((await geometry(page)).video,before.video);
+    await shot(page,"sheet-overview-1200");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>PI_PLAYER.page==="picture");
+    assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.piAction),"back");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>PI_PLAYER.page==="overview");
+    assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.piOpen),"picture","the chevron hands focus back to its row");
+    await page.locator('#statsov .pi-trow[data-pi-open="diagnostics"]').click();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(()=>!PI_PLAYER.open);
+    assert.equal(await page.evaluate(()=>document.activeElement?.id),"statsbtn");
+    assert.equal((await geometry(page)).paused,false);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});

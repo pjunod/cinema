@@ -106,7 +106,7 @@ function playerInputState(){
   const menu=document.getElementById("pmenu");
   if(menu&&menu.classList.contains("on")) return "menu";
   const so=document.getElementById("statsov");
-  if(so&&so.classList.contains("on")&&so.dataset.mode!=="mini") return "info";
+  if(so&&so.classList.contains("on")) return "info";
   if(onSeek) return "timeline";
   if(p&&p.classList.contains("idle")) return "hidden";
   return "transport";

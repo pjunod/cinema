@@ -515,114 +515,160 @@ function liveTvSelectCaption(value){
   liveTvSaveCaption(selected?selected.track:null);
   liveTvRefreshCaptionControls();
 }
-let LIVE_TV_STATS_TIMER=null;
-let LIVE_TV_STATS_OPENER=null;
-function liveTvStatsTelemetry(){
-  const v=document.getElementById("live-tv-video"),current=LIVE_TV_LEASE.current;
-  const channel=current&&liveTvChannelById(current.channel?.id||LIVE_TV.selected);
-  const attached=!!current&&!!v&&!!(v.currentSrc||v.src);
-  const status=attached?LIVE_TV.status:null,plan=attached?(status?.delivery||current?.delivery):null;
-  const source=PlurxLiveTv.sourceDetails(channel,liveTvNowSeconds(),liveTvSourceProgrammeEnd(channel));
-  const picture=PlurxLiveTv.formatLiveTvPictureFacts(PlurxLiveTv.normalizeLiveTvPictureFacts({
-    delivery:plan,
-    presentation:attached?{width:v.videoWidth,height:v.videoHeight}:null,
-    channelObservation:PlurxLiveTv.measuredSourceFormat(channel,liveTvNowSeconds(),liveTvSourceProgrammeEnd(channel)),
-    attachmentCurrent:attached,
-    nowSeconds:liveTvNowSeconds(),
-  }));
-  const scan=plan?.deinterlace===true?"Progressive planned":
-    plan?.video_action==="copy"&&["tt","bb","tb","bt"].includes(plan.source?.field_order)?"Interlaced":null;
-  const rate=plan?.output?.frame_rate;
-  const cadence=Number.isSafeInteger(rate?.num)&&Number.isSafeInteger(rate?.den)&&rate.den>0&&rate.num>0
-    ?`${(rate.num/rate.den).toFixed(2).replace(/0+$/,'').replace(/\.$/,'')} frames/s (planned)`:null;
-  const level=LIVE_TV.hls?.levels?.[LIVE_TV.hls.currentLevel];
-  const signal=status?.signal;
-  const captions=liveTvCaptionTracks();
-  const selectedCaption=captions.find(({track})=>track.mode==="showing");
-  let edge=null,buffer=null,frames=null;
-  if(attached){
-    try{ buffer=`${bufferRunway(v).toFixed(1)} s`; }catch(e){}
-    try{ if(v.seekable.length) edge=`${Math.max(0,v.seekable.end(v.seekable.length-1)-v.currentTime).toFixed(1)} s`; }catch(e){}
-    try{ const q=v.getVideoPlaybackQuality?.(); if(q) frames=`${q.droppedVideoFrames} / ${q.totalVideoFrames} frames`; }catch(e){}
-  }
-  return {
-    method:plan?(plan.video_action==="copy"?(plan.audio_action==="copy"?"Remux":"Audio converted for this player"):"Video converted for this player"):"Not reported",
-    player_state:!attached?"Waiting for player":v.error?"Failed":v.ended?"Ended":v.paused?"Paused":v.readyState<3?"Buffering":"Playing",
-    ...picture,
-    source_video:attached?[plan?.source?.video_codec?.toUpperCase()||source.exact.slice(1)[0],
-      ["tt","bb","tb","bt"].includes(plan?.source?.field_order)?"Interlaced":null].filter(Boolean).join(" · ")||null:null,
-    stream_format:plan?.output?[plan.output.video_codec?.toUpperCase(),scan,cadence].filter(Boolean).join(" · ")||null:null,
-    reason:plan?PlurxLiveTv.liveTvReasonText(plan.reasons):null,
-    delivery_reasons:plan?.reasons?.map(r=>[r.code,r.explanation].filter(Boolean).join(": ")).join(" · ")||null,
-    aspect_comparison_note:picture.aspect_comparison==="Not verified"?"Output pixel aspect and compatible aperture are not verified.":null,
-    decode_audio:plan?.output?[plan.output.audio_codec,plan.output.audio_channels>0?`${plan.audio_action==="encode"&&!(plan.source?.audio_channels>0)?"up to ":""}${plan.output.audio_channels} channels`:null].filter(Boolean).join(" · "):null,
-    subtitles:!attached?"Not reported":selectedCaption?liveTvCaptionTrackLabel(selectedCaption.track,selectedCaption.index):"Off",
-    subtitles_note:!attached?null:selectedCaption?"Track selected; text appears when this broadcast supplies cues.":
-      captions.length?"Caption track available in the Live TV selector.":"No caption track listed by this player yet.",
-    client_loaded:buffer||"Not reported",live_edge:edge||"Not reported",frames,
-    observed_rate:LIVE_TV.hls?.bandwidthEstimate?fmtMbps(LIVE_TV.hls.bandwidthEstimate):null,
-    stream_rate:level?.bitrate?fmtMbps(level.bitrate):null,
-    status:status?.state||"Not reported",encoder:status?.encoder||null,
-    session:current?.session_id||null,
-    reception:signal?[signal.strength_percent,signal.quality_percent,signal.symbol_quality_percent].map((v,i)=>Number.isFinite(v)?`${["Strength","Quality","Symbol"][i]} ${v}%`:null).filter(Boolean).join(" · "):"Not reported"
-  };
-}
-function setLiveTvStatsMode(mode){
-  if(!["mini","standard","details","debug"].includes(mode)) return;
-  const panel=document.getElementById("live-tv-stats"); if(!panel) return;
-  panel.dataset.mode=mode;
-  panel.setAttribute("aria-modal",String(mode!=="mini"));
-  const backdrop=document.getElementById("live-tv-stats-backdrop");if(backdrop)backdrop.hidden=mode==="mini";
-  updateLiveTvStats();
-}
+// ---- Playback info for Live TV (PLAYBACK-INFO-DESIGN.md §2.5) ----
+// The player's panel and page model with Live TV's readings: the picture the
+// server plans or sends, the live edge, and reception as the tuner reports
+// it. A reading nobody reports is absent from the pages and named under
+// Diagnostics → Data availability; nothing is drawn as "Not reported".
 function liveTvHasAttachedMedia(){
   const video=/** @type {HTMLVideoElement|null} */ (document.getElementById("live-tv-video"));
   return !!LIVE_TV_LEASE.current&&!!video&&!!(video.currentSrc||video.src);
 }
+const LIVE_TV_INFO_STARTED=new WeakMap();
+function liveTvPercent(value){
+  return Number.isFinite(value)&&value>=0&&value<=100?`${Math.round(value)}%`:null;
+}
+function liveTvServerJob(status){
+  if(!status) return null;
+  switch(status.state){
+    case "starting": return playbackInfoJob("queued","starting");
+    case "provisional": return playbackInfoJob("running","plan not yet confirmed");
+    case "active": return playbackInfoJob("running");
+    case "failed": return playbackInfoJob("failed");
+    default: return null;
+  }
+}
+function liveTvPlaybackInfoReadings(){
+  if(!liveTvHasAttachedMedia()) return null;
+  const v=/** @type {HTMLVideoElement} */ (document.getElementById("live-tv-video"));
+  const current=LIVE_TV_LEASE.current,status=LIVE_TV.status||null;
+  const channel=liveTvChannelById(current.channel?.id||LIVE_TV.selected);
+  const plan=status?.delivery||current?.delivery||null;
+  const now=liveTvNowSeconds();
+  const facts=PlurxLiveTv.normalizeLiveTvPictureFacts({
+    delivery:plan,presentation:{width:v.videoWidth,height:v.videoHeight},
+    channelObservation:channel?PlurxLiveTv.measuredSourceFormat(channel,now,liveTvSourceProgrammeEnd(channel)):null,
+    attachmentCurrent:true,nowSeconds:now,
+  });
+  const picture=PlurxLiveTv.liveTvPictureFieldValues(facts);
+  const sessionId=typeof current.session_id==="string"?current.session_id:null;
+  const sent=sessionId?playbackInfoSentStream(status?.sent_stream,{kind:"live_tv",id:sessionId}):null;
+  const action=sent?.video?.action||plan?.video_action||null;
+  const methodKind=action==="copy"?"R":action?"T":null;
+  if(!LIVE_TV_INFO_STARTED.has(current)) LIVE_TV_INFO_STARTED.set(current,performance.now());
+  const elapsed=(performance.now()-LIVE_TV_INFO_STARTED.get(current))/1000;
+  const started=v.readyState>=2||v.currentTime>0;
+  const state=v.error||status?.state==="failed"?"failed":!started?"starting":v.ended?"ended":v.paused?"paused"
+    :v.readyState<3?"buffering":"playing";
+  const src=plan?.source||null;
+  const interlaced=["tt","bb","tb","bt"].includes(src?.field_order);
+  const source={
+    resolution:picture.values.source_resolution,range:null,
+    codec:src?.video_codec?[piName(PI_VIDEO_CODEC,src.video_codec),interlaced?"interlaced":null].filter(Boolean).join(" · "):null,
+    bitrate:null,frameRate:null,container:null,
+    audio:src&&(src.audio_codec||src.audio_channels>0)?{codec:src.audio_codec?piName(PI_AUDIO_CODEC,src.audio_codec):null,
+      channels:piChannels(src.audio_channels),bitrate:null,language:null}:null
+  };
+  const level=LIVE_TV.hls?.levels?.[LIVE_TV.hls.currentLevel];
+  const captions=liveTvCaptionTracks();
+  const selectedCaption=captions.find(({track})=>track.mode==="showing");
+  const values={...picture.values},notes={...picture.notes},unsupported={source_read:"No measurement exists",
+    device_audio:"Not reported by this browser"};
+  try{ values.client_loaded=`${bufferRunway(v).toFixed(1)} s`; notes.client_loaded="Media ahead of the playhead"; }catch(e){}
+  try{
+    if(v.seekable.length){
+      values.live_edge=`${Math.max(0,v.seekable.end(v.seekable.length-1)-v.currentTime).toFixed(1)} s`;
+      notes.live_edge="To the newest media; broadcast delay is unknown";
+    }
+  }catch(e){}
+  if(values.live_edge==null) unsupported.live_edge="Not reported by this player";
+  try{ const q=v.getVideoPlaybackQuality?.(); if(q) values.frames=`${q.droppedVideoFrames} of ${q.totalVideoFrames}`; }catch(e){}
+  if(values.frames==null) unsupported.frames="Not exposed by this browser";
+  if(LIVE_TV.hls?.bandwidthEstimate){ values.observed_rate=fmtMbps(LIVE_TV.hls.bandwidthEstimate); notes.observed_rate="Player estimate"; }
+  if(level?.bitrate) values.stream_rate=fmtMbps(level.bitrate);
+  values.subtitles=selectedCaption?liveTvCaptionTrackLabel(selectedCaption.track,selectedCaption.index):"Off";
+  if(selectedCaption) notes.subtitles="Text appears when this broadcast supplies cues";
+  values.status=liveTvServerJob(status);
+  if(status?.encoder) values.encoder=status.encoder;
+  if(sessionId) values.session=sessionId;
+  if(plan?.reasons?.length) values.reason=plan.reasons.map(r=>[r.code,r.explanation].filter(Boolean).join(": ")).join(" · ");
+  // Reception exactly as the tuner reports it; a tuner that reports none
+  // is one line under Data availability.
+  const signal=status?.signal&&typeof status.signal==="object"?status.signal:null;
+  const reception={reception_strength:liveTvPercent(signal?.strength_percent),
+    reception_quality:liveTvPercent(signal?.quality_percent),
+    reception_symbol_quality:liveTvPercent(signal?.symbol_quality_percent)};
+  const anySignal=Object.values(reception).some(value=>value!=null);
+  for(const [id,value] of Object.entries(reception)){
+    if(value!=null) values[id]=value;
+    else if(status) unsupported[id]=anySignal?"Not reported by this tuner":"This tuner reports no signal data";
+  }
+  const notices=[{label:"Audio route",reason:"Not reported by the browser"}];
+  if(status&&!sent) notices.push({label:"Sent",reason:"The server has not described this session"});
+  const explained=Array.isArray(plan?.reasons)&&plan.reasons.some(r=>typeof r?.explanation==="string"&&r.explanation.trim());
+  const reason=state==="starting"?"Waiting for the first video frame."
+    :explained?`${PlurxLiveTv.liveTvReasonText(plan.reasons).replace(/\.$/,"")}.`
+    :methodKind==="R"?"Repackaged on the server for this browser; the picture is not re-encoded."
+    :methodKind==="T"?"Converted on the server for this browser.":null;
+  const programme=channel?liveTvProgramme(channel.id).now:null;
+  const title=[channel?[channel.guide_number,channel.guide_name].filter(Boolean).join(" "):null,programme?.title].filter(Boolean).join(" · ");
+  if(methodKind) values.method=playbackInfoMethod(methodKind).word;
+  values.delivered_audio=null;
+  return {kind:"L",methodKind,title,state,startingSeconds:elapsed,reason,values,notes,ages:{},unsupported,notices,
+    source,sent,language:langName};
+}
+// Full presentation docks the panel inside the picture when 900 px of it
+// remain; the page's slot and the floating dock are too small, so there the
+// panel is a sheet over the page.
+function liveTvStatsParent(){
+  const host=liveTvHost();
+  if(document.fullscreenElement) return document.fullscreenElement;
+  return host&&host.dataset.mode==="full"?host:document.body;
+}
+function liveTvStatsOpener(){
+  const host=liveTvHost();
+  const inside=host&&host.dataset.mode==="full"?host.querySelector("[data-live-info-opener]:not([disabled])"):null;
+  return inside||document.querySelector("#live-tv-info:not([disabled])")||document.querySelector("[data-live-info-opener]:not([disabled])");
+}
+function liveTvStatsMount(){
+  const panel=document.getElementById("live-tv-stats"); if(!panel) return;
+  const parent=liveTvStatsParent();
+  if(panel.parentElement!==parent) parent.append(panel);
+  panel.classList.toggle("pi-fixed",parent===document.body);
+}
+const PI_LIVE=createPlaybackInfoView({
+  idPrefix:"pilive",persist:false,
+  panel:()=>document.getElementById("live-tv-stats"),
+  strip:null,
+  container:()=>liveTvHost(),
+  dockable:()=>liveTvStatsParent()!==document.body,
+  opener:()=>liveTvStatsOpener(),
+  readings:()=>liveTvPlaybackInfoReadings(),
+  onOpenChange:on=>{ if(!on) document.getElementById("live-tv-stats")?.remove(); }
+});
 function openLiveTvStats(){
-  closeLiveTvStats(false);
+  if(PI_LIVE.open){ playbackInfoClose(PI_LIVE); return; }
   if(!liveTvHasAttachedMedia()) return;
-  LIVE_TV_STATS_OPENER=document.activeElement;
-  const panel=document.createElement("section");
-  panel.id="live-tv-stats"; panel.className="statsov on live-stats"; panel.dataset.mode="standard";
-  panel.setAttribute("role","dialog");panel.setAttribute("aria-label","Playback info");panel.setAttribute("aria-modal","true");
-  panel.innerHTML=`<div class="statshd"><span>Playback info</span><div class="statsmodes" role="radiogroup" aria-label="Playback information level">${[["mini","Compact"],["standard","Overview"],["details","Details"],["debug","Diagnostics"]].map(([id,label])=>`<button type="button" data-live-stats-mode="${id}" role="radio" onclick="setLiveTvStatsMode('${id}')">${label}</button>`).join("")}</div><button class="statsx" aria-label="Close playback info" onclick="closeLiveTvStats()">×</button></div><div class="statsbody"></div>`;
-  const parent=document.fullscreenElement||document.body;
-  const backdrop=document.createElement("div");backdrop.id="live-tv-stats-backdrop";
-  backdrop.style.cssText="position:fixed;inset:0;z-index:9998";
-  backdrop.addEventListener("click",event=>{event.stopPropagation();closeLiveTvStats();});
-  parent.append(backdrop,panel);
-  panel.addEventListener("click",event=>event.stopPropagation());
-  wireLiveTvStatsKeys(panel);
-  updateLiveTvStats();panel.querySelector(".statsx").focus();
-  LIVE_TV_STATS_TIMER=setInterval(updateLiveTvStats,1000);
+  let panel=document.getElementById("live-tv-stats");
+  if(!panel){
+    panel=document.createElement("section");
+    panel.id="live-tv-stats"; panel.className="pi-panel";
+    panel.setAttribute("role","dialog"); panel.setAttribute("aria-modal","false"); panel.setAttribute("aria-label","Playback info");
+    playbackInfoWire(PI_LIVE,panel,null);
+    wireLiveTvStatsKeys(panel);
+  }
+  liveTvStatsParent().append(panel);
+  liveTvStatsMount();
+  playbackInfoOpen(PI_LIVE,"overview");
 }
 function closeLiveTvStats(restore=true){
-  clearInterval(LIVE_TV_STATS_TIMER);LIVE_TV_STATS_TIMER=null;
+  if(PI_LIVE.open) playbackInfoClose(PI_LIVE,{restore});
   document.getElementById("live-tv-stats")?.remove();
-  document.getElementById("live-tv-stats-backdrop")?.remove();
-  if(restore){
-    const opener=LIVE_TV_STATS_OPENER?.isConnected?LIVE_TV_STATS_OPENER:document.querySelector("[data-live-info-opener]");
-    opener?.focus();
-  }
-  LIVE_TV_STATS_OPENER=null;
 }
 function updateLiveTvStats(){
-  if(!liveTvHasAttachedMedia()){ closeLiveTvStats(false); return; }
-  const panel=document.getElementById("live-tv-stats");if(!panel)return;
-  const mode=panel.dataset.mode,t=liveTvStatsTelemetry(),body=panel.querySelector(".statsbody");
-  const rows=playbackInfoRows(mode,t);
-  const extra=(id,label,section,note)=>{if(t[id])rows.push({id,label,section,value:t[id],note,placement:"grid",tone:""});};
-  if(mode==="details"||mode==="debug"){
-
-    extra("live_edge","Behind stream live edge","BUFFERING / DELIVERY","Behind latest available media; not broadcast delay.");
-    extra("reception","Tuner reception","BUFFERING / DELIVERY","Strength, quality and symbol quality reported by the tuner.");
-    if(mode==="debug")extra("delivery_reasons","Delivery reasons","PLAYBACK","Raw server reason codes and explanations.");
-  }
-  patchPlaybackInfoRows(body,mode,rows,"","");
-  const overview=body.querySelector("[data-stats-overview]");
-  if(overview)overview.innerHTML=mode==="mini"?playbackInfoCompact(t):playbackInfoOverview(t,true);
-  panel.querySelectorAll("[data-live-stats-mode]").forEach(button=>{const selected=button.dataset.liveStatsMode===mode;button.classList.toggle("on",selected);button.setAttribute("aria-checked",String(selected));});
+  if(!PI_LIVE.open) return;
+  liveTvStatsMount();
+  playbackInfoRefresh(PI_LIVE);
 }
 function liveTvRefreshTechnicalDetails(){
   const channel=liveTvChannelById(LIVE_TV.selected);
@@ -1188,13 +1234,22 @@ function liveTvApplyOutcome(outcome,ctx={}){
     default: return false;
   }
 }
+// Back and Escape close from any depth; arrows and Tab move through the
+// panel's controls and stay inside it (PLAYER-INPUT-CONTRACT.md §7).
 function wireLiveTvStatsKeys(panel){
   panel.addEventListener("keydown",event=>{
-    if(event.key==="Escape"){event.preventDefault();closeLiveTvStats();}
-    if(event.key==="Tab"&&panel.dataset.mode!=="mini"){
-      const items=[...panel.querySelectorAll("button,summary")].filter(node=>node.getClientRects().length);
-      const at=items.indexOf(document.activeElement),next=event.shiftKey?(at-1+items.length)%items.length:(at+1)%items.length;
-      event.preventDefault();items[next]?.focus();
+    if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
+      event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
+    }
+    if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
+    const step=event.key==="ArrowDown"||event.key==="ArrowRight"?1:event.key==="ArrowUp"||event.key==="ArrowLeft"?-1:0;
+    if(step){
+      const items=piFocusables(panel);
+      if(items.length){
+        const at=items.indexOf(document.activeElement);
+        event.preventDefault();
+        items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
+      }
     }
     event.stopPropagation();
   });

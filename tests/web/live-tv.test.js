@@ -157,30 +157,35 @@ async function main() {
 
   await test("broadcast info cannot open or survive without its attached live session", () => {
     const lease={current:null},video={src:"",currentSrc:""};
-    let panel={type:"stale live info"},closes=0;
-    const document={getElementById:id=>id==="live-tv-video"?video:panel,
+    const view={open:false},opened=[],refreshed=[];
+    const document={getElementById:id=>id==="live-tv-video"?video:null,
       createElement(){throw new Error("must not create an empty broadcast panel");}};
-    const controls=new Function("document","LIVE_TV_LEASE","closeLiveTvStats",`
+    const controls=new Function("document","LIVE_TV_LEASE","PI_LIVE","playbackInfoOpen","playbackInfoClose",
+      "playbackInfoRefresh","liveTvStatsMount",`
       ${shipped("liveTvHasAttachedMedia")}
       ${shipped("openLiveTvStats")}
       ${shipped("updateLiveTvStats")}
       return {open:openLiveTvStats,update:updateLiveTvStats,attached:liveTvHasAttachedMedia};
-    `)(document,lease,()=>{panel=null;closes++;});
+    `)(document,lease,view,(target,page)=>opened.push(page),()=>{},()=>refreshed.push(true),()=>{});
     controls.open();
-    assert.equal(panel,null);
-    assert.equal(closes,1);
+    assert.deepEqual(opened,[],"no attached session, no panel");
     lease.current={session_id:"live"};
     controls.open();
     assert.equal(controls.attached(),false,"a capability without media is not an attached stream");
+    assert.deepEqual(opened,[]);
     video.src="blob:live";
     assert.equal(controls.attached(),true);
     video.src="";video.currentSrc="blob:live";
     assert.equal(controls.attached(),true,"the attached browser source also counts");
-    lease.current=null;
-    panel={type:"compact live info carried onto a movie page"};
     controls.update();
-    assert.equal(panel,null,"a stale broadcast panel closes instead of rendering empty tuner fields");
-    assert.equal(closes,3);
+    assert.deepEqual(refreshed,[],"a closed panel draws nothing");
+    view.open=true;
+    controls.update();
+    assert.equal(refreshed.length,1);
+    // The readings vanish with the session, and a refresh without readings
+    // closes the panel rather than drawing empty tuner fields.
+    assert.match(shipped("liveTvPlaybackInfoReadings"),/^function liveTvPlaybackInfoReadings\(\)\{\n  if\(!liveTvHasAttachedMedia\(\)\) return null;/);
+    assert.match(shell,/function playbackInfoRefresh\(view\)\{\n  const readings=view\.readings\(\);\n  if\(!readings\)\{ if\(view\.open\|\|view\.pinned\) playbackInfoClose\(/);
   });
 
   await test("picture facts keep broadcast, planned frame and browser display distinct", () => {
@@ -192,26 +197,27 @@ async function main() {
     };
     const facts = liveTv.normalizeLiveTvPictureFacts({delivery,
       presentation: {width: 853, height: 480}, attachmentCurrent: true, nowSeconds: 1000});
-    const formatted = liveTv.formatLiveTvPictureFacts(facts);
+    const {values: formatted, notes} = liveTv.liveTvPictureFieldValues(facts);
     assert.equal(formatted.source_resolution, "704×480");
+    assert.equal(notes.source_resolution, "Source probe");
     assert.equal(formatted.stream_frame, "704×480");
-    assert.equal(formatted.stream_frame_note, "Planned output");
     assert.equal(formatted.decode_resolution, "853×480");
+    assert.equal(notes.decode_resolution, "Browser intrinsic dimensions");
     assert.equal(formatted.source_display_aspect, "16:9");
     assert.equal(formatted.frame_comparison, "No resize planned");
-    assert.equal(formatted.aspect_comparison, "Not verified");
+    assert.equal(formatted.aspect_comparison, null, "an unverified shape is no reading");
     assert.equal(liveTv.liveTvReasonText(delivery.reasons), "<img onerror=bad>");
     assert.equal(liveTv.parsePictureRatio("0:1"), null);
     assert.equal(liveTv.parsePictureRatio("N/A"), null);
-    const reduced = liveTv.formatLiveTvPictureFacts(liveTv.normalizeLiveTvPictureFacts({
+    const reduced = liveTv.liveTvPictureFieldValues(liveTv.normalizeLiveTvPictureFacts({
       delivery: {...delivery, source: {...delivery.source, width: 1920, height: 1080, sample_aspect_ratio: "1:1"},
         output: {...delivery.output, width: 1280, height: 720}},
-      presentation: {width: 1920, height: 1080}, attachmentCurrent: true, nowSeconds: 1000}));
+      presentation: {width: 1920, height: 1080}, attachmentCurrent: true, nowSeconds: 1000})).values;
     assert.equal(reduced.frame_comparison, "Resolution reduction planned");
-    const old = liveTv.formatLiveTvPictureFacts(liveTv.normalizeLiveTvPictureFacts({
-      delivery: null, presentation: {width: 853, height: 480}, attachmentCurrent: false, nowSeconds: 1000}));
-    assert.equal(old.stream_frame, "Unavailable");
-    assert.equal(old.decode_resolution, "Unavailable");
+    const old = liveTv.liveTvPictureFieldValues(liveTv.normalizeLiveTvPictureFacts({
+      delivery: null, presentation: {width: 853, height: 480}, attachmentCurrent: false, nowSeconds: 1000})).values;
+    assert.equal(old.stream_frame, null);
+    assert.equal(old.decode_resolution, null);
   });
 
   await test("startup feedback is immediate and repeated channel presses share one tune", async () => {
@@ -516,7 +522,7 @@ async function main() {
     controls.refresh();
     assert.equal(select.parentElement.hidden,true);
     assert.equal(transport.parentElement.hidden,true);
-    assert.match(shipped("liveTvStatsTelemetry"),/selectedCaption\?liveTvCaptionTrackLabel/);
+    assert.match(shipped("liveTvPlaybackInfoReadings"),/selectedCaption\?liveTvCaptionTrackLabel/);
   });
 
   // The handlers live-tv.js wires to the media element: `addtrack` offers the
@@ -2297,24 +2303,12 @@ async function main() {
     assert.doesNotMatch(envelope, /max_channels:codec==="aac"\?2:8/);
   });
   await test("Live TV draws no interruption row without a measurement", () => {
-    const video={currentSrc:"blob:live",src:"",videoWidth:1280,videoHeight:720,paused:false,ended:false,
-      error:null,readyState:4,seekable:{length:0}};
-    const telemetry = new Function("document","LIVE_TV","LIVE_TV_LEASE","PlurxLiveTv","liveTvChannelById",
-      "liveTvNowSeconds","liveTvSourceProgrammeEnd","liveTvCaptionTracks","liveTvCaptionTrackLabel",
-      "bufferRunway","fmtMbps",`${shipped("liveTvStatsTelemetry")}; return liveTvStatsTelemetry();`)(
-      {getElementById:()=>video},{status:null,hls:null,selected:"one"},
-      {current:{session_id:"live-1",channel:{id:"one"}}},liveTv,()=>({id:"one"}),
-      ()=>1000,()=>null,()=>[],()=>"",()=>8,String);
-    const statsBlock=/\nconst STATS_ROWS=[^]*?\n\]\)\)\);/.exec(shell);
-    assert.ok(statsBlock,"missing shipped STATS_ROWS");
-    const fields=/\nconst PLAYBACK_INFO_FIELDS=[^\n]*/.exec(shell);
-    assert.ok(fields,"missing shipped PLAYBACK_INFO_FIELDS");
-    const rows = new Function(`${fields[0]}\n${statsBlock[0]}\n${shipped("playbackInfoRows")}; return playbackInfoRows;`)();
-    for (const mode of ["standard","details","debug"]) {
-      assert.deepEqual(rows(mode,telemetry).filter(row=>row.id==="stalls"),[],`${mode} draws no interruption row`);
-    }
-    assert.ok(rows("debug",telemetry).some(row=>row.id==="client_loaded"&&row.value==="8.0 s"),
-      "measured live readings still draw");
+    // Live TV has no stall counter: its readings carry no stalls value, so the
+    // page model draws no row (tests/web/playback-info-panel.test.js runs the
+    // producer itself).
+    const producer=shipped("liveTvPlaybackInfoReadings");
+    assert.doesNotMatch(producer,/stalls/);
+    assert.match(producer,/values\.client_loaded=`\$\{bufferRunway\(v\)\.toFixed\(1\)\} s`/);
   });
   // The complete web gate and the preflight journal both execute this family.
   // Await its child suite once; its source is part of this family's input witness.

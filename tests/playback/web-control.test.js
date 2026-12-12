@@ -152,7 +152,7 @@ function fullOpenHarness() {
   return new PlaybackContextFunction("PlaybackPolicy", [
     "const SERVER={playback_display_aware_auto:false};",
     "const nextEpisodeTicks=[];function prepareNextEpisodeIfNearEnd(...args){nextEpisodeTicks.push(args);}",
-    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,STATS_TIMER=null; const decisions=[],sessions=[],released=[],media=[];",
+    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,PI_PLAYER={}; function playbackInfoClose(){}; const decisions=[],sessions=[],released=[],media=[];",
     "let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}}; const DECODE_LIMIT_TTL_MS=1,DECODE_LIMIT_RETEST_MS=1;",
     "let modalOpen=true; const node={classList:{contains:()=>modalOpen,add(){modalOpen=true;},toggle(){},remove(...names){if(names.includes('open'))modalOpen=false;}},style:{},dataset:{},focus(){},setAttribute(){}};",
     "const video={paused:false,ended:false,seeking:false,currentTime:10,playbackRate:1,textTracks:[{mode:'disabled'}],querySelectorAll:()=>[],addEventListener(){},removeEventListener(){},removeAttribute(){},load(){},play(){this.paused=false;media.push('play');return Promise.resolve();},pause(){this.paused=true;media.push('pause');}};",
@@ -4339,7 +4339,7 @@ async function main() {
       [
         "let PLAYER=null; let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}};",
         "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
-        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,STATS_TIMER=null; const location={hash:'#/'};",
+        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,PI_PLAYER={}; function playbackInfoClose(){}; const location={hash:'#/'};",
         "const beginPlaybackPreparation={};const released=[],releaseStates=[];",
         "const PLAY_OPEN_GATE={invalidate(){},current(){return false;}};",
         "function watchDetach(){return null;}function reportProgress(){return Promise.resolve();}",
