@@ -192,7 +192,58 @@ tokio::task_local! {
     pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
+struct LocalWorker<'a> {
+    store: &'a dyn plurx_core::store::Store,
+    node_id: &'a str,
+    server_name: &'a str,
+    models: &'a crate::subtitle_models::Runtime,
+    transcode: &'a crate::transcode::TranscodeManager,
+    shutdown: &'a tokio_util::sync::CancellationToken,
+    authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    #[cfg(unix)]
+    cache_root: &'a std::path::Path,
+}
+
+impl<'a> LocalWorker<'a> {
+    fn boot(&self) -> WorkerBoot<'_> {
+        WorkerBoot {
+            node_id: self.node_id,
+            boot_id: &self.models.boot_id,
+        }
+    }
+
+    fn execution(&self) -> runtime::Execution<'a> {
+        runtime::Execution {
+            store: self.store,
+            translation: &self.models.translation,
+            worker: self.transcode,
+            #[cfg(unix)]
+            model_root: &self.models.root,
+            #[cfg(unix)]
+            cache_root: self.cache_root,
+        }
+    }
+}
+
+fn local_worker(state: &AppState) -> LocalWorker<'_> {
+    LocalWorker {
+        store: state.store.as_ref(),
+        node_id: &state.node_id,
+        server_name: &state.server_name,
+        models: &state.subtitle_models,
+        transcode: &state.transcode,
+        shutdown: &state.shutdown,
+        authority: state.jobs.execution_authority(),
+        #[cfg(unix)]
+        cache_root: &state.runtime_cache_dir,
+    }
+}
+
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {
+    observe_worker(&local_worker(state)).await
+}
+
+async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiError> {
     #[cfg(test)]
     if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
         return Ok(observations);
@@ -202,17 +253,13 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
     let mut models = std::collections::BTreeMap::new();
     let receipts = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        state.store.subtitle_model_receipts(&state.node_id),
+        worker.store.subtitle_model_receipts(worker.node_id),
     )
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Worker readiness unavailable".into()))??;
-    let failures = state
-        .subtitle_models
-        .verification_failures
-        .read()
-        .await
-        .clone();
-    let vad = crate::subtitle_models::verified_speech_vad(state).await;
+    let failures = worker.models.verification_failures.read().await.clone();
+    let vad =
+        crate::subtitle_models::verified_speech_vad(&worker.models.root, worker.shutdown).await;
     let mut capabilities = Vec::new();
     for selected in profile::profiles() {
         let spec = profile::model_spec_for(&selected)?;
@@ -221,7 +268,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
         if !models.contains_key(&spec.sha256) {
             models.insert(
                 spec.sha256.clone(),
-                artifacts::model_identity(&state.subtitle_models.root, &spec).await,
+                artifacts::model_identity(&worker.models.root, &spec).await,
             );
         }
         capabilities.push(profile_capability(
@@ -238,18 +285,17 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiEr
             },
             &receipts,
             failures.contains(&spec.id),
-            worker_boot(state),
+            worker.boot(),
         )?);
     }
     let (cpu_budget, cpu_used, capacity_available) =
-        state.transcode.speech_capacity_observation().await;
-    let eligible = state
-        .jobs
-        .execution_authority()
+        worker.transcode.speech_capacity_observation().await;
+    let eligible = worker
+        .authority
         .may_execute_job(JobKind::SubtitleTranslationRange)
         .await;
     Ok(vec![
-        json!({"node_id":state.node_id,"label":state.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.as_ref().ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
+        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.as_ref().ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
     ])
 }
 
@@ -485,15 +531,7 @@ pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<Str
 }
 
 pub(crate) fn execution(state: &AppState) -> runtime::Execution<'_> {
-    runtime::Execution {
-        store: state.store.as_ref(),
-        translation: &state.subtitle_models.translation,
-        worker: state.transcode.as_ref(),
-        #[cfg(unix)]
-        model_root: &state.subtitle_models.root,
-        #[cfg(unix)]
-        cache_root: &state.runtime_cache_dir,
-    }
+    local_worker(state).execution()
 }
 
 pub(crate) struct ReadServices<'a> {

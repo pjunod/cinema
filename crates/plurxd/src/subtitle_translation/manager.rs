@@ -544,7 +544,7 @@ async fn schedule(state: &AppState) -> Result<bool, StoreError> {
 }
 
 async fn execute(
-    state: &AppState,
+    worker: &super::LocalWorker<'_>,
     source: &JobPayload,
     fence: &JobFence,
     cancel: &CancellationToken,
@@ -575,7 +575,7 @@ async fn execute(
     }
     let file = tokio::time::timeout(
         Duration::from_secs(2),
-        state.store.get_file(revision.file_id),
+        worker.store.get_file(revision.file_id),
     )
     .await
     .map_err(|_| StoreError::Task("worker_source_unavailable".into()))??
@@ -586,10 +586,10 @@ async fn execute(
         JobPayload::SubtitleTranslationRange { recipe, .. } => recipe.audio_index,
         _ => unreachable!(),
     };
-    super::selected_file_capability(state.store.as_ref(), &file, audio_index)
+    super::selected_file_capability(worker.store, &file, audio_index)
         .await
         .map_err(|e| StoreError::Task(e.into()))?;
-    let held = match state.subtitle_models.translation.cached(&file).await {
+    let held = match worker.models.translation.cached(&file).await {
         Some(held) => held,
         // Preparation alone verifies the source and records this boot's
         // binding. A range never re-verifies on its own: its publication
@@ -600,7 +600,7 @@ async fn execute(
         None => {
             let verified = Arc::new(
                 runtime::verify_source(
-                    crate::subtitle_translation::execution(state),
+                    worker.execution(),
                     &file,
                     &revision,
                     fence,
@@ -609,16 +609,12 @@ async fn execute(
                 )
                 .await?,
             );
-            state
-                .subtitle_models
-                .translation
-                .remember(verified.clone())
-                .await;
+            worker.models.translation.remember(verified.clone()).await;
             verified
         }
     };
     if !interested(
-        state.store.as_ref(),
+        worker.store,
         source,
         fence.snapshot().await.as_ref().map(|t| t.job_id.as_str()),
     )
@@ -637,7 +633,7 @@ async fn execute(
             let resolved_language = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
-                    state.store.as_ref(),
+                    worker.store,
                     TranslationQuery::LiveDemands {
                         operation_id: operation_id.clone(),
                         operation_epoch: *operation_epoch,
@@ -648,7 +644,7 @@ async fn execute(
                 .max_by_key(|demand| number(&demand["expires_at_ms"]))
                 .and_then(|demand| number(&demand["position_ms"]));
                 let detection = runtime::detect_spoken_language(
-                    crate::subtitle_translation::execution(state),
+                    worker.execution(),
                     &file,
                     &held,
                     runtime::LanguageProbe {
@@ -664,7 +660,7 @@ async fn execute(
                 tokio::pin!(detection);
                 Some(tokio::select! {
                     result = &mut detection => result?,
-                    () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
+                    () = crate::subtitle_transcription::watch_speech_capacity(worker.transcode, admission) => {
                         cancel.cancel();
                         let _ = detection.await;
                         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
@@ -687,8 +683,8 @@ async fn execute(
                 return Err(StoreError::Task("source_changed".into()));
             }
             if !bound_this_boot(
-                state.store.as_ref(),
-                super::worker_boot(state),
+                worker.store,
+                worker.boot(),
                 &recipe.asset_id,
                 &recipe.operation_id,
                 recipe.operation_epoch,
@@ -701,13 +697,12 @@ async fn execute(
                 .await
                 .map_err(StoreError::Task)?;
             let spec = profile::model_spec_for(selected)?;
-            let hash =
-                artifacts::open_model_cancellable(&state.subtitle_models.root, &spec, cancel);
+            let hash = artifacts::open_model_cancellable(&worker.models.root, &spec, cancel);
             tokio::pin!(hash);
-            let model = tokio::select! {result=&mut hash=>result.map_err(StoreError::Task)?,()=crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(),admission)=>{cancel.cancel();let _=hash.await;return Err(StoreError::Task("waiting_for_playback_capacity".into()));}};
+            let model = tokio::select! {result=&mut hash=>result.map_err(StoreError::Task)?,()=crate::subtitle_transcription::watch_speech_capacity(worker.transcode,admission)=>{cancel.cancel();let _=hash.await;return Err(StoreError::Task("waiting_for_playback_capacity".into()));}};
             // The current receipt must match the exact model identity opened
             // AFTER admission; metadata observed before a claim is insufficient.
-            if !super::workers_public(state)
+            if !super::observe_worker(worker)
                 .await
                 .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?
                 .iter()
@@ -722,7 +717,7 @@ async fn execute(
             {
                 return Err(StoreError::Task("translation_unverified".into()));
             }
-            if artifacts::model_identity(&state.subtitle_models.root, &spec)
+            if artifacts::model_identity(&worker.models.root, &spec)
                 .await
                 .map_err(StoreError::Task)?
                 != model.identity
@@ -730,7 +725,7 @@ async fn execute(
                 return Err(StoreError::Task("artifact_changed".into()));
             }
             let segment = runtime::translate_range(
-                crate::subtitle_translation::execution(state),
+                worker.execution(),
                 &file,
                 &held,
                 recipe,
@@ -744,13 +739,7 @@ async fn execute(
             if cancel.is_cancelled() {
                 return Err(StoreError::Task("demand_expired".into()));
             }
-            if state
-                .subtitle_models
-                .translation
-                .cached(&file)
-                .await
-                .is_none()
-            {
+            if worker.models.translation.cached(&file).await.is_none() {
                 return Err(StoreError::Task("source_changed".into()));
             }
             fence
@@ -925,9 +914,10 @@ pub(crate) async fn worker_pass(
         .await?;
         let fence = active.fence();
         let cancel = fence.loss_token().child_token();
+        let worker = super::local_worker(state);
         let operation = plurx_core::process::bounded::cancellable(
             cancel.clone(),
-            execute(state, &source, &fence, &cancel, &admission),
+            execute(&worker, &source, &fence, &cancel, &admission),
         );
         let operation = crate::subtitle_models::admitted_work::scope(Some(&admission), operation);
         let operation = crate::background_jobs::budgeted(fence.source_budget(), operation);

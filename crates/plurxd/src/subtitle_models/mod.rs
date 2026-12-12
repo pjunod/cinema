@@ -577,12 +577,13 @@ pub(crate) fn self_test_for(spec: &CatalogModel) -> SelfTest {
 /// The VAD companion has no individual self-test receipt. Check its digest
 /// through the same identity-keyed cache used by inference and installation.
 pub(crate) async fn verified_speech_vad(
-    state: &AppState,
+    root: &std::path::Path,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<plurx_core::fs_secure::FileIdentity, String> {
     artifacts::open_model_cancellable(
-        &state.subtitle_models.root,
+        root,
         &crate::subtitle_translation::profile::vad_spec(),
-        &state.shutdown,
+        shutdown,
     )
     .await
     .map(|model| model.identity)
@@ -593,7 +594,9 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
     let inspected = artifacts::inspect_engine().await;
     let engine = inspected.as_ref().ok();
     let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
-    let vad_available = verified_speech_vad(state).await.is_ok();
+    let vad_available = verified_speech_vad(&state.subtitle_models.root, &state.shutdown)
+        .await
+        .is_ok();
     let mut models = Vec::new();
     for spec in &catalog().models {
         let opened = if state.subtitle_models.root.is_absolute() {
@@ -2997,7 +3000,7 @@ mod tests {
                 .expect("model permissions");
         }
         assert_eq!(
-            verified_speech_vad(&state)
+            verified_speech_vad(&state.subtitle_models.root, &state.shutdown)
                 .await
                 .expect_err("same-length corrupt VAD"),
             "artifact_digest_mismatch"
