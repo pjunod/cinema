@@ -8101,42 +8101,6 @@ pub(super) fn constrain_finite_vod_rate_policy(
     Ok(())
 }
 
-/// The one rule for whether a request is served as a split copy (P62 S2,
-/// `docs/streaming/SPLIT-HLS-RENDITION-CONTRACT.md` §3).
-///
-/// The owner calls it to admit the split, and the ingress calls it to predict
-/// the split for placement, so the two can never disagree about the rule.
-/// S3 widens it here and only here. A request that also resolved an encoded
-/// recipe is never split, which only the owner can know.
-pub(crate) fn split_copy_eligible(
-    req: &SessionRequest,
-    file: &plurx_core::domain::MediaFile,
-) -> bool {
-    let soundtracks = file.audio_streams.len();
-    let eligible_count = match req.vod_copy_layout {
-        None => (2..=3).contains(&soundtracks),
-        Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. }) => {
-            (1..=VodCopyLayout::MAX_SOUNDTRACKS).contains(&soundtracks)
-        }
-        Some(_) => false,
-    };
-    eligible_count && req.split_audio
-        // The split master describes an AVC copy; HEVC and Dolby Vision
-        // copies keep the muxed presentation they already qualify.
-        && matches!(
-            req.kind,
-            SessionKind::Copy {
-                preserve_dolby_vision: false,
-                convert_dolby_vision: false,
-                ..
-            }
-        )
-        && matches!(file.video_codec.as_deref(), Some("h264" | "avc" | "avc1"))
-        && req.continuous_media.is_none()
-        && req.subtitle_burn.is_none()
-        && req.presentation == Presentation::Vod
-}
-
 /// A new alternate uses its own stream and the negotiated decoder route.
 /// A previously issued alternate must reproduce its frozen production mode.
 fn split_soundtrack_should_copy(

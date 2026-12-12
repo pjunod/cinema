@@ -90,6 +90,7 @@ mod m7_copy;
 mod media_io;
 mod media_pool;
 mod media_sessions;
+mod media_tools;
 mod meter;
 mod mkv_sparse;
 mod offline;

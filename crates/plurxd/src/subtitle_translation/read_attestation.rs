@@ -269,7 +269,7 @@ impl ReadAttestations {
         let cancel = self.cancel.child_token();
         let shutdown = services.shutdown.clone();
         let store = Arc::clone(services.store);
-        let transcode = Arc::clone(services.transcode);
+        let transcode = Arc::clone(&services.transcode);
         // The owned task survives request cancellation. It holds no AppState or
         // strong cache owner; dropping Runtime cancels it without an Arc cycle.
         tokio::spawn(async move {

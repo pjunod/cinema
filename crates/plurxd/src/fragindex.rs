@@ -2268,49 +2268,17 @@ fn shared_index_pass(
         .map(|output| output.video)
         .collect::<Vec<_>>();
     IndexPass {
-        args: shared_index_argv(file, &videos, input, ride_along.as_ref()),
+        args: crate::subtitle_ride_along::shared_index_argv(
+            file,
+            &videos,
+            input,
+            ride_along.as_ref(),
+        ),
         outputs,
         expectation,
         refit_origin: None,
         ride_along,
     }
-}
-
-/// The whole argv of an index pass.
-///
-/// The ride-along's output is appended **after** `pipe:1`, never inside
-/// `copy_index_pipe_args*`: `fragment_index_cluster::pipeline_digest_for_transform`
-/// hashes that function's argv into every cluster cache key, so a subtitle
-/// output there would give every file with a PGS track a new key — and a
-/// second index — for bytes that did not change. The startup self-test runs
-/// exactly this argv.
-pub(crate) fn index_argv(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-    input: Option<&str>,
-    ride_along: Option<&RideAlongPlan>,
-) -> Vec<String> {
-    shared_index_argv(file, &[video], input, ride_along)
-}
-
-/// [`index_argv`] for several identities read once: the ride-along follows
-/// the last output block, so the tracks are kept once per pass.
-fn shared_index_argv(
-    file: &MediaFile,
-    videos: &[transcode::CopyVideoOptions],
-    input: Option<&str>,
-    ride_along: Option<&RideAlongPlan>,
-) -> Vec<String> {
-    let mut args = match input {
-        Some(path) => transcode::copy_index_shared_args_with_input(file, path, videos),
-        None => {
-            transcode::copy_index_shared_args_with_input(file, &file.path.to_string_lossy(), videos)
-        }
-    };
-    if let Some(plan) = ride_along {
-        args.extend(plan.args());
-    }
-    args
 }
 
 /// What an index build produced: the index outcome, exactly as it always

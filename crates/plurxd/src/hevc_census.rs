@@ -485,7 +485,7 @@ async fn measure_held(
             Some(
                 crate::source_input::SourceInput::open_background_held(
                     held,
-                    crate::http::stream::file_content_type(&file.path),
+                    crate::source_input::file_range::file_content_type(&file.path),
                     budget,
                 )
                 .await?,

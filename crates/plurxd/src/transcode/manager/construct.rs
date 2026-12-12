@@ -18,6 +18,53 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
+    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_fragment(self).await
+    }
+
+    async fn admit_speech(&self) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_speech(self).await
+    }
+
+    async fn admit_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_speech_queued(self, cancel).await
+    }
+
+    async fn admit_progressive_speech(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_progressive_speech(self, cancel).await
+    }
+
+    async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_background_progressive_speech(self).await
+    }
+
+    async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
+        TranscodeManager::speech_capacity_observation(self).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::fragment_admission::ReadCapacity for TranscodeManager {
+    async fn read_attestation_limits(&self) -> (usize, usize) {
+        TranscodeManager::read_attestation_limits(self).await
+    }
+
+    fn admit_read_attestation(
+        &self,
+        limits: (usize, usize),
+    ) -> Option<crate::admission::TranscodePermit> {
+        TranscodeManager::admit_read_attestation(self, limits)
+    }
+}
+
 impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
     type Permit = PretranscodeAdmission;
     type Fence = PretranscodeFence;

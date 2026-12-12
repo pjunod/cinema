@@ -286,7 +286,7 @@ async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, String> {
     let source = open_source_playback_fence(context.file, None).await?;
     let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)
         .map_err(|error| error.to_string())?;
-    super::title_work::report_stage(
+    crate::analysis_progress::report_stage(
         context.progress,
         crate::analysis_progress::dv_title_stage::FINGERPRINTING,
     );
@@ -570,7 +570,7 @@ async fn measure_new_title(
         .tempdir_in(context.runtime_cache)
         .map_err(string)?;
     let expected_version = title.source.object_version().to_owned();
-    super::title_work::report_stage(
+    crate::analysis_progress::report_stage(
         context.progress,
         crate::analysis_progress::dv_title_stage::PLANNING,
     );

@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use plurx_core::transcode::{zscale_tone_map_filter, Encoder, Pipeline, PIPELINE_CANDIDATES};
 
-use crate::ffmpeg::{ffmpeg_bin, ffprobe_bin};
+use crate::media_tools::{ffmpeg_bin, ffprobe_bin};
 
 mod census;
 mod signal;

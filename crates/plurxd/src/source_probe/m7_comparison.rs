@@ -208,7 +208,7 @@ pub(super) async fn execute(
     }
     let cancel = context.cancel.child_token();
     let expected_source = input.title.source.object_version().to_owned();
-    super::title_work::report_stage(
+    crate::analysis_progress::report_stage(
         context.progress,
         crate::analysis_progress::dv_title_stage::COMPARING,
     );
