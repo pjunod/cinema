@@ -60,7 +60,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// chosen its uuid yet can still hold capacity. Session ids are reused across
 /// incarnations in cluster recovery; this never is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct ScratchKey(u64);
+pub struct ScratchKey(u64);
 
 impl std::fmt::Display for ScratchKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -71,7 +71,7 @@ impl std::fmt::Display for ScratchKey {
 /// Where an allocation is in its life. Exactly one applies at a time, so the
 /// per-state sums in a [`ScratchSnapshot`] add up to its total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScratchLifecycle {
+pub enum ScratchLifecycle {
     /// Admitted, but not yet visible in any registry. An actual unpublished
     /// start — never cleanup residue.
     Provisional,
@@ -101,7 +101,7 @@ impl ScratchLifecycle {
 
 /// Why an admission was refused, in the units the operator needs to see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScratchRefusal {
+pub struct ScratchRefusal {
     pub charged: i64,
     pub requested: i64,
     pub configured: i64,
@@ -123,7 +123,7 @@ impl std::fmt::Display for ScratchRefusal {
 /// five lifecycle figures partition it; `grant_unused` and `pinned` describe
 /// the same bytes from another angle and deliberately overlap them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ScratchSnapshot {
+pub struct ScratchSnapshot {
     pub generation: u64,
     pub total: i64,
     pub provisional: i64,
@@ -253,7 +253,7 @@ impl LedgerState {
 }
 
 /// The scratch accounting authority for one `TranscodeManager`.
-pub(crate) struct ScratchLedger {
+pub struct ScratchLedger {
     state: Mutex<LedgerState>,
     /// Test seam: how many times a measurement was refused because the
     /// inventory generation moved under it.
@@ -285,7 +285,7 @@ pub(crate) struct ScratchLedger {
 /// evicting a segment that still has a retained link returns credit while the
 /// bytes stay (slack falls by its size, applied synchronously by
 /// [`Self::consume`]); and a raised cap invalidates the sample.
-pub(crate) struct RetainedHeadroom {
+pub struct RetainedHeadroom {
     slack: AtomicI64,
     /// Milliseconds since [`RetainedHeadroom::epoch`] at the last sample; 0
     /// means unsampled or invalidated.
@@ -296,7 +296,7 @@ pub(crate) struct RetainedHeadroom {
 
 /// The margin for writers the ledger does not know: the caches, the database.
 /// A guess, stated as one; the Developer card shows the live slack beside it.
-pub(crate) const RETAINED_HEADROOM_RESERVE_BYTES: i64 = 1 << 30;
+pub const RETAINED_HEADROOM_RESERVE_BYTES: i64 = 1 << 30;
 
 impl RetainedHeadroom {
     fn new() -> Self {
@@ -319,7 +319,7 @@ impl RetainedHeadroom {
     }
 
     /// The slack these facts imply. Pure, so the rule is testable alone.
-    pub(crate) fn slack_of(free_bytes: i64, snapshot: &ScratchSnapshot, scratch_cap: i64) -> i64 {
+    pub fn slack_of(free_bytes: i64, snapshot: &ScratchSnapshot, scratch_cap: i64) -> i64 {
         let written_or_pinned = snapshot.total.saturating_sub(snapshot.grant_unused);
         let authorised_unwritten = if scratch_cap > 0 {
             scratch_cap.saturating_sub(written_or_pinned).max(0)
@@ -333,7 +333,7 @@ impl RetainedHeadroom {
 
     /// Publish one sample: free bytes on the retained filesystem, and the
     /// ledger snapshot and cap taken in the same pass.
-    pub(crate) fn record(&self, free_bytes: i64, snapshot: &ScratchSnapshot, scratch_cap: i64) {
+    pub fn record(&self, free_bytes: i64, snapshot: &ScratchSnapshot, scratch_cap: i64) {
         self.slack.store(
             Self::slack_of(free_bytes, snapshot, scratch_cap),
             Ordering::Release,
@@ -351,7 +351,7 @@ impl RetainedHeadroom {
     /// taken invalidates it. The fences here and in the raise make each
     /// side's store-then-load sequentially consistent, so at least one of the
     /// two `note_cap` calls sees the other side's store.
-    pub(crate) fn record_against(
+    pub fn record_against(
         &self,
         free_bytes: i64,
         snapshot: &ScratchSnapshot,
@@ -365,13 +365,13 @@ impl RetainedHeadroom {
 
     /// Bytes that stay on disk although the ledger just stopped charging
     /// them (an evicted segment with a retained link).
-    pub(crate) fn consume(&self, bytes: i64) {
+    pub fn consume(&self, bytes: i64) {
         self.slack.fetch_sub(bytes.max(0), Ordering::AcqRel);
     }
 
     /// A new scratch cap: a raise invalidates the sample, because more may
     /// now be authorised than the sample's slack assumed.
-    pub(crate) fn note_cap(&self, scratch_cap: i64) {
+    pub fn note_cap(&self, scratch_cap: i64) {
         let sampled = self.cap_at_sample.load(Ordering::Acquire);
         let raised = if sampled <= 0 {
             scratch_cap > 0
@@ -384,7 +384,7 @@ impl RetainedHeadroom {
     }
 
     /// The current slack, when a sample exists.
-    pub(crate) fn slack(&self) -> Option<i64> {
+    pub fn slack(&self) -> Option<i64> {
         (self.sampled_at_ms.load(Ordering::Acquire) != 0)
             .then(|| self.slack.load(Ordering::Acquire))
     }
@@ -392,7 +392,7 @@ impl RetainedHeadroom {
     /// Whether retention may take another link now. Reads atomics only; the
     /// capture path never calls `statvfs`. A missing, invalidated or stale
     /// sample refuses, which also covers a mount that hangs the sampler.
-    pub(crate) fn admits(&self, max_age: std::time::Duration) -> Result<(), &'static str> {
+    pub fn admits(&self, max_age: std::time::Duration) -> Result<(), &'static str> {
         let sampled = self.sampled_at_ms.load(Ordering::Acquire);
         if sampled == 0 {
             return Err("headroom_unsampled");
@@ -409,7 +409,7 @@ impl RetainedHeadroom {
 
     /// Test seam: make the last sample `age` old.
     #[cfg(test)]
-    pub(crate) fn age_sample_for_test(&self, age: std::time::Duration) {
+    pub fn age_sample_for_test(&self, age: std::time::Duration) {
         let aged = self
             .now_ms()
             .saturating_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
@@ -419,7 +419,7 @@ impl RetainedHeadroom {
 }
 
 impl ScratchLedger {
-    pub(crate) fn new() -> Arc<ScratchLedger> {
+    pub fn new() -> Arc<ScratchLedger> {
         Arc::new(ScratchLedger {
             state: Mutex::new(LedgerState {
                 generation: 0,
@@ -433,7 +433,7 @@ impl ScratchLedger {
 
     /// The retained-output headroom gauge this ledger's scratch shares a disk
     /// with.
-    pub(crate) fn headroom(&self) -> &Arc<RetainedHeadroom> {
+    pub fn headroom(&self) -> &Arc<RetainedHeadroom> {
         &self.headroom
     }
 
@@ -448,7 +448,7 @@ impl ScratchLedger {
     /// This is the linearization point for admission: the check and the add
     /// happen under one lock, so two starts racing an empty directory cannot
     /// both observe the same remaining capacity.
-    pub(crate) fn reserve(
+    pub fn reserve(
         self: &Arc<Self>,
         grant: i64,
         configured: i64,
@@ -502,7 +502,7 @@ impl ScratchLedger {
     /// Name the incarnation this allocation belongs to, without releasing and
     /// reacquiring the capacity. The session id is minted after admission, so
     /// binding is the only honest way to keep one charge across the gap.
-    pub(crate) fn bind_session(&self, key: ScratchKey, session_id: &str, attempt: u64) {
+    pub fn bind_session(&self, key: ScratchKey, session_id: &str, attempt: u64) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.session_id = Some(session_id.to_owned());
@@ -516,7 +516,7 @@ impl ScratchLedger {
 
     /// Register a writer before it can make bytes. `None` means retirement
     /// already fenced this allocation and the caller must not start writing.
-    pub(crate) fn register_writer(self: &Arc<Self>, key: ScratchKey) -> Option<ScratchWriter> {
+    pub fn register_writer(self: &Arc<Self>, key: ScratchKey) -> Option<ScratchWriter> {
         let mut state = self.lock();
         let entry = state.entries.get_mut(&key)?;
         if entry.writers_fenced {
@@ -563,7 +563,7 @@ impl ScratchLedger {
     /// Fence new writers and hand back the means to wait for the registered
     /// ones. The charge is untouched: retirement is not evidence that any
     /// byte disappeared.
-    pub(crate) fn begin_retirement(&self, key: ScratchKey) -> Option<WriterBarrier> {
+    pub fn begin_retirement(&self, key: ScratchKey) -> Option<WriterBarrier> {
         let mut state = self.lock();
         let entry = state.entries.get_mut(&key)?;
         entry.writers_fenced = true;
@@ -581,14 +581,14 @@ impl ScratchLedger {
         Some(barrier)
     }
 
-    pub(crate) fn writers_settled(&self, key: ScratchKey) -> bool {
+    pub fn writers_settled(&self, key: ScratchKey) -> bool {
         self.lock()
             .entries
             .get(&key)
             .is_none_or(|entry| entry.writers == 0)
     }
 
-    pub(crate) fn inventory_generation(&self, key: ScratchKey) -> Option<u64> {
+    pub fn inventory_generation(&self, key: ScratchKey) -> Option<u64> {
         self.lock()
             .entries
             .get(&key)
@@ -599,13 +599,13 @@ impl ScratchLedger {
     /// only raise the charge — a periodic scan is not evidence that future
     /// capacity is no longer needed.
     #[cfg(test)]
-    pub(crate) fn observe_used(&self, key: ScratchKey, bytes: i64) {
+    pub fn observe_used(&self, key: ScratchKey, bytes: i64) {
         self.observe_walk(key, bytes, i64::MAX);
     }
 
     /// Bytes landed since the last complete measurement. Read before a walk
     /// starts and handed back to [`Self::observe_walk`].
-    pub(crate) fn written_of(&self, key: ScratchKey) -> i64 {
+    pub fn written_of(&self, key: ScratchKey) -> i64 {
         self.lock()
             .entries
             .get(&key)
@@ -619,7 +619,7 @@ impl ScratchLedger {
     /// the walk was running may or may not be in its number, so it stays
     /// charged as written until the next walk. Zeroing the whole figure let
     /// every write that landed mid-walk be authorized again.
-    pub(crate) fn observe_walk(&self, key: ScratchKey, bytes: i64, written_before: i64) {
+    pub fn observe_walk(&self, key: ScratchKey, bytes: i64, written_before: i64) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.used_bytes = bytes.max(0);
@@ -633,7 +633,7 @@ impl ScratchLedger {
 
     /// Record that named objects were unlinked, without a walk. Writes that
     /// landed since the last walk are not in `used`, and stay charged.
-    pub(crate) fn observe_unlinked(&self, key: ScratchKey, used: i64) {
+    pub fn observe_unlinked(&self, key: ScratchKey, used: i64) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.used_bytes = used.max(0);
@@ -643,7 +643,7 @@ impl ScratchLedger {
 
     /// Count one writer as waiting for a refused grant. True when this made
     /// the allocation starved.
-    pub(crate) fn starve(&self, key: ScratchKey) -> bool {
+    pub fn starve(&self, key: ScratchKey) -> bool {
         let mut state = self.lock();
         let Some(entry) = state.entries.get_mut(&key) else {
             return false;
@@ -655,7 +655,7 @@ impl ScratchLedger {
     }
 
     /// The writer stopped waiting. True when no writer is starved any more.
-    pub(crate) fn unstarve(&self, key: ScratchKey) -> bool {
+    pub fn unstarve(&self, key: ScratchKey) -> bool {
         let mut state = self.lock();
         let Some(entry) = state.entries.get_mut(&key) else {
             return false;
@@ -667,7 +667,7 @@ impl ScratchLedger {
         cleared
     }
 
-    pub(crate) fn starved(&self, key: ScratchKey) -> bool {
+    pub fn starved(&self, key: ScratchKey) -> bool {
         self.lock()
             .entries
             .get(&key)
@@ -680,7 +680,7 @@ impl ScratchLedger {
     /// still registered or when the inventory generation moved while the
     /// directory was being walked outside the lock. Both are the same class
     /// of mistake: believing a scan that raced a write.
-    pub(crate) fn commit_quiescent_measurement(
+    pub fn commit_quiescent_measurement(
         &self,
         key: ScratchKey,
         inventory_generation: u64,
@@ -714,14 +714,14 @@ impl ScratchLedger {
 
     /// Keep the conservative charge and say why. Used when the scan could not
     /// complete, so an operator can tell a stalled writer from a full disk.
-    pub(crate) fn note_conservative(&self, key: ScratchKey, reason: &'static str) {
+    pub fn note_conservative(&self, key: ScratchKey, reason: &'static str) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.conservative_reason = Some(reason);
         }
     }
 
-    pub(crate) fn conservative_reason(&self, key: ScratchKey) -> Option<&'static str> {
+    pub fn conservative_reason(&self, key: ScratchKey) -> Option<&'static str> {
         self.lock()
             .entries
             .get(&key)
@@ -731,7 +731,7 @@ impl ScratchLedger {
     /// Raise the authorized ceiling, if the global budget has room. Returns
     /// the granted total, or `None` when the budget refuses the growth and
     /// the caller must keep its producer held.
-    pub(crate) fn grow(&self, key: ScratchKey, additional: i64, configured: i64) -> Option<i64> {
+    pub fn grow(&self, key: ScratchKey, additional: i64, configured: i64) -> Option<i64> {
         if additional <= 0 {
             return self.lock().entries.get(&key).map(|entry| entry.grant_bytes);
         }
@@ -773,7 +773,7 @@ impl ScratchLedger {
     /// keeps its producer held: a denied grant is a hold, never a licence to
     /// write into space nobody accounted for. The grant is never lowered
     /// below what is already on the disk.
-    pub(crate) fn regrant(&self, key: ScratchKey, envelope: i64, configured: i64) -> bool {
+    pub fn regrant(&self, key: ScratchKey, envelope: i64, configured: i64) -> bool {
         let mut state = self.lock();
         let charged = state.total();
         let Some(entry) = state.entries.get(&key) else {
@@ -825,7 +825,7 @@ impl ScratchLedger {
     /// `None` is the signal to backpressure. A fenced allocation always
     /// refuses: retirement has decided nothing more may be written here, and
     /// a writer parked on a grant that can never be issued is a stall.
-    pub(crate) fn authorize_write(
+    pub fn authorize_write(
         self: &Arc<Self>,
         key: ScratchKey,
         bytes: i64,
@@ -840,7 +840,7 @@ impl ScratchLedger {
     /// paid for by growth on top of what another writer of the same
     /// allocation still needs, never out of it. Only `bytes` is debited:
     /// `keep` is a floor on the remaining grant, not a second charge.
-    pub(crate) fn authorize_write_keeping(
+    pub fn authorize_write_keeping(
         self: &Arc<Self>,
         key: ScratchKey,
         bytes: i64,
@@ -907,14 +907,14 @@ impl ScratchLedger {
     /// stop waiting, wrong for classifying a write failure: a collected
     /// allocation with a live writer is not evidence the session ended, and an
     /// ENOSPC or EIO under it must stay loud.
-    pub(crate) fn retirement_fenced(&self, key: ScratchKey) -> bool {
+    pub fn retirement_fenced(&self, key: ScratchKey) -> bool {
         self.lock()
             .entries
             .get(&key)
             .is_some_and(|entry| entry.writers_fenced)
     }
 
-    pub(crate) fn writers_fenced(&self, key: ScratchKey) -> bool {
+    pub fn writers_fenced(&self, key: ScratchKey) -> bool {
         self.lock()
             .entries
             .get(&key)
@@ -923,7 +923,7 @@ impl ScratchLedger {
 
     /// Track an object an accepted read has opened. Concurrent range readers
     /// of the same object share one charge.
-    pub(crate) fn acquire_pin(
+    pub fn acquire_pin(
         self: &Arc<Self>,
         key: ScratchKey,
         name: &str,
@@ -980,7 +980,7 @@ impl ScratchLedger {
     /// Every name this allocation owned has been removed from the directory.
     /// Objects still held open move from namespace ownership to reader-pin
     /// ownership; everything else stops being charged.
-    pub(crate) fn account_unlink_all(&self, key: ScratchKey) {
+    pub fn account_unlink_all(&self, key: ScratchKey) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.pins.retain(|_, group| group.readers > 0);
@@ -999,7 +999,7 @@ impl ScratchLedger {
 
     /// Cleanup has taken ownership of the names but has not proven they are
     /// gone. Bytes stay charged; only the category changes.
-    pub(crate) fn begin_release(&self, key: ScratchKey) {
+    pub fn begin_release(&self, key: ScratchKey) {
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.writers_fenced = true;
@@ -1047,7 +1047,7 @@ impl ScratchLedger {
 
     /// One consistent read. Every figure below comes from the same lock
     /// acquisition, so the categories add to the total a refusal quotes.
-    pub(crate) fn snapshot(&self) -> ScratchSnapshot {
+    pub fn snapshot(&self) -> ScratchSnapshot {
         let state = self.lock();
         let mut out = ScratchSnapshot {
             generation: state.generation,
@@ -1074,29 +1074,29 @@ impl ScratchLedger {
 
     /// True when this allocation has materialized everything it is
     /// authorized to. The producer must stay held until a regrant succeeds.
-    pub(crate) fn grant_exhausted(&self, key: ScratchKey) -> bool {
+    pub fn grant_exhausted(&self, key: ScratchKey) -> bool {
         self.lock()
             .entries
             .get(&key)
             .is_some_and(|entry| entry.materialized() >= entry.grant_bytes)
     }
 
-    pub(crate) fn grant_of(&self, key: ScratchKey) -> Option<i64> {
+    pub fn grant_of(&self, key: ScratchKey) -> Option<i64> {
         self.lock().entries.get(&key).map(|entry| entry.grant_bytes)
     }
 
     /// The charge one allocation contributes, for ledger assertions.
-    #[cfg(test)]
-    pub(crate) fn charge_of(&self, key: ScratchKey) -> Option<i64> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn charge_of(&self, key: ScratchKey) -> Option<i64> {
         self.lock().entries.get(&key).map(Entry::charge)
     }
 
-    pub(crate) fn lifecycle_of(&self, key: ScratchKey) -> Option<ScratchLifecycle> {
+    pub fn lifecycle_of(&self, key: ScratchKey) -> Option<ScratchLifecycle> {
         self.lock().entries.get(&key).map(|entry| entry.lifecycle)
     }
 
     /// A bounded, operator-facing description of what is holding the budget.
-    pub(crate) fn describe(&self, limit: usize) -> Vec<String> {
+    pub fn describe(&self, limit: usize) -> Vec<String> {
         let state = self.lock();
         let mut rows: Vec<_> = state
             .entries
@@ -1133,7 +1133,7 @@ impl ScratchLedger {
     }
 
     #[cfg(test)]
-    pub(crate) fn stale_measurements(&self) -> u64 {
+    pub fn stale_measurements(&self) -> u64 {
         self.stale_measurements.load(Relaxed)
     }
 }
@@ -1143,14 +1143,14 @@ impl ScratchLedger {
 /// Dropping it is a backstop, not the event that returns capacity. A start
 /// that failed before it made a byte releases immediately; anything with a
 /// writer, a file or a reader stays charged until cleanup proves otherwise.
-pub(crate) struct ScratchPermit {
+pub struct ScratchPermit {
     ledger: Arc<ScratchLedger>,
     key: ScratchKey,
     bytes: i64,
 }
 
 impl ScratchPermit {
-    pub(crate) fn key(&self) -> ScratchKey {
+    pub fn key(&self) -> ScratchKey {
         self.key
     }
 
@@ -1158,18 +1158,18 @@ impl ScratchPermit {
     /// `self` keeps the charge unbroken across the moment the session id is
     /// minted — the alternative, releasing and reacquiring, is a window in
     /// which another start can take the capacity this one already holds.
-    pub(crate) fn bound_to(self, session_id: &str, attempt: u64) -> Self {
+    pub fn bound_to(self, session_id: &str, attempt: u64) -> Self {
         self.ledger.bind_session(self.key, session_id, attempt);
         self
     }
 
     /// The bytes admission charged. Diagnostics only — the live charge is
     /// [`ScratchLedger::charge_of`].
-    pub(crate) fn admitted_bytes(&self) -> i64 {
+    pub fn admitted_bytes(&self) -> i64 {
         self.bytes
     }
 
-    pub(crate) fn ledger(&self) -> &Arc<ScratchLedger> {
+    pub fn ledger(&self) -> &Arc<ScratchLedger> {
         &self.ledger
     }
 }
@@ -1193,7 +1193,7 @@ impl Drop for ScratchPermit {
 /// Proof that one scratch writer has not yet finished. Installed *before* the
 /// writer can make bytes, so retirement can never observe zero writers in the
 /// window between spawning and the first write.
-pub(crate) struct ScratchWriter {
+pub struct ScratchWriter {
     ledger: Arc<ScratchLedger>,
     key: ScratchKey,
     id: u64,
@@ -1206,7 +1206,7 @@ impl Drop for ScratchWriter {
 }
 
 /// The means to await writer settlement outside the ledger lock.
-pub(crate) struct WriterBarrier {
+pub struct WriterBarrier {
     notify: Arc<tokio::sync::Notify>,
     settled: bool,
 }
@@ -1215,7 +1215,7 @@ impl WriterBarrier {
     /// Wait until no registered writer remains, or the deadline passes.
     /// A timeout is reported, never assumed to be settlement: a stalled
     /// writer keeps the conservative charge.
-    pub(crate) async fn settle(
+    pub async fn settle(
         self,
         ledger: &ScratchLedger,
         key: ScratchKey,
@@ -1245,7 +1245,7 @@ impl WriterBarrier {
 /// dropping it without landing returns the reservation. The bytes it holds
 /// are part of the charge for its whole life, so a second write cannot be
 /// authorized against them.
-pub(crate) struct ScratchWrite {
+pub struct ScratchWrite {
     ledger: Arc<ScratchLedger>,
     key: ScratchKey,
     bytes: i64,
@@ -1253,7 +1253,7 @@ pub(crate) struct ScratchWrite {
 }
 
 impl ScratchWrite {
-    pub(crate) fn landed(mut self, written: i64) {
+    pub fn landed(mut self, written: i64) {
         self.settled = true;
         self.ledger.settle_write(self.key, self.bytes, written);
     }
@@ -1269,7 +1269,7 @@ impl Drop for ScratchWrite {
 
 /// An accepted read holding one object open. Dropping it — at EOF, on
 /// cancellation, or on error — settles the pin exactly once.
-pub(crate) struct ScratchPin {
+pub struct ScratchPin {
     ledger: Arc<ScratchLedger>,
     key: ScratchKey,
     object: PinObject,
