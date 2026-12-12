@@ -2286,7 +2286,7 @@ mod tests {
         }
         replies.push(("offline".to_owned(), PeerActivityOutcome::Unreachable));
         let mut engines = BTreeMap::new();
-        extend_peer_engines(&mut engines, Ok(replies.into()), 100_000).unwrap();
+        extend_peer_engines(&mut engines, Ok(replies.into()), 100_000).expect("read peer engines");
         assert_eq!(
             engines,
             BTreeMap::from([
