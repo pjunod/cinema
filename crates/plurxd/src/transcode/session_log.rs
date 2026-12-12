@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) use crate::session_correlation::session_log_id;
 
 /// Remove the bearer capability anywhere a child-process diagnostic echoed
