@@ -116,7 +116,10 @@ fn is_analysis_enqueue(queries: &[Query]) -> bool {
     fresh.sql == "SELECT NOT EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = $1) AS fresh"
         && insert.sql.starts_with("INSERT INTO analysis_requests\n")
         && result.sql.starts_with("WITH result AS (SELECT $1 AND EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = $2) AS inserted)")
-        && admission.sql.starts_with("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5)) LIMIT (")
+        && admission
+            .sql
+            .strip_prefix("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5)")
+            .is_some_and(|tail| tail.starts_with(") LIMIT (") || tail.starts_with(",(6)) LIMIT ("))
         && attempts.sql.starts_with("UPDATE analysis_attempts\n")
         && requests.sql.starts_with("UPDATE analysis_requests\n")
         && fragments.sql.starts_with("UPDATE cluster_fragment_index_jobs\n")
@@ -293,6 +296,9 @@ mod tests {
         assert_eq!(known.class, "analysis_request_enqueue");
         assert_eq!(known.statement_count, Some(7));
         assert!(known.partial);
+        let mut previous = queries.clone();
+        previous[3] = query(&previous[3].sql.replace("(5),(6)) LIMIT (", "(5)) LIMIT ("));
+        assert_eq!(capture(previous).class, "analysis_request_enqueue");
         queries.swap(4, 5);
         assert_eq!(capture(queries).class, "transaction");
         let retention = include_str!(concat!(
