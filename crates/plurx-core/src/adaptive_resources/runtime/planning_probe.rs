@@ -93,6 +93,48 @@ impl FixedPlanningEngineAttestation {
     }
 }
 
+#[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
+impl FixedPlanningEngineAttestation {
+    pub(super) fn fixture_for_copy_selector(
+        producer: &super::finite_vod::SoftwareAvcExecutable,
+        reporter_path: PathBuf,
+        dependencies: Vec<(PathBuf, String)>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let producer = FixedPlanningExecutable::from_observed(
+            producer.path().to_owned(),
+            producer.source_identity().render_s1(),
+            hex::encode(producer.sha256()),
+        )
+        .expect("verified fixture FFmpeg identity");
+        let reporter_metadata = std::fs::metadata(&reporter_path).expect("actual fixture FFprobe");
+        let reporter_version =
+            crate::source_identity::SourceIdentity::from_metadata(&reporter_metadata).render_s1();
+        let reporter_sha256 = hex::encode(Sha256::digest(
+            std::fs::read(&reporter_path).expect("actual FFprobe bytes"),
+        ));
+        let reporter = FixedPlanningExecutable::from_observed(
+            reporter_path,
+            reporter_version,
+            reporter_sha256,
+        )
+        .expect("verified fixture FFprobe identity");
+        Self {
+            producer,
+            reporter,
+            dependencies: dependencies.into(),
+            media_digest: String::new(),
+            build_line: String::new(),
+            boot_id: None,
+        }
+    }
+
+    pub(super) fn fixture_swap_executables(&mut self) {
+        std::mem::swap(&mut self.producer, &mut self.reporter);
+    }
+}
+
 /// The original M role retains this separately from all application aliases.
 /// Only the last alias's payload destructor signals release. The signal is a
 /// heap lifetime fence, not a journal close receipt or physical proof.

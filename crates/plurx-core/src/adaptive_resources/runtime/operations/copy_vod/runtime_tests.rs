@@ -27,7 +27,7 @@ async fn native_copy_fixture(
     limits: crate::process::containment::NativeDomainLimits,
     publish: bool,
 ) -> (Arc<NodeResourceRuntime>, CopyVodOwner, OwnedPreparation) {
-    use crate::adaptive_resources::runtime::finite_vod::FiniteEngineSnapshot;
+    use crate::adaptive_resources::runtime::planning_probe::FixedPlanningEngineAttestation;
     use crate::source_identity::SourceIdentity;
 
     let (mut runtime, mut request) = if publish {
@@ -81,16 +81,40 @@ async fn native_copy_fixture(
             )
         })
         .collect::<Vec<_>>();
-    request.command.native_engine = Some(Arc::new(
-        FiniteEngineSnapshot::from_captured(&objects, None).expect("exact native loader inventory"),
-    ));
+    let reporter = std::path::PathBuf::from(crate::testfixtures::ffprobe());
+    let reporter = if reporter.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH").expect("fixture PATH"))
+            .map(|directory| directory.join(&reporter))
+            .find(|path| path.is_file())
+            .expect("installed fixture FFprobe")
+    } else {
+        reporter
+    };
+    let mut engine = FixedPlanningEngineAttestation::fixture_for_copy_selector(
+        request.command.executable(),
+        reporter.canonicalize().expect("canonical FFprobe"),
+        objects,
+    );
     let before = runtime.accounting().unwrap().used;
-    let plan = runtime
-        .copy_native_plan(&request.command)
-        .expect("sealed native plan");
-    let (handles, memory) = plan
-        .requested_resources()
-        .expect("charge native handles and memory");
+    let (handles, memory) = runtime
+        .select_copy_native_resources(&mut request.command, &engine)
+        .expect("charge native handles and memory for the actual FFmpeg");
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        None,
+        "FFprobe cannot attest the FFmpeg loader inventory"
+    );
+    assert!(
+        request.command.native_engine.is_none(),
+        "ineligible reselection clears the previous native plan"
+    );
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        Some((handles, memory)),
+        "fresh eligible selection restores the same resource charge"
+    );
     assert!(handles > 0 && memory > limits.memory_bytes());
     assert_eq!(runtime.accounting().unwrap().used, before);
     let copy_memory = runtime.copy_vod_known_memory_bytes(&request).unwrap();
