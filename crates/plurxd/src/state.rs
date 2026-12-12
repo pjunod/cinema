@@ -35,6 +35,8 @@ use crate::offline::OfflineManager;
 use crate::trakt::TraktManager;
 use crate::transcode::TranscodeManager;
 
+pub(crate) mod transcode_deps;
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SubtitleBackfillStatus {
     pub(crate) lease_holder: Option<String>,

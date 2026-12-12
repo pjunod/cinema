@@ -2103,11 +2103,24 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         .await
         .contains(&session_id));
 
+    #[cfg(target_os = "linux")]
+    let compacted = Arc::new(tokio::sync::Notify::new());
+    #[cfg(target_os = "linux")]
+    let compact_source_starts = {
+        let compact = fixture.state.source_start_compactor();
+        let compacted = Arc::clone(&compacted);
+        Box::new(move || {
+            compact();
+            compacted.notify_one();
+        })
+    };
     let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop(
         #[cfg(target_os = "linux")]
-        fixture.state.source_start_compactor(),
+        compact_source_starts,
     ));
     tokio::time::timeout(Duration::from_secs(2), async {
+        #[cfg(target_os = "linux")]
+        compacted.notified().await;
         loop {
             let map_gone = !fixture
                 .state
@@ -2133,7 +2146,7 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         }
     })
     .await
-    .expect("repair loop must finish map, child, and scratch teardown");
+    .expect("repair loop must finish compaction, map, child, and scratch teardown");
 
     let event = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
