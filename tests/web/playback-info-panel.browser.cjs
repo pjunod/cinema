@@ -219,3 +219,28 @@ test("under the docking threshold the panel is a sheet and the picture keeps its
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });
+
+test("the pinned strip keeps the complete picture and buffer beside both buttons at narrow widths",async()=>{
+  const {browser,page}=await openPlayer({width:390,height:810});
+  try{
+    await page.evaluate(()=>{playerActivity();document.getElementById("statsbtn").click();});
+    await page.locator('#statsov [data-pi-action="pin"]').click();
+    for(const width of [320,360,390,430,561,701,800,1024]){
+      await page.setViewportSize({width,height:810});
+      const fit=await page.evaluate(()=>{
+        const strip=document.getElementById("pistrip");
+        strip.innerHTML=playbackInfoStripHtml({strip:[
+          {id:"method",strong:"Direct Stream",glyph:"swap",role:"info"},
+          {id:"picture",text:"3840×2160",range:"Dolby Vision 8.1"},
+          {id:"buffer",label:"Buffer",strong:"119.8 s"},
+          {id:"audio",text:"English · Dolby TrueHD 7.1",optional:true},
+          {id:"rate",text:"110.4 Mbps",optional:true}]});
+        const items=strip.querySelector(".pi-strip-items");
+        return {overflow:items.scrollWidth-items.clientWidth,
+          visible:[...items.children].slice(0,3).every(el=>el.offsetWidth>0),
+          targets:[...strip.querySelectorAll("button")].filter(el=>el.offsetWidth>=44&&el.offsetHeight>=44).length};
+      });
+      assert.deepEqual(fit,{overflow:0,visible:true,targets:2},`strip at ${width}px`);
+    }
+  }finally{await browser.close();}
+});

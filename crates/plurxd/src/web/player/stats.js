@@ -383,7 +383,7 @@ function playbackInfoModel(r){
   const inStrip=id=>has(id)&&(STATS_ROWS[id].summary||[]).includes("strip");
   const method=playbackInfoMethod(r.methodKind||kind);
   if(method&&offered.has("method")) strip.push({id:"method",strong:method.word,glyph:method.glyph,role:method.role});
-  if(inStrip("decode_resolution")) strip.push({id:"picture",text:join([line("decode_resolution"),inStrip("dynamic_range")?line("dynamic_range"):null])});
+  if(inStrip("decode_resolution")) strip.push({id:"picture",text:line("decode_resolution"),range:inStrip("dynamic_range")?line("dynamic_range"):null});
   if(inStrip("client_loaded")) strip.push({id:"buffer",label:"Buffer",strong:piValueText(values.client_loaded)});
   if(inStrip("delivered_audio")) strip.push({id:"audio",text:piValueText(values.delivered_audio),optional:true});
   if(inStrip("observed_rate")) strip.push({id:"rate",text:piValueText(values.observed_rate),optional:true});
@@ -496,8 +496,9 @@ function playbackInfoPanelHtml(model,page,form,options={}){
 }
 function playbackInfoStripHtml(model){
   const parts=model.strip.map(item=>`<span class="pi-strip-item${item.optional?" pi-optional":""}" data-pi-key="strip:${item.id}">`+
-    (item.glyph?piGlyph(item.glyph,item.role):"")+(item.label?`${esc(item.label)} `:"")+
-    (item.strong?`<b>${esc(item.strong)}</b>`:"")+(item.text?esc(item.text):"")+`</span>`).join("");
+    (item.glyph?piGlyph(item.glyph,item.role):"")+(item.label?`<span class="pi-strip-label">${esc(item.label)}</span> `:"")+
+    (item.strong?`<b>${esc(item.strong)}</b>`:"")+(item.text?esc(item.text):"")+
+    (item.range?`<span class="pi-strip-range">· ${esc(item.range)}</span>`:"")+`</span>`).join("");
   return `<div class="pi-strip-items">${parts}</div>`+
     `<button type="button" class="pi-sbtn" data-pi-action="expand" data-pi-key="act:expand" aria-label="Open playback info" title="Open playback info">${piGlyph("expand")}</button>`+
     `<button type="button" class="pi-sbtn" data-pi-action="unpin" data-pi-key="act:unpin" aria-label="Hide stats strip" title="Hide stats strip">${piGlyph("close")}</button>`;
