@@ -106,17 +106,20 @@ class _Surface:
     def finish(self, commit, outputs, method, args):
         if commit.serial is None or commit.done:
             return
-        commit.done = True
+        # A malformed callback consumes its own feedback object only. Another
+        # request for the same commit can still deliver a valid observation.
         if method == "discarded":
-            self.discarded += 1
+            if not args:
+                commit.done = True
+                self.discarded += 1
             return
         values = _uints(args, 7)
         if not values or values[2] >= 1_000_000_000:
-            self.previous = None
             return
+        commit.done = True
         hi, lo, ns, _, _, _, flags = values
         self.presented += 1
-        self.outputs.update(outputs)
+        self.outputs.update(obj for obj, _ in outputs)
         self.hardware += bool(flags & HW_COMPLETION)
         self.zero_copy += bool(flags & ZERO_COPY)
         if commit.layout:
@@ -151,6 +154,7 @@ def summarize(lines):
     surfaces = defaultdict(_Surface)
     completed = []
     feedback = {}
+    output_generation = Counter()
     for line in lines:
         message = MESSAGE.match(line)
         if not message:
@@ -181,14 +185,16 @@ def summarize(lines):
             elif method == "destroy":
                 completed.append((obj, surfaces.pop(obj)))
         elif interface == "wl_output" and method == "release":
-            for surface in surfaces.values():
-                surface.previous = None
+            # Feedback already in flight retains the generation it saw at
+            # sync_output, even if presented arrives after this ID is reused.
+            output_generation[obj] += 1
         elif interface == "wp_presentation_feedback" and obj in feedback:
             surface, commit, outputs = feedback[obj]
             if method == "sync_output":
                 match = re.fullmatch(r"wl_output[#@](\d+)", args)
                 if match:
-                    outputs.add(int(match[1]))
+                    output = int(match[1])
+                    outputs.add((output, output_generation[output]))
             elif method in ("presented", "discarded"):
                 del feedback[obj]
                 surface.finish(commit, outputs, method, args)

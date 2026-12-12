@@ -103,3 +103,18 @@ class WaylandPresentation(unittest.TestCase):
         self.assertNotIn(support.TOKEN, json.dumps(result))
         row, = trace(request(9), COMMIT, sync(9), presented(9, 1_000_000_000))["surfaces"]
         self.assertEqual((row["unresolved"], row["presented"]), (1, 0))
+
+    def test_output_release_during_feedback_does_not_join_reused_id(self):
+        row, = trace(request(8), COMMIT, sync(8), " -> wl_output#5.release()",
+                     presented(8, 100), request(9), COMMIT, sync(9), presented(9, 9100),
+                     request(10), COMMIT, sync(10), presented(10, 9300))["surfaces"]
+        self.assertEqual(row["hardware_completions"], 3)
+        self.assertEqual(row["hardware_intervals"], 1)
+        self.assertEqual(row["p99_interval_ns"], 200)
+
+    def test_malformed_feedback_cannot_consume_valid_duplicate(self):
+        row, = trace(request(7), COMMIT, sync(7), presented(7, 10),
+                     request(8), request(9), COMMIT, sync(8), sync(9),
+                     presented(8, 1_000_000_000), presented(9, 40))["surfaces"]
+        self.assertEqual((row["presented"], row["unresolved"]), (2, 0))
+        self.assertEqual(row["p95_interval_ns"], 30)
