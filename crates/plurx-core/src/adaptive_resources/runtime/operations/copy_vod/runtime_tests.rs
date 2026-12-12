@@ -17,6 +17,200 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
     let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
     (runtime, owner, preparation)
 }
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_fixture(
+    root: &Path,
+    delegated: &Path,
+    limits: crate::process::containment::NativeDomainLimits,
+) -> (Arc<NodeResourceRuntime>, CopyVodOwner, OwnedPreparation) {
+    use crate::adaptive_resources::runtime::finite_vod::FiniteEngineSnapshot;
+    use crate::source_identity::SourceIdentity;
+
+    let (mut runtime, mut request) =
+        NodeResourceRuntime::fixture_actual_copy_request(root, false).await;
+    Arc::get_mut(&mut runtime)
+        .expect("unshared startup runtime")
+        .configure_finite_native_root(Some(delegated.to_owned()), Some(limits))
+        .expect("actual delegated parent and leaf");
+    let binary = request.command.program();
+    let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(binary));
+    let report = std::str::from_utf8(&report).expect("actual loader dependencies");
+    assert!(!report.contains("not found"), "{report}");
+    let mut paths = vec![binary.to_owned()];
+    for line in report.lines() {
+        let field = line.split_once("=>").map_or(line, |(_, resolved)| resolved);
+        if let Some(path) = field
+            .split_whitespace()
+            .next()
+            .filter(|path| path.starts_with('/'))
+        {
+            paths.push(
+                Path::new(path)
+                    .canonicalize()
+                    .expect("actual loader object"),
+            );
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let objects = paths
+        .into_iter()
+        .map(|path| {
+            let identity =
+                SourceIdentity::from_metadata(&path.metadata().expect("loader identity"));
+            let version = identity.render_s1();
+            (
+                path,
+                version
+                    .strip_prefix("s1:")
+                    .expect("source version")
+                    .to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    request.command.native_engine = Some(Arc::new(
+        FiniteEngineSnapshot::from_captured(&objects, None).expect("exact native loader inventory"),
+    ));
+    let before = runtime.accounting().unwrap().used;
+    let plan = runtime
+        .copy_native_plan(&request.command)
+        .expect("sealed native plan");
+    let (handles, memory) = plan
+        .requested_resources()
+        .expect("charge native handles and memory");
+    assert!(handles > 0 && memory > limits.memory_bytes());
+    assert_eq!(runtime.accounting().unwrap().used, before);
+    let copy_memory = runtime.copy_vod_known_memory_bytes(&request).unwrap();
+    let Metric::Known(resources) = &mut request.demand.resources else {
+        panic!("bounded copy inventory");
+    };
+    resources.handles = u64::from(request.output.live_handles) + 9 + handles;
+    resources.peak_memory_bytes = copy_memory + memory;
+    let charged = *resources;
+    request.demand.limit_epoch = runtime
+        .refresh_admission_capacity(deadline())
+        .await
+        .expect("real node capacity and task observation");
+    let owner = runtime
+        .prepare_copy_vod(request, deadline())
+        .await
+        .expect("contained copy R");
+    let charged_now = runtime.accounting().unwrap();
+    assert_eq!(charged_now.used, charged);
+    assert_eq!(charged_now.unknown_peak_producers, 0);
+    assert_eq!(charged_now.unknown_task_peak_producers, 0);
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    {
+        let bundle = preparation.state.lock().await;
+        let root = bundle.roles[0]
+            .members
+            .iter()
+            .find(|member| member.kind == crate::resource_custody::MemberKind::Root)
+            .expect("original typed root");
+        assert!(
+            matches!(&root.recovery, crate::resource_custody::RecoveryMethod::LiveOnly { reason }
+            if reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON)
+        );
+    }
+    (runtime, owner, preparation)
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_trial(refuse_after_setup: bool) {
+    use crate::adaptive_resources::physical_graph::finite_native::REFUSE_AFTER_NATIVE_SETUP;
+    use crate::process::containment::NativeDomainLimits;
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("isolated finite cgroup"),
+    );
+    let children = || {
+        std::fs::read_dir(&delegated)
+            .expect("original delegated root")
+            .map(|entry| entry.expect("delegated root entry").path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("plurx-")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(children().is_empty());
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).expect("repo-local native fixture parent");
+    let root = tempfile::tempdir_in(parent.canonicalize().unwrap()).expect("actual copy root");
+    let limits = NativeDomainLimits::new(128 * 1024 * 1024, 16).expect("copy leaf limits");
+    let (runtime, mut owner, preparation) =
+        native_copy_fixture(root.path(), &delegated, limits).await;
+    assert!(children().is_empty(), "projection leaves no native owner");
+    if refuse_after_setup {
+        let error = REFUSE_AFTER_NATIVE_SETUP
+            .scope((), owner.start(deadline()))
+            .await
+            .expect_err("refuse before clone");
+        assert_eq!(
+            error.into_io_error().to_string(),
+            "fixture refusal after original native domain setup"
+        );
+        assert!(
+            children().is_empty(),
+            "failed setup removed the original leaf"
+        );
+    } else {
+        cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
+        let leaves = children();
+        let [leaf] = leaves.as_slice() else {
+            panic!("expected one original native copy leaf, got {leaves:?}");
+        };
+        for (name, ceiling) in [
+            ("memory.max", limits.memory_bytes()),
+            ("pids.max", u64::from(limits.tasks())),
+        ] {
+            let actual =
+                std::fs::read_to_string(leaf.join(name)).expect("kernel enforcement interface");
+            assert_eq!(actual.trim().parse::<u64>().unwrap(), ceiling, "{name}");
+        }
+    }
+    let before_close = runtime.accounting().unwrap();
+    let mut ticket = owner
+        .prepare_retirement(true, deadline())
+        .await
+        .expect("same original root or preclone setup close");
+    assert!(
+        children().is_empty(),
+        "native leaf removed before settlement"
+    );
+    assert_eq!(runtime.accounting().unwrap().used, before_close.used);
+    drop((owner, preparation));
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("same original typed close and refund");
+    let after = runtime.accounting().unwrap();
+    let support = after
+        .native_factory_support
+        .expect("standing reaper stays charged");
+    assert_eq!(after.held, 0);
+    assert_eq!(after.used.processes, 0);
+    assert_eq!(after.used.peak_memory_bytes, support.requested_bytes);
+    assert_eq!(after.used.handles, support.handles);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds() {
+    native_copy_trial(false).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds() {
+    native_copy_trial(true).await;
+}
+
 async fn cancel_actual_start(
     runtime: &NodeResourceRuntime,
     owner: &mut CopyVodOwner,

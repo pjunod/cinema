@@ -1,17 +1,16 @@
 //! The finite native backend uses the existing durable root and writer graph.
 use super::*;
 use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
-use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcCommand;
 use crate::cluster::clock::ContinuousDeadline;
 use crate::process::contained_launch::{
-    FiniteNativeAllowance, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
 };
 use crate::process::containment::{NativeDomainCreateFailure, NativeDomainLimits};
 use std::os::fd::RawFd;
 
 pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
     pub factory: &'a NativeFactoryRef,
-    pub command: &'a SoftwareAvcCommand,
+    pub command: FiniteNativeCommand<'a>,
     pub descriptors: &'a [(RawFd, i32)],
     pub allowance: FiniteNativeAllowance,
     pub limits: NativeDomainLimits,
@@ -228,6 +227,9 @@ fn enter_original_root(
         .native_setup
         .as_mut()
         .expect("registered original native setup");
+    // Every failure before domain creation can close the original profile
+    // without inventing a process observation.
+    setup.refusal = Some(PrecloneRefusal::ProfileOnly);
     request.factory.verify_finite_limits()?;
     if let Err(error) = request.check_cutoff() {
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
@@ -288,6 +290,7 @@ fn enter_original_root(
             return Err(error);
         }
     };
+    setup.refusal = None;
     // The original domain/pidfd/pipes are in the graph before either the
     // registration duplication or a consuming Tokio conversion can fail.
     let mut root = retain_root(

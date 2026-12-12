@@ -3,7 +3,9 @@
 use super::finalization_support::{FinalizationSupportLease, SupportPayloadRef};
 use super::*;
 use crate::adaptive_resources::finalization_support::FinalizationSupportProfile;
-use crate::process::contained_launch::{FiniteNativeAllowance, FiniteNativeProfile};
+use crate::process::contained_launch::{
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile,
+};
 use crate::process::containment::{NativeDomainIdentity, NativeDomainLimits, NativeDomainRoot};
 use crate::process::fixed_planning_engine::package::FixedEnginePackage;
 
@@ -226,7 +228,54 @@ impl NodeResourceRuntime {
             ledger: self.ledger.id,
             snapshot: command.engine_snapshot(),
             executable: command.executable().sha256(),
-            allowance: finite_graph_allowance(command)?,
+            allowance: finite_graph_allowance(FiniteNativeCommand::SoftwareAvc(command))?,
+            limits,
+        })
+    }
+
+    /// Select the bounded copy recipe against the same verified producer
+    /// used to capture its loader inventory. Unsupported packages leave the
+    /// command eligible only for the conservative serialized backend.
+    pub fn select_copy_native_resources(
+        &self,
+        command: &mut copy_vod::CopyPipeCommand,
+        engine: &planning_probe::FixedPlanningEngineAttestation,
+    ) -> Option<(u64, u64)> {
+        self.native_root.as_ref()?;
+        let producer = engine.producer();
+        let executable = command.executable();
+        let mut captured_digest = [0; 32];
+        hex::decode_to_slice(producer.sha256(), &mut captured_digest).ok()?;
+        if producer.path() != executable.path()
+            || producer.source_identity() != executable.source_identity()
+            || captured_digest != executable.sha256()
+        {
+            return None;
+        }
+        let snapshot = Arc::new(
+            finite_vod::FiniteEngineSnapshot::from_captured(engine.dependencies(), None).ok()?,
+        );
+        command.native_engine = Some(snapshot);
+        let resources = self
+            .copy_native_plan(command)
+            .and_then(|plan| plan.requested_resources());
+        if resources.is_none() {
+            command.native_engine = None;
+        }
+        resources
+    }
+
+    pub(super) fn copy_native_plan(
+        &self,
+        command: &copy_vod::CopyPipeCommand,
+    ) -> Option<FiniteNativePlan> {
+        let snapshot = command.native_engine.as_ref()?;
+        let limits = self.native_root.as_ref()?.producer_limits();
+        Some(FiniteNativePlan {
+            ledger: self.ledger.id,
+            snapshot: Arc::clone(snapshot),
+            executable: command.executable().sha256(),
+            allowance: finite_graph_allowance(FiniteNativeCommand::RollingCopy(command, snapshot))?,
             limits,
         })
     }
@@ -318,9 +367,7 @@ impl NodeResourceRuntime {
     }
 }
 
-fn finite_graph_allowance(
-    command: &finite_vod::SoftwareAvcCommand,
-) -> Option<FiniteNativeAllowance> {
+fn finite_graph_allowance(command: FiniteNativeCommand<'_>) -> Option<FiniteNativeAllowance> {
     let mut allowance = FiniteNativeProfile::allowance(command)?;
     allowance.requested_bytes = allowance.requested_bytes.checked_add(
         u64::try_from(super::physical_graph::finite_native::setup_storage_bytes()).ok()?,
@@ -361,7 +408,8 @@ impl FiniteNativePlan {
         self.ledger == runtime.ledger.id
             && self.executable == command.executable().sha256()
             && Arc::ptr_eq(&self.snapshot, &command.engine_snapshot())
-            && finite_graph_allowance(command) == Some(self.allowance)
+            && finite_graph_allowance(FiniteNativeCommand::SoftwareAvc(command))
+                == Some(self.allowance)
             && runtime
                 .native_root
                 .as_ref()

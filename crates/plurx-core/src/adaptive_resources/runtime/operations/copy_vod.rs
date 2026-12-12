@@ -30,6 +30,9 @@ pub(super) struct CopyLaunch {
     pub(super) acquisition_id: Uuid,
     pub(super) source_members: [Uuid; 2],
     pub(super) command: CopyPipeCommand,
+    pub(super) native_plan: Option<super::super::finite_native::FiniteNativePlan>,
+    pub(super) native_factory: Option<super::super::finite_native::NativeFactoryRef>,
+    pub(super) native_arm_prior_sequence: Option<u64>,
     pub(super) work: Option<CopyWork>,
     pub(super) entered: bool,
     pub(super) root_observed_committed: bool,
@@ -236,6 +239,7 @@ impl NodeResourceRuntime {
         acquisition_id: Uuid,
         source_members: [Uuid; 2],
         command: CopyPipeCommand,
+        native_plan: Option<super::super::finite_native::FiniteNativePlan>,
         work: Option<CopyWork>,
         app_state: Arc<crate::adaptive_resources::runtime::finite_lifetime::FiniteAppState>,
         cleanup_custody: Arc<CopyCleanupCustody>,
@@ -271,6 +275,9 @@ impl NodeResourceRuntime {
             acquisition_id,
             source_members,
             command,
+            native_plan,
+            native_factory: None,
+            native_arm_prior_sequence: None,
             work,
             entered: false,
             root_observed_committed: false,
@@ -471,6 +478,32 @@ impl NodeResourceRuntime {
 
     /// Start only after durable source observations. This is the sole path
     /// that moves original inherited descriptors into the selected child.
+    pub(in crate::adaptive_resources::runtime) async fn prepare_copy_native_factory(
+        self: &Arc<Self>,
+        owner: &OwnedPreparation,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+        if copy.native_plan.is_none() || copy.native_factory.is_some() {
+            return Ok(());
+        }
+        self.eligible(&bundle)?;
+        let original = self
+            .prepare_native_factory(deadline, role.continuous_entry_deadline.as_ref())
+            .await?;
+        original.verify_finite_limits()?;
+        bundle.roles[index]
+            .copy_vod
+            .as_mut()
+            .ok_or(OperationError::State)?
+            .native_factory = Some(original);
+        Ok(())
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn start_copy_vod(
         &self,
         owner: &OwnedPreparation,
@@ -605,7 +638,7 @@ impl NodeResourceRuntime {
                     crate::process::ChildWork::realtime("rolling copy"),
                     deadline,
                     Some(acquisition_id),
-                    None,
+                    Some(&descriptors),
                 )
                 .await?;
             // Only launch_root_role's known original Enrich acknowledgment
